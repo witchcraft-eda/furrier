@@ -1,5 +1,7 @@
 //! 1D real-to-complex (`RFFT`) and complex-to-real (`IRFFT`) plans.
 
+use core::mem::{align_of, offset_of, size_of};
+
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -12,6 +14,46 @@ use crate::kernels;
 use crate::plan1d::check_stack;
 use crate::twiddle::half_twiddle;
 use crate::{Direction, FftError, FftPlan, FftWorkspace, Normalization};
+
+/// View `2 * half` contiguous real scalars as `half` complex numbers without copying.
+///
+/// # Safety
+/// `input.len()` must be at least `2 * half`.
+#[inline]
+unsafe fn as_complex_slice<F: Float>(input: &[F], half: usize) -> &[Complex<F>] {
+    const {
+        assert!(size_of::<Complex<F>>() == 2 * size_of::<F>());
+        assert!(align_of::<Complex<F>>() == align_of::<F>());
+        assert!(offset_of!(Complex<F>, re) == 0);
+        assert!(offset_of!(Complex<F>, im) == size_of::<F>());
+    }
+
+    debug_assert!(input.len() >= 2 * half);
+
+    // SAFETY: `Complex<F>` is `#[repr(C)] { re: F, im: F }` with identical alignment and exact
+    // 2-element stride (asserted at compile time above), and `input` holds `>= 2 * half` values.
+    unsafe { core::slice::from_raw_parts(input.as_ptr().cast::<Complex<F>>(), half) }
+}
+
+/// View `2 * half` contiguous mutable real scalars as `half` mutable complex numbers without copying.
+///
+/// # Safety
+/// `output.len()` must be at least `2 * half`.
+#[inline]
+unsafe fn as_complex_slice_mut<F: Float>(output: &mut [F], half: usize) -> &mut [Complex<F>] {
+    const {
+        assert!(size_of::<Complex<F>>() == 2 * size_of::<F>());
+        assert!(align_of::<Complex<F>>() == align_of::<F>());
+        assert!(offset_of!(Complex<F>, re) == 0);
+        assert!(offset_of!(Complex<F>, im) == size_of::<F>());
+    }
+
+    debug_assert!(output.len() >= 2 * half);
+
+    // SAFETY: `Complex<F>` is `#[repr(C)] { re: F, im: F }` with identical alignment and exact
+    // 2-element stride (asserted at compile time above), and `output` holds `>= 2 * half` values.
+    unsafe { core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<Complex<F>>(), half) }
+}
 
 #[derive(Clone, Debug)]
 enum RfftInner<F: Float> {
@@ -136,9 +178,7 @@ impl<F: Float> RfftPlan<F> {
     pub fn inverse_scratch_req(&self) -> StackReq {
         match &self.inner {
             RfftInner::Trivial => StackReq::EMPTY,
-            RfftInner::Even { half, plan, .. } => {
-                StackReq::new::<Complex<F>>(*half).and(plan.scratch_req())
-            }
+            RfftInner::Even { plan, .. } => plan.scratch_req(),
             RfftInner::Odd { plan } => {
                 StackReq::new::<Complex<F>>(self.len).and(plan.scratch_req())
             }
@@ -180,11 +220,15 @@ impl<F: Float> RfftPlan<F> {
                 twiddles_fwd,
                 ..
             } => {
-                for (dst, pair) in output[..*half].iter_mut().zip(input.as_chunks::<2>().0) {
-                    *dst = Complex::new(pair[0], pair[1]);
-                }
+                // SAFETY: `input.len() == self.len == 2 * half`.
+                let packed = unsafe { as_complex_slice(input, *half) };
 
-                plan.process_unchecked(&mut output[..*half], Direction::Forward, stack);
+                plan.process_out_of_place_unchecked(
+                    packed,
+                    &mut output[..*half],
+                    Direction::Forward,
+                    stack,
+                );
                 kernels::rfft_unpack_even_in_place(output, twiddles_fwd);
 
                 Ok(())
@@ -276,15 +320,15 @@ impl<F: Float> RfftPlan<F> {
                 plan,
                 twiddles_fwd,
             } => {
-                let (buf_uninit, rest) = stack.make_uninit::<Complex<F>>(*half);
-                let buf = kernels::rfft_pack_even(spectrum, twiddles_fwd, buf_uninit);
-
-                plan.process_scaled_unchecked(buf, Direction::Inverse, scale, rest);
-
-                for (pair, &z) in output.as_chunks_mut::<2>().0.iter_mut().zip(buf.iter()) {
-                    pair[0] = z.re;
-                    pair[1] = z.im;
-                }
+                // SAFETY: `output.len() == self.len == 2 * half`.
+                let out_c = unsafe { as_complex_slice_mut(output, *half) };
+                plan.process_rfft_inverse_even_unchecked(
+                    spectrum,
+                    twiddles_fwd,
+                    out_c,
+                    scale,
+                    stack,
+                );
 
                 Ok(())
             }

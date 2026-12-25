@@ -863,33 +863,60 @@ pub(crate) fn rfft_unpack_even_in_place<F: Float>(
 }
 
 /// Portable even-length IRFFT inverse pack: `spectrum[0..=half]` -> `buf[0..half]`
-/// using forward `twiddles_fwd` conjugated on the fly.
+/// using forward `twiddles_fwd` conjugated on the fly, with optional fused output `scale`.
 pub(crate) fn rfft_pack_even<F: Float>(
     spectrum: &[Complex<F>],
     twiddles_fwd: &[Complex<F>],
     buf: &mut [MaybeUninit<Complex<F>>],
+    scale: Option<F>,
 ) {
     let half = buf.len();
     let dc = spectrum[0].re;
     let nyq = spectrum[half].re;
-    buf[0].write(Complex::new(dc + nyq, dc - nyq));
-
     let pairs = (half - 1) / 2;
-    for k in 1..=pairs {
-        let mk = half - k;
-        let a = spectrum[k];
-        let b = spectrum[mk];
-        let sum = Complex::new(a.re + b.re, a.im - b.im);
-        let diff = Complex::new(a.re - b.re, a.im + b.im);
-        let rot = cmul_conj(diff, twiddles_fwd[k]);
-        buf[k].write(Complex::new(sum.re - rot.im, sum.im + rot.re));
-        buf[mk].write(Complex::new(sum.re + rot.im, rot.re - sum.im));
-    }
 
-    if half.is_multiple_of(2) {
-        let mid = half / 2;
-        let a = spectrum[mid];
-        buf[mid].write(Complex::new(a.re + a.re, -(a.im + a.im)));
+    if let Some(s) = scale {
+        buf[0].write(Complex::new((dc + nyq) * s, (dc - nyq) * s));
+
+        for k in 1..=pairs {
+            let mk = half - k;
+            let a = spectrum[k];
+            let b = spectrum[mk];
+
+            let sum = Complex::new(a.re + b.re, a.im - b.im);
+            let diff = Complex::new(a.re - b.re, a.im + b.im);
+            let rot = cmul_conj(diff, twiddles_fwd[k]);
+
+            buf[k].write(Complex::new((sum.re - rot.im) * s, (sum.im + rot.re) * s));
+            buf[mk].write(Complex::new((sum.re + rot.im) * s, (rot.re - sum.im) * s));
+        }
+
+        if half.is_multiple_of(2) {
+            let mid = half / 2;
+            let a = spectrum[mid];
+            buf[mid].write(Complex::new((a.re + a.re) * s, -(a.im + a.im) * s));
+        }
+    } else {
+        buf[0].write(Complex::new(dc + nyq, dc - nyq));
+
+        for k in 1..=pairs {
+            let mk = half - k;
+            let a = spectrum[k];
+            let b = spectrum[mk];
+
+            let sum = Complex::new(a.re + b.re, a.im - b.im);
+            let diff = Complex::new(a.re - b.re, a.im + b.im);
+            let rot = cmul_conj(diff, twiddles_fwd[k]);
+
+            buf[k].write(Complex::new(sum.re - rot.im, sum.im + rot.re));
+            buf[mk].write(Complex::new(sum.re + rot.im, rot.re - sum.im));
+        }
+
+        if half.is_multiple_of(2) {
+            let mid = half / 2;
+            let a = spectrum[mid];
+            buf[mid].write(Complex::new(a.re + a.re, -(a.im + a.im)));
+        }
     }
 }
 
@@ -901,6 +928,87 @@ pub(crate) fn cmul_slice_dir<F: Float>(
 ) {
     for (slot, &w) in data.iter_mut().zip(twiddles.iter()) {
         *slot = cmul_dir(*slot, w, inverse);
+    }
+}
+
+/// Portable DIF radix-4 split pass: `src[i*m + j]` -> `dst[p*dst_stride + j]` with twiddles `W_{4m}^{p*j}`.
+pub(crate) fn dif_split_radix4<F: Float>(
+    src: &[Complex<F>],
+    dst: &mut [MaybeUninit<Complex<F>>],
+    m: usize,
+    dst_stride: usize,
+    twiddles: &[Complex<F>],
+    inverse: bool,
+) {
+    debug_assert!(src.len() >= 4 * m);
+    debug_assert!(dst.len() >= 3 * dst_stride + m);
+    debug_assert!(twiddles.len() >= 3 * m);
+
+    for j in 0..m {
+        let v0 = src[j];
+        let v1 = src[m + j];
+        let v2 = src[2 * m + j];
+        let v3 = src[3 * m + j];
+
+        let t0 = v0 + v2;
+        let t1 = v0 - v2;
+        let t2 = v1 + v3;
+        let t3 = v1 - v3;
+
+        let rot = if inverse {
+            Complex::new(-t3.im, t3.re)
+        } else {
+            Complex::new(t3.im, -t3.re)
+        };
+
+        let y0 = t0 + t2;
+        let y1 = t1 + rot;
+        let y2 = t0 - t2;
+        let y3 = t1 - rot;
+
+        dst[j].write(y0);
+        dst[dst_stride + j].write(cmul_dir(y1, twiddles[j], inverse));
+        dst[2 * dst_stride + j].write(cmul_dir(y2, twiddles[m + j], inverse));
+        dst[3 * dst_stride + j].write(cmul_dir(y3, twiddles[2 * m + j], inverse));
+    }
+}
+
+/// Portable DIF radix-8 split pass: `src[i*m + j]` -> `dst[p*dst_stride + j]` with twiddles `W_{8m}^{p*j}`.
+pub(crate) fn dif_split_radix8<F: Float>(
+    src: &[Complex<F>],
+    dst: &mut [MaybeUninit<Complex<F>>],
+    m: usize,
+    dst_stride: usize,
+    twiddles: &[Complex<F>],
+    inverse: bool,
+) {
+    debug_assert!(src.len() >= 8 * m);
+    debug_assert!(dst.len() >= 7 * dst_stride + m);
+    debug_assert!(twiddles.len() >= 7 * m);
+
+    let c = F::from_f64(core::f64::consts::FRAC_1_SQRT_2);
+    let neg_c = -c;
+
+    for j in 0..m {
+        let y = radix8_butterfly(
+            src[j],
+            src[m + j],
+            src[2 * m + j],
+            src[3 * m + j],
+            src[4 * m + j],
+            src[5 * m + j],
+            src[6 * m + j],
+            src[7 * m + j],
+            c,
+            neg_c,
+            inverse,
+        );
+
+        dst[j].write(y[0]);
+
+        for p in 1..8usize {
+            dst[p * dst_stride + j].write(cmul_dir(y[p], twiddles[(p - 1) * m + j], inverse));
+        }
     }
 }
 

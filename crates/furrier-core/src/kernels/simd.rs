@@ -682,7 +682,7 @@ macro_rules! define_simd_backend {
             use core::mem::MaybeUninit;
 
             use broomstick_complex::Complex;
-            use broomstick_core::{Float, Zero};
+            use broomstick_core::{Float, One, Zero};
 
             use super::{SimdVec, cmul_dir, portable, radix7_butterfly, radix8_butterfly};
             use super::$vec as V;
@@ -1859,18 +1859,25 @@ macro_rules! define_simd_backend {
                 }
             }
 
+            #[inline]
             $(#[target_feature(enable = $feat)])?
-            pub(super) unsafe fn rfft_pack_even(
+            unsafe fn rfft_pack_even_impl<const SCALED: bool>(
                 spectrum: &[Complex<S>],
                 twiddles_fwd: &[Complex<S>],
                 buf: &mut [MaybeUninit<Complex<S>>],
+                scale: S,
             ) {
                 let half = buf.len();
                 assert!(spectrum.len() > half && twiddles_fwd.len() >= half);
 
                 let dc = spectrum[0].re;
                 let nyq = spectrum[half].re;
-                buf[0].write(Complex::new(dc + nyq, dc - nyq));
+
+                if SCALED {
+                    buf[0].write(Complex::new((dc + nyq) * scale, (dc - nyq) * scale));
+                } else {
+                    buf[0].write(Complex::new(dc + nyq, dc - nyq));
+                }
 
                 let pairs = (half - 1) / 2;
                 let l = V::LANES;
@@ -1879,7 +1886,9 @@ macro_rules! define_simd_backend {
                 let bp = buf.as_mut_ptr();
 
                 unsafe {
+                    let sv = V::splat(scale);
                     let mut k = 1usize;
+
                     while k + l - 1 <= pairs {
                         let mk_lo = half - (k + l - 1);
                         let (ar, ai) = V::load_complex(sp.add(k));
@@ -1892,8 +1901,19 @@ macro_rules! define_simd_backend {
                         let diff_i = ai.add(bi);
                         let (rot_r, rot_i) = cmul_v(diff_r, diff_i, wr, wi, true);
 
-                        V::store_complex(bp.add(k), sum_r.sub(rot_i), sum_i.add(rot_r));
-                        V::store_complex_rev(bp.add(mk_lo), sum_r.add(rot_i), rot_r.sub(sum_i));
+                        let kr = sum_r.sub(rot_i);
+                        let ki = sum_i.add(rot_r);
+                        let mkr = sum_r.add(rot_i);
+                        let mki = rot_r.sub(sum_i);
+
+                        if SCALED {
+                            V::store_complex(bp.add(k), kr.mul(sv), ki.mul(sv));
+                            V::store_complex_rev(bp.add(mk_lo), mkr.mul(sv), mki.mul(sv));
+                        } else {
+                            V::store_complex(bp.add(k), kr, ki);
+                            V::store_complex_rev(bp.add(mk_lo), mkr, mki);
+                        }
+
                         k += l;
                     }
 
@@ -1906,8 +1926,20 @@ macro_rules! define_simd_backend {
                         let diff = Complex::new(a.re - b.re, a.im + b.im);
                         let rot = portable::cmul_conj(diff, twiddles_fwd[k]);
 
-                        buf[k].write(Complex::new(sum.re - rot.im, sum.im + rot.re));
-                        buf[mk].write(Complex::new(sum.re + rot.im, rot.re - sum.im));
+                        if SCALED {
+                            buf[k].write(Complex::new(
+                                (sum.re - rot.im) * scale,
+                                (sum.im + rot.re) * scale,
+                            ));
+                            buf[mk].write(Complex::new(
+                                (sum.re + rot.im) * scale,
+                                (rot.re - sum.im) * scale,
+                            ));
+                        } else {
+                            buf[k].write(Complex::new(sum.re - rot.im, sum.im + rot.re));
+                            buf[mk].write(Complex::new(sum.re + rot.im, rot.re - sum.im));
+                        }
+
                         k += 1;
                     }
                 }
@@ -1915,7 +1947,28 @@ macro_rules! define_simd_backend {
                 if half.is_multiple_of(2) {
                     let mid = half / 2;
                     let a = spectrum[mid];
-                    buf[mid].write(Complex::new(a.re + a.re, -(a.im + a.im)));
+
+                    if SCALED {
+                        buf[mid].write(Complex::new((a.re + a.re) * scale, -(a.im + a.im) * scale));
+                    } else {
+                        buf[mid].write(Complex::new(a.re + a.re, -(a.im + a.im)));
+                    }
+                }
+            }
+
+            $(#[target_feature(enable = $feat)])?
+            pub(super) unsafe fn rfft_pack_even(
+                spectrum: &[Complex<S>],
+                twiddles_fwd: &[Complex<S>],
+                buf: &mut [MaybeUninit<Complex<S>>],
+                scale: Option<S>,
+            ) {
+                unsafe {
+                    if let Some(s) = scale {
+                        rfft_pack_even_impl::<true>(spectrum, twiddles_fwd, buf, s);
+                    } else {
+                        rfft_pack_even_impl::<false>(spectrum, twiddles_fwd, buf, S::ONE);
+                    }
                 }
             }
 
@@ -1943,6 +1996,151 @@ macro_rules! define_simd_backend {
                     while i < n {
                         data[i] = cmul_dir(data[i], twiddles[i], inverse);
                         i += 1;
+                    }
+                }
+            }
+
+            $(#[target_feature(enable = $feat)])?
+            pub(super) unsafe fn dif_split_radix4(
+                src: &[Complex<S>],
+                dst: &mut [MaybeUninit<Complex<S>>],
+                m: usize,
+                dst_stride: usize,
+                twiddles: &[Complex<S>],
+                inverse: bool,
+            ) {
+                assert!(src.len() >= 4 * m && dst.len() >= 3 * dst_stride + m && twiddles.len() >= 3 * m);
+
+                let l = V::LANES;
+                let sp = src.as_ptr();
+                let dp = dst.as_mut_ptr();
+                let tp = twiddles.as_ptr();
+
+                unsafe {
+                    let mut j = 0;
+
+                    while j + l <= m {
+                        let (v0r, v0i) = V::load_complex(sp.add(j));
+                        let (v1r, v1i) = V::load_complex(sp.add(m + j));
+                        let (v2r, v2i) = V::load_complex(sp.add(2 * m + j));
+                        let (v3r, v3i) = V::load_complex(sp.add(3 * m + j));
+
+                        let y = bfly4_v(v0r, v0i, v1r, v1i, v2r, v2i, v3r, v3i, inverse);
+
+                        let (w1r, w1i) = V::load_complex(tp.add(j));
+                        let (w2r, w2i) = V::load_complex(tp.add(m + j));
+                        let (w3r, w3i) = V::load_complex(tp.add(2 * m + j));
+
+                        let (z1r, z1i) = cmul_v(y[1].0, y[1].1, w1r, w1i, inverse);
+                        let (z2r, z2i) = cmul_v(y[2].0, y[2].1, w2r, w2i, inverse);
+                        let (z3r, z3i) = cmul_v(y[3].0, y[3].1, w3r, w3i, inverse);
+
+                        V::store_complex(dp.add(j), y[0].0, y[0].1);
+                        V::store_complex(dp.add(dst_stride + j), z1r, z1i);
+                        V::store_complex(dp.add(2 * dst_stride + j), z2r, z2i);
+                        V::store_complex(dp.add(3 * dst_stride + j), z3r, z3i);
+
+                        j += l;
+                    }
+
+                    while j < m {
+                        let v0 = src[j];
+                        let v1 = src[m + j];
+                        let v2 = src[2 * m + j];
+                        let v3 = src[3 * m + j];
+
+                        let t0 = v0 + v2;
+                        let t1 = v0 - v2;
+                        let t2 = v1 + v3;
+                        let t3 = v1 - v3;
+                        let rot = if inverse {
+                            Complex::new(-t3.im, t3.re)
+                        } else {
+                            Complex::new(t3.im, -t3.re)
+                        };
+
+                        dst[j].write(t0 + t2);
+                        dst[dst_stride + j].write(cmul_dir(t1 + rot, twiddles[j], inverse));
+                        dst[2 * dst_stride + j].write(cmul_dir(t0 - t2, twiddles[m + j], inverse));
+                        dst[3 * dst_stride + j]
+                            .write(cmul_dir(t1 - rot, twiddles[2 * m + j], inverse));
+
+                        j += 1;
+                    }
+                }
+            }
+
+            $(#[target_feature(enable = $feat)])?
+            pub(super) unsafe fn dif_split_radix8(
+                src: &[Complex<S>],
+                dst: &mut [MaybeUninit<Complex<S>>],
+                m: usize,
+                dst_stride: usize,
+                twiddles: &[Complex<S>],
+                inverse: bool,
+            ) {
+                assert!(src.len() >= 8 * m && dst.len() >= 7 * dst_stride + m && twiddles.len() >= 7 * m);
+
+                let c_s = S::from_f64(core::f64::consts::FRAC_1_SQRT_2);
+                let neg_c_s = -c_s;
+                let l = V::LANES;
+                let sp = src.as_ptr();
+                let dp = dst.as_mut_ptr();
+                let tp = twiddles.as_ptr();
+
+                unsafe {
+                    let cv = V::splat(c_s);
+                    let neg_cv = V::splat(neg_c_s);
+                    let mut j = 0;
+
+                    while j + l <= m {
+                        let v = [
+                            V::load_complex(sp.add(j)),
+                            V::load_complex(sp.add(m + j)),
+                            V::load_complex(sp.add(2 * m + j)),
+                            V::load_complex(sp.add(3 * m + j)),
+                            V::load_complex(sp.add(4 * m + j)),
+                            V::load_complex(sp.add(5 * m + j)),
+                            V::load_complex(sp.add(6 * m + j)),
+                            V::load_complex(sp.add(7 * m + j)),
+                        ];
+
+                        let y = bfly8_v(v, cv, neg_cv, inverse);
+
+                        V::store_complex(dp.add(j), y[0].0, y[0].1);
+
+                        for p in 1..8usize {
+                            let (wr, wi) = V::load_complex(tp.add((p - 1) * m + j));
+                            let (zr, zi) = cmul_v(y[p].0, y[p].1, wr, wi, inverse);
+                            V::store_complex(dp.add(p * dst_stride + j), zr, zi);
+                        }
+
+                        j += l;
+                    }
+
+                    while j < m {
+                        let y = radix8_butterfly(
+                            src[j],
+                            src[m + j],
+                            src[2 * m + j],
+                            src[3 * m + j],
+                            src[4 * m + j],
+                            src[5 * m + j],
+                            src[6 * m + j],
+                            src[7 * m + j],
+                            c_s,
+                            neg_c_s,
+                            inverse,
+                        );
+
+                        dst[j].write(y[0]);
+
+                        for p in 1..8usize {
+                            dst[p * dst_stride + j]
+                                .write(cmul_dir(y[p], twiddles[(p - 1) * m + j], inverse));
+                        }
+
+                        j += 1;
                     }
                 }
             }
@@ -2083,6 +2281,8 @@ dispatch_stage!(try_stage_radix4, stage_radix4);
 dispatch_stage!(try_stage_radix5, stage_radix5);
 dispatch_stage!(try_stage_radix7, stage_radix7);
 dispatch_stage!(try_stage_radix8, stage_radix8);
+dispatch_stage!(try_dif_split_radix4, dif_split_radix4);
+dispatch_stage!(try_dif_split_radix8, dif_split_radix8);
 
 #[inline]
 pub(crate) fn try_rfft_unpack_even_in_place<F: Float>(
@@ -2135,6 +2335,7 @@ pub(crate) fn try_rfft_pack_even<F: Float>(
     spectrum: &[Complex<F>],
     twiddles_fwd: &[Complex<F>],
     buf: &mut [MaybeUninit<Complex<F>>],
+    scale: Option<F>,
 ) -> bool {
     if !simd_available() {
         return false;
@@ -2156,7 +2357,7 @@ pub(crate) fn try_rfft_pack_even<F: Float>(
                 buf.len(),
             );
 
-            backend_f64::rfft_pack_even(s, tw, b);
+            backend_f64::rfft_pack_even(s, tw, b, scale.map(Float::to_f64));
         }
         return true;
     }
@@ -2177,7 +2378,7 @@ pub(crate) fn try_rfft_pack_even<F: Float>(
                 buf.len(),
             );
 
-            backend_f32::rfft_pack_even(s, tw, b);
+            backend_f32::rfft_pack_even(s, tw, b, scale.map(|v| v.to_f64() as f32));
         }
         return true;
     }
@@ -2417,18 +2618,20 @@ mod tests {
                 );
             }
 
-            let mut bp64 = vec![MaybeUninit::uninit(); half];
-            let mut bs64 = vec![MaybeUninit::uninit(); half];
-            portable::rfft_pack_even(&p64, &tw64, &mut bp64);
-            assert!(try_rfft_pack_even(&p64, &tw64, &mut bs64));
+            for scale64 in [None, Some(1.0 / ((2 * half) as f64))] {
+                let mut bp64 = vec![MaybeUninit::uninit(); half];
+                let mut bs64 = vec![MaybeUninit::uninit(); half];
+                portable::rfft_pack_even(&p64, &tw64, &mut bp64, scale64);
+                assert!(try_rfft_pack_even(&p64, &tw64, &mut bs64, scale64));
 
-            for i in 0..half {
-                let a = unsafe { bp64[i].assume_init() };
-                let b = unsafe { bs64[i].assume_init() };
-                assert_eq!(
-                    (a.re.to_bits(), a.im.to_bits()),
-                    (b.re.to_bits(), b.im.to_bits())
-                );
+                for i in 0..half {
+                    let a = unsafe { bp64[i].assume_init() };
+                    let b = unsafe { bs64[i].assume_init() };
+                    assert_eq!(
+                        (a.re.to_bits(), a.im.to_bits()),
+                        (b.re.to_bits(), b.im.to_bits())
+                    );
+                }
             }
 
             let tw32: Vec<Complex<f32>> = (0..half).map(|k| half_twiddle(k, half, false)).collect();
@@ -2444,18 +2647,20 @@ mod tests {
                 );
             }
 
-            let mut bp32 = vec![MaybeUninit::uninit(); half];
-            let mut bs32 = vec![MaybeUninit::uninit(); half];
-            portable::rfft_pack_even(&p32, &tw32, &mut bp32);
-            assert!(try_rfft_pack_even(&p32, &tw32, &mut bs32));
+            for scale32 in [None, Some(1.0 / ((2 * half) as f32))] {
+                let mut bp32 = vec![MaybeUninit::uninit(); half];
+                let mut bs32 = vec![MaybeUninit::uninit(); half];
+                portable::rfft_pack_even(&p32, &tw32, &mut bp32, scale32);
+                assert!(try_rfft_pack_even(&p32, &tw32, &mut bs32, scale32));
 
-            for i in 0..half {
-                let a = unsafe { bp32[i].assume_init() };
-                let b = unsafe { bs32[i].assume_init() };
-                assert_eq!(
-                    (a.re.to_bits(), a.im.to_bits()),
-                    (b.re.to_bits(), b.im.to_bits())
-                );
+                for i in 0..half {
+                    let a = unsafe { bp32[i].assume_init() };
+                    let b = unsafe { bs32[i].assume_init() };
+                    assert_eq!(
+                        (a.re.to_bits(), a.im.to_bits()),
+                        (b.re.to_bits(), b.im.to_bits())
+                    );
+                }
             }
         }
     }

@@ -73,6 +73,14 @@ struct RaderData<F: Float> {
 }
 
 #[derive(Clone, Debug)]
+struct DifSplitData<F: Float> {
+    radix: usize,
+    m: usize,
+    sub: Box<FftPlan<F>>,
+    twiddles: Vec<Complex<F>>,
+}
+
+#[derive(Clone, Debug)]
 struct FourStepData<F: Float> {
     n1: usize,
     n2: usize,
@@ -95,6 +103,7 @@ enum PlanKind<F: Float> {
     Fixed64 { twiddles: Box<[Complex<F>; 56]> },
     Fixed128 { twiddles: Box<[Complex<F>; 112]> },
     Stockham(Vec<StockhamStage<F>>),
+    DifSplit(DifSplitData<F>),
     FourStep(FourStepData<F>),
     Rader(RaderData<F>),
     Bluestein(BluesteinData<F>),
@@ -503,6 +512,51 @@ fn build_rader<F: Float>(p: usize) -> Result<RaderData<F>, FftError> {
     })
 }
 
+/// Padded row stride for `DifSplit` scratch avoiding power-of-two L1D cache-set conflicts.
+#[inline]
+const fn dif_padded_stride(m: usize) -> usize {
+    if m >= 2048 && m.is_multiple_of(64) {
+        m + 8
+    } else {
+        m
+    }
+}
+
+/// Build a cache-blocked DIF radix-4 or radix-8 split for L2-resident smooth lengths (`8K..64K`)
+/// so each contiguous sub-FFT of length `m <= 4096` executes hot inside L1D cache.
+fn try_build_dif_split<F: Float>(len: usize) -> Result<Option<DifSplitData<F>>, FftError> {
+    if !(8_192..FOUR_STEP_SMOOTH_THRESHOLD).contains(&len) {
+        return Ok(None);
+    }
+
+    let radix = if len <= 16_384 && len.is_multiple_of(4) {
+        4
+    } else if len.is_multiple_of(8) && len / 8 <= 4_096 {
+        8
+    } else if len.is_multiple_of(4) {
+        4
+    } else {
+        return Ok(None);
+    };
+
+    let m = len / radix;
+    let sub = Box::new(FftPlan::<F>::new(m)?);
+
+    let mut twiddles = Vec::with_capacity((radix - 1) * m);
+    for p in 1..radix {
+        for j in 0..m {
+            twiddles.push(twiddle(p * j, len, false));
+        }
+    }
+
+    Ok(Some(DifSplitData {
+        radix,
+        m,
+        sub,
+        twiddles,
+    }))
+}
+
 fn build_fixed_32_twiddles<F: Float>() -> Box<[Complex<F>; 24]> {
     let mut tw = [Complex::new(F::ONE, F::ZERO); 24];
 
@@ -585,6 +639,13 @@ impl<F: Float> FftPlan<F> {
         }
 
         if let Some(radices) = factor_7_smooth(len) {
+            if let Some(split) = try_build_dif_split(len)? {
+                return Ok(Self {
+                    len,
+                    kind: PlanKind::DifSplit(split),
+                });
+            }
+
             let stages = build_stockham_stages(len, &radices);
             return Ok(Self {
                 len,
@@ -728,6 +789,7 @@ impl<F: Float> FftPlan<F> {
                     .map(|s| size_of::<StockhamStage<F>>() + s.twiddles.len() * elem)
                     .sum::<usize>()
             }
+            PlanKind::DifSplit(d) => own + d.twiddles.len() * elem + d.sub.estimated_bytes(),
             PlanKind::FourStep(fs) => {
                 own + fs.twiddles.len() * elem
                     + fs.plan1.estimated_bytes()
@@ -761,6 +823,10 @@ impl<F: Float> FftPlan<F> {
             | PlanKind::Fixed64 { .. }
             | PlanKind::Fixed128 { .. } => StackReq::EMPTY,
             PlanKind::Stockham(_) => StackReq::new::<Complex<F>>(self.len),
+            PlanKind::DifSplit(d) => {
+                let stride = dif_padded_stride(d.m);
+                StackReq::new::<Complex<F>>(d.radix * stride).and(d.sub.scratch_req())
+            }
             PlanKind::FourStep(fs) => {
                 let trans_elems = fs.n2 * padded_trans_stride(fs.n1);
                 StackReq::new::<Complex<F>>(trans_elems).and(StackReq::any_of(&[
@@ -774,6 +840,24 @@ impl<F: Float> FftPlan<F> {
             PlanKind::Bluestein(b) => {
                 StackReq::new::<Complex<F>>(b.fft_len).and(b.inner.scratch_req())
             }
+        }
+    }
+
+    /// Internal twiddle accessor for direct vertical 32-point 2D column FFTs.
+    #[inline]
+    pub(crate) fn fixed_32_twiddles(&self) -> Option<&[Complex<F>; 24]> {
+        match &self.kind {
+            PlanKind::Fixed32 { twiddles } => Some(twiddles),
+            _ => None,
+        }
+    }
+
+    /// Internal twiddle accessor for direct vertical 64-point 2D column FFTs.
+    #[inline]
+    pub(crate) fn fixed_64_twiddles(&self) -> Option<&[Complex<F>; 56]> {
+        match &self.kind {
+            PlanKind::Fixed64 { twiddles } => Some(twiddles),
+            _ => None,
         }
     }
 
@@ -816,6 +900,10 @@ impl<F: Float> FftPlan<F> {
             PlanKind::Stockham(stages) => {
                 let (scratch, _) = stack.make_uninit::<Complex<F>>(self.len);
                 run_stockham_in_place(stages, buffer, scratch, inverse);
+            }
+            PlanKind::DifSplit(d) => {
+                run_dif_split_in_place(d, buffer, direction, scale, stack);
+                return;
             }
             PlanKind::FourStep(fs) => {
                 let trans_elems = fs.n2 * padded_trans_stride(fs.n1);
@@ -1243,14 +1331,29 @@ impl<F: Float> FftPlan<F> {
         }
 
         check_stack(stack, self.scratch_req())?;
+        self.process_out_of_place_unchecked(input, output, direction, stack);
+        Ok(())
+    }
 
+    /// Out-of-place transform without re-checking lengths or stack capacity (internal hot path).
+    #[inline]
+    pub(crate) fn process_out_of_place_unchecked(
+        &self,
+        input: &[Complex<F>],
+        output: &mut [Complex<F>],
+        direction: Direction,
+        stack: &mut MemStack,
+    ) {
         let inverse = direction == Direction::Inverse;
 
         match &self.kind {
             PlanKind::Stockham(stages) => {
                 let (scratch, _) = stack.make_uninit::<Complex<F>>(self.len);
                 run_stockham_out_of_place(stages, input, output, scratch, inverse);
-                Ok(())
+            }
+
+            PlanKind::DifSplit(d) => {
+                run_dif_split_out_of_place(d, input, output, direction, None, stack);
             }
 
             PlanKind::FourStep(fs) => {
@@ -1266,25 +1369,50 @@ impl<F: Float> FftPlan<F> {
                     fs.n2,
                 );
                 run_four_step_after_step1(fs, scratch_uninit, output, direction, None, rest);
-                Ok(())
             }
 
             PlanKind::Rader(r) => {
                 run_rader_out_of_place(r, input, output, inverse, stack);
-                Ok(())
             }
 
             PlanKind::Bluestein(b) => {
                 run_bluestein_out_of_place(b, input, output, inverse, stack);
-                Ok(())
             }
 
             _ => {
                 output.copy_from_slice(input);
                 self.process_unchecked(output, direction, stack);
-                Ok(())
             }
         }
+    }
+
+    /// Even-length IRFFT fused pack + inverse FFT directly into `output` with zero extra copies.
+    ///
+    /// For odd-stage Stockham plans, packing into `stack` first lets the ping-pong stages land
+    /// directly in `output` without a trailing copy; for even-stage Stockham and all other plans,
+    /// packing directly into `output` runs strictly in place using only `self.scratch_req()`.
+    #[inline]
+    pub(crate) fn process_rfft_inverse_even_unchecked(
+        &self,
+        spectrum: &[Complex<F>],
+        twiddles_fwd: &[Complex<F>],
+        output: &mut [Complex<F>],
+        scale: Option<F>,
+        stack: &mut MemStack,
+    ) {
+        if let PlanKind::Stockham(stages) = &self.kind
+            && !stages.len().is_multiple_of(2)
+        {
+            let (scratch_uninit, _) = stack.make_uninit::<Complex<F>>(self.len);
+            let scratch = kernels::rfft_pack_even(spectrum, twiddles_fwd, scratch_uninit, scale);
+            run_stockham_from_scratch_to_output(stages, scratch, output, true);
+            return;
+        }
+
+        // SAFETY: `rfft_pack_even` writes initialized `Complex<F>` values to all `self.len` slots.
+        let out_uninit = unsafe { as_uninit_slice_mut(output) };
+        let packed = kernels::rfft_pack_even(spectrum, twiddles_fwd, out_uninit, scale);
+        self.process_unchecked(packed, Direction::Inverse, stack);
     }
 }
 
@@ -1473,6 +1601,105 @@ fn run_bluestein_in_place<F: Float>(
     }
 }
 
+/// Execute a cache-blocked DIF radix-4/radix-8 split in place (`buffer -> scratch -> buffer`).
+fn run_dif_split_in_place<F: Float>(
+    d: &DifSplitData<F>,
+    buffer: &mut [Complex<F>],
+    direction: Direction,
+    scale: Option<F>,
+    stack: &mut MemStack,
+) {
+    let m = d.m;
+    let stride = dif_padded_stride(m);
+    let inverse = direction == Direction::Inverse;
+    let (scratch_uninit, rest) = stack.make_uninit::<Complex<F>>(d.radix * stride);
+
+    match d.radix {
+        4 => kernels::dif_split_radix4(buffer, scratch_uninit, m, stride, &d.twiddles, inverse),
+        8 => kernels::dif_split_radix8(buffer, scratch_uninit, m, stride, &d.twiddles, inverse),
+        _ => unreachable!(),
+    }
+
+    run_dif_split_sub_and_interleave(d, scratch_uninit, stride, buffer, direction, scale, rest);
+}
+
+/// Execute a cache-blocked DIF radix-4/radix-8 split out of place (`input -> scratch -> output`).
+fn run_dif_split_out_of_place<F: Float>(
+    d: &DifSplitData<F>,
+    input: &[Complex<F>],
+    output: &mut [Complex<F>],
+    direction: Direction,
+    scale: Option<F>,
+    stack: &mut MemStack,
+) {
+    let m = d.m;
+    let stride = dif_padded_stride(m);
+    let inverse = direction == Direction::Inverse;
+    let (scratch_uninit, rest) = stack.make_uninit::<Complex<F>>(d.radix * stride);
+
+    match d.radix {
+        4 => kernels::dif_split_radix4(input, scratch_uninit, m, stride, &d.twiddles, inverse),
+        8 => kernels::dif_split_radix8(input, scratch_uninit, m, stride, &d.twiddles, inverse),
+        _ => unreachable!(),
+    }
+
+    run_dif_split_sub_and_interleave(d, scratch_uninit, stride, output, direction, scale, rest);
+}
+
+fn run_dif_split_sub_and_interleave<F: Float>(
+    d: &DifSplitData<F>,
+    scratch_uninit: &mut [MaybeUninit<Complex<F>>],
+    stride: usize,
+    output: &mut [Complex<F>],
+    direction: Direction,
+    scale: Option<F>,
+    rest: &mut MemStack,
+) {
+    let m = d.m;
+
+    for p in 0..d.radix {
+        // SAFETY: Step 1 initialized `scratch_uninit[p * stride .. p * stride + m]`.
+        let row = unsafe { assume_init_slice_mut(&mut scratch_uninit[p * stride..p * stride + m]) };
+        d.sub.process_scaled_unchecked(row, direction, scale, rest);
+    }
+
+    match d.radix {
+        4 => {
+            let s_ptr = scratch_uninit.as_ptr().cast::<Complex<F>>();
+
+            for q in 0..m {
+                let base = 4 * q;
+                // SAFETY: `p * stride + q` for `p in 0..4, q < m` was initialized above.
+                unsafe {
+                    output[base] = *s_ptr.add(q);
+                    output[base + 1] = *s_ptr.add(stride + q);
+                    output[base + 2] = *s_ptr.add(2 * stride + q);
+                    output[base + 3] = *s_ptr.add(3 * stride + q);
+                }
+            }
+        }
+        8 => {
+            let s_ptr = scratch_uninit.as_ptr().cast::<Complex<F>>();
+
+            for q in 0..m {
+                let base = 8 * q;
+                // SAFETY: `p * stride + q` for `p in 0..8, q < m` was initialized above.
+                unsafe {
+                    output[base] = *s_ptr.add(q);
+                    output[base + 1] = *s_ptr.add(stride + q);
+                    output[base + 2] = *s_ptr.add(2 * stride + q);
+                    output[base + 3] = *s_ptr.add(3 * stride + q);
+                    output[base + 4] = *s_ptr.add(4 * stride + q);
+                    output[base + 5] = *s_ptr.add(5 * stride + q);
+                    output[base + 6] = *s_ptr.add(6 * stride + q);
+                    output[base + 7] = *s_ptr.add(7 * stride + q);
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
 /// Complete Bailey 4-step FFT after Step 1 transposed `n1 x n2 -> n2 x padded_s1` into `scratch_uninit`.
 fn run_four_step_after_step1<F: Float>(
     fs: &FourStepData<F>,
@@ -1553,6 +1780,42 @@ fn run_stockham_in_place<F: Float>(
     if !in_buffer {
         buffer.copy_from_slice(scratch);
     }
+}
+
+/// Run an odd-length sequence of Stockham stages starting in `scratch` and landing directly
+/// in `output` with zero extra copy passes.
+fn run_stockham_from_scratch_to_output<F: Float>(
+    stages: &[StockhamStage<F>],
+    scratch: &mut [Complex<F>],
+    output: &mut [Complex<F>],
+    inverse: bool,
+) {
+    debug_assert!(!stages.is_empty() && !stages.len().is_multiple_of(2));
+
+    // SAFETY: `run_stage` writes initialized values into every slot of `output`.
+    run_stage(
+        &stages[0],
+        scratch,
+        unsafe { as_uninit_slice_mut(output) },
+        inverse,
+    );
+
+    let mut in_output = true;
+    for stage in &stages[1..] {
+        if in_output {
+            // SAFETY: `run_stage` only writes initialized values into `scratch`.
+            let dst = unsafe { as_uninit_slice_mut(scratch) };
+            run_stage(stage, output, dst, inverse);
+        } else {
+            // SAFETY: `run_stage` only writes initialized values into `output`.
+            let dst = unsafe { as_uninit_slice_mut(output) };
+            run_stage(stage, scratch, dst, inverse);
+        }
+
+        in_output = !in_output;
+    }
+
+    debug_assert!(in_output);
 }
 
 fn run_stockham_out_of_place<F: Float>(

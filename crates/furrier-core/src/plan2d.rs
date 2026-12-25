@@ -340,12 +340,24 @@ fn run_2d_row_major<F: Float>(
         return;
     }
 
+    for row in data.chunks_exact_mut(cols) {
+        row_plan.process_unchecked(row, direction, stack);
+    }
+
+    if crate::kernels::codelets::try_fft_cols_direct(
+        data,
+        rows,
+        cols,
+        col_plan.fixed_32_twiddles(),
+        col_plan.fixed_64_twiddles(),
+        direction == Direction::Inverse,
+        scale,
+    ) {
+        return;
+    }
+
     let trans_stride = padded_trans_stride(rows);
     let (transposed, rest) = stack.make_uninit::<Complex<F>>(cols * trans_stride);
-
-    for row in data.chunks_exact_mut(cols) {
-        row_plan.process_unchecked(row, direction, rest);
-    }
 
     transpose_strided_uninit(data, cols, transposed, trans_stride, rows, cols);
 
@@ -458,7 +470,10 @@ impl<F: Float> FftPlan2D<F> {
     #[must_use]
     #[inline]
     pub fn scratch_req(&self) -> StackReq {
-        let trans_buf = if self.rows == 1 || self.cols == 1 {
+        let trans_buf = if self.rows == 1
+            || self.cols == 1
+            || crate::kernels::codelets::supports_direct_cols::<F>(self.rows, self.cols)
+        {
             StackReq::EMPTY
         } else {
             let stride = padded_trans_stride(self.rows);
@@ -473,7 +488,10 @@ impl<F: Float> FftPlan2D<F> {
     #[must_use]
     #[inline]
     pub fn view_scratch_req(&self) -> StackReq {
-        let col_major_req = if self.rows == 1 || self.cols == 1 {
+        let col_major_req = if self.rows == 1
+            || self.cols == 1
+            || crate::kernels::codelets::supports_direct_cols::<F>(self.cols, self.rows)
+        {
             StackReq::EMPTY
         } else {
             let stride = padded_trans_stride(self.cols);
@@ -597,7 +615,10 @@ impl<F: Float> FftPlan2D<F> {
 
         if let Some(slice) = view.as_col_major_slice_mut() {
             // A contiguous column-major (rows x cols) buffer is row-major (cols x rows).
-            let req = if self.rows == 1 || self.cols == 1 {
+            let req = if self.rows == 1
+                || self.cols == 1
+                || crate::kernels::codelets::supports_direct_cols::<F>(self.cols, self.rows)
+            {
                 StackReq::EMPTY
             } else {
                 StackReq::new::<Complex<F>>(self.rows * padded_trans_stride(self.cols))
@@ -860,7 +881,9 @@ impl<F: Float> RfftPlan2D<F> {
     #[inline]
     pub fn forward_scratch_req(&self) -> StackReq {
         let spec_cols = self.row_plan.spectrum_len();
-        let trans = if self.rows == 1 {
+        let trans = if self.rows == 1
+            || crate::kernels::codelets::supports_direct_cols::<F>(self.rows, spec_cols)
+        {
             StackReq::EMPTY
         } else {
             let stride = padded_trans_stride(self.rows);
@@ -881,7 +904,9 @@ impl<F: Float> RfftPlan2D<F> {
     pub fn inverse_scratch_req(&self) -> StackReq {
         let spec_cols = self.row_plan.spectrum_len();
         let work = StackReq::new::<Complex<F>>(self.rows * spec_cols);
-        let trans = if self.rows == 1 {
+        let trans = if self.rows == 1
+            || crate::kernels::codelets::supports_direct_cols::<F>(self.rows, spec_cols)
+        {
             StackReq::EMPTY
         } else {
             let stride = padded_trans_stride(self.rows);
@@ -927,15 +952,27 @@ impl<F: Float> RfftPlan2D<F> {
             return self.row_plan.forward_with_stack(input, output, stack);
         }
 
-        let trans_stride = padded_trans_stride(self.rows);
-        let (transposed, rest) = stack.make_uninit::<Complex<F>>(spec_cols * trans_stride);
-
         for (row_in, row_out) in input
             .chunks_exact(self.cols)
             .zip(output.chunks_exact_mut(spec_cols))
         {
-            self.row_plan.forward_with_stack(row_in, row_out, rest)?;
+            self.row_plan.forward_with_stack(row_in, row_out, stack)?;
         }
+
+        if crate::kernels::codelets::try_fft_cols_direct(
+            output,
+            self.rows,
+            spec_cols,
+            self.col_plan.fixed_32_twiddles(),
+            self.col_plan.fixed_64_twiddles(),
+            false,
+            None,
+        ) {
+            return Ok(());
+        }
+
+        let trans_stride = padded_trans_stride(self.rows);
+        let (transposed, rest) = stack.make_uninit::<Complex<F>>(spec_cols * trans_stride);
 
         transpose_strided_uninit(
             output,
@@ -1032,8 +1069,37 @@ impl<F: Float> RfftPlan2D<F> {
             };
         }
 
-        let trans_stride = padded_trans_stride(self.rows);
         let (work_uninit, rest) = stack.make_uninit::<Complex<F>>(spec_len);
+
+        if crate::kernels::codelets::supports_direct_cols::<F>(self.rows, spec_cols) {
+            for (dst, &src) in work_uninit.iter_mut().zip(spectrum.iter()) {
+                dst.write(src);
+            }
+
+            // SAFETY: every slot `0..spec_len` of `work_uninit` was initialized above.
+            let work = unsafe { crate::kernels::assume_init_slice_mut(work_uninit) };
+            let used = crate::kernels::codelets::try_fft_cols_direct(
+                work,
+                self.rows,
+                spec_cols,
+                self.col_plan.fixed_32_twiddles(),
+                self.col_plan.fixed_64_twiddles(),
+                true,
+                scale,
+            );
+            debug_assert!(used);
+
+            for (row_in, row_out) in work
+                .chunks_exact(spec_cols)
+                .zip(output.chunks_exact_mut(self.cols))
+            {
+                self.row_plan.inverse_with_stack(row_in, row_out, rest)?;
+            }
+
+            return Ok(());
+        }
+
+        let trans_stride = padded_trans_stride(self.rows);
         let (transposed, rest) = rest.make_uninit::<Complex<F>>(spec_cols * trans_stride);
 
         transpose_strided_uninit(

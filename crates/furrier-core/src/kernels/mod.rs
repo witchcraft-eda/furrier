@@ -76,6 +76,8 @@ forward_stage_dispatch!(stage_radix4, try_stage_radix4);
 forward_stage_dispatch!(stage_radix5, try_stage_radix5);
 forward_stage_dispatch!(stage_radix7, try_stage_radix7);
 forward_stage_dispatch!(stage_radix8, try_stage_radix8);
+forward_stage_dispatch!(dif_split_radix4, try_dif_split_radix4);
+forward_stage_dispatch!(dif_split_radix8, try_dif_split_radix8);
 
 #[inline]
 pub(crate) fn rfft_unpack_even_in_place<F: Float>(
@@ -104,6 +106,7 @@ pub(crate) fn rfft_pack_even<'a, F: Float>(
     spectrum: &[Complex<F>],
     twiddles_fwd: &[Complex<F>],
     buf: &'a mut [MaybeUninit<Complex<F>>],
+    scale: Option<F>,
 ) -> &'a mut [Complex<F>] {
     #[cfg(all(
         feature = "simd",
@@ -114,13 +117,13 @@ pub(crate) fn rfft_pack_even<'a, F: Float>(
         )
     ))]
     {
-        if simd::try_rfft_pack_even(spectrum, twiddles_fwd, buf) {
+        if simd::try_rfft_pack_even(spectrum, twiddles_fwd, buf, scale) {
             // SAFETY: `rfft_pack_even` initializes every element `0..buf.len()`.
             return unsafe { assume_init_slice_mut(buf) };
         }
     }
 
-    portable::rfft_pack_even(spectrum, twiddles_fwd, buf);
+    portable::rfft_pack_even(spectrum, twiddles_fwd, buf, scale);
 
     // SAFETY: `rfft_pack_even` initializes every element `0..buf.len()`.
     unsafe { assume_init_slice_mut(buf) }
