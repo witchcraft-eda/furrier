@@ -16,7 +16,7 @@ const AXIS0_BLOCK: usize = 8;
 
 /// Transform along axis 0 (length `d0`) of a `(d0, plane)` complex buffer in cache-friendly blocks,
 /// using a padded fiber stride to avoid power-of-two L1 cache-set aliasing and fusing optional scaling.
-fn process_axis0_blocked<F: Float>(
+pub(crate) fn process_axis0_blocked<F: Float>(
     plan0: &FftPlan<F>,
     data: &mut [Complex<F>],
     d0: usize,

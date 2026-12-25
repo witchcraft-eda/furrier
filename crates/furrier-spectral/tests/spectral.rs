@@ -1131,4 +1131,57 @@ fn welch_plan_complex_psd_band_power_2d_conv_and_real_torus_plan() {
             );
         }
     }
+
+    // 5. RealTorusPlanNd 1-tone, 2-tone parity, and 3-tone RF (LO + RF1 + RF2) round-trip + Parseval
+    use furrier_spectral::{RealTorusPlanNd, TorusConfigNd};
+
+    let t2_old = RealTorusPlan::<f64>::new(TorusConfig::two_tone(
+        1e9,
+        4,
+        1.05e9,
+        3,
+        TorusTruncation::Diamond,
+    ))
+    .unwrap();
+    let t2_nd = RealTorusPlanNd::<f64>::new(TorusConfigNd::new(
+        vec![1e9, 1.05e9],
+        vec![4, 3],
+        TorusTruncation::Diamond,
+    ))
+    .unwrap();
+    assert_eq!(t2_old.num_tones(), t2_nd.num_tones());
+    assert_eq!(t2_old.freqs_hz(), t2_nd.freqs_hz());
+
+    for trunc in [TorusTruncation::Box, TorusTruncation::Diamond] {
+        let cfg3 = TorusConfigNd::new(vec![2.4e9, 2.41e9, 2.423e9], vec![2, 2, 2], trunc);
+        let torus3 = RealTorusPlanNd::<f64>::new(cfg3).unwrap();
+        assert_eq!(torus3.num_dims(), 3);
+        assert_eq!(torus3.grid_shape().len(), 3);
+
+        let spec3: Vec<Complex64> = (0..torus3.num_tones())
+            .map(|t| {
+                if t == 0 {
+                    Complex64::new(0.75, 0.0)
+                } else {
+                    let tf = t as f64;
+                    Complex64::new((0.37 * tf).sin() * 0.2, (0.61 * tf).cos() * 0.15)
+                }
+            })
+            .collect();
+
+        let time3 = torus3.ifft_real(&spec3).unwrap();
+        let back3 = torus3.fft_real(&time3).unwrap();
+        for (a, b) in spec3.iter().zip(back3.iter()) {
+            assert!((a - b).abs() < 1e-12, "3-tone RealTorusPlanNd roundtrip");
+        }
+
+        // Parseval: mean(x^2) == |c_0|^2 + 2 * sum_{t>=1} |c_t|^2
+        let e_time: f64 = time3.iter().map(|v| v * v).sum::<f64>() / (time3.len() as f64);
+        let e_freq: f64 =
+            spec3[0].norm_sqr() + 2.0 * spec3[1..].iter().map(|z| z.norm_sqr()).sum::<f64>();
+        assert!(
+            (e_time - e_freq).abs() / e_time.max(1e-30) < 1e-12,
+            "3-tone Parseval mismatch: e_time={e_time}, e_freq={e_freq}"
+        );
+    }
 }

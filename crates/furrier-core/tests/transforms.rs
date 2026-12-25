@@ -1301,3 +1301,169 @@ fn czt_and_zoom_fft_match_exact_oracles_and_fft() {
         Err(FftError::InvalidParameter { .. })
     ));
 }
+
+#[test]
+fn nd_fft_rfft_and_axis_selective_match_separable_oracles() {
+    use furrier_core::{FftPlan3D, FftPlanNd, FftWorkspace, RfftPlanNd};
+
+    let mut ws = FftWorkspace::new();
+
+    // 1. 2D and 3D FftPlanNd match FftPlan2D and FftPlan3D bit-closely
+    let data2d: Vec<Complex64> = (0..6 * 9)
+        .map(|i| Complex64::new(((i as f64) * 0.29).sin(), ((i as f64) * 0.71).cos()))
+        .collect();
+    let ref2d = FftPlan2D::<f64>::new(6, 9)
+        .unwrap()
+        .forward(&data2d)
+        .unwrap();
+    let nd2d = FftPlanNd::<f64>::new(&[6, 9]).unwrap();
+    let got2d = nd2d.forward(&data2d).unwrap();
+    for (a, b) in got2d.iter().zip(ref2d.iter()) {
+        assert!((*a - *b).norm() < 1e-12);
+    }
+
+    let data3d: Vec<Complex64> = (0..4 * 5 * 7)
+        .map(|i| Complex64::new(((i as f64) * 0.17).cos(), ((i as f64) * 0.53).sin()))
+        .collect();
+    let ref3d = FftPlan3D::<f64>::new(4, 5, 7)
+        .unwrap()
+        .forward(&data3d)
+        .unwrap();
+    let nd3d = FftPlanNd::<f64>::new(&[4, 5, 7]).unwrap();
+    let got3d = nd3d.forward(&data3d).unwrap();
+    for (a, b) in got3d.iter().zip(ref3d.iter()) {
+        assert!((*a - *b).norm() < 1e-12);
+    }
+
+    // 2. 4D complex FFT vs separable 1D-per-axis oracle + normalized round-trip
+    let shape4 = [2usize, 3, 5, 4];
+    let n4: usize = shape4.iter().product();
+    let orig4: Vec<Complex64> = (0..n4)
+        .map(|i| Complex64::new(((i as f64) * 0.41).sin(), ((i as f64) * 0.83).cos()))
+        .collect();
+
+    let plan4 = FftPlanNd::<f64>::new(&shape4).unwrap();
+    assert_eq!(plan4.shape(), &shape4);
+    assert_eq!(plan4.rank(), 4);
+    assert_eq!(plan4.len(), n4);
+    assert_eq!(plan4.transform_len(), n4);
+
+    let mut got4 = orig4.clone();
+    plan4.forward_with(&mut got4, &mut ws).unwrap();
+
+    // Direct 4D DFT check at two arbitrary frequency indices
+    for &(k0, k1, k2, k3) in &[(1usize, 2usize, 3usize, 1usize), (0, 1, 4, 3)] {
+        let mut exact = Complex64::ZERO;
+        for a0 in 0..shape4[0] {
+            for a1 in 0..shape4[1] {
+                for a2 in 0..shape4[2] {
+                    for a3 in 0..shape4[3] {
+                        let idx = ((a0 * shape4[1] + a1) * shape4[2] + a2) * shape4[3] + a3;
+                        let phase = -std::f64::consts::TAU
+                            * ((k0 * a0) as f64 / shape4[0] as f64
+                                + (k1 * a1) as f64 / shape4[1] as f64
+                                + (k2 * a2) as f64 / shape4[2] as f64
+                                + (k3 * a3) as f64 / shape4[3] as f64);
+                        exact += orig4[idx] * Complex64::new(phase.cos(), phase.sin());
+                    }
+                }
+            }
+        }
+        let got_idx = ((k0 * shape4[1] + k1) * shape4[2] + k2) * shape4[3] + k3;
+        assert!((got4[got_idx] - exact).norm() < 1e-11);
+    }
+
+    plan4.inverse_normalized_with(&mut got4, &mut ws).unwrap();
+    for (g, o) in got4.iter().zip(orig4.iter()) {
+        assert!((*g - *o).norm() < 1e-12);
+    }
+
+    // 3. Axis-selective N-D FFT (transform axes [0, 2] of a 3D [4, 5, 6] tensor)
+    let ax_shape = [4usize, 5, 6];
+    let ax_orig: Vec<Complex64> = (0..120)
+        .map(|i| Complex64::new(((i as f64) * 0.31).sin(), ((i as f64) * 0.47).cos()))
+        .collect();
+    let ax_plan = FftPlanNd::<f64>::new_axes(&ax_shape, &[0, 2]).unwrap();
+    assert_eq!(ax_plan.transform_len(), 24);
+
+    let mut ax_got = ax_orig.clone();
+    ax_plan.forward_with(&mut ax_got, &mut ws).unwrap();
+
+    // Each fixed axis-1 slice (4 x 6) must equal a standalone 2D FFT
+    let p2 = FftPlan2D::<f64>::new(4, 6).unwrap();
+    for j in 0..5 {
+        let mut slice = Vec::with_capacity(24);
+        for i in 0..4 {
+            for k in 0..6 {
+                slice.push(ax_orig[(i * 5 + j) * 6 + k]);
+            }
+        }
+        p2.forward_in_place(&mut slice).unwrap();
+        for i in 0..4 {
+            for k in 0..6 {
+                let got_v = ax_got[(i * 5 + j) * 6 + k];
+                let want_v = slice[i * 6 + k];
+                assert!((got_v - want_v).norm() < 1e-12);
+            }
+        }
+    }
+
+    ax_plan
+        .inverse_normalized_with(&mut ax_got, &mut ws)
+        .unwrap();
+    for (g, o) in ax_got.iter().zip(ax_orig.iter()) {
+        assert!((*g - *o).norm() < 1e-12);
+    }
+
+    // 4. 4D RfftPlanNd (even and odd last axis) vs full FftPlanNd + normalized round-trip
+    for &shape in &[&[2usize, 3, 4, 6][..], &[2, 3, 5, 7][..], &[11][..]] {
+        let rplan = RfftPlanNd::<f64>::new(shape).unwrap();
+        let cplan = FftPlanNd::<f64>::new(shape).unwrap();
+        let real_in: Vec<f64> = (0..rplan.input_len())
+            .map(|i| ((i as f64) * 0.27 + 0.1).sin() - 0.3 * ((i as f64) * 0.63).cos())
+            .collect();
+
+        let mut spec = vec![Complex64::ZERO; rplan.spectrum_len()];
+        let mut back = vec![0.0_f64; rplan.input_len()];
+        rplan.forward_with(&real_in, &mut spec, &mut ws).unwrap();
+        rplan
+            .inverse_normalized_with(&spec, &mut back, &mut ws)
+            .unwrap();
+
+        for (g, w) in back.iter().zip(real_in.iter()) {
+            assert!((g - w).abs() < 1e-12, "RfftPlanNd roundtrip {shape:?}");
+        }
+
+        let complex_in: Vec<Complex64> = real_in.iter().map(|&v| Complex64::new(v, 0.0)).collect();
+        let full = cplan.forward(&complex_in).unwrap();
+        let last_in = *shape.last().unwrap();
+        let last_spec = *rplan.spectrum_shape().last().unwrap();
+        let outer = rplan.input_len() / last_in;
+
+        for o in 0..outer {
+            for k in 0..last_spec {
+                let g = spec[o * last_spec + k];
+                let w = full[o * last_in + k];
+                assert!((g - w).norm() < 1e-11, "RfftPlanNd vs C2C {shape:?}");
+            }
+        }
+    }
+
+    // 5. Validation errors
+    assert_eq!(
+        FftPlanNd::<f64>::new(&[]).unwrap_err(),
+        FftError::ZeroLength
+    );
+    assert_eq!(
+        FftPlanNd::<f64>::new(&[4, 0, 3]).unwrap_err(),
+        FftError::ZeroLength
+    );
+    assert!(matches!(
+        FftPlanNd::<f64>::new_axes(&[4, 5], &[0, 0]),
+        Err(FftError::InvalidParameter { .. })
+    ));
+    assert!(matches!(
+        FftPlanNd::<f64>::new_axes(&[4, 5], &[2]),
+        Err(FftError::InvalidParameter { .. })
+    ));
+}

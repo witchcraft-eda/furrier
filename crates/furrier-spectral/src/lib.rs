@@ -39,7 +39,7 @@ pub use tone::{
     FilonHarmonicPlan, fourier_tone, fourier_tone_steady_tail, goertzel, goertzel_freq,
     resample_uniform,
 };
-pub use torus::{RealTorusPlan, TorusConfig, TorusTruncation};
+pub use torus::{RealTorusPlan, RealTorusPlanNd, TorusConfig, TorusConfigNd, TorusTruncation};
 pub use window::{Window, WindowCoefficients, WindowSymmetry, bessel_i0, bessel_i0e};
 
 /// Errors produced by spectral analysis routines.

@@ -8,6 +8,7 @@ mod kernels;
 mod plan1d;
 mod plan2d;
 mod plan3d;
+mod plan_nd;
 mod planner;
 mod rfft;
 mod shift;
@@ -21,6 +22,7 @@ pub use dyn_stack::{MemBuffer, MemStack, StackReq};
 
 pub use czt::{CztPlan, zoom_fft_freqs};
 pub use dct::{DctNorm, DctPlan, DctPlan2D, DctType, DstPlan, DstPlan2D, DstType};
+pub use plan_nd::{FftPlanNd, RfftPlanNd};
 pub use plan1d::FftPlan;
 pub use plan2d::{FftPlan2D, RfftPlan2D, transpose_tiled};
 pub use plan3d::{FftPlan3D, RfftPlan3D};

@@ -8,7 +8,7 @@
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use dyn_stack::{MemBuffer, MemStack, StackReq};
-use furrier_core::{RfftPlan, RfftPlan2D, next_fast_len};
+use furrier_core::{RfftPlan, RfftPlan2D, RfftPlanNd, next_fast_len};
 
 use crate::SpectralError;
 
@@ -486,6 +486,450 @@ impl<F: Float> RealTorusPlan<F> {
     /// Convenience allocating forward torus transform (`real samples -> canonical tones`).
     pub fn fft_real(&self, samples: &[F]) -> Result<Vec<Complex<F>>, SpectralError> {
         let mut out = vec![Complex::new(F::ZERO, F::ZERO); self.tones.len()];
+        let mut mem = MemBuffer::new(self.scratch_req());
+        self.fft_real_with_stack(samples, &mut out, MemStack::new(&mut mem))?;
+        Ok(out)
+    }
+}
+
+/// Configuration for arbitrary-dimension (`D >= 1` tones) [`RealTorusPlanNd`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TorusConfigNd {
+    /// Fundamental frequencies `[f_0, f_1, ..., f_{D-1}]` in Hz (all `> 0` and finite).
+    pub freqs_hz: Vec<f64>,
+    /// Maximum harmonic order `[H_0, H_1, ..., H_{D-1}]` per fundamental (all `>= 1`).
+    pub harmonics: Vec<usize>,
+    /// Multi-tone harmonic truncation rule (`Box` or `Diamond` total-order).
+    pub truncation: TorusTruncation,
+    /// Anti-aliasing oversampling factor (`>= 1`, typically `2` or `4`).
+    pub oversample: usize,
+}
+
+impl TorusConfigNd {
+    /// Construct an N-tone quasi-periodic torus configuration with oversampling factor `2`.
+    #[must_use]
+    pub fn new(freqs_hz: Vec<f64>, harmonics: Vec<usize>, truncation: TorusTruncation) -> Self {
+        Self {
+            freqs_hz,
+            harmonics,
+            truncation,
+            oversample: 2,
+        }
+    }
+
+    /// Set the anti-aliasing oversampling factor (`>= 1`).
+    #[must_use]
+    #[inline]
+    pub const fn with_oversample(mut self, oversample: usize) -> Self {
+        self.oversample = oversample;
+        self
+    }
+
+    /// Set the multi-tone harmonic truncation rule.
+    #[must_use]
+    #[inline]
+    pub const fn with_truncation(mut self, truncation: TorusTruncation) -> Self {
+        self.truncation = truncation;
+        self
+    }
+}
+
+/// Arbitrary-dimension (`D >= 1` tones) real quasi-periodic torus Fourier transform plan
+/// backed by [`RfftPlanNd`].
+///
+/// Supports 1-tone, 2-tone, 3-tone (e.g., LO + two RF tones), and higher-dimensional
+/// Harmonic Balance collocation grids using half-spectrum Hermitian symmetry along the last axis.
+#[derive(Clone, Debug)]
+pub struct RealTorusPlanNd<F: Float> {
+    num_dims: usize,
+    tones_flat: Vec<i32>,
+    freqs_hz: Vec<f64>,
+    omegas: Vec<f64>,
+    mappings: Vec<ToneMapping>,
+    grid_shape: Vec<usize>,
+    s_total: usize,
+    inv_s_total: F,
+    spec_buf_len: usize,
+    rfft: RfftPlanNd<F>,
+}
+
+/// Recursively enumerate canonical N-D harmonic index vectors `k` under `Box` or `Diamond` truncation.
+#[allow(clippy::too_many_arguments)]
+fn enumerate_nd_tones(
+    dim: usize,
+    freqs_hz: &[f64],
+    harmonics: &[i32],
+    truncation: TorusTruncation,
+    eps: f64,
+    diamond_acc: f64,
+    current: &mut Vec<i32>,
+    out: &mut Vec<(f64, Vec<i32>)>,
+) {
+    let d_total = freqs_hz.len();
+    if dim == d_total {
+        if current.iter().all(|&k| k == 0) {
+            return;
+        }
+
+        let f: f64 = current
+            .iter()
+            .zip(freqs_hz.iter())
+            .map(|(&k, &f_i)| (k as f64) * f_i)
+            .sum();
+
+        let keep = if f > eps {
+            true
+        } else if f < -eps {
+            false
+        } else {
+            current.iter().find(|&&k| k != 0).is_some_and(|&k| k > 0)
+        };
+
+        if keep {
+            out.push((f.max(0.0), current.clone()));
+        }
+
+        return;
+    }
+
+    let h = harmonics[dim];
+    let inv_h = 1.0 / (h as f64);
+
+    for k in -h..=h {
+        let next_acc = diamond_acc + (k.abs() as f64) * inv_h;
+        if truncation == TorusTruncation::Diamond && next_acc > 1.0 + 1e-12 {
+            continue;
+        }
+
+        current.push(k);
+        enumerate_nd_tones(
+            dim + 1,
+            freqs_hz,
+            harmonics,
+            truncation,
+            eps,
+            next_acc,
+            current,
+            out,
+        );
+        current.pop();
+    }
+}
+
+impl<F: Float> RealTorusPlanNd<F> {
+    /// Build a real-FFT-backed arbitrary-dimension quasi-periodic torus plan.
+    ///
+    /// # Errors
+    ///
+    /// Rejects empty or mismatched `freqs_hz`/`harmonics`, non-positive/non-finite frequencies,
+    /// zero harmonic orders, zero oversampling, or overflowing grid sizes.
+    pub fn new(config: TorusConfigNd) -> Result<Self, SpectralError> {
+        let num_dims = config.freqs_hz.len();
+        if num_dims == 0 {
+            return Err(SpectralError::InvalidParameter {
+                message: "TorusConfigNd requires at least 1 fundamental frequency".into(),
+            });
+        }
+
+        if config.harmonics.len() != num_dims {
+            return Err(SpectralError::LengthMismatch {
+                expected: num_dims,
+                actual: config.harmonics.len(),
+            });
+        }
+
+        if config.oversample == 0 {
+            return Err(SpectralError::InvalidParameter {
+                message: "oversample must be at least 1".into(),
+            });
+        }
+
+        let mut harms_i32 = Vec::with_capacity(num_dims);
+        let mut f_scale = 0.0_f64;
+
+        for (&f_hz, &h) in config.freqs_hz.iter().zip(config.harmonics.iter()) {
+            if !f_hz.is_finite() || f_hz <= 0.0 {
+                return Err(SpectralError::InvalidParameter {
+                    message: "all torus fundamental frequencies must be positive and finite".into(),
+                });
+            }
+
+            if h == 0 {
+                return Err(SpectralError::InvalidParameter {
+                    message: "all torus harmonic orders must be at least 1".into(),
+                });
+            }
+
+            let hi = i32::try_from(h).map_err(|_| SpectralError::InvalidParameter {
+                message: "harmonic order exceeds i32 range".into(),
+            })?;
+
+            harms_i32.push(hi);
+            f_scale = f_scale.max(f_hz);
+        }
+
+        let mut raw_tones = Vec::new();
+        let mut scratch_k = Vec::with_capacity(num_dims);
+        enumerate_nd_tones(
+            0,
+            &config.freqs_hz,
+            &harms_i32,
+            config.truncation,
+            1e-12 * f_scale,
+            0.0,
+            &mut scratch_k,
+            &mut raw_tones,
+        );
+
+        raw_tones.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let num_tones = 1 + raw_tones.len();
+        let mut tones_flat = Vec::with_capacity(num_tones * num_dims);
+        let mut freqs_hz = Vec::with_capacity(num_tones);
+        let mut omegas = Vec::with_capacity(num_tones);
+
+        tones_flat.resize(num_dims, 0);
+        freqs_hz.push(0.0);
+        omegas.push(0.0);
+
+        for (f, kvec) in &raw_tones {
+            tones_flat.extend_from_slice(kvec);
+            freqs_hz.push(*f);
+            omegas.push(std::f64::consts::TAU * *f);
+        }
+
+        let mut grid_shape = Vec::with_capacity(num_dims);
+        let mut s_total = 1usize;
+
+        for &h in &config.harmonics {
+            let min_s = config
+                .oversample
+                .checked_mul(2 * h + 1)
+                .ok_or_else(|| SpectralError::InvalidParameter {
+                    message: "torus grid dimension overflow".into(),
+                })?
+                .max(4);
+            let s = next_fast_len(min_s);
+            s_total = s_total
+                .checked_mul(s)
+                .ok_or_else(|| SpectralError::InvalidParameter {
+                    message: "torus total sample count overflow".into(),
+                })?;
+            grid_shape.push(s);
+        }
+
+        let rfft = RfftPlanNd::<F>::new(&grid_shape)?;
+        let spec_shape = rfft.spectrum_shape();
+        let sc = spec_shape[num_dims - 1];
+        let spec_buf_len = rfft.spectrum_len();
+
+        let mut mappings = Vec::with_capacity(num_tones);
+        mappings.push(ToneMapping::Direct(0));
+
+        for t in 1..num_tones {
+            let kvec = &tones_flat[t * num_dims..(t + 1) * num_dims];
+            let mut pos_row = 0usize;
+            let mut conj_row = 0usize;
+
+            for d in 0..(num_dims - 1) {
+                let sd = grid_shape[d];
+                let md = kvec[d].rem_euclid(sd as i32) as usize;
+                let cd = (-kvec[d]).rem_euclid(sd as i32) as usize;
+                pos_row = pos_row * sd + md;
+                conj_row = conj_row * sd + cd;
+            }
+
+            let k_last = kvec[num_dims - 1];
+            if k_last == 0 {
+                mappings.push(ToneMapping::DcCol {
+                    pos_idx: pos_row * sc,
+                    conj_idx: conj_row * sc,
+                });
+            } else if k_last > 0 {
+                mappings.push(ToneMapping::Direct(pos_row * sc + (k_last as usize)));
+            } else {
+                mappings.push(ToneMapping::Conjugated(
+                    conj_row * sc + ((-k_last) as usize),
+                ));
+            }
+        }
+
+        Ok(Self {
+            num_dims,
+            tones_flat,
+            freqs_hz,
+            omegas,
+            mappings,
+            grid_shape,
+            s_total,
+            inv_s_total: F::from_f64(1.0 / (s_total as f64)),
+            spec_buf_len,
+            rfft,
+        })
+    }
+
+    /// Number of fundamental tones (dimensions `D`).
+    #[must_use]
+    #[inline]
+    pub fn num_dims(&self) -> usize {
+        self.num_dims
+    }
+
+    /// Number of canonical nonnegative tones including DC.
+    #[must_use]
+    #[inline]
+    pub fn num_tones(&self) -> usize {
+        self.freqs_hz.len()
+    }
+
+    /// Borrow the integer harmonic index vector `[k_0, ..., k_{D-1}]` for tone `index`.
+    #[must_use]
+    #[inline]
+    pub fn tone_indices(&self, index: usize) -> &[i32] {
+        &self.tones_flat[index * self.num_dims..(index + 1) * self.num_dims]
+    }
+
+    /// Physical frequencies `sum_d k_d * f_d >= 0` in Hz.
+    #[must_use]
+    #[inline]
+    pub fn freqs_hz(&self) -> &[f64] {
+        &self.freqs_hz
+    }
+
+    /// Angular frequencies `2 * pi * freqs_hz` in rad/s.
+    #[must_use]
+    #[inline]
+    pub fn omegas(&self) -> &[f64] {
+        &self.omegas
+    }
+
+    /// Time/torus collocation grid dimensions `[s_0, ..., s_{D-1}]`.
+    #[must_use]
+    #[inline]
+    pub fn grid_shape(&self) -> &[usize] {
+        &self.grid_shape
+    }
+
+    /// Total time/torus sample count `prod(grid_shape)`.
+    #[must_use]
+    #[inline]
+    pub fn num_samples(&self) -> usize {
+        self.s_total
+    }
+
+    /// Scratch requirement for [`Self::ifft_real_with_stack`] and [`Self::fft_real_with_stack`].
+    #[must_use]
+    pub fn scratch_req(&self) -> StackReq {
+        let fft_req = self
+            .rfft
+            .forward_scratch_req()
+            .or(self.rfft.inverse_scratch_req());
+
+        StackReq::new::<Complex<F>>(self.spec_buf_len).and(fft_req)
+    }
+
+    /// Synthesize real N-D torus samples from canonical Fourier series coefficients with zero heap allocation.
+    pub fn ifft_real_with_stack(
+        &self,
+        spec: &[Complex<F>],
+        out_samples: &mut [F],
+        stack: &mut MemStack,
+    ) -> Result<(), SpectralError> {
+        if spec.len() != self.num_tones() {
+            return Err(SpectralError::LengthMismatch {
+                expected: self.num_tones(),
+                actual: spec.len(),
+            });
+        }
+
+        if out_samples.len() != self.s_total {
+            return Err(SpectralError::LengthMismatch {
+                expected: self.s_total,
+                actual: out_samples.len(),
+            });
+        }
+
+        let (mut half, rest) =
+            stack.make_with(self.spec_buf_len, |_| Complex::new(F::ZERO, F::ZERO));
+        half[0] = Complex::new(spec[0].re, F::ZERO);
+
+        for (&v, &map) in spec[1..].iter().zip(self.mappings[1..].iter()) {
+            match map {
+                ToneMapping::Direct(idx) => {
+                    half[idx] = v;
+                }
+                ToneMapping::Conjugated(conj_idx) => {
+                    half[conj_idx] = Complex::new(v.re, -v.im);
+                }
+                ToneMapping::DcCol { pos_idx, conj_idx } => {
+                    half[pos_idx] = v;
+                    half[conj_idx] = Complex::new(v.re, -v.im);
+                }
+            }
+        }
+
+        self.rfft.inverse_with_stack(&half, out_samples, rest)?;
+        Ok(())
+    }
+
+    /// Analyze real N-D torus samples into canonical Fourier series coefficients with zero heap allocation.
+    pub fn fft_real_with_stack(
+        &self,
+        samples: &[F],
+        spec_out: &mut [Complex<F>],
+        stack: &mut MemStack,
+    ) -> Result<(), SpectralError> {
+        if samples.len() != self.s_total {
+            return Err(SpectralError::LengthMismatch {
+                expected: self.s_total,
+                actual: samples.len(),
+            });
+        }
+
+        if spec_out.len() != self.num_tones() {
+            return Err(SpectralError::LengthMismatch {
+                expected: self.num_tones(),
+                actual: spec_out.len(),
+            });
+        }
+
+        let (mut half, rest) =
+            stack.make_with(self.spec_buf_len, |_| Complex::new(F::ZERO, F::ZERO));
+
+        self.rfft.forward_with_stack(samples, &mut half, rest)?;
+
+        let scale = self.inv_s_total;
+        spec_out[0] = Complex::new(half[0].re * scale, F::ZERO);
+
+        for (dst, &map) in spec_out[1..].iter_mut().zip(self.mappings[1..].iter()) {
+            match map {
+                ToneMapping::Direct(idx) | ToneMapping::DcCol { pos_idx: idx, .. } => {
+                    let z = half[idx];
+                    *dst = Complex::new(z.re * scale, z.im * scale);
+                }
+                ToneMapping::Conjugated(conj_idx) => {
+                    let z = half[conj_idx];
+                    *dst = Complex::new(z.re * scale, -(z.im * scale));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Convenience allocating inverse N-D torus transform (`spec -> real samples`).
+    pub fn ifft_real(&self, spec: &[Complex<F>]) -> Result<Vec<F>, SpectralError> {
+        let mut out = vec![F::ZERO; self.s_total];
+        let mut mem = MemBuffer::new(self.scratch_req());
+        self.ifft_real_with_stack(spec, &mut out, MemStack::new(&mut mem))?;
+        Ok(out)
+    }
+
+    /// Convenience allocating forward N-D torus transform (`real samples -> canonical tones`).
+    pub fn fft_real(&self, samples: &[F]) -> Result<Vec<Complex<F>>, SpectralError> {
+        let mut out = vec![Complex::new(F::ZERO, F::ZERO); self.num_tones()];
         let mut mem = MemBuffer::new(self.scratch_req());
         self.fft_real_with_stack(samples, &mut out, MemStack::new(&mut mem))?;
         Ok(out)

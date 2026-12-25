@@ -54,37 +54,38 @@ pub mod metal {
 
 pub use furrier_core::{
     Complex, Complex32, Complex64, CztPlan, DctNorm, DctPlan, DctPlan2D, DctType, Direction,
-    DstPlan, DstPlan2D, DstType, FftError, FftPlan, FftPlan2D, FftPlan3D, FftWorkspace, Float,
-    MemBuffer, MemStack, Normalization, Planner, RfftPlan, RfftPlan2D, RfftPlan3D, StackReq, czt,
-    dct, dst, fft, fftfreq, fftfreq_hz, fftshift, fftshift_2d, fftshift_2d_view, fftshift_3d, ifft,
-    ifft_normalized, ifftshift, ifftshift_2d, ifftshift_2d_view, ifftshift_3d, irfft,
-    irfft_normalized, next_fast_len, rfft, rfftfreq, rfftfreq_hz, zoom_fft, zoom_fft_freqs,
-    zoom_fft_real,
+    DstPlan, DstPlan2D, DstType, FftError, FftPlan, FftPlan2D, FftPlan3D, FftPlanNd, FftWorkspace,
+    Float, MemBuffer, MemStack, Normalization, Planner, RfftPlan, RfftPlan2D, RfftPlan3D,
+    RfftPlanNd, StackReq, czt, dct, dst, fft, fftfreq, fftfreq_hz, fftshift, fftshift_2d,
+    fftshift_2d_view, fftshift_3d, ifft, ifft_normalized, ifftshift, ifftshift_2d,
+    ifftshift_2d_view, ifftshift_3d, irfft, irfft_normalized, next_fast_len, rfft, rfftfreq,
+    rfftfreq_hz, zoom_fft, zoom_fft_freqs, zoom_fft_real,
 };
 
 /// Convenient glob re-exports for enabled `furrier` features.
 pub mod prelude {
     pub use crate::core::{
         Complex, Complex32, Complex64, CztPlan, DctNorm, DctPlan, DctPlan2D, DctType, Direction,
-        DstPlan, DstPlan2D, DstType, FftError, FftPlan, FftPlan2D, FftPlan3D, FftWorkspace, Float,
-        MemBuffer, MemStack, Normalization, Planner, RfftPlan, RfftPlan2D, RfftPlan3D, StackReq,
-        czt, dct, dst, fft, fftfreq, fftfreq_hz, fftshift, fftshift_2d, fftshift_2d_view,
-        fftshift_3d, ifft, ifft_normalized, ifftshift, ifftshift_2d, ifftshift_2d_view,
-        ifftshift_3d, irfft, irfft_normalized, next_fast_len, rfft, rfftfreq, rfftfreq_hz,
-        zoom_fft, zoom_fft_freqs, zoom_fft_real,
+        DstPlan, DstPlan2D, DstType, FftError, FftPlan, FftPlan2D, FftPlan3D, FftPlanNd,
+        FftWorkspace, Float, MemBuffer, MemStack, Normalization, Planner, RfftPlan, RfftPlan2D,
+        RfftPlan3D, RfftPlanNd, StackReq, czt, dct, dst, fft, fftfreq, fftfreq_hz, fftshift,
+        fftshift_2d, fftshift_2d_view, fftshift_3d, ifft, ifft_normalized, ifftshift, ifftshift_2d,
+        ifftshift_2d_view, ifftshift_3d, irfft, irfft_normalized, next_fast_len, rfft, rfftfreq,
+        rfftfreq_hz, zoom_fft, zoom_fft_freqs, zoom_fft_real,
     };
 
     #[cfg(feature = "spectral")]
     pub use crate::spectral::{
         CoherenceReport, ConvolveMode, CsdReport, Detrend, FftConvolver, FilonHarmonicPlan,
         HarmonicDistortionReport, PeakEstimate, PeakScale, PsdReport, RealTorusPlan,
-        SpectrumScaling, SpectrumSides, StftOptions, StftPlan, StftReport, ToneMetrics,
-        ToneMetricsOptions, TorusConfig, TorusTruncation, TransferFunctionReport, TwoToneIp3Report,
-        WelchOptions, WelchPlan, Window, WindowCoefficients, WindowSymmetry, analyze_tone_spectrum,
-        autocorrelate_fft, autocorrelate_fft_complex, bessel_i0, bessel_i0e, coherence,
-        convolve_fft, convolve_fft_2d, convolve_fft_complex, convolve_overlap_add, correlate_fft,
-        correlate_fft_complex, csd, fourier_tone, fourier_tone_steady_tail, goertzel,
-        goertzel_freq, group_delay, group_delay_deg_hz, group_delay_from_response, group_delay_hz,
+        RealTorusPlanNd, SpectrumScaling, SpectrumSides, StftOptions, StftPlan, StftReport,
+        ToneMetrics, ToneMetricsOptions, TorusConfig, TorusConfigNd, TorusTruncation,
+        TransferFunctionReport, TwoToneIp3Report, WelchOptions, WelchPlan, Window,
+        WindowCoefficients, WindowSymmetry, analyze_tone_spectrum, autocorrelate_fft,
+        autocorrelate_fft_complex, bessel_i0, bessel_i0e, coherence, convolve_fft, convolve_fft_2d,
+        convolve_fft_complex, convolve_overlap_add, correlate_fft, correlate_fft_complex, csd,
+        fourier_tone, fourier_tone_steady_tail, goertzel, goertzel_freq, group_delay,
+        group_delay_deg_hz, group_delay_from_response, group_delay_hz,
         harmonic_distortion_from_phasors, harmonic_distortion_from_series, hilbert, hilbert_padded,
         log_band_slope_db_per_decade, periodogram, periodogram_complex, refine_peak_jacobsen,
         refine_peak_parabolic, resample_uniform, tfestimate, two_tone_ip3, unwrap_phase,
