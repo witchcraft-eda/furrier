@@ -3448,8 +3448,14 @@ mod tests {
 
             let abs_err = (got - reference).abs();
             let rel_err = abs_err / reference.abs().max(1e-15);
+            let abs_bound = if cfg!(miri) { 1e-12 } else { 1e-14 };
+            let eff_rel_bound = if cfg!(miri) {
+                rel_bound.max(1e-12)
+            } else {
+                rel_bound
+            };
             assert!(
-                abs_err < 1e-14 && rel_err < rel_bound,
+                abs_err < abs_bound && rel_err < eff_rel_bound,
                 "GL quad mismatch for beta={beta}, xi={xi}: got={got}, ref={reference}, abs={abs_err:e}, rel={rel_err:e}"
             );
         }
@@ -3498,8 +3504,9 @@ mod tests {
             max_err = max_err.max(err);
         }
 
+        let deconv_bound = if cfg!(miri) { 1e-11 } else { 1e-13 };
         assert!(
-            max_err < 1e-13,
+            max_err < deconv_bound,
             "deconvolution normalization mismatch: max_err={max_err:e}"
         );
     }

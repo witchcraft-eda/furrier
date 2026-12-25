@@ -499,7 +499,17 @@ pub(crate) unsafe fn par_dst_strided_uninit_rows<F: Float>(
 
 #[cfg(test)]
 mod tests {
-    use super::DisjointFibersMut;
+    use std::mem::MaybeUninit;
+
+    use broomstick_complex::Complex64;
+    use cauldrun_scheduler::{DispatchOptions, WorkScheduler};
+    use furrier_core::{Direction, FftPlan};
+
+    use super::{
+        DisjointFibersMut, DisjointNdFibersMut, par_copy_from_uninit, par_fft_strided_uninit_rows,
+        par_transpose_strided_from_uninit, par_transpose_strided_uninit,
+        par_transpose_strided_uninit_to_uninit,
+    };
 
     #[test]
     fn disjoint_fibers_aliasing_invariants() {
@@ -525,6 +535,127 @@ mod tests {
 
         for (i, &v) in vol.iter().enumerate() {
             assert_eq!(v, i + 1000);
+        }
+
+        // Verify ND fiber gather/scatter across `[2, 3, 4]` tensor.
+        let mut nd: Vec<usize> = (0..2 * 3 * 4).collect();
+
+        {
+            let fibers = DisjointNdFibersMut::new(&mut nd, 2, 3, 4);
+            let mut tmp = [0usize; 3];
+
+            for o in 0..2 {
+                for k in 0..4 {
+                    // SAFETY: exclusive ownership of fiber `(o, k)`.
+                    unsafe {
+                        fibers.gather(o, k, &mut tmp);
+                        for v in &mut tmp {
+                            *v += 500;
+                        }
+                        fibers.scatter(o, k, &tmp);
+                    }
+                }
+            }
+        }
+
+        for (i, &v) in nd.iter().enumerate() {
+            assert_eq!(v, i + 500);
+        }
+    }
+
+    #[test]
+    fn par_uninit_transpose_copy_and_row_fft_soundness() {
+        let sched = WorkScheduler::global();
+        let opts = DispatchOptions::interactive();
+        let (rows, cols) = (9usize, 11usize);
+        let pad_stride = 12usize;
+        let src: Vec<usize> = (0..rows * cols).collect();
+
+        let mut mid = vec![MaybeUninit::<usize>::uninit(); cols * pad_stride];
+        par_transpose_strided_uninit(
+            sched,
+            &src,
+            cols,
+            &mut mid,
+            pad_stride,
+            rows,
+            cols,
+            opts.clone(),
+        )
+        .unwrap();
+
+        let mut mid2 = vec![MaybeUninit::<usize>::uninit(); rows * cols];
+        // SAFETY: `mid` rows `0..cols` each have `0..rows` initialized above.
+        unsafe {
+            par_transpose_strided_uninit_to_uninit(
+                sched,
+                &mid,
+                pad_stride,
+                &mut mid2,
+                cols,
+                cols,
+                rows,
+                opts.clone(),
+            )
+            .unwrap();
+        }
+
+        let mut roundtrip = vec![0usize; rows * cols];
+        // SAFETY: all `rows * cols` entries of `mid2` were initialized by the transpose above.
+        unsafe {
+            par_copy_from_uninit(sched, &mid2, &mut roundtrip, opts.clone()).unwrap();
+        }
+        assert_eq!(roundtrip, src);
+
+        let mut direct_rt = vec![0usize; rows * cols];
+        // SAFETY: `mid` rows `0..cols` each have `0..rows` initialized above.
+        unsafe {
+            par_transpose_strided_from_uninit(
+                sched,
+                &mid,
+                pad_stride,
+                &mut direct_rt,
+                cols,
+                cols,
+                rows,
+                opts.clone(),
+            )
+            .unwrap();
+        }
+        assert_eq!(direct_rt, src);
+
+        // Verify strided uninit row FFT on padded complex rows (only prefix `0..n` initialized).
+        let n = 7usize;
+        let stride = 9usize;
+        let num_rows = 4usize;
+        let plan = FftPlan::<f64>::new(n).unwrap();
+        let mut buf = vec![MaybeUninit::<Complex64>::uninit(); num_rows * stride];
+
+        for r in 0..num_rows {
+            for c in 0..n {
+                buf[r * stride + c].write(Complex64::new((r * 10 + c) as f64, 0.0));
+            }
+        }
+
+        // SAFETY: first `n` elements of each `stride`-spaced row were initialized above.
+        unsafe {
+            par_fft_strided_uninit_rows(
+                sched,
+                &plan,
+                &mut buf,
+                stride,
+                Direction::Forward,
+                Some(1.0 / (n as f64)),
+                opts,
+            )
+            .unwrap();
+        }
+
+        for r in 0..num_rows {
+            // SAFETY: `par_fft_strided_uninit_rows` leaves prefix `0..n` initialized.
+            let dc = unsafe { buf[r * stride].assume_init() };
+            let expected_dc = (0..n).map(|c| (r * 10 + c) as f64).sum::<f64>() / (n as f64);
+            assert!((dc.re - expected_dc).abs() < 1e-12);
         }
     }
 }

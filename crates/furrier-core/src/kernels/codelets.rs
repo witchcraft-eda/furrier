@@ -2114,6 +2114,7 @@ mod neon_codelets {
         assert!(data.len() >= rows * cols);
 
         let simd_cols = if TypeId::of::<F>() == TypeId::of::<f64>() {
+            // SAFETY: `TypeId` check proves `F == f64` and `assert!(data.len() >= rows * cols)` above.
             let s = unsafe {
                 core::slice::from_raw_parts_mut(
                     data.as_mut_ptr().cast::<Complex<f64>>(),
@@ -2132,6 +2133,7 @@ mod neon_codelets {
                     let Some(tw) = tw32 else {
                         return false;
                     };
+                    // SAFETY: `F == f64` and `tw` is `&[Complex<F>; 24]`.
                     let tw = unsafe { &*(tw.as_ptr().cast::<[Complex<f64>; 24]>()) };
                     fft_cols_32_f64(s, cols, done, tw, inverse, sc);
                 }
@@ -2139,6 +2141,7 @@ mod neon_codelets {
                     let Some(tw) = tw64 else {
                         return false;
                     };
+                    // SAFETY: `F == f64` and `tw` is `&[Complex<F>; 56]`.
                     let tw = unsafe { &*(tw.as_ptr().cast::<[Complex<f64>; 56]>()) };
                     fft_cols_64_f64(s, cols, done, tw, inverse, sc);
                 }
@@ -2147,6 +2150,7 @@ mod neon_codelets {
 
             done
         } else if TypeId::of::<F>() == TypeId::of::<f32>() {
+            // SAFETY: `TypeId` check proves `F == f32` and `assert!(data.len() >= rows * cols)` above.
             let s = unsafe {
                 core::slice::from_raw_parts_mut(
                     data.as_mut_ptr().cast::<Complex<f32>>(),
@@ -2165,6 +2169,7 @@ mod neon_codelets {
                     let Some(tw) = tw32 else {
                         return false;
                     };
+                    // SAFETY: `F == f32` and `tw` is `&[Complex<F>; 24]`.
                     let tw = unsafe { &*(tw.as_ptr().cast::<[Complex<f32>; 24]>()) };
                     fft_cols_32_f32(s, cols, done, tw, inverse, sc);
                 }
@@ -2172,6 +2177,7 @@ mod neon_codelets {
                     let Some(tw) = tw64 else {
                         return false;
                     };
+                    // SAFETY: `F == f32` and `tw` is `&[Complex<F>; 56]`.
                     let tw = unsafe { &*(tw.as_ptr().cast::<[Complex<f32>; 56]>()) };
                     fft_cols_64_f32(s, cols, done, tw, inverse, sc);
                 }

@@ -1,8 +1,6 @@
 # Furrier
 
-Fast Fourier transforms and spectral analysis in Rust — *purr-fectly periodic.*
-
-This is a preview and mostly vibe-coded so don't expect this to be the numerically stable thing known to man, once the API is locked down the plan is to validate and work through the proofs.
+Fast Fourier transforms, non-uniform FFTs, spectral analysis, and Apple Silicon Metal GPU DFTs in Rust — *purr-fectly periodic.*
 
 ```toml
 [dependencies]
@@ -14,16 +12,30 @@ Default features enable `std`, `simd`, and `spectral`. Disable default features 
 | Feature | What it provides |
 |:--------|:-----------------|
 | `std` | Thread-safe plan cache (`Planner`), `std` error/threading integration (disable for `no_std + alloc`) |
-| `simd` | AArch64 NEON, x86-64 AVX2, and WebAssembly `simd128` kernels |
-| `spectral` | Windows, Welch/CSD/coherence/tfestimate, STFT/ISTFT, streaming Welch/STFT, UPOLS partitioned convolution, exact & fast $O((N+M)\log M)$ Lomb–Scargle, DPSS multitaper PSD, cepstrum, minimum-phase, FFT resampling, IEEE-1241 tone metrics, SSB phase-noise jitter, and N-tone harmonic-balance tori |
-| `parallel` | Multi-threaded 1D/2D/3D/ND FFT/RFFT, 2D DCT/DST, batched transforms, parallel batched HB tori, and parallel Welch/CSD/coherence/STFT via `cauldrun-scheduler` (`FftExecutor`) |
-| `metal` | Apple Silicon Metal GPU 1D/2D/3D FFT & RFFT, 1D/2D DCT/DST I–IV, batched `MetalConvolver`, GPU `MetalStftPlan` / `MetalWelchPlan`, batched 1–3 tone Harmonic Balance `MetalTorusPlan` / `MetalTorusPlanNd`, and single-command-buffer `MetalFftGraph` fusion in native FP32 and ~48-bit double-single (`f64`) |
-| `serde` | Serialization for window/spectral configuration and report types |
+| `simd` | Unified `SimdVec` kernels for AArch64 NEON, x86-64 AVX2+FMA, and WebAssembly `simd128` (AoS, Split-Complex SoA, RFFT, transposes, and NUFFT ES spreading) |
+| `spectral` | Windows (incl. `< 2 ULP` double-double `bessel_i0`/`i0e`), zero-alloc Welch/CSD/coherence/tfestimate, STFT/ISTFT (COLA/NOLA), streaming Welch/STFT/ISTFT, UPOLS partitioned convolution, exact & fast $O((N+M)\log M)$ Lomb–Scargle, DPSS multitaper PSD, cepstrum, minimum-phase, FFT resampling, IEEE-1241 tone metrics, two-tone IP3, SSB phase-noise jitter, and N-tone harmonic-balance tori (`#![forbid(unsafe_code)]`) |
+| `parallel` | Multi-threaded 1D/2D/3D/ND FFT/RFFT, 2D DCT/DST, lock-free two-color 1D/2D/3D NUFFT, batched FFT/RFFT/DCT/DST/CZT, parallel 2D convolution, parallel batched HB tori, and parallel Welch/CSD/coherence/STFT via `cauldrun-scheduler` (`FftExecutor`) |
+| `metal` | Apple Silicon Metal GPU 1D/2D/3D FFT & RFFT (XOR-swizzled radix-4/8 SRAM up to `N = 4096` FP32 / `2048` DS, fused single-pass SRAM RFFT/IRFFT), 1D/2D DCT/DST I–IV, batched `MetalConvolver`, GPU `MetalStftPlan` / `MetalWelchPlan`, batched 1–3 tone Harmonic Balance `MetalTorusPlan` / `MetalTorusPlanNd`, and single-command-buffer `MetalFftGraph` with liveness-interval transient buffer aliasing in native FP32 and ~48-bit double-single (`f64`) |
+| `serde` | Serialization for window/spectral/NUFFT configuration and report types |
 
 ## Core Transforms & Spectral Capabilities
 
-- **Core (`furrier-core`, `no_std + alloc`)**: Arbitrary-length 1D/2D/3D and rank-generic N-dimensional complex (`FftPlanNd`) & real (`RfftPlanNd`) FFTs (zero-scratch `N <= 128` codelets, fused small-`N` `RFFT`/`IRFFT` NEON codelets, native Split-Complex SoA 1D kernels, NEON tiled 2D/4-step transposes, 7-smooth Stockham, Bailey 4-step, Rader small primes, Bluestein), 1D Non-Uniform FFT Types 1, 2, & 3 (`NufftPlan1D`, `nufft1d1`/`nufft1d2`/`nufft1d3` with ES kernel & Gauss–Legendre deconvolution), Chirp-Z Transform & Zoom-FFT (`CztPlan`), DCT/DST I–IV (1D & 2D), and zero-allocation `MemStack` / `FftWorkspace` execution.
-- **Spectral (`furrier-spectral`, `no_std + alloc`)**: Welch/periodogram PSD, CSD, coherence, transfer function, STFT/ISTFT (COLA), streaming `StreamingWelch` / `StreamingStft` / `StreamingIstft`, zero-latency UPOLS `PartitionedConvolver`, exact & Press–Rybicki fast Lomb–Scargle (`lomb_scargle`, `lomb_scargle_fast`), Slepian `dpss` & adaptive Thomson `multitaper_psd`, real/complex cepstrum & minimum-phase reconstruction, bandlimited `resample_fft` / `fractional_delay`, IEEE-1241 `analyze_tone_spectrum`, SSB phase-noise RMS jitter & flicker-corner estimation, and arbitrary-dimension harmonic-balance tori (`RealTorusPlanNd`).
+- **Core (`furrier-core`, `no_std + alloc`)**: Arbitrary-length 1D/2D/3D and rank-generic N-dimensional complex (`FftPlanNd`) & real (`RfftPlanNd`) FFTs (zero-scratch `N <= 128` codelets, fused small-`N` `RFFT`/`IRFFT` SIMD codelets, unified `SimdVec` Split-Complex SoA & `VerticalFourStep` / `Radix::R16` kernels, NEON/AVX2 tiled 2D/4-step transposes, 7-smooth Stockham, L1-aware Bailey 4-step, Rader small primes, Bluestein), **1D/2D/3D Non-Uniform FFT Types 1, 2, & 3** (`NufftPlan1D`/`2D`/`3D` with SIMD-vectorized ES kernel spreading, fine-grid bin bucketing, and 48-node Gauss–Legendre deconvolution), Chirp-Z Transform & Zoom-FFT (`CztPlan`), **1D/2D/ND DCT/DST I–IV** (`DctPlanNd`, `DstPlanNd`), and zero-allocation `MemStack` / `FftWorkspace` execution.
+- **Spectral (`furrier-spectral`, `no_std + alloc`, `#![forbid(unsafe_code)]`)**: Zero-warm-allocation `WelchPlan`, `StftPlan`, `FftConvolver`, `PartitionedConvolver` (UPOLS), `StreamingWelch`, `StreamingStft`, `StreamingIstft`, `RealTorusPlan`/`RealTorusPlanNd`, exact & Press–Rybicki fast Lomb–Scargle (`lomb_scargle`, `lomb_scargle_fast`), Slepian `dpss` & adaptive Thomson `multitaper_psd`, real/complex cepstrum & minimum-phase reconstruction, bandlimited `resample_fft` / `fractional_delay`, IEEE-1241 `analyze_tone_spectrum` (with Nyquist harmonic folding), two-tone IP3, and SSB phase-noise RMS jitter & flicker-corner estimation.
+
+## Verification & Mathematical Proofs
+
+Every transform family, spectral routine, parallel driver, and Metal GPU kernel is backed by automated conformance suites and written mathematical error analyses:
+
+- **[FFT Accuracy, Twiddle Precision & Ergün Verification](docs/proofs/fft_accuracy_and_ergun.md)** — $O(u \sqrt{\log N})$ error bounds across Stockham, `Radix::R16`, `VerticalFourStep`, Bailey 4-step, Rader, Bluestein, and RFFT; formal Ergün $O(N \log N)$ self-checking theorem; 106-bit double-double oracle measurements (`1.25e-16`–`5.21e-16` relative $L_2$ in `f64`).
+- **[1D/2D/3D NUFFT ES Kernel Bounds & Type-3 Stability](docs/proofs/nufft_es_bounds.md)** — Exponential-of-Semicircle aliasing bounds, 48-node Gauss–Legendre quadrature proof, exact Type-1/Type-2 Hermitian adjointness, lock-free two-color parallel stripe spreading, SIMD `es_kernel_vec` Horner accuracy, and Type-3 degenerate-axis reduction.
+- **[Spectral Normalization, COLA/WOLA & HB Torus Invariants](docs/proofs/spectral_and_cola.md)** — Double-double `< 2 ULP` `bessel_i0`/`i0e`, Parseval & ENBW proofs, COLA/NOLA STFT perfect reconstruction, IEEE-1241 Nyquist harmonic folding, piecewise power-law jitter quadrature, and aliasing-free multi-tone HB torus sampling.
+- **[Apple Silicon Metal Double-Single Precision & SRAM Swizzles](docs/proofs/metal_ds_precision.md)** — ~48-bit `float2` double-single error bounds (`3.3e-15`–`6.5e-15` rel $L_2$), bijectivity and conflict-freedom proofs for zero-overhead 32-bank XOR swizzles (`N = 4096` FP32 / `2048` DS), radix-4/8 barrier correctness, and `MetalFftGraph` transient buffer aliasing soundness.
+
+Automated verification covers:
+- **Ergün & 106-bit Double-Double Oracle (`tests/ergun_accuracy.rs`)**: All lengths `1..=128`, smooth/prime sizes up to `N = 1_048_576`, AoS vs. Split-Complex SoA, RFFT, 2D/3D/ND FFT/RFFT/DCT/DST, CZT, 1D/2D/3D NUFFT Types 1–3, parallel drivers, and live Metal FP32/DS + `MetalFftGraph` (with `MTL_DEBUG_LAYER=1`).
+- **SciPy Reference Conformance (`tests/scipy_conformance.rs`)**: Windows, Slepian DPSS, Welch/CSD/coherence/tfestimate, STFT/ISTFT + streaming, Lomb–Scargle, multitaper PSD, Hilbert, cepstrum & minimum-phase, Fourier resampling, 2D convolution, UPOLS, DCT/DST I–IV, CZT, IEEE-1241 folding, IP3, and SSB jitter.
+- **Cross-Architecture Parity, Zero-Alloc & Miri**: Pure-portable vs. NEON/AVX2+FMA/live Node.js `wasm32-unknown-unknown +simd128` execution (`scripts/verify_wasm_simd.mjs`), global-allocator `0`-warm-allocation spectral tests (`crates/furrier-spectral/tests/zero_alloc.rs`), C-ABI `benchfft` smoke verification, and `MIRIFLAGS="-Zmiri-strict-provenance"` across `furrier-core`, `furrier-parallel`, and `furrier-metal`.
 
 ## Examples
 
@@ -43,23 +55,26 @@ Measured on Apple Silicon (`aarch64-apple-darwin`, `--release`) via [`benchmarks
 
 | Workload | `furrier` | FFTW3 (`MEASURE`) | `pocketfft` | `vDSP` (split) | `furrier` / FFTW3 |
 |:---------|----------:|------------------:|------------:|---------------:|------------------:|
-| 1D C2C `f64` `N = 64` (AoS / SoA split) | `0.08 µs` / `0.06 µs` (`31.7 Gf`) | `0.07 µs` (`25.8 Gf`) | `0.26 µs` (`7.5 Gf`) | `0.06 µs` (`30.4 Gf`) | **0.91× / 1.23×** |
-| 1D C2C `f64` `N = 1024` (AoS / SoA split) | `1.71 µs` / `1.56 µs` (`32.9 Gf`) | `1.96 µs` (`26.2 Gf`) | `2.41 µs` (`21.2 Gf`) | `1.28 µs` (`39.9 Gf`) | **1.14× / 1.26×** |
-| 1D C2C `f64` `N = 16384` (AoS / SoA split) | `58.3 µs` / `50.3 µs` (`22.8 Gf`) | `47.5 µs` (`24.1 Gf`) | `86.5 µs` (`13.3 Gf`) | `69.2 µs` (`16.6 Gf`) | **0.81× / 0.94×** |
-| 1D C2C `f64` `N = 65536` | `302.9 µs` (`17.3 Gf`) | `403.9 µs` (`13.0 Gf`) | `433.3 µs` (`12.1 Gf`) | `314.2 µs` (`16.7 Gf`) | **1.33×** |
-| 1D C2C `f64` `smooth:12000` (AoS / SoA) | `40.6 µs` / `33.1 µs` (`24.5 Gf`) | `47.6 µs` (`17.1 Gf`) | `42.9 µs` (`19.0 Gf`) | — | **1.17× / 1.43×** |
-| 1D C2C `f64` `prime:127` | `0.53 µs` (`8.3 Gf`) | `1.08 µs` (`4.1 Gf`) | `1.40 µs` (`3.2 Gf`) | — | **2.03×** |
-| 1D C2C `f32` `N = 64` (AoS / SoA split) | `0.04 µs` / `0.03 µs` (`64.1 Gf`) | `0.08 µs` (`23.2 Gf`) | `0.25 µs` (`7.8 Gf`) | `0.03 µs` (`65.5 Gf`) | **2.16× / 2.77×** |
-| 1D C2C `f32` `N = 4096` (AoS / SoA split) | `5.85 µs` / `5.00 µs` (`49.2 Gf`) | `11.50 µs` (`21.4 Gf`) | `11.93 µs` (`20.6 Gf`) | `1.50 µs` (`164.2 Gf`) | **1.97× / 2.30×** |
-| 1D C2C `f32` `N = 16384` (AoS / SoA split) | `29.7 µs` / `27.9 µs` (`41.1 Gf`) | `71.8 µs` (`16.0 Gf`) | `84.2 µs` (`13.6 Gf`) | `16.8 µs` (`68.5 Gf`) | **2.42× / 2.57×** |
-| 1D R2C `f64` `N = 256` / `N = 65536` | `0.16 µs` (`31.5 Gf`) / `117.5 µs` (`22.3 Gf`) | `0.19 µs` / `119.8 µs` | `0.46 µs` / `177.9 µs` | `0.18 µs` / `153.2 µs` | **1.17× / 1.02×** |
-| 2D C2C `f64` `64×64` / `128×128` | `9.11 µs` (`27.0 Gf`) / `65.4 µs` (`17.5 Gf`) | `9.44 µs` / `93.9 µs` | `22.1 µs` / `80.2 µs` | `30.6 µs` / `361.1 µs` | **1.04× / 1.44×** |
-| 2D C2C `f64` `256×256` (1T / par) | `280.8 µs` / `83.3 µs` (`63.0 Gf`) | `293.2 µs` (`17.9 Gf`) | `361.4 µs` (`14.5 Gf`) | `2159.8 µs` (`2.4 Gf`) | **1.04× / 3.52×** |
-| 1D NUFFT `f64` (`M = 10k, N = 1024`, `1e-6` / `1e-12`) | `241.7 µs` (`41.4 Mpts/s`) / `438.6 µs` (`22.8 Mpts/s`) | — | — | — | — |
-| Batch `256×4096` (`par f64` / `Metal f32` / `Metal DS`) | `618.6 µs` (`101.7 Gf`) / `422.6 µs` (`148.9 Gf`) / `1258.6 µs` (`50.0 Gf`) | `2885 µs` (`21.8 Gf`, 1T) | `736 µs` (`85.5 Gf`, MT) | — | **4.66× (CPU par)** |
-| Metal 2D `512×512` / 3D `64³` FP32 (shared) | `157.7 µs` (`149.7 Gf`) / `200.9 µs` (`117.5 Gf`) | — | — | — | — |
-| Metal `MetalFftGraph` 2-op `256×1024` FP32 (fused vs sep) | `147.0 µs` (`178.3 Gf`) vs `241.3 µs` (`108.7 Gf`) | — | — | — | **1.64× (graph fusion)** |
-| Metal HB Torus DS (`64 × 30×24` 2-tone / `64 × 24×14×14` 3-tone) | `242.7 µs` / `2.58 ms` (fused IFFT+FFT) | — | — | — | — |
+| 1D C2C `f64` `N = 64` (AoS / SoA split) | `0.07 µs` / `0.05 µs` (`36.8 Gf`) | `0.08 µs` (`22.8 Gf`) | `0.27 µs` (`7.0 Gf`) | `0.06 µs` (`29.7 Gf`) | **1.21× / 1.62×** |
+| 1D C2C `f64` `N = 256` (AoS / SoA split) | `0.41 µs` / `0.31 µs` (`32.7 Gf`) | `0.42 µs` (`24.4 Gf`) | `0.81 µs` (`12.6 Gf`) | `0.35 µs` (`29.6 Gf`) | **1.02× / 1.34×** |
+| 1D C2C `f64` `N = 1024` (AoS / SoA split) | `1.87 µs` / `1.71 µs` (`29.9 Gf`) | `2.32 µs` (`22.1 Gf`) | `3.68 µs` (`13.9 Gf`) | `1.50 µs` (`34.0 Gf`) | **1.24× / 1.35×** |
+| 1D C2C `f64` `N = 4096` (AoS / SoA split) | `8.29 µs` (`29.6 Gf`) / `8.63 µs` | `11.33 µs` (`21.7 Gf`) | `12.77 µs` (`19.3 Gf`) | `9.32 µs` (`26.4 Gf`) | **1.37× / 1.31×** |
+| 1D C2C `f64` `N = 16384` (AoS / SoA split) | `61.97 µs` / `60.44 µs` (`19.0 Gf`) | `76.02 µs` (`15.1 Gf`) | `94.34 µs` (`12.2 Gf`) | `61.86 µs` (`18.5 Gf`) | **1.23× / 1.26×** |
+| 1D C2C `f64` `N = 65536` | `261.2 µs` (`20.1 Gf`) | `393.8 µs` (`13.3 Gf`) | `357.1 µs` (`14.7 Gf`) | `296.6 µs` (`17.7 Gf`) | **1.51×** |
+| 1D C2C `f64` `smooth:1000` (AoS / SoA) | `1.70 µs` / `1.41 µs` (`35.4 Gf`) | `2.13 µs` (`23.4 Gf`) | `2.40 µs` (`20.7 Gf`) | — | **1.25× / 1.51×** |
+| 1D C2C `f64` `prime:127` | `0.53 µs` (`8.3 Gf`) | `1.07 µs` (`4.2 Gf`) | `1.36 µs` (`3.3 Gf`) | — | **2.00×** |
+| 1D C2C `f32` `N = 64` (AoS / SoA split) | `0.03 µs` / `0.03 µs` (`69.8 Gf`) | `0.07 µs` (`28.4 Gf`) | `0.23 µs` (`8.3 Gf`) | `0.03 µs` (`74.5 Gf`) | **1.99× / 2.46×** |
+| 1D C2C `f32` `N = 4096` (AoS / SoA split) | `3.39 µs` / `3.20 µs` (`76.7 Gf`) | `9.62 µs` (`25.5 Gf`) | `12.71 µs` (`19.3 Gf`) | `2.04 µs` (`120.4 Gf`) | **2.84× / 3.01×** |
+| 1D C2C `f32` `N = 16384` (AoS / SoA split) | `23.13 µs` / `22.37 µs` (`51.3 Gf`) | `45.36 µs` (`25.3 Gf`) | `66.03 µs` (`17.4 Gf`) | `8.46 µs` (`135.6 Gf`) | **1.96× / 2.03×** |
+| 1D R2C `f64` `N = 256` / `N = 65536` | `0.16 µs` (`32.2 Gf`) / `112.1 µs` (`23.4 Gf`) | `0.18 µs` / `119.2 µs` | `0.41 µs` / `177.2 µs` | `0.17 µs` / `157.0 µs` | **1.12× / 1.06×** |
+| 2D C2C `f64` `256×256` (1T / par) | `203.1 µs` / `58.0 µs` (`90.4 Gf`) | `262.2 µs` (`20.0 Gf`) | `345.7 µs` (`15.2 Gf`) | `2277 µs` (`2.3 Gf`) | **1.29× / 4.52×** |
+| 2D C2C `f64` `512×512` (1T / par) | `1083 µs` / `220.3 µs` (`107.1 Gf`) | `1221 µs` (`19.3 Gf`) | `1433 µs` (`16.5 Gf`) | `10503 µs` (`2.2 Gf`) | **1.13× / 5.54×** |
+| 1D NUFFT `f64` (`M = 10k, N = 1024`, `1e-6` / `1e-12`) | `202.2 µs` (`49.5 Mpts/s`) / `278.3 µs` (`35.9 Mpts/s`) | — | — | — | — |
+| Batch `256×4096` (`par f64` / `Metal f32` / `Metal DS`) | `532.8 µs` (`118.1 Gf`) / `212.3 µs` (`296.3 Gf`) / `1149 µs` (`54.8 Gf`) | `2784 µs` (`22.6 Gf`, 1T) | `641.6 µs` (`98.1 Gf`, MT) | — | **5.22× (CPU par)** |
+| Metal RFFT FP32 `256×4096` (fused SRAM, shared) | `135.8 µs` (`231.6 Gf`) | — | — | — | — |
+| Metal 2D `512×512` / 3D `64³` FP32 (shared) | `159.3 µs` (`148.2 Gf`) / `239.6 µs` (`98.5 Gf`) | — | — | — | — |
+| Metal `MetalFftGraph` 2-op `256×1024` FP32 (fused vs sep) | `130.3 µs` (`201.3 Gf`) vs `247.3 µs` (`106.0 Gf`) | — | — | — | **1.90× (graph fusion)** |
+| Metal HB Torus DS (`64 × 30×24` 2-tone / `64 × 24×14×14` 3-tone) | `298.9 µs` / `3.12 ms` (fused IFFT+FFT) | — | — | — | — |
 
 ## Development
 
