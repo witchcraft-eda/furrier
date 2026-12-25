@@ -10,6 +10,7 @@ mod plan2d;
 mod plan3d;
 mod rfft;
 mod scalar;
+mod spectral;
 mod workspace;
 
 pub use gemmstone_metal::{
@@ -18,12 +19,13 @@ pub use gemmstone_metal::{
 };
 
 pub use conv::MetalConvolver;
-pub use dct::{MetalDctPlan, MetalDstPlan};
+pub use dct::{MetalDctPlan, MetalDctPlan2D, MetalDstPlan, MetalDstPlan2D};
 pub use plan1d::MetalFftPlan;
 pub use plan2d::{MetalFftPlan2D, MetalRfftPlan2D};
 pub use plan3d::{MetalFftPlan3D, MetalRfftPlan3D};
 pub use rfft::MetalRfftPlan;
 pub use scalar::MetalScalar;
+pub use spectral::{MetalStftPlan, MetalWelchPlan};
 pub use workspace::MetalWorkspace;
 
 /// Errors produced by `furrier-metal` GPU FFT plans.

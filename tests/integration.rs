@@ -104,4 +104,51 @@ fn root_metal_prelude_matches_cpu_core() {
     for (a, b) in c.iter().zip(g.iter()) {
         assert!((a.re - b.re).abs() < 1e-3 && (a.im - b.im).abs() < 1e-3);
     }
+
+    #[cfg(feature = "spectral")]
+    {
+        // Verify MetalStftPlan and MetalWelchPlan match furrier-spectral's StftPlan & WelchPlan
+        let fs = 2048.0_f64;
+        let sig: Vec<f64> = (0..1024)
+            .map(|i| 1.5 + (std::f64::consts::TAU * 128.0 * (i as f64) / fs).cos())
+            .collect();
+
+        let cpu_stft = StftPlan::<f64>::new(
+            StftOptions::new(128, 32)
+                .with_nfft(256)
+                .with_window(Window::Hann)
+                .with_center(true),
+        )
+        .unwrap();
+        let gpu_stft =
+            MetalStftPlan::<f64>::new(cpu_stft.window().as_slice(), 32, 256, true).unwrap();
+
+        let rep_cpu = cpu_stft.stft(&sig, fs).unwrap();
+        let frames_gpu = gpu_stft.stft(&sig).unwrap();
+        assert_eq!(frames_gpu.len(), rep_cpu.frames.len());
+        for (a, b) in frames_gpu.iter().zip(rep_cpu.frames.iter()) {
+            assert!((a.re - b.re).abs() < 1e-9 && (a.im - b.im).abs() < 1e-9);
+        }
+
+        let cpu_welch = WelchPlan::<f64>::new(
+            WelchOptions::new(128)
+                .with_overlap(64)
+                .with_nfft(256)
+                .with_window(Window::Hann)
+                .with_detrend(Detrend::Constant)
+                .with_scaling(SpectrumScaling::Density)
+                .with_sides(SpectrumSides::OneSided),
+        )
+        .unwrap();
+        let gpu_welch =
+            MetalWelchPlan::<f64>::new(cpu_welch.window().as_slice(), 64, 256, true, true).unwrap();
+
+        let psd_cpu = cpu_welch.welch(&sig, fs).unwrap();
+        let psd_gpu = gpu_welch.psd(&sig, fs, true).unwrap();
+        assert_eq!(psd_gpu.len(), psd_cpu.values.len());
+        let max_p = psd_cpu.values.iter().copied().fold(1.0_f64, f64::max);
+        for (&a, &b) in psd_gpu.iter().zip(psd_cpu.values.iter()) {
+            assert!((a - b).abs() <= 1e-10 * max_p);
+        }
+    }
 }

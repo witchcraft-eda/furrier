@@ -1,0 +1,226 @@
+// ---- Batched GPU STFT Framing / Windowing & Welch PSD Accumulation Kernels ----
+
+kernel void stft_frame_window_f32(
+    device const float* signal [[buffer(0)]],
+    device const float* window [[buffer(1)]],
+    device float* dst [[buffer(2)]],
+    constant StftFrameParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = p.batch * p.num_frames * p.nfft;
+    if (gid >= total) {
+        return;
+    }
+
+    uint frame_total = gid / p.nfft;
+    uint i = gid % p.nfft;
+
+    if (i >= p.win_len) {
+        dst[gid] = 0.0f;
+        return;
+    }
+
+    uint b = frame_total / p.num_frames;
+    uint f = frame_total % p.num_frames;
+    uint p_idx = f * p.hop_len + i;
+
+    if (p_idx >= p.pad_or_detrend && (p_idx - p.pad_or_detrend) < p.signal_len) {
+        float s = signal[b * p.signal_len + (p_idx - p.pad_or_detrend)];
+        dst[gid] = s * window[i];
+    } else {
+        dst[gid] = 0.0f;
+    }
+}
+
+kernel void stft_frame_window_ds(
+    device const float2* signal [[buffer(0)]],
+    device const float2* window [[buffer(1)]],
+    device float2* dst [[buffer(2)]],
+    constant StftFrameParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = p.batch * p.num_frames * p.nfft;
+    if (gid >= total) {
+        return;
+    }
+
+    uint frame_total = gid / p.nfft;
+    uint i = gid % p.nfft;
+
+    if (i >= p.win_len) {
+        dst[gid] = float2(0.0f, 0.0f);
+        return;
+    }
+
+    uint b = frame_total / p.num_frames;
+    uint f = frame_total % p.num_frames;
+    uint p_idx = f * p.hop_len + i;
+
+    if (p_idx >= p.pad_or_detrend && (p_idx - p.pad_or_detrend) < p.signal_len) {
+        float2 s = signal[b * p.signal_len + (p_idx - p.pad_or_detrend)];
+        dst[gid] = ds_mul(s, window[i]);
+    } else {
+        dst[gid] = float2(0.0f, 0.0f);
+    }
+}
+
+// One threadgroup (256 threads) per (batch, segment): optional constant detrend + window + zero-pad.
+kernel void welch_frame_window_f32(
+    device const float* signal [[buffer(0)]],
+    device const float* window [[buffer(1)]],
+    device float* dst [[buffer(2)]],
+    constant StftFrameParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]])
+{
+    threadgroup float smem[256];
+
+    uint total_segs = p.batch * p.num_frames;
+    if (tgid >= total_segs) {
+        return;
+    }
+
+    uint b = tgid / p.num_frames;
+    uint s = tgid % p.num_frames;
+    uint in_base = b * p.signal_len + s * p.hop_len;
+    uint out_base = tgid * p.nfft;
+
+    float mean = 0.0f;
+    if (p.pad_or_detrend != 0u) {
+        float acc = 0.0f;
+        for (uint i = lid; i < p.win_len; i += 256u) {
+            acc += signal[in_base + i];
+        }
+        smem[lid] = acc;
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+            if (lid < stride) {
+                smem[lid] += smem[lid + stride];
+            }
+            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        }
+
+        mean = smem[0] * p.inv_win_hi;
+    }
+
+    for (uint i = lid; i < p.nfft; i += 256u) {
+        if (i < p.win_len) {
+            dst[out_base + i] = (signal[in_base + i] - mean) * window[i];
+        } else {
+            dst[out_base + i] = 0.0f;
+        }
+    }
+}
+
+kernel void welch_frame_window_ds(
+    device const float2* signal [[buffer(0)]],
+    device const float2* window [[buffer(1)]],
+    device float2* dst [[buffer(2)]],
+    constant StftFrameParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]])
+{
+    threadgroup float2 smem[256];
+
+    uint total_segs = p.batch * p.num_frames;
+    if (tgid >= total_segs) {
+        return;
+    }
+
+    uint b = tgid / p.num_frames;
+    uint s = tgid % p.num_frames;
+    uint in_base = b * p.signal_len + s * p.hop_len;
+    uint out_base = tgid * p.nfft;
+
+    float2 mean = float2(0.0f, 0.0f);
+    if (p.pad_or_detrend != 0u) {
+        float2 acc = float2(0.0f, 0.0f);
+        for (uint i = lid; i < p.win_len; i += 256u) {
+            acc = ds_add(acc, signal[in_base + i]);
+        }
+        smem[lid] = acc;
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+            if (lid < stride) {
+                smem[lid] = ds_add(smem[lid], smem[lid + stride]);
+            }
+            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        }
+
+        mean = ds_mul(smem[0], float2(p.inv_win_hi, p.inv_win_lo));
+    }
+
+    for (uint i = lid; i < p.nfft; i += 256u) {
+        if (i < p.win_len) {
+            float2 centered = ds_sub(signal[in_base + i], mean);
+            dst[out_base + i] = ds_mul(centered, window[i]);
+        } else {
+            dst[out_base + i] = float2(0.0f, 0.0f);
+        }
+    }
+}
+
+kernel void welch_power_accum_f32(
+    device const float2* spec [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant WelchAccumParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = p.batch * p.out_bins;
+    if (gid >= total) {
+        return;
+    }
+
+    uint b = gid / p.out_bins;
+    uint k = gid % p.out_bins;
+    uint src_k = (k < p.spec_len) ? k : (p.nfft - k);
+    uint batch_base = b * p.num_segments * p.spec_len + src_k;
+
+    float acc = 0.0f;
+    for (uint s = 0u; s < p.num_segments; ++s) {
+        float2 z = spec[batch_base + s * p.spec_len];
+        acc += metal::fma(z.x, z.x, z.y * z.y);
+    }
+
+    bool one_sided = (p.flags & 1u) != 0u;
+    bool nfft_even = (p.flags & 2u) != 0u;
+    if (one_sided && k > 0u && !(nfft_even && k == p.spec_len - 1u)) {
+        acc *= 2.0f;
+    }
+
+    dst[gid] = acc * p.inv_scale_hi;
+}
+
+kernel void welch_power_accum_ds(
+    device const float4* spec [[buffer(0)]],
+    device float2* dst [[buffer(1)]],
+    constant WelchAccumParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = p.batch * p.out_bins;
+    if (gid >= total) {
+        return;
+    }
+
+    uint b = gid / p.out_bins;
+    uint k = gid % p.out_bins;
+    uint src_k = (k < p.spec_len) ? k : (p.nfft - k);
+    uint batch_base = b * p.num_segments * p.spec_len + src_k;
+
+    float2 acc = float2(0.0f, 0.0f);
+    for (uint s = 0u; s < p.num_segments; ++s) {
+        float4 z = spec[batch_base + s * p.spec_len];
+        float2 pwr = ds_add(ds_mul(z.xy, z.xy), ds_mul(z.zw, z.zw));
+        acc = ds_add(acc, pwr);
+    }
+
+    bool one_sided = (p.flags & 1u) != 0u;
+    bool nfft_even = (p.flags & 2u) != 0u;
+    if (one_sided && k > 0u && !(nfft_even && k == p.spec_len - 1u)) {
+        acc = float2(2.0f * acc.x, 2.0f * acc.y);
+    }
+
+    dst[gid] = ds_mul(acc, float2(p.inv_scale_hi, p.inv_scale_lo));
+}

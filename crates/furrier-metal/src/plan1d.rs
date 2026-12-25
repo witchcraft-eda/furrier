@@ -18,8 +18,8 @@ use gemmstone_metal::{
 use crate::MetalFftError;
 use crate::msl::{
     BluesteinParams, CmulBroadcastParams, DctParams, FourStepTwiddleParams, MAX_TG_MIXED_STAGES,
-    MetalFftKernels, RfftParams, ScaleCopyParams, StockhamParams, TgMixedParams, TgRadix2DsParams,
-    TgRadix2Params, TransposeParams,
+    MetalFftKernels, RfftParams, ScaleCopyParams, StftFrameParams, StockhamParams, TgMixedParams,
+    TgRadix2DsParams, TgRadix2Params, TransposeParams, WelchAccumParams,
 };
 use crate::scalar::{MetalKernelsExt, MetalScalar};
 use crate::workspace::MetalWorkspace;
@@ -49,6 +49,8 @@ pub(crate) enum ParamBox {
     Transpose(TransposeParams),
     Dct(DctParams),
     CmulBroadcast(CmulBroadcastParams),
+    StftFrame(StftFrameParams),
+    WelchAccum(WelchAccumParams),
 }
 
 /// Inline stack-stored buffer bindings (up to 4 per dispatch) eliminating per-pass `Vec` allocations.
@@ -189,6 +191,8 @@ impl<'b> PassRecorder<'b> {
                     ParamBox::Transpose(p) => MetalBytesBinding::from_pod(pass.param_index, p),
                     ParamBox::Dct(p) => MetalBytesBinding::from_pod(pass.param_index, p),
                     ParamBox::CmulBroadcast(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+                    ParamBox::StftFrame(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+                    ParamBox::WelchAccum(p) => MetalBytesBinding::from_pod(pass.param_index, p),
                 };
                 [b]
             })

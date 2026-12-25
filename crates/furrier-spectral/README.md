@@ -12,9 +12,10 @@
   and band-power / integrated-RMS / log-band noise-shaping slope helpers
 - `StftPlan` (`STFT`/`ISTFT`) with `COLA`/`NOLA` checks and `MatrixView` access, plus streaming
   `StreamingWelch`, `StreamingStft`, `StreamingIstft`, and zero-latency UPOLS `PartitionedConvolver`
-- Floating-mean / classical Lomb–Scargle periodogram (`lomb_scargle`), Slepian `dpss` tapers &
-  Thomson adaptive `multitaper_psd`, real/complex cepstrum & causal minimum-phase reconstruction,
-  and bandlimited `resample_fft` / `fractional_delay`
+- Floating-mean / classical exact & $O((N + M) \log M)$ Press–Rybicki fast Lomb–Scargle
+  periodograms (`lomb_scargle`, `lomb_scargle_fast`, `lomb_scargle_fast_grid`), Slepian `dpss`
+  tapers & Thomson adaptive `multitaper_psd`, real/complex cepstrum & causal minimum-phase
+  reconstruction, and bandlimited `resample_fft` / `fractional_delay`
 - 1D/2D FFT convolution, reusable `FftConvolver`, real/complex correlation, and Hilbert transform
 - IEEE-1241 RF/ADC tone metrics (`SNR`, `THD`, `SINAD`, `SFDR`, `ENOB`, `dBFS`, OSR bands),
   SSB phase-noise RMS jitter & flicker-corner estimation, pure-phasor THD/IP3 helpers, and

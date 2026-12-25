@@ -11,7 +11,8 @@ Knuth/Dekker double-single precision):
   and GPU Bluestein kernels for arbitrary prime lengths
 - Bank-conflict-free tiled transposes (`MetalFftPlan2D<S>`, `MetalRfftPlan2D<S>`,
   `MetalFftPlan3D<S>`, `MetalRfftPlan3D<S>`) and half-size real-to-complex packing (`MetalRfftPlan<S>`)
-- Single-command-buffer GPU DCT/DST (`MetalDctPlan<S>`, `MetalDstPlan<S>`), batched FFT
-  convolution & matched-filter correlation (`MetalConvolver<S>`), and reusable [`MetalWorkspace`]
-  buffer pooling
+- Single-command-buffer 1D & 2D GPU DCT/DST Types I–IV (`MetalDctPlan<S>`, `MetalDstPlan<S>`,
+  `MetalDctPlan2D<S>`, `MetalDstPlan2D<S>`), batched FFT convolution & matched-filter correlation
+  (`MetalConvolver<S>`), batched GPU `MetalStftPlan<S>` and `MetalWelchPlan<S>`, and reusable
+  [`MetalWorkspace`] buffer pooling
 - Built directly on `gemmstone-metal` (honoring `HardwareArbiter` interactive GPU time-slicing)

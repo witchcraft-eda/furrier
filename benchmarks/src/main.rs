@@ -1166,6 +1166,108 @@ fn bench_metal_shared_extra(suite: Suite, min_time: Duration, out: &mut Vec<Benc
         println!("| metal-rfft-f32 | {label:<10} | {} |", fmt_cell(Some((us, mf))));
         push_bench(out, "metal-rfft-f32", &label, "furrier-metal-rfft-shared", us, mf, None);
     }
+
+    // Metal 3D C2C FP32 (64x64x64)
+    {
+        let (d0, d1, d2) = (64usize, 64usize, 64usize);
+        let total = d0 * d1 * d2;
+        let gpu3 = MetalFftPlan3D::<f32>::new(d0, d1, d2).unwrap();
+        let mut shared = ctx.alloc_shared::<[f32; 2]>(total).unwrap();
+        let sb = gpu3.scratch_bytes(1);
+        let mut scratch = (sb > 0).then(|| ctx.alloc_shared_bytes(sb).unwrap());
+        let us = measure_us(min_time, || {
+            gpu3.process_shared(
+                &mut shared,
+                scratch.as_mut(),
+                1,
+                Direction::Forward,
+                Normalization::Unnormalized,
+            )
+            .unwrap();
+        });
+        let mf = mflops_complex(total, us);
+        println!("| metal-3d-f32 | {:<10} | {} |", "64x64x64", fmt_cell(Some((us, mf))));
+        push_bench(out, "metal-3d-f32", "64x64x64", "furrier-metal-3d-shared", us, mf, None);
+    }
+
+    // Metal Batched 1D DCT-II (256x1024) and 2D DCT-II (256x256) FP32
+    {
+        let (batch, n) = (256usize, 1024usize);
+        let dct = MetalDctPlan::<f32>::new(n, DctType::Type2, DctNorm::Ortho).unwrap();
+        let inp = ctx.alloc_shared::<f32>(batch * n).unwrap();
+        let mut out_b = ctx.alloc_shared::<f32>(batch * n).unwrap();
+        let mut scr = ctx.alloc_shared_bytes(dct.scratch_bytes(batch)).unwrap();
+        let us = measure_us(min_time, || {
+            dct.process_shared(&inp, &mut out_b, &mut scr, batch).unwrap();
+        });
+        let mf = 2.5 * (batch as f64) * (n as f64) * (n as f64).log2() / us;
+        println!("| metal-dct2-f32 | {:<10} | {} |", "256x1024", fmt_cell(Some((us, mf))));
+        push_bench(out, "metal-dct2-f32", "256x1024", "furrier-metal-dct-shared", us, mf, None);
+    }
+
+    {
+        let (rows, cols) = (256usize, 256usize);
+        let total = rows * cols;
+        let dct2d = MetalDctPlan2D::<f32>::new(rows, cols, DctType::Type2, DctNorm::Ortho).unwrap();
+        let inp = ctx.alloc_shared::<f32>(total).unwrap();
+        let mut out_b = ctx.alloc_shared::<f32>(total).unwrap();
+        let mut scr = ctx.alloc_shared_bytes(dct2d.scratch_bytes(1)).unwrap();
+        let us = measure_us(min_time, || {
+            dct2d.process_shared(&inp, &mut out_b, &mut scr, 1).unwrap();
+        });
+        let mf = 2.5 * (total as f64) * (total as f64).log2() / us;
+        println!("| metal-dct2d-f32 | {:<10} | {} |", "256x256", fmt_cell(Some((us, mf))));
+        push_bench(out, "metal-dct2d-f32", "256x256", "furrier-metal-dct2d-shared", us, mf, None);
+    }
+
+    // Metal Batched Convolver (256x4096 with 256-tap kernel)
+    {
+        let (batch, sig_len, ker_len) = (256usize, 4096usize, 256usize);
+        let kernel = vec![0.01_f32; ker_len];
+        let conv = MetalConvolver::<f32>::new(sig_len, &kernel).unwrap();
+        let nfft = conv.nfft();
+        let mut io = ctx.alloc_shared::<f32>(batch * nfft).unwrap();
+        let mut scr = ctx.alloc_shared_bytes(conv.scratch_bytes(batch)).unwrap();
+        let us = measure_us(min_time, || {
+            conv.convolve_shared(&mut io, &mut scr, batch).unwrap();
+        });
+        let mf = 5.0 * (batch as f64) * (nfft as f64) * (nfft as f64).log2() / us;
+        println!("| metal-conv-f32 | {:<10} | {} |", "256x4096", fmt_cell(Some((us, mf))));
+        push_bench(out, "metal-conv-f32", "256x4096", "furrier-metal-conv-shared", us, mf, None);
+    }
+
+    // Metal STFT & Welch PSD (262,144 samples, window=1024)
+    {
+        let sig_len = 262_144usize;
+        let win = WindowCoefficients::<f32>::generate(Window::Hann, 1024, WindowSymmetry::Periodic)
+            .unwrap();
+        let sig = ctx.alloc_shared::<f32>(sig_len).unwrap();
+
+        let stft = MetalStftPlan::<f32>::new(win.as_slice(), 256, 1024, true).unwrap();
+        let nf = stft.frame_count(sig_len);
+        let mut stft_out = ctx.alloc_shared::<[f32; 2]>(nf * stft.freq_bins()).unwrap();
+        let mut stft_scr = ctx.alloc_shared_bytes(stft.scratch_bytes(sig_len, 1)).unwrap();
+        let us_s = measure_us(min_time, || {
+            stft.stft_shared(&sig, &mut stft_out, &mut stft_scr, sig_len, 1)
+                .unwrap();
+        });
+        let mf_s = 2.5 * (nf as f64) * 1024.0 * 10.0 / us_s;
+        println!("| metal-stft-f32 | {:<10} | {} |", "262k/1024", fmt_cell(Some((us_s, mf_s))));
+        push_bench(out, "metal-stft-f32", "262k/1024", "furrier-metal-stft-shared", us_s, mf_s, None);
+
+        let welch = MetalWelchPlan::<f32>::new(win.as_slice(), 512, 1024, true, true).unwrap();
+        let nseg = welch.segment_count(sig_len);
+        let mut w_out = ctx.alloc_shared::<f32>(welch.bins()).unwrap();
+        let mut w_scr = ctx.alloc_shared_bytes(welch.scratch_bytes(sig_len, 1)).unwrap();
+        let us_w = measure_us(min_time, || {
+            welch
+                .psd_shared(&sig, &mut w_out, &mut w_scr, sig_len, 1, 48_000.0, true)
+                .unwrap();
+        });
+        let mf_w = 2.5 * (nseg as f64) * 1024.0 * 10.0 / us_w;
+        println!("| metal-welch-f32 | {:<10} | {} |", "262k/1024", fmt_cell(Some((us_w, mf_w))));
+        push_bench(out, "metal-welch-f32", "262k/1024", "furrier-metal-welch-shared", us_w, mf_w, None);
+    }
     println!();
 }
 

@@ -801,3 +801,358 @@ fn metal_3d_dct_dst_and_convolver_match_cpu_in_f32_and_ds() {
         }
     }
 }
+
+#[test]
+fn metal_dct_dst_all_types_2d_and_spectral_match_cpu() {
+    use furrier_core::{
+        DctNorm, DctPlan, DctPlan2D, DctType, DstPlan, DstPlan2D, DstType, RfftPlan,
+    };
+    use furrier_metal::{
+        MetalDctPlan, MetalDctPlan2D, MetalDstPlan, MetalDstPlan2D, MetalStftPlan, MetalWelchPlan,
+    };
+
+    let Some(ctx) = require_or_skip_metal() else {
+        return;
+    };
+
+    let mut ws = MetalWorkspace::with_context(ctx);
+
+    // 1. 1D DCT & DST Types I–IV (even, odd, and N=1 where valid) in DS and FP32
+    for &n in &[2usize, 15, 16, 33, 64] {
+        let batch = 3usize;
+        let inp_f64: Vec<f64> = (0..batch * n)
+            .map(|i| ((i as f64) * 0.27).sin() - 0.35 * ((i as f64) * 0.61).cos())
+            .collect();
+        let inp_f32: Vec<f32> = inp_f64.iter().map(|&v| v as f32).collect();
+
+        for &ty in &[
+            DctType::Type1,
+            DctType::Type2,
+            DctType::Type3,
+            DctType::Type4,
+        ] {
+            for &norm in &[DctNorm::Unnormalized, DctNorm::Ortho] {
+                let cpu = DctPlan::<f64>::new(n, ty, norm).unwrap();
+                let mut cpu_out = Vec::with_capacity(batch * n);
+                for chunk in inp_f64.chunks_exact(n) {
+                    cpu_out.extend(cpu.process(chunk).unwrap());
+                }
+
+                let gpu_ds = MetalDctPlan::<f64>::new(n, ty, norm).unwrap();
+                let mut ds_out = vec![0.0_f64; batch * n];
+                gpu_ds
+                    .process_batch_with(&inp_f64, &mut ds_out, &mut ws)
+                    .unwrap();
+
+                let max_ref = cpu_out.iter().fold(1.0_f64, |a, &v| a.max(v.abs()));
+                for (&g, &w) in ds_out.iter().zip(cpu_out.iter()) {
+                    assert!(
+                        (g - w).abs() <= 1e-10 * max_ref,
+                        "Metal DS DCT {ty:?} {norm:?} n={n}: got={g}, want={w}"
+                    );
+                }
+
+                let gpu_f32 = MetalDctPlan::<f32>::new(n, ty, norm).unwrap();
+                let mut f32_out = vec![0.0_f32; batch * n];
+                gpu_f32
+                    .process_batch_with(&inp_f32, &mut f32_out, &mut ws)
+                    .unwrap();
+
+                for (&g, &w) in f32_out.iter().zip(cpu_out.iter()) {
+                    assert!(
+                        ((g as f64) - w).abs() <= 3e-4 * max_ref,
+                        "Metal f32 DCT {ty:?} {norm:?} n={n}: got={g}, want={w}"
+                    );
+                }
+            }
+        }
+
+        for &ty in &[
+            DstType::Type1,
+            DstType::Type2,
+            DstType::Type3,
+            DstType::Type4,
+        ] {
+            for &norm in &[DctNorm::Unnormalized, DctNorm::Ortho] {
+                let cpu = DstPlan::<f64>::new(n, ty, norm).unwrap();
+                let mut cpu_out = Vec::with_capacity(batch * n);
+                for chunk in inp_f64.chunks_exact(n) {
+                    cpu_out.extend(cpu.process(chunk).unwrap());
+                }
+
+                let gpu_ds = MetalDstPlan::<f64>::new(n, ty, norm).unwrap();
+                let mut ds_out = vec![0.0_f64; batch * n];
+                gpu_ds
+                    .process_batch_with(&inp_f64, &mut ds_out, &mut ws)
+                    .unwrap();
+
+                let max_ref = cpu_out.iter().fold(1.0_f64, |a, &v| a.max(v.abs()));
+                for (&g, &w) in ds_out.iter().zip(cpu_out.iter()) {
+                    assert!(
+                        (g - w).abs() <= 1e-10 * max_ref,
+                        "Metal DS DST {ty:?} {norm:?} n={n}: got={g}, want={w}"
+                    );
+                }
+
+                let gpu_f32 = MetalDstPlan::<f32>::new(n, ty, norm).unwrap();
+                let mut f32_out = vec![0.0_f32; batch * n];
+                gpu_f32
+                    .process_batch_with(&inp_f32, &mut f32_out, &mut ws)
+                    .unwrap();
+
+                for (&g, &w) in f32_out.iter().zip(cpu_out.iter()) {
+                    assert!(
+                        ((g as f64) - w).abs() <= 3e-4 * max_ref,
+                        "Metal f32 DST {ty:?} {norm:?} n={n}: got={g}, want={w}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Also verify N=1 for DST-I and DCT/DST-IV
+    for &norm in &[DctNorm::Unnormalized, DctNorm::Ortho] {
+        let cpu_dct4 = DctPlan::<f64>::new(1, DctType::Type4, norm).unwrap();
+        let gpu_dct4 = MetalDctPlan::<f64>::new(1, DctType::Type4, norm).unwrap();
+        assert!(
+            (gpu_dct4.process(&[2.5]).unwrap()[0] - cpu_dct4.process(&[2.5]).unwrap()[0]).abs()
+                < 1e-11
+        );
+
+        let cpu_dst1 = DstPlan::<f64>::new(1, DstType::Type1, norm).unwrap();
+        let gpu_dst1 = MetalDstPlan::<f64>::new(1, DstType::Type1, norm).unwrap();
+        assert!(
+            (gpu_dst1.process(&[2.5]).unwrap()[0] - cpu_dst1.process(&[2.5]).unwrap()[0]).abs()
+                < 1e-11
+        );
+    }
+
+    // 2. 2D DCT & DST (Types I–IV, rectangular grids, batched & zero-copy shared)
+    for &(rows, cols) in &[(15usize, 17usize), (24, 32)] {
+        let grid_len = rows * cols;
+        let batch = 2usize;
+        let inp_f64: Vec<f64> = (0..batch * grid_len)
+            .map(|i| ((i as f64) * 0.19).cos() + 0.4 * ((i as f64) * 0.47).sin())
+            .collect();
+        let inp_f32: Vec<f32> = inp_f64.iter().map(|&v| v as f32).collect();
+
+        for &ty in &[
+            DctType::Type1,
+            DctType::Type2,
+            DctType::Type3,
+            DctType::Type4,
+        ] {
+            let cpu = DctPlan2D::<f64>::new(rows, cols, ty, DctNorm::Ortho).unwrap();
+            let mut cpu_out = Vec::with_capacity(batch * grid_len);
+            for chunk in inp_f64.chunks_exact(grid_len) {
+                cpu_out.extend(cpu.process(chunk).unwrap());
+            }
+
+            let gpu_ds = MetalDctPlan2D::<f64>::new(rows, cols, ty, DctNorm::Ortho).unwrap();
+            let mut ds_out = vec![0.0_f64; batch * grid_len];
+            gpu_ds
+                .process_batch_with(&inp_f64, &mut ds_out, &mut ws)
+                .unwrap();
+
+            let max_ref = cpu_out.iter().fold(1.0_f64, |a, &v| a.max(v.abs()));
+            for (&g, &w) in ds_out.iter().zip(cpu_out.iter()) {
+                assert!(
+                    (g - w).abs() <= 1e-10 * max_ref,
+                    "Metal DS 2D DCT {ty:?} ({rows}x{cols}): got={g}, want={w}"
+                );
+            }
+
+            let gpu_f32 = MetalDctPlan2D::<f32>::new(rows, cols, ty, DctNorm::Ortho).unwrap();
+            let mut s_in = ctx.alloc_shared::<f32>(batch * grid_len).unwrap();
+            s_in.as_mut_slice::<f32>(batch * grid_len)
+                .copy_from_slice(&inp_f32);
+            let mut s_out = ctx.alloc_shared::<f32>(batch * grid_len).unwrap();
+            let mut s_scr = ctx
+                .alloc_shared_bytes(gpu_f32.scratch_bytes(batch))
+                .unwrap();
+            gpu_f32
+                .process_shared(&s_in, &mut s_out, &mut s_scr, batch)
+                .unwrap();
+
+            for (&g, &w) in s_out
+                .as_slice::<f32>(batch * grid_len)
+                .iter()
+                .zip(cpu_out.iter())
+            {
+                assert!(
+                    ((g as f64) - w).abs() <= 4e-4 * max_ref,
+                    "Metal f32 shared 2D DCT {ty:?} ({rows}x{cols}): got={g}, want={w}"
+                );
+            }
+        }
+
+        for &ty in &[DstType::Type1, DstType::Type4] {
+            let cpu = DstPlan2D::<f64>::new(rows, cols, ty, DctNorm::Ortho).unwrap();
+            let cpu_out = cpu.process(&inp_f64[..grid_len]).unwrap();
+            let gpu_ds = MetalDstPlan2D::<f64>::new(rows, cols, ty, DctNorm::Ortho).unwrap();
+            let ds_out = gpu_ds.process(&inp_f64[..grid_len]).unwrap();
+
+            let max_ref = cpu_out.iter().fold(1.0_f64, |a, &v| a.max(v.abs()));
+            for (&g, &w) in ds_out.iter().zip(cpu_out.iter()) {
+                assert!(
+                    (g - w).abs() <= 1e-10 * max_ref,
+                    "Metal DS 2D DST {ty:?} ({rows}x{cols}): got={g}, want={w}"
+                );
+            }
+        }
+    }
+
+    // 3. GPU Batched STFT (centered + zero-padded + uncentered) in DS & FP32
+    let win_len = 48usize;
+    let hop = 16usize;
+    let nfft = 64usize;
+    let sig_len = 200usize;
+    let batch = 2usize;
+
+    let win_f64: Vec<f64> = (0..win_len)
+        .map(|i| 0.5 - 0.5 * (std::f64::consts::TAU * (i as f64) / (win_len as f64)).cos())
+        .collect();
+    let win_f32: Vec<f32> = win_f64.iter().map(|&v| v as f32).collect();
+    let sigs_f64: Vec<f64> = (0..batch * sig_len)
+        .map(|i| ((i as f64) * 0.23).sin() + 0.6 * ((i as f64) * 0.71).cos())
+        .collect();
+    let sigs_f32: Vec<f32> = sigs_f64.iter().map(|&v| v as f32).collect();
+
+    let cpu_rfft = RfftPlan::<f64>::new(nfft).unwrap();
+
+    for center in [true, false] {
+        let stft_ds = MetalStftPlan::<f64>::new(&win_f64, hop, nfft, center).unwrap();
+        let stft_f32 = MetalStftPlan::<f32>::new(&win_f32, hop, nfft, center).unwrap();
+        let nf = stft_ds.frame_count(sig_len);
+        let fb = stft_ds.freq_bins();
+        let pad = if center { win_len / 2 } else { 0 };
+
+        let mut ds_frames = vec![Complex64::new(0.0, 0.0); batch * nf * fb];
+        stft_ds
+            .stft_batch_with(&sigs_f64, &mut ds_frames, sig_len, &mut ws)
+            .unwrap();
+
+        let mut f32_frames = vec![Complex32::new(0.0, 0.0); batch * nf * fb];
+        stft_f32
+            .stft_batch_with(&sigs_f32, &mut f32_frames, sig_len, &mut ws)
+            .unwrap();
+
+        for b in 0..batch {
+            let s = &sigs_f64[b * sig_len..(b + 1) * sig_len];
+            for f in 0..nf {
+                let mut frame = vec![0.0_f64; nfft];
+                for i in 0..win_len {
+                    let p_idx = f * hop + i;
+                    if p_idx >= pad && (p_idx - pad) < sig_len {
+                        frame[i] = s[p_idx - pad] * win_f64[i];
+                    }
+                }
+                let want = cpu_rfft.forward(&frame).unwrap();
+                let off = (b * nf + f) * fb;
+                assert!(
+                    rel_err_c64(&ds_frames[off..off + fb], &want) < 1e-11,
+                    "Metal DS STFT center={center} b={b} f={f}"
+                );
+                let want_f32: Vec<Complex32> = want
+                    .iter()
+                    .map(|z| Complex32::new(z.re as f32, z.im as f32))
+                    .collect();
+                assert!(
+                    rel_err_c32(&f32_frames[off..off + fb], &want_f32) < 1e-4,
+                    "Metal f32 STFT center={center} b={b} f={f}"
+                );
+            }
+        }
+    }
+
+    // 4. GPU Batched Welch PSD (detrend_mean, one-sided/two-sided, density/power) + shared path
+    let fs = 1024.0_f64;
+    let w_seg = 64usize;
+    let w_ov = 32usize;
+    let w_nfft = 128usize;
+    let w_win_f64: Vec<f64> = (0..w_seg)
+        .map(|i| 0.5 - 0.5 * (std::f64::consts::TAU * (i as f64) / (w_seg as f64)).cos())
+        .collect();
+    let w_win_f32: Vec<f32> = w_win_f64.iter().map(|&v| v as f32).collect();
+    let w_sig_f64: Vec<f64> = (0..batch * 512)
+        .map(|i| 2.5 + 1.4 * (std::f64::consts::TAU * 64.0 * (i as f64) / fs).cos())
+        .collect();
+    let w_sig_f32: Vec<f32> = w_sig_f64.iter().map(|&v| v as f32).collect();
+
+    for detrend_mean in [false, true] {
+        for one_sided in [true, false] {
+            let welch_ds =
+                MetalWelchPlan::<f64>::new(&w_win_f64, w_ov, w_nfft, detrend_mean, one_sided)
+                    .unwrap();
+            let welch_f32 =
+                MetalWelchPlan::<f32>::new(&w_win_f32, w_ov, w_nfft, detrend_mean, one_sided)
+                    .unwrap();
+            let bins = welch_ds.bins();
+
+            let mut ds_psd = vec![0.0_f64; batch * bins];
+            welch_ds
+                .psd_batch_with(&w_sig_f64, &mut ds_psd, 512, fs, true, &mut ws)
+                .unwrap();
+
+            // Shared zero-copy FP32 Welch check
+            let mut s_sig = ctx.alloc_shared::<f32>(batch * 512).unwrap();
+            s_sig
+                .as_mut_slice::<f32>(batch * 512)
+                .copy_from_slice(&w_sig_f32);
+            let mut s_out = ctx.alloc_shared::<f32>(batch * bins).unwrap();
+            let mut s_scr = ctx
+                .alloc_shared_bytes(welch_f32.scratch_bytes(512, batch))
+                .unwrap();
+            welch_f32
+                .psd_shared(&s_sig, &mut s_out, &mut s_scr, 512, batch, fs as f32, true)
+                .unwrap();
+
+            // Exact CPU Welch reference
+            let cpu_w_rfft = RfftPlan::<f64>::new(w_nfft).unwrap();
+            let n_segs = welch_ds.segment_count(512);
+            let step = w_seg - w_ov;
+            let norm = fs * welch_ds.window_power_sum() * (n_segs as f64);
+
+            for b in 0..batch {
+                let s = &w_sig_f64[b * 512..(b + 1) * 512];
+                let mut ref_bins = vec![0.0_f64; bins];
+                for seg in 0..n_segs {
+                    let slice = &s[seg * step..seg * step + w_seg];
+                    let mean = if detrend_mean {
+                        slice.iter().sum::<f64>() / (w_seg as f64)
+                    } else {
+                        0.0
+                    };
+                    let mut buf = vec![0.0_f64; w_nfft];
+                    for i in 0..w_seg {
+                        buf[i] = (slice[i] - mean) * w_win_f64[i];
+                    }
+                    let spec = cpu_w_rfft.forward(&buf).unwrap();
+                    for (k, bin_slot) in ref_bins.iter_mut().enumerate() {
+                        let sk = if k < spec.len() { k } else { w_nfft - k };
+                        let p = spec[sk].re * spec[sk].re + spec[sk].im * spec[sk].im;
+                        let factor = if one_sided && k > 0 && k < spec.len() - 1 {
+                            2.0
+                        } else {
+                            1.0
+                        };
+                        *bin_slot += p * factor / norm;
+                    }
+                }
+
+                let max_ref = ref_bins.iter().fold(1.0_f64, |a, &v| a.max(v));
+                let got_f32 = &s_out.as_slice::<f32>(batch * bins)[b * bins..(b + 1) * bins];
+                for k in 0..bins {
+                    assert!(
+                        (ds_psd[b * bins + k] - ref_bins[k]).abs() <= 1e-10 * max_ref,
+                        "Metal DS Welch detrend={detrend_mean} one_sided={one_sided} b={b} k={k}"
+                    );
+                    assert!(
+                        ((got_f32[k] as f64) - ref_bins[k]).abs() <= 2e-4 * max_ref,
+                        "Metal f32 shared Welch detrend={detrend_mean} one_sided={one_sided} b={b} k={k}"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -14,6 +14,7 @@ const SHADER_BLUESTEIN: &str = include_str!("../shaders/bluestein.metal");
 const SHADER_RFFT: &str = include_str!("../shaders/rfft.metal");
 const SHADER_TRANSPOSE: &str = include_str!("../shaders/transpose.metal");
 const SHADER_DCT_CONV: &str = include_str!("../shaders/dct_conv.metal");
+const SHADER_SPECTRAL: &str = include_str!("../shaders/spectral.metal");
 
 /// Parameters for single-pass threadgroup-SRAM radix-2 FP32 FFT (`N <= 1024`).
 #[repr(C)]
@@ -178,6 +179,42 @@ pub(crate) struct CmulBroadcastParams {
 // SAFETY: `#[repr(C)]` struct of `u32` fields with no padding bytes.
 unsafe impl MetalPod for CmulBroadcastParams {}
 
+/// Parameters for batched GPU STFT and Welch framing / windowing kernels.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StftFrameParams {
+    pub signal_len: u32,
+    pub win_len: u32,
+    pub hop_len: u32,
+    pub nfft: u32,
+    pub pad_or_detrend: u32,
+    pub num_frames: u32,
+    pub batch: u32,
+    pub _pad0: u32,
+    pub inv_win_hi: f32,
+    pub inv_win_lo: f32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+// SAFETY: `#[repr(C)]` struct of `u32` and `f32` fields with no padding bytes.
+unsafe impl MetalPod for StftFrameParams {}
+
+/// Parameters for batched GPU Welch power spectral accumulation.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WelchAccumParams {
+    pub nfft: u32,
+    pub spec_len: u32,
+    pub out_bins: u32,
+    pub num_segments: u32,
+    pub batch: u32,
+    pub flags: u32,
+    pub inv_scale_hi: f32,
+    pub inv_scale_lo: f32,
+}
+// SAFETY: `#[repr(C)]` struct of `u32` and `f32` fields with no padding bytes.
+unsafe impl MetalPod for WelchAccumParams {}
+
 /// `OnceLock`-cached compiled Metal compute pipelines for `furrier-metal`.
 pub(crate) struct MetalFftKernels {
     pub fft_tg_radix2_f32: Arc<MetalPipeline>,
@@ -200,11 +237,23 @@ pub(crate) struct MetalFftKernels {
     pub expand_hermitian_f32: Arc<MetalPipeline>,
     pub complex_to_real_f32: Arc<MetalPipeline>,
     pub transpose_2d_f32: Arc<MetalPipeline>,
+    pub transpose_real_2d_f32: Arc<MetalPipeline>,
+    pub dct1_reflect_f32: Arc<MetalPipeline>,
+    pub dct1_extract_f32: Arc<MetalPipeline>,
+    pub dst1_reflect_f32: Arc<MetalPipeline>,
+    pub dst1_extract_f32: Arc<MetalPipeline>,
     pub dct2_reorder_f32: Arc<MetalPipeline>,
     pub dct2_post_f32: Arc<MetalPipeline>,
     pub dct3_pre_f32: Arc<MetalPipeline>,
     pub dct3_unreorder_f32: Arc<MetalPipeline>,
+    pub dct4_even_pre_f32: Arc<MetalPipeline>,
+    pub dct4_even_post_f32: Arc<MetalPipeline>,
+    pub dct4_odd_pre_f32: Arc<MetalPipeline>,
+    pub dct4_odd_post_f32: Arc<MetalPipeline>,
     pub cmul_broadcast_f32: Arc<MetalPipeline>,
+    pub stft_frame_window_f32: Arc<MetalPipeline>,
+    pub welch_frame_window_f32: Arc<MetalPipeline>,
+    pub welch_power_accum_f32: Arc<MetalPipeline>,
 
     pub fft_tg_radix2_ds: Arc<MetalPipeline>,
     pub fft_tg_mixed_ds: Arc<MetalPipeline>,
@@ -220,17 +269,29 @@ pub(crate) struct MetalFftKernels {
     pub bluestein_mul_ds: Arc<MetalPipeline>,
     pub bluestein_finish_ds: Arc<MetalPipeline>,
     pub transpose_2d_ds: Arc<MetalPipeline>,
+    pub transpose_real_2d_ds: Arc<MetalPipeline>,
     pub rfft_unpack_even_ds: Arc<MetalPipeline>,
     pub irfft_pack_even_ds: Arc<MetalPipeline>,
     pub real_to_complex_ds: Arc<MetalPipeline>,
     pub slice_spectrum_ds: Arc<MetalPipeline>,
     pub expand_hermitian_ds: Arc<MetalPipeline>,
     pub complex_to_real_ds: Arc<MetalPipeline>,
+    pub dct1_reflect_ds: Arc<MetalPipeline>,
+    pub dct1_extract_ds: Arc<MetalPipeline>,
+    pub dst1_reflect_ds: Arc<MetalPipeline>,
+    pub dst1_extract_ds: Arc<MetalPipeline>,
     pub dct2_reorder_ds: Arc<MetalPipeline>,
     pub dct2_post_ds: Arc<MetalPipeline>,
     pub dct3_pre_ds: Arc<MetalPipeline>,
     pub dct3_unreorder_ds: Arc<MetalPipeline>,
+    pub dct4_even_pre_ds: Arc<MetalPipeline>,
+    pub dct4_even_post_ds: Arc<MetalPipeline>,
+    pub dct4_odd_pre_ds: Arc<MetalPipeline>,
+    pub dct4_odd_post_ds: Arc<MetalPipeline>,
     pub cmul_broadcast_ds: Arc<MetalPipeline>,
+    pub stft_frame_window_ds: Arc<MetalPipeline>,
+    pub welch_frame_window_ds: Arc<MetalPipeline>,
+    pub welch_power_accum_ds: Arc<MetalPipeline>,
 }
 
 impl MetalFftKernels {
@@ -257,7 +318,8 @@ impl MetalFftKernels {
             + SHADER_BLUESTEIN.len()
             + SHADER_RFFT.len()
             + SHADER_TRANSPOSE.len()
-            + SHADER_DCT_CONV.len();
+            + SHADER_DCT_CONV.len()
+            + SHADER_SPECTRAL.len();
 
         let mut src = String::with_capacity(total_len);
         src.push_str("#include <metal_stdlib>\n");
@@ -270,6 +332,7 @@ impl MetalFftKernels {
         src.push_str(SHADER_RFFT);
         src.push_str(SHADER_TRANSPOSE);
         src.push_str(SHADER_DCT_CONV);
+        src.push_str(SHADER_SPECTRAL);
 
         let names = [
             "fft_tg_radix2_f32",
@@ -292,11 +355,23 @@ impl MetalFftKernels {
             "expand_hermitian_f32",
             "complex_to_real_f32",
             "transpose_2d_f32",
+            "transpose_real_2d_f32",
+            "dct1_reflect_f32",
+            "dct1_extract_f32",
+            "dst1_reflect_f32",
+            "dst1_extract_f32",
             "dct2_reorder_f32",
             "dct2_post_f32",
             "dct3_pre_f32",
             "dct3_unreorder_f32",
+            "dct4_even_pre_f32",
+            "dct4_even_post_f32",
+            "dct4_odd_pre_f32",
+            "dct4_odd_post_f32",
             "cmul_broadcast_f32",
+            "stft_frame_window_f32",
+            "welch_frame_window_f32",
+            "welch_power_accum_f32",
             "fft_tg_radix2_ds",
             "fft_tg_mixed_ds",
             "stockham_r2_ds",
@@ -311,17 +386,29 @@ impl MetalFftKernels {
             "bluestein_mul_ds",
             "bluestein_finish_ds",
             "transpose_2d_ds",
+            "transpose_real_2d_ds",
             "rfft_unpack_even_ds",
             "irfft_pack_even_ds",
             "real_to_complex_ds",
             "slice_spectrum_ds",
             "expand_hermitian_ds",
             "complex_to_real_ds",
+            "dct1_reflect_ds",
+            "dct1_extract_ds",
+            "dst1_reflect_ds",
+            "dst1_extract_ds",
             "dct2_reorder_ds",
             "dct2_post_ds",
             "dct3_pre_ds",
             "dct3_unreorder_ds",
+            "dct4_even_pre_ds",
+            "dct4_even_post_ds",
+            "dct4_odd_pre_ds",
+            "dct4_odd_post_ds",
             "cmul_broadcast_ds",
+            "stft_frame_window_ds",
+            "welch_frame_window_ds",
+            "welch_power_accum_ds",
         ];
 
         // Compile with `fast_math = false` so Knuth/Dekker double-single transforms stay exact.
@@ -351,11 +438,23 @@ impl MetalFftKernels {
             expand_hermitian_f32: iter.next().unwrap(),
             complex_to_real_f32: iter.next().unwrap(),
             transpose_2d_f32: iter.next().unwrap(),
+            transpose_real_2d_f32: iter.next().unwrap(),
+            dct1_reflect_f32: iter.next().unwrap(),
+            dct1_extract_f32: iter.next().unwrap(),
+            dst1_reflect_f32: iter.next().unwrap(),
+            dst1_extract_f32: iter.next().unwrap(),
             dct2_reorder_f32: iter.next().unwrap(),
             dct2_post_f32: iter.next().unwrap(),
             dct3_pre_f32: iter.next().unwrap(),
             dct3_unreorder_f32: iter.next().unwrap(),
+            dct4_even_pre_f32: iter.next().unwrap(),
+            dct4_even_post_f32: iter.next().unwrap(),
+            dct4_odd_pre_f32: iter.next().unwrap(),
+            dct4_odd_post_f32: iter.next().unwrap(),
             cmul_broadcast_f32: iter.next().unwrap(),
+            stft_frame_window_f32: iter.next().unwrap(),
+            welch_frame_window_f32: iter.next().unwrap(),
+            welch_power_accum_f32: iter.next().unwrap(),
 
             fft_tg_radix2_ds: iter.next().unwrap(),
             fft_tg_mixed_ds: iter.next().unwrap(),
@@ -371,17 +470,29 @@ impl MetalFftKernels {
             bluestein_mul_ds: iter.next().unwrap(),
             bluestein_finish_ds: iter.next().unwrap(),
             transpose_2d_ds: iter.next().unwrap(),
+            transpose_real_2d_ds: iter.next().unwrap(),
             rfft_unpack_even_ds: iter.next().unwrap(),
             irfft_pack_even_ds: iter.next().unwrap(),
             real_to_complex_ds: iter.next().unwrap(),
             slice_spectrum_ds: iter.next().unwrap(),
             expand_hermitian_ds: iter.next().unwrap(),
             complex_to_real_ds: iter.next().unwrap(),
+            dct1_reflect_ds: iter.next().unwrap(),
+            dct1_extract_ds: iter.next().unwrap(),
+            dst1_reflect_ds: iter.next().unwrap(),
+            dst1_extract_ds: iter.next().unwrap(),
             dct2_reorder_ds: iter.next().unwrap(),
             dct2_post_ds: iter.next().unwrap(),
             dct3_pre_ds: iter.next().unwrap(),
             dct3_unreorder_ds: iter.next().unwrap(),
+            dct4_even_pre_ds: iter.next().unwrap(),
+            dct4_even_post_ds: iter.next().unwrap(),
+            dct4_odd_pre_ds: iter.next().unwrap(),
+            dct4_odd_post_ds: iter.next().unwrap(),
             cmul_broadcast_ds: iter.next().unwrap(),
+            stft_frame_window_ds: iter.next().unwrap(),
+            welch_frame_window_ds: iter.next().unwrap(),
+            welch_power_accum_ds: iter.next().unwrap(),
         })
     }
 }

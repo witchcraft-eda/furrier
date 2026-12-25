@@ -15,15 +15,15 @@ Default features enable `std`, `simd`, and `spectral`. Disable default features 
 |:--------|:-----------------|
 | `std` | Thread-safe plan cache (`Planner`), `std` error/threading integration (disable for `no_std + alloc`) |
 | `simd` | AArch64 NEON, x86-64 AVX2, and WebAssembly `simd128` kernels |
-| `spectral` | Windows, Welch/CSD/coherence/tfestimate, STFT/ISTFT, streaming Welch/STFT, UPOLS partitioned convolution, Lomb–Scargle, DPSS multitaper PSD, cepstrum, minimum-phase, FFT resampling, IEEE-1241 tone metrics, SSB phase-noise jitter, and N-tone harmonic-balance tori |
-| `parallel` | Multi-threaded 1D/2D/3D/ND FFT/RFFT, 2D DCT/DST, batched transforms, and parallel Welch/CSD/coherence/STFT via `gemmstone-scheduler` (`FftExecutor`) |
-| `metal` | Apple Silicon Metal GPU 1D/2D/3D FFT & RFFT, DCT/DST II–III, and batched `MetalConvolver` in native FP32 and ~48-bit double-single (`f64`) |
+| `spectral` | Windows, Welch/CSD/coherence/tfestimate, STFT/ISTFT, streaming Welch/STFT, UPOLS partitioned convolution, exact & fast $O((N+M)\log M)$ Lomb–Scargle, DPSS multitaper PSD, cepstrum, minimum-phase, FFT resampling, IEEE-1241 tone metrics, SSB phase-noise jitter, and N-tone harmonic-balance tori |
+| `parallel` | Multi-threaded 1D/2D/3D/ND FFT/RFFT, 2D DCT/DST, batched transforms, parallel batched HB tori, and parallel Welch/CSD/coherence/STFT via `gemmstone-scheduler` (`FftExecutor`) |
+| `metal` | Apple Silicon Metal GPU 1D/2D/3D FFT & RFFT, 1D/2D DCT/DST I–IV, batched `MetalConvolver`, and GPU `MetalStftPlan` / `MetalWelchPlan` in native FP32 and ~48-bit double-single (`f64`) |
 | `serde` | Serialization for window/spectral configuration and report types |
 
 ## Core Transforms & Spectral Capabilities
 
 - **Core (`furrier-core`, `no_std + alloc`)**: Arbitrary-length 1D/2D/3D and rank-generic N-dimensional complex (`FftPlanNd`) & real (`RfftPlanNd`) FFTs (zero-scratch `N <= 128` codelets, 7-smooth Stockham, Bailey 4-step, Rader small primes, Bluestein), Chirp-Z Transform & Zoom-FFT (`CztPlan`), DCT/DST I–IV (1D & 2D), zero-allocation `MemStack` / `FftWorkspace` execution.
-- **Spectral (`furrier-spectral`, `no_std + alloc`)**: Welch/periodogram PSD, CSD, coherence, transfer function, STFT/ISTFT (COLA), streaming `StreamingWelch` / `StreamingStft` / `StreamingIstft`, zero-latency UPOLS `PartitionedConvolver`, floating-mean Lomb–Scargle (`lomb_scargle`), Slepian `dpss` & adaptive Thomson `multitaper_psd`, real/complex cepstrum & minimum-phase reconstruction, bandlimited `resample_fft` / `fractional_delay`, IEEE-1241 `analyze_tone_spectrum`, SSB phase-noise RMS jitter & flicker-corner estimation, and arbitrary-dimension harmonic-balance tori (`RealTorusPlanNd`).
+- **Spectral (`furrier-spectral`, `no_std + alloc`)**: Welch/periodogram PSD, CSD, coherence, transfer function, STFT/ISTFT (COLA), streaming `StreamingWelch` / `StreamingStft` / `StreamingIstft`, zero-latency UPOLS `PartitionedConvolver`, exact & Press–Rybicki fast Lomb–Scargle (`lomb_scargle`, `lomb_scargle_fast`), Slepian `dpss` & adaptive Thomson `multitaper_psd`, real/complex cepstrum & minimum-phase reconstruction, bandlimited `resample_fft` / `fractional_delay`, IEEE-1241 `analyze_tone_spectrum`, SSB phase-noise RMS jitter & flicker-corner estimation, and arbitrary-dimension harmonic-balance tori (`RealTorusPlanNd`).
 
 ## Examples
 
@@ -57,7 +57,8 @@ Measured on Apple Silicon (`aarch64-apple-darwin`, `--release`) via [`benchmarks
 | 2D C2C `f64` `32×16` / `64×64` | `0.62 µs` (`37.2 Gf`) / `7.01 µs` (`35.1 Gf`) | `0.68 µs` / `7.58 µs` | `1.42 µs` / `10.49 µs` | `1.20 µs` / `17.89 µs` | **1.09× / 1.08×** |
 | 2D C2C `f64` `512×512` (1T / par) | `1017 µs` / `261 µs` (`90.5 Gf`) | `1082 µs` (`21.8 Gf`) | `1360 µs` (`17.4 Gf`) | `10404 µs` (`2.3 Gf`) | **1.06× / 4.15×** |
 | Batch `256×4096` (`par f64` / `Metal f32` / `Metal DS`) | `516 µs` (`121.8 Gf`) / `513 µs` (`122.6 Gf`) / `1161 µs` (`54.2 Gf`) | `2659 µs` (`23.7 Gf`, 1T) | `613 µs` (`102.7 Gf`, MT) | — | **5.15× (CPU par)** |
-| Metal 2D FP32 `512×512` (shared) | `188.0 µs` (`125.5 Gf`) | — | — | — | — |
+| Metal 2D FP32 `512×512` / 3D `64³` (shared) | `188.0 µs` (`125.5 Gf`) / `400.4 µs` (`58.9 Gf`) | — | — | — | — |
+| Metal STFT / Welch / Conv FP32 (shared) | `195.8 µs` (`134.0 Gf`) / `210.8 µs` (`62.1 Gf`) / `710.4 µs` (`95.3 Gf`) | — | — | — | — |
 
 ## Development
 

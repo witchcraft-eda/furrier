@@ -96,6 +96,11 @@ mod sealed {
             vals: &[(f64, f64)],
         ) -> Result<SharedMetalBuffer, MetalError>;
 
+        fn alloc_real_table(
+            ctx: &MetalContext,
+            vals: &[Self],
+        ) -> Result<SharedMetalBuffer, MetalError>;
+
         fn upload_complex(src: &[Complex<Self>], dst: &mut SharedMetalBuffer);
         fn download_complex(src: &SharedMetalBuffer, dst: &mut [Complex<Self>]);
         fn upload_real(src: &[Self], dst: &mut SharedMetalBuffer);
@@ -136,6 +141,18 @@ mod sealed {
                 }
             }
 
+            Ok(buf)
+        }
+
+        fn alloc_real_table(
+            ctx: &MetalContext,
+            vals: &[f32],
+        ) -> Result<SharedMetalBuffer, MetalError> {
+            let len = vals.len().max(1);
+            let mut buf = ctx.alloc_shared::<f32>(len)?;
+            if !vals.is_empty() {
+                buf.as_mut_slice::<f32>(vals.len()).copy_from_slice(vals);
+            }
             Ok(buf)
         }
 
@@ -194,6 +211,24 @@ mod sealed {
                 }
             }
 
+            Ok(buf)
+        }
+
+        fn alloc_real_table(
+            ctx: &MetalContext,
+            vals: &[f64],
+        ) -> Result<SharedMetalBuffer, MetalError> {
+            let len = vals.len().max(1);
+            let mut buf = ctx.alloc_shared::<[f32; 2]>(len)?;
+            if !vals.is_empty() {
+                for (dst, &x) in buf
+                    .as_mut_slice::<[f32; 2]>(vals.len())
+                    .iter_mut()
+                    .zip(vals.iter())
+                {
+                    *dst = f64_to_ds(x);
+                }
+            }
             Ok(buf)
         }
 
@@ -422,6 +457,51 @@ pub(crate) trait MetalKernelsExt: MetalScalar {
     }
 
     #[inline]
+    fn pipe_transpose_real_2d(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.transpose_real_2d_ds
+        } else {
+            &k.transpose_real_2d_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_dct1_reflect(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.dct1_reflect_ds
+        } else {
+            &k.dct1_reflect_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_dct1_extract(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.dct1_extract_ds
+        } else {
+            &k.dct1_extract_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_dst1_reflect(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.dst1_reflect_ds
+        } else {
+            &k.dst1_reflect_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_dst1_extract(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.dst1_extract_ds
+        } else {
+            &k.dst1_extract_f32
+        }
+    }
+
+    #[inline]
     fn pipe_dct2_reorder(k: &'static MetalFftKernels) -> &'static MetalPipeline {
         if Self::IS_DS {
             &k.dct2_reorder_ds
@@ -458,11 +538,74 @@ pub(crate) trait MetalKernelsExt: MetalScalar {
     }
 
     #[inline]
+    fn pipe_dct4_even_pre(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.dct4_even_pre_ds
+        } else {
+            &k.dct4_even_pre_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_dct4_even_post(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.dct4_even_post_ds
+        } else {
+            &k.dct4_even_post_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_dct4_odd_pre(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.dct4_odd_pre_ds
+        } else {
+            &k.dct4_odd_pre_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_dct4_odd_post(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.dct4_odd_post_ds
+        } else {
+            &k.dct4_odd_post_f32
+        }
+    }
+
+    #[inline]
     fn pipe_cmul_broadcast(k: &'static MetalFftKernels) -> &'static MetalPipeline {
         if Self::IS_DS {
             &k.cmul_broadcast_ds
         } else {
             &k.cmul_broadcast_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_stft_frame_window(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.stft_frame_window_ds
+        } else {
+            &k.stft_frame_window_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_welch_frame_window(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.welch_frame_window_ds
+        } else {
+            &k.welch_frame_window_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_welch_power_accum(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.welch_power_accum_ds
+        } else {
+            &k.welch_power_accum_f32
         }
     }
 }

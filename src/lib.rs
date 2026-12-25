@@ -136,8 +136,8 @@ pub mod prelude {
 
     #[cfg(feature = "metal")]
     pub use crate::metal::{
-        MetalContext, MetalConvolver, MetalDctPlan, MetalDstPlan, MetalFftPlan, MetalFftPlan2D,
-        MetalFftPlan3D, MetalRfftPlan, MetalRfftPlan2D, MetalRfftPlan3D, MetalScalar,
-        MetalWorkspace,
+        MetalContext, MetalConvolver, MetalDctPlan, MetalDctPlan2D, MetalDstPlan, MetalDstPlan2D,
+        MetalFftPlan, MetalFftPlan2D, MetalFftPlan3D, MetalRfftPlan, MetalRfftPlan2D,
+        MetalRfftPlan3D, MetalScalar, MetalStftPlan, MetalWelchPlan, MetalWorkspace,
     };
 }

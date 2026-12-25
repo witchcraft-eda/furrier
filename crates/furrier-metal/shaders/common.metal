@@ -144,3 +144,29 @@ struct CmulBroadcastParams {
     uint conjugate;
     uint _pad;
 };
+
+struct StftFrameParams {
+    uint signal_len;
+    uint win_len;
+    uint hop_len;
+    uint nfft;
+    uint pad_or_detrend;
+    uint num_frames;
+    uint batch;
+    uint _pad0;
+    float inv_win_hi;
+    float inv_win_lo;
+    uint _pad1;
+    uint _pad2;
+};
+
+struct WelchAccumParams {
+    uint nfft;
+    uint spec_len;
+    uint out_bins;
+    uint num_segments;
+    uint batch;
+    uint flags;
+    float inv_scale_hi;
+    float inv_scale_lo;
+};
