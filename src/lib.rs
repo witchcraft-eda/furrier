@@ -53,23 +53,25 @@ pub mod metal {
 }
 
 pub use furrier_core::{
-    Complex, Complex32, Complex64, DctNorm, DctPlan, DctPlan2D, DctType, Direction, DstPlan,
-    DstPlan2D, DstType, FftError, FftPlan, FftPlan2D, FftPlan3D, FftWorkspace, Float, MemBuffer,
-    MemStack, Normalization, Planner, RfftPlan, RfftPlan2D, RfftPlan3D, StackReq, dct, dst, fft,
-    fftfreq, fftfreq_hz, fftshift, fftshift_2d, fftshift_2d_view, fftshift_3d, ifft,
+    Complex, Complex32, Complex64, CztPlan, DctNorm, DctPlan, DctPlan2D, DctType, Direction,
+    DstPlan, DstPlan2D, DstType, FftError, FftPlan, FftPlan2D, FftPlan3D, FftWorkspace, Float,
+    MemBuffer, MemStack, Normalization, Planner, RfftPlan, RfftPlan2D, RfftPlan3D, StackReq, czt,
+    dct, dst, fft, fftfreq, fftfreq_hz, fftshift, fftshift_2d, fftshift_2d_view, fftshift_3d, ifft,
     ifft_normalized, ifftshift, ifftshift_2d, ifftshift_2d_view, ifftshift_3d, irfft,
-    irfft_normalized, next_fast_len, rfft, rfftfreq, rfftfreq_hz,
+    irfft_normalized, next_fast_len, rfft, rfftfreq, rfftfreq_hz, zoom_fft, zoom_fft_freqs,
+    zoom_fft_real,
 };
 
 /// Convenient glob re-exports for enabled `furrier` features.
 pub mod prelude {
     pub use crate::core::{
-        Complex, Complex32, Complex64, DctNorm, DctPlan, DctPlan2D, DctType, Direction, DstPlan,
-        DstPlan2D, DstType, FftError, FftPlan, FftPlan2D, FftPlan3D, FftWorkspace, MemBuffer,
-        MemStack, Normalization, Planner, RfftPlan, RfftPlan2D, RfftPlan3D, StackReq, dct, dst,
-        fft, fftfreq, fftfreq_hz, fftshift, fftshift_2d, fftshift_2d_view, fftshift_3d, ifft,
-        ifft_normalized, ifftshift, ifftshift_2d, ifftshift_2d_view, ifftshift_3d, irfft,
-        irfft_normalized, next_fast_len, rfft, rfftfreq, rfftfreq_hz,
+        Complex, Complex32, Complex64, CztPlan, DctNorm, DctPlan, DctPlan2D, DctType, Direction,
+        DstPlan, DstPlan2D, DstType, FftError, FftPlan, FftPlan2D, FftPlan3D, FftWorkspace, Float,
+        MemBuffer, MemStack, Normalization, Planner, RfftPlan, RfftPlan2D, RfftPlan3D, StackReq,
+        czt, dct, dst, fft, fftfreq, fftfreq_hz, fftshift, fftshift_2d, fftshift_2d_view,
+        fftshift_3d, ifft, ifft_normalized, ifftshift, ifftshift_2d, ifftshift_2d_view,
+        ifftshift_3d, irfft, irfft_normalized, next_fast_len, rfft, rfftfreq, rfftfreq_hz,
+        zoom_fft, zoom_fft_freqs, zoom_fft_real,
     };
 
     #[cfg(feature = "spectral")]

@@ -1149,3 +1149,155 @@ fn dct_and_dst_types_1_to_4_match_exact_oracles_and_orthogonality() {
         }
     }
 }
+
+#[test]
+fn czt_and_zoom_fft_match_exact_oracles_and_fft() {
+    use furrier_core::{CztPlan, FftWorkspace, czt, zoom_fft, zoom_fft_freqs, zoom_fft_real};
+
+    // 1. Full unit-circle zoom_fft reproduces standard forward DFT identically
+    for &n in &[1usize, 7, 16, 37, 64, 100] {
+        let input: Vec<Complex64> = (0..n)
+            .map(|i| Complex64::new(((i as f64) * 0.37).sin(), ((i as f64) * 0.61).cos()))
+            .collect();
+
+        let ref_fft = FftPlan::<f64>::new(n).unwrap().forward(&input).unwrap();
+        let zoom_plan = CztPlan::<f64>::zoom_fft(n, n, 0.0, 1.0, false).unwrap();
+        let got = zoom_plan.process(&input).unwrap();
+
+        let max_err = got
+            .iter()
+            .zip(ref_fft.iter())
+            .map(|(a, b)| (*a - *b).norm())
+            .fold(0.0_f64, f64::max);
+        assert!(max_err < 1e-11, "CZT full-circle vs FFT N={n}: {max_err:e}");
+    }
+
+    // 2. Narrowband zoom_fft_hz (complex & real, endpoint true/false) vs exact DTFT oracle
+    let n = 131usize;
+    let m = 47usize;
+    let fs = 4096.0_f64;
+    let f_lo = 610.5_f64;
+    let f_hi = 742.25_f64;
+
+    let real_sig: Vec<f64> = (0..n)
+        .map(|i| {
+            let t = (i as f64) / fs;
+            1.2 * (std::f64::consts::TAU * 671.3 * t).cos()
+                - 0.45 * (std::f64::consts::TAU * 703.8 * t + 0.3).sin()
+        })
+        .collect();
+    let complex_sig: Vec<Complex64> = real_sig
+        .iter()
+        .enumerate()
+        .map(|(i, &r)| Complex64::new(r, 0.3 * ((i as f64) * 0.19).sin()))
+        .collect();
+
+    let mut ws = FftWorkspace::new();
+    for endpoint in [false, true] {
+        let freqs = zoom_fft_freqs(m, f_lo, f_hi, endpoint).unwrap();
+        assert_eq!(freqs.len(), m);
+        assert!((freqs[0] - f_lo).abs() < 1e-12);
+        if endpoint {
+            assert!((freqs[m - 1] - f_hi).abs() < 1e-12);
+        }
+
+        let plan = CztPlan::<f64>::zoom_fft_hz(n, m, f_lo, f_hi, fs, endpoint).unwrap();
+        let mut got_c = vec![Complex64::new(0.0, 0.0); m];
+        let mut got_r = vec![Complex64::new(0.0, 0.0); m];
+        plan.process_with(&complex_sig, &mut got_c, &mut ws)
+            .unwrap();
+        plan.process_real_with(&real_sig, &mut got_r, &mut ws)
+            .unwrap();
+
+        let oneshot_c = zoom_fft(&complex_sig, m, f_lo, f_hi, fs, endpoint).unwrap();
+        let oneshot_r = zoom_fft_real(&real_sig, m, f_lo, f_hi, fs, endpoint).unwrap();
+
+        for (k, &fk) in freqs.iter().enumerate() {
+            let mut oracle_c = Complex64::new(0.0, 0.0);
+            let mut oracle_r = Complex64::new(0.0, 0.0);
+
+            for j in 0..n {
+                let ang = -std::f64::consts::TAU * fk * (j as f64) / fs;
+                let e = Complex64::new(ang.cos(), ang.sin());
+                oracle_c += complex_sig[j] * e;
+                oracle_r += e * real_sig[j];
+            }
+
+            assert!(
+                (got_c[k] - oracle_c).norm() < 1e-10,
+                "zoom_fft complex k={k} endpoint={endpoint}"
+            );
+            assert!(
+                (got_r[k] - oracle_r).norm() < 1e-10,
+                "zoom_fft real k={k} endpoint={endpoint}"
+            );
+            assert!((oneshot_c[k] - got_c[k]).norm() < 1e-12);
+            assert!((oneshot_r[k] - got_r[k]).norm() < 1e-12);
+        }
+    }
+
+    // 3. General off-unit-circle spiral CZT (both decaying and growing spirals, M < N and M > N)
+    for &(in_n, out_m, r_a, th_a, r_w, th_w) in &[
+        (23usize, 31usize, 0.98_f64, 0.25_f64, 1.015_f64, -0.17_f64),
+        (35, 19, 1.02, -0.4, 0.99, 0.13),
+    ] {
+        let a = Complex64::new(r_a * th_a.cos(), r_a * th_a.sin());
+        let w = Complex64::new(r_w * th_w.cos(), r_w * th_w.sin());
+        let x: Vec<Complex64> = (0..in_n)
+            .map(|i| Complex64::new(((i as f64) * 0.5).cos(), ((i as f64) * 0.23).sin()))
+            .collect();
+
+        let got = czt(&x, out_m, w, a).unwrap();
+
+        let a_inv = Complex64::new(1.0, 0.0) / a;
+        for (k, &got_k) in got.iter().enumerate() {
+            let mut oracle = Complex64::new(0.0, 0.0);
+            let mut a_pow = Complex64::new(1.0, 0.0);
+            let mut wk = Complex64::new(1.0, 0.0);
+            for _ in 0..k {
+                wk *= w;
+            }
+            let mut w_nk = Complex64::new(1.0, 0.0);
+
+            for &xn in &x {
+                oracle += xn * a_pow * w_nk;
+                a_pow *= a_inv;
+                w_nk *= wk;
+            }
+
+            let rel = (got_k - oracle).norm() / oracle.norm().max(1.0);
+            assert!(
+                rel < 1e-11,
+                "spiral CZT ({in_n}->{out_m}) k={k}: rel={rel:e}"
+            );
+        }
+    }
+
+    // 4. f32 smoke + validation error cases
+    let plan32 = CztPlan::<f32>::zoom_fft_hz(64, 32, 10.0, 50.0, 256.0, false).unwrap();
+    let out32 = plan32.process_real(&[1.0_f32; 64]).unwrap();
+    assert_eq!(out32.len(), 32);
+    assert!(plan32.estimated_bytes() > 0);
+    assert!(plan32.fft_len() >= 95);
+
+    assert_eq!(
+        CztPlan::<f64>::new(0, 8, Complex64::ONE, Complex64::ONE).unwrap_err(),
+        FftError::ZeroLength
+    );
+    assert_eq!(
+        CztPlan::<f64>::new(8, 0, Complex64::ONE, Complex64::ONE).unwrap_err(),
+        FftError::ZeroLength
+    );
+    assert!(matches!(
+        CztPlan::<f64>::new(8, 8, Complex64::ZERO, Complex64::ONE),
+        Err(FftError::InvalidParameter { .. })
+    ));
+    assert!(matches!(
+        CztPlan::<f64>::new(200, 200, Complex64::new(2.0, 0.0), Complex64::ONE),
+        Err(FftError::InvalidParameter { .. })
+    ));
+    assert!(matches!(
+        CztPlan::<f64>::zoom_fft_hz(16, 8, 0.0, 10.0, 0.0, false),
+        Err(FftError::InvalidParameter { .. })
+    ));
+}

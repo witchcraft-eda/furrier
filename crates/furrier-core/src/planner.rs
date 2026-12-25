@@ -10,7 +10,7 @@ use broomstick_complex::Complex;
 use broomstick_core::Float;
 
 use crate::{
-    DctNorm, DctPlan, DctPlan2D, DctType, DstPlan, DstPlan2D, DstType, FftError, FftPlan,
+    CztPlan, DctNorm, DctPlan, DctPlan2D, DctType, DstPlan, DstPlan2D, DstType, FftError, FftPlan,
     FftPlan2D, FftPlan3D, RfftPlan, RfftPlan2D, RfftPlan3D,
 };
 
@@ -625,4 +625,54 @@ pub fn dct<F: Float>(input: &[F], dct_type: DctType, norm: DctNorm) -> Result<Ve
 /// One-shot 1D Discrete Sine Transform (Types I–IV).
 pub fn dst<F: Float>(input: &[F], dst_type: DstType, norm: DctNorm) -> Result<Vec<F>, FftError> {
     DstPlan::new(input.len(), dst_type, norm)?.process(input)
+}
+
+/// One-shot Chirp-Z Transform evaluating `output_len` spiral points `z_k = a * w^{-k}`.
+pub fn czt<F: Float>(
+    input: &[Complex<F>],
+    output_len: usize,
+    w: Complex<F>,
+    a: Complex<F>,
+) -> Result<Vec<Complex<F>>, FftError> {
+    CztPlan::new(input.len(), output_len, w, a)?.process(input)
+}
+
+/// One-shot unit-circle Zoom-FFT on a complex signal across `[f_start_hz, f_end_hz]`.
+pub fn zoom_fft<F: Float>(
+    input: &[Complex<F>],
+    output_len: usize,
+    f_start_hz: F,
+    f_end_hz: F,
+    sample_rate_hz: F,
+    endpoint: bool,
+) -> Result<Vec<Complex<F>>, FftError> {
+    CztPlan::zoom_fft_hz(
+        input.len(),
+        output_len,
+        f_start_hz,
+        f_end_hz,
+        sample_rate_hz,
+        endpoint,
+    )?
+    .process(input)
+}
+
+/// One-shot unit-circle Zoom-FFT on a real signal across `[f_start_hz, f_end_hz]`.
+pub fn zoom_fft_real<F: Float>(
+    input: &[F],
+    output_len: usize,
+    f_start_hz: F,
+    f_end_hz: F,
+    sample_rate_hz: F,
+    endpoint: bool,
+) -> Result<Vec<Complex<F>>, FftError> {
+    CztPlan::zoom_fft_hz(
+        input.len(),
+        output_len,
+        f_start_hz,
+        f_end_hz,
+        sample_rate_hz,
+        endpoint,
+    )?
+    .process_real(input)
 }

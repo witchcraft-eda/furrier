@@ -2,6 +2,7 @@
 #![deny(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod czt;
 mod dct;
 mod kernels;
 mod plan1d;
@@ -18,13 +19,14 @@ pub use broomstick_core::Float;
 pub use broomstick_views::{MatrixView, MatrixViewMut, ShapeError};
 pub use dyn_stack::{MemBuffer, MemStack, StackReq};
 
+pub use czt::{CztPlan, zoom_fft_freqs};
 pub use dct::{DctNorm, DctPlan, DctPlan2D, DctType, DstPlan, DstPlan2D, DstType};
 pub use plan1d::FftPlan;
 pub use plan2d::{FftPlan2D, RfftPlan2D, transpose_tiled};
 pub use plan3d::{FftPlan3D, RfftPlan3D};
 pub use planner::{
-    Planner, dct, dst, fft, fftfreq, fftfreq_hz, ifft, ifft_normalized, irfft, irfft_normalized,
-    next_fast_len, rfft, rfftfreq, rfftfreq_hz,
+    Planner, czt, dct, dst, fft, fftfreq, fftfreq_hz, ifft, ifft_normalized, irfft,
+    irfft_normalized, next_fast_len, rfft, rfftfreq, rfftfreq_hz, zoom_fft, zoom_fft_real,
 };
 pub use rfft::RfftPlan;
 pub use shift::{
