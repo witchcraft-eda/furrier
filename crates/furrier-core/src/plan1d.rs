@@ -12,8 +12,8 @@ use dyn_stack::{MemBuffer, MemStack, StackReq};
 
 use crate::kernels::{self, as_uninit_slice_mut, assume_init_slice_mut};
 use crate::plan2d::{
-    padded_trans_stride, transpose_square_in_place, transpose_strided_from_uninit,
-    transpose_strided_uninit,
+    padded_trans_stride, transpose_complex_square_in_place, transpose_complex_strided_from_uninit,
+    transpose_complex_strided_uninit,
 };
 use crate::planner::next_fast_len;
 use crate::twiddle::{bluestein_chirp, twiddle};
@@ -512,6 +512,17 @@ fn build_rader<F: Float>(p: usize) -> Result<RaderData<F>, FftError> {
     })
 }
 
+/// Padded plane stride for split-complex Stockham/DIF scratch avoiding power-of-two L1D aliasing
+/// between the real and imaginary scratch planes.
+#[inline]
+const fn split_plane_len(len: usize) -> usize {
+    if len >= 1024 && len.is_multiple_of(256) {
+        len + 32
+    } else {
+        len
+    }
+}
+
 /// Padded row stride for `DifSplit` scratch avoiding power-of-two L1D cache-set conflicts.
 #[inline]
 const fn dif_padded_stride(m: usize) -> usize {
@@ -861,6 +872,15 @@ impl<F: Float> FftPlan<F> {
         }
     }
 
+    /// Internal twiddle accessor for fused 256-point real FFT codelets.
+    #[inline]
+    pub(crate) fn fixed_128_twiddles(&self) -> Option<&[Complex<F>; 112]> {
+        match &self.kind {
+            PlanKind::Fixed128 { twiddles } => Some(twiddles),
+            _ => None,
+        }
+    }
+
     /// Execute without re-checking buffer length or stack capacity (internal hot path).
     #[inline]
     pub(crate) fn process_unchecked(
@@ -909,7 +929,7 @@ impl<F: Float> FftPlan<F> {
                 let trans_elems = fs.n2 * padded_trans_stride(fs.n1);
                 let (scratch_uninit, rest) = stack.make_uninit::<Complex<F>>(trans_elems);
 
-                transpose_strided_uninit(
+                transpose_complex_strided_uninit(
                     buffer,
                     fs.n2,
                     scratch_uninit,
@@ -1360,7 +1380,7 @@ impl<F: Float> FftPlan<F> {
                 let trans_elems = fs.n2 * padded_trans_stride(fs.n1);
                 let (scratch_uninit, rest) = stack.make_uninit::<Complex<F>>(trans_elems);
 
-                transpose_strided_uninit(
+                transpose_complex_strided_uninit(
                     input,
                     fs.n2,
                     scratch_uninit,
@@ -1413,6 +1433,295 @@ impl<F: Float> FftPlan<F> {
         let out_uninit = unsafe { as_uninit_slice_mut(output) };
         let packed = kernels::rfft_pack_even(spectrum, twiddles_fwd, out_uninit, scale);
         self.process_unchecked(packed, Direction::Inverse, stack);
+    }
+
+    // ========================================================================
+    // Split-Complex (SoA) 1D Execution API
+    // ========================================================================
+
+    /// Scratch memory requirement for zero-allocation split-complex (SoA) execution
+    /// via [`Self::process_split_with_stack`] and friends.
+    #[must_use]
+    #[inline]
+    pub fn split_scratch_req(&self) -> StackReq {
+        match &self.kind {
+            PlanKind::Trivial
+            | PlanKind::Fixed2
+            | PlanKind::Fixed3
+            | PlanKind::Fixed4
+            | PlanKind::Fixed5
+            | PlanKind::Fixed7
+            | PlanKind::Fixed8
+            | PlanKind::Fixed16
+            | PlanKind::Fixed32 { .. }
+            | PlanKind::Fixed64 { .. }
+            | PlanKind::Fixed128 { .. } => StackReq::EMPTY,
+            PlanKind::Stockham(_) => {
+                let plane = split_plane_len(self.len);
+                StackReq::new::<F>(plane).and(StackReq::new::<F>(self.len))
+            }
+            PlanKind::DifSplit(d) => {
+                let elems = d.radix * dif_padded_stride(d.m);
+                let plane = split_plane_len(elems);
+                StackReq::new::<F>(plane)
+                    .and(StackReq::new::<F>(elems))
+                    .and(d.sub.split_scratch_req())
+            }
+            PlanKind::FourStep(_) | PlanKind::Rader(_) | PlanKind::Bluestein(_) => {
+                StackReq::new::<Complex<F>>(self.len).and(self.scratch_req())
+            }
+        }
+    }
+
+    /// Execute an in-place split-complex (SoA) transform without re-checking lengths or scratch.
+    #[inline]
+    pub(crate) fn process_split_scaled_unchecked(
+        &self,
+        re: &mut [F],
+        im: &mut [F],
+        direction: Direction,
+        scale: Option<F>,
+        stack: &mut MemStack,
+    ) {
+        let inverse = direction == Direction::Inverse;
+
+        match &self.kind {
+            PlanKind::Trivial => {}
+            PlanKind::Fixed2 => kernels::split::fft_2(re, im),
+            PlanKind::Fixed3 => kernels::split::fft_3(re, im, inverse),
+            PlanKind::Fixed4 => kernels::split::fft_4(re, im, inverse),
+            PlanKind::Fixed5 => kernels::split::fft_5(re, im, inverse),
+            PlanKind::Fixed7 => kernels::split::fft_7(re, im, inverse),
+            PlanKind::Fixed8 => kernels::split::fft_8(re, im, inverse),
+            PlanKind::Fixed16 => kernels::split::fft_16(re, im, inverse),
+            PlanKind::Fixed32 { twiddles } => kernels::split::fft_32(re, im, twiddles, inverse),
+            PlanKind::Fixed64 { twiddles } => kernels::split::fft_64(re, im, twiddles, inverse),
+            PlanKind::Fixed128 { twiddles } => kernels::split::fft_128(re, im, twiddles, inverse),
+            PlanKind::Stockham(stages) => {
+                let plane = split_plane_len(self.len);
+                let (scr_re_padded, rest) = stack.make_uninit::<F>(plane);
+                let (scr_im, _) = rest.make_uninit::<F>(self.len);
+                run_stockham_split_in_place(
+                    stages,
+                    re,
+                    im,
+                    &mut scr_re_padded[..self.len],
+                    scr_im,
+                    inverse,
+                );
+            }
+            PlanKind::DifSplit(d) => {
+                run_dif_split_split_in_place(d, re, im, direction, scale, stack);
+                return;
+            }
+            PlanKind::FourStep(_) | PlanKind::Rader(_) | PlanKind::Bluestein(_) => {
+                let (buf_uninit, rest) = stack.make_uninit::<Complex<F>>(self.len);
+                let buf = kernels::split::pack_split_to_complex(re, im, buf_uninit);
+                self.process_scaled_unchecked(buf, direction, scale, rest);
+                kernels::split::unpack_complex_to_split(buf, re, im);
+                return;
+            }
+        }
+
+        if let Some(s) = scale {
+            kernels::split::scale_slice(re, im, s);
+        }
+    }
+
+    /// Execute an in-place forward or inverse 1D FFT directly on separate real and imaginary
+    /// slices (Structure-of-Arrays / split-complex layout) using caller-owned scratch.
+    ///
+    /// Performs zero heap allocations and runs native contiguous SIMD SoA kernels on
+    /// fixed-size, Stockham, and DIF-split plans.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `re.len() != self.len()` or `im.len() != self.len()`,
+    /// or [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::split_scratch_req`].
+    pub fn process_split_with_stack(
+        &self,
+        re: &mut [F],
+        im: &mut [F],
+        direction: Direction,
+        stack: &mut MemStack,
+    ) -> Result<(), FftError> {
+        if re.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: re.len(),
+            });
+        }
+
+        if im.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: im.len(),
+            });
+        }
+
+        check_stack(stack, self.split_scratch_req())?;
+
+        self.process_split_scaled_unchecked(re, im, direction, None, stack);
+        Ok(())
+    }
+
+    /// Execute an in-place forward 1D FFT directly on split-complex `(re, im)` slices
+    /// using caller-owned scratch (zero heap allocations).
+    ///
+    /// ```rust
+    /// use furrier_core::{FftPlan, MemBuffer, MemStack};
+    ///
+    /// let plan = FftPlan::<f64>::new(256).unwrap();
+    /// let mut re: Vec<f64> = (0..256).map(|i| (i as f64 * 0.1).sin()).collect();
+    /// let mut im = vec![0.0_f64; 256];
+    /// let orig_re = re.clone();
+    ///
+    /// let mut mem = MemBuffer::new(plan.split_scratch_req());
+    /// let stack = MemStack::new(&mut mem);
+    ///
+    /// plan.forward_split_with_stack(&mut re, &mut im, stack).unwrap();
+    /// plan.inverse_normalized_split_with_stack(&mut re, &mut im, stack).unwrap();
+    ///
+    /// for (a, b) in re.iter().zip(orig_re.iter()) {
+    ///     assert!((a - b).abs() < 1e-12);
+    /// }
+    /// ```
+    #[inline]
+    pub fn forward_split_with_stack(
+        &self,
+        re: &mut [F],
+        im: &mut [F],
+        stack: &mut MemStack,
+    ) -> Result<(), FftError> {
+        self.process_split_with_stack(re, im, Direction::Forward, stack)
+    }
+
+    /// Execute an unnormalized in-place inverse 1D FFT directly on split-complex `(re, im)`
+    /// slices using caller-owned scratch.
+    #[inline]
+    pub fn inverse_split_with_stack(
+        &self,
+        re: &mut [F],
+        im: &mut [F],
+        stack: &mut MemStack,
+    ) -> Result<(), FftError> {
+        self.process_split_with_stack(re, im, Direction::Inverse, stack)
+    }
+
+    /// Execute an in-place inverse 1D FFT scaled by `1 / N` directly on split-complex
+    /// `(re, im)` slices using caller-owned scratch.
+    pub fn inverse_normalized_split_with_stack(
+        &self,
+        re: &mut [F],
+        im: &mut [F],
+        stack: &mut MemStack,
+    ) -> Result<(), FftError> {
+        if re.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: re.len(),
+            });
+        }
+
+        if im.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: im.len(),
+            });
+        }
+
+        check_stack(stack, self.split_scratch_req())?;
+
+        let scale = F::from_f64(1.0 / (self.len as f64));
+        self.process_split_scaled_unchecked(re, im, Direction::Inverse, Some(scale), stack);
+        Ok(())
+    }
+
+    /// Execute an in-place split-complex 1D FFT in `direction` using a reusable [`FftWorkspace`].
+    #[inline]
+    pub fn process_split_with(
+        &self,
+        re: &mut [F],
+        im: &mut [F],
+        direction: Direction,
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), FftError> {
+        self.process_split_with_stack(
+            re,
+            im,
+            direction,
+            workspace.stack_for(self.split_scratch_req()),
+        )
+    }
+
+    /// Execute an in-place forward split-complex 1D FFT using a reusable [`FftWorkspace`].
+    #[inline]
+    pub fn forward_split_with(
+        &self,
+        re: &mut [F],
+        im: &mut [F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), FftError> {
+        self.forward_split_with_stack(re, im, workspace.stack_for(self.split_scratch_req()))
+    }
+
+    /// Execute an unnormalized in-place inverse split-complex 1D FFT using [`FftWorkspace`].
+    #[inline]
+    pub fn inverse_split_with(
+        &self,
+        re: &mut [F],
+        im: &mut [F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), FftError> {
+        self.inverse_split_with_stack(re, im, workspace.stack_for(self.split_scratch_req()))
+    }
+
+    /// Execute a `1 / N`-scaled in-place inverse split-complex 1D FFT using [`FftWorkspace`].
+    #[inline]
+    pub fn inverse_normalized_split_with(
+        &self,
+        re: &mut [F],
+        im: &mut [F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), FftError> {
+        self.inverse_normalized_split_with_stack(
+            re,
+            im,
+            workspace.stack_for(self.split_scratch_req()),
+        )
+    }
+
+    /// Convenience in-place split-complex transform in `direction` (allocates scratch once).
+    pub fn process_split_in_place(
+        &self,
+        re: &mut [F],
+        im: &mut [F],
+        direction: Direction,
+    ) -> Result<(), FftError> {
+        let mut mem = MemBuffer::new(self.split_scratch_req());
+        self.process_split_with_stack(re, im, direction, MemStack::new(&mut mem))
+    }
+
+    /// Convenience in-place forward split-complex transform (allocates scratch once).
+    pub fn forward_split_in_place(&self, re: &mut [F], im: &mut [F]) -> Result<(), FftError> {
+        let mut mem = MemBuffer::new(self.split_scratch_req());
+        self.forward_split_with_stack(re, im, MemStack::new(&mut mem))
+    }
+
+    /// Convenience unnormalized in-place inverse split-complex transform (allocates scratch once).
+    pub fn inverse_split_in_place(&self, re: &mut [F], im: &mut [F]) -> Result<(), FftError> {
+        let mut mem = MemBuffer::new(self.split_scratch_req());
+        self.inverse_split_with_stack(re, im, MemStack::new(&mut mem))
+    }
+
+    /// Convenience `1 / N`-scaled in-place inverse split-complex transform (allocates scratch once).
+    pub fn inverse_normalized_split_in_place(
+        &self,
+        re: &mut [F],
+        im: &mut [F],
+    ) -> Result<(), FftError> {
+        let mut mem = MemBuffer::new(self.split_scratch_req());
+        self.inverse_normalized_split_with_stack(re, im, MemStack::new(&mut mem))
     }
 }
 
@@ -1728,7 +2037,7 @@ fn run_four_step_after_step1<F: Float>(
     // 3. Transpose `n2 x n1 -> n1 x n2` into `dst`
     // SAFETY: `scratch_uninit[i2 * padded_s1 + k1]` for `i2 < n2, k1 < n1` is initialized.
     unsafe {
-        transpose_strided_from_uninit(scratch_uninit, padded_s1, dst, n2, n2, n1);
+        transpose_complex_strided_from_uninit(scratch_uninit, padded_s1, dst, n2, n2, n1);
     }
 
     // 4. Transform `n1` L1-resident rows of length `n2` (fusing optional `1/N` scale while hot in L1)
@@ -1739,14 +2048,165 @@ fn run_four_step_after_step1<F: Float>(
 
     // 5. Final transpose `n1 x n2 -> n2 x n1`: zero-copy in-place for square `n1 == n2`!
     if n1 == n2 {
-        transpose_square_in_place(dst, n1);
+        transpose_complex_square_in_place(dst, n1);
     } else {
         let total = n1 * n2;
-        transpose_strided_uninit(dst, n2, &mut scratch_uninit[..total], n1, n1, n2);
+        transpose_complex_strided_uninit(dst, n2, &mut scratch_uninit[..total], n1, n1, n2);
 
-        // SAFETY: `transpose_strided_uninit` initialized all `total` elements.
+        // SAFETY: `transpose_complex_strided_uninit` initialized all `total` elements.
         let scratch = unsafe { assume_init_slice_mut(&mut scratch_uninit[..total]) };
         dst.copy_from_slice(scratch);
+    }
+}
+
+#[inline]
+fn run_stage_split<F: Float>(
+    stage: &StockhamStage<F>,
+    src_re: &[F],
+    src_im: &[F],
+    dst_re: &mut [MaybeUninit<F>],
+    dst_im: &mut [MaybeUninit<F>],
+    inverse: bool,
+) {
+    let tw = &stage.twiddles;
+
+    match stage.radix {
+        Radix::R2 => {
+            kernels::split::stage_radix2(
+                src_re, src_im, dst_re, dst_im, stage.m, stage.q, tw, inverse,
+            );
+        }
+        Radix::R3 => {
+            kernels::split::stage_radix3(
+                src_re, src_im, dst_re, dst_im, stage.m, stage.q, tw, inverse,
+            );
+        }
+        Radix::R4 => {
+            kernels::split::stage_radix4(
+                src_re, src_im, dst_re, dst_im, stage.m, stage.q, tw, inverse,
+            );
+        }
+        Radix::R5 => {
+            kernels::split::stage_radix5(
+                src_re, src_im, dst_re, dst_im, stage.m, stage.q, tw, inverse,
+            );
+        }
+        Radix::R7 => {
+            kernels::split::stage_radix7(
+                src_re, src_im, dst_re, dst_im, stage.m, stage.q, tw, inverse,
+            );
+        }
+        Radix::R8 => {
+            kernels::split::stage_radix8(
+                src_re, src_im, dst_re, dst_im, stage.m, stage.q, tw, inverse,
+            );
+        }
+    }
+}
+
+fn run_stockham_split_in_place<F: Float>(
+    stages: &[StockhamStage<F>],
+    re: &mut [F],
+    im: &mut [F],
+    scr_re_uninit: &mut [MaybeUninit<F>],
+    scr_im_uninit: &mut [MaybeUninit<F>],
+    inverse: bool,
+) {
+    debug_assert!(!stages.is_empty());
+
+    run_stage_split(&stages[0], re, im, scr_re_uninit, scr_im_uninit, inverse);
+
+    // SAFETY: `run_stage_split` initializes all `n` elements of both scratch slices.
+    let scr_re = unsafe { assume_init_slice_mut(scr_re_uninit) };
+    let scr_im = unsafe { assume_init_slice_mut(scr_im_uninit) };
+
+    let mut in_buffer = false;
+    for stage in &stages[1..] {
+        if in_buffer {
+            // SAFETY: `run_stage_split` only writes initialized values into both destinations.
+            let (dr, di) = unsafe { (as_uninit_slice_mut(scr_re), as_uninit_slice_mut(scr_im)) };
+            run_stage_split(stage, re, im, dr, di, inverse);
+        } else {
+            // SAFETY: `run_stage_split` only writes initialized values into both destinations.
+            let (dr, di) = unsafe { (as_uninit_slice_mut(re), as_uninit_slice_mut(im)) };
+            run_stage_split(stage, scr_re, scr_im, dr, di, inverse);
+        }
+
+        in_buffer = !in_buffer;
+    }
+
+    if !in_buffer {
+        re.copy_from_slice(scr_re);
+        im.copy_from_slice(scr_im);
+    }
+}
+
+fn run_dif_split_split_in_place<F: Float>(
+    d: &DifSplitData<F>,
+    re: &mut [F],
+    im: &mut [F],
+    direction: Direction,
+    scale: Option<F>,
+    stack: &mut MemStack,
+) {
+    let m = d.m;
+    let stride = dif_padded_stride(m);
+    let elems = d.radix * stride;
+    let plane = split_plane_len(elems);
+    let inverse = direction == Direction::Inverse;
+
+    let (scr_re_padded, rest) = stack.make_uninit::<F>(plane);
+    let scr_re_uninit = &mut scr_re_padded[..elems];
+    let (scr_im_uninit, rest) = rest.make_uninit::<F>(elems);
+
+    match d.radix {
+        4 => kernels::split::dif_split_radix4(
+            re,
+            im,
+            scr_re_uninit,
+            scr_im_uninit,
+            m,
+            stride,
+            &d.twiddles,
+            inverse,
+        ),
+        8 => kernels::split::dif_split_radix8(
+            re,
+            im,
+            scr_re_uninit,
+            scr_im_uninit,
+            m,
+            stride,
+            &d.twiddles,
+            inverse,
+        ),
+        _ => unreachable!(),
+    }
+
+    for p in 0..d.radix {
+        let range = p * stride..p * stride + m;
+        // SAFETY: Step 1 initialized `p * stride .. p * stride + m` in both scratch planes.
+        let (row_re, row_im) = unsafe {
+            (
+                assume_init_slice_mut(&mut scr_re_uninit[range.clone()]),
+                assume_init_slice_mut(&mut scr_im_uninit[range]),
+            )
+        };
+        d.sub
+            .process_split_scaled_unchecked(row_re, row_im, direction, scale, rest);
+    }
+
+    // SAFETY: all `p in 0..d.radix, q in 0..m` slots in `scr_re_uninit` and `scr_im_uninit` are initialized.
+    unsafe {
+        kernels::split::dif_interleave_split(
+            scr_re_uninit,
+            scr_im_uninit,
+            re,
+            im,
+            d.radix,
+            m,
+            stride,
+        );
     }
 }
 

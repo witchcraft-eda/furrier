@@ -2,6 +2,7 @@
 
 pub(crate) mod codelets;
 pub(crate) mod portable;
+pub(crate) mod split;
 
 #[cfg(all(
     feature = "simd",

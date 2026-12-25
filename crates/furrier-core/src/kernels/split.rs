@@ -1,0 +1,4762 @@
+//! Split-complex (SoA) 1D FFT kernels operating natively on separate `(re, im)` slices.
+//!
+//! On AArch64 with `feature = "simd"`, hot paths execute directly on contiguous
+//! `vld1q` / `vst1q` NEON vectors without `vld2q` / `vst2q` deinterleave stalls.
+
+use core::mem::MaybeUninit;
+
+use broomstick_complex::Complex;
+use broomstick_core::Float;
+
+use super::assume_init_slice_mut;
+use super::portable::{cmul, cmul_dir, radix5_butterfly, radix7_butterfly, radix8_butterfly};
+
+// ============================================================================
+// Small Zero-Scratch SoA Codelets (N = 2, 3, 4, 5, 7, 8, 16, 32, 64, 128)
+// ============================================================================
+
+#[inline(always)]
+pub(crate) fn fft_2<F: Float>(re: &mut [F], im: &mut [F]) {
+    let ar = re[0];
+    let ai = im[0];
+    let br = re[1];
+    let bi = im[1];
+
+    re[0] = ar + br;
+    im[0] = ai + bi;
+    re[1] = ar - br;
+    im[1] = ai - bi;
+}
+
+#[inline(always)]
+pub(crate) fn fft_3<F: Float>(re: &mut [F], im: &mut [F], inverse: bool) {
+    let neg_half = F::from_f64(-0.5);
+    let sqrt3_2 = F::from_f64(0.866_025_403_784_438_6);
+    let s = if inverse { sqrt3_2 } else { -sqrt3_2 };
+
+    let v0r = re[0];
+    let v0i = im[0];
+    let v1r = re[1];
+    let v1i = im[1];
+    let v2r = re[2];
+    let v2i = im[2];
+
+    let t1r = v1r + v2r;
+    let t1i = v1i + v2i;
+    let t2r = v1r - v2r;
+    let t2i = v1i - v2i;
+
+    let m1r = neg_half.mul_add(t1r, v0r);
+    let m1i = neg_half.mul_add(t1i, v0i);
+    let m2r = (-s) * t2i;
+    let m2i = s * t2r;
+
+    re[0] = v0r + t1r;
+    im[0] = v0i + t1i;
+    re[1] = m1r + m2r;
+    im[1] = m1i + m2i;
+    re[2] = m1r - m2r;
+    im[2] = m1i - m2i;
+}
+
+#[inline(always)]
+fn bfly4_soa<F: Float>(
+    v0: Complex<F>,
+    v1: Complex<F>,
+    v2: Complex<F>,
+    v3: Complex<F>,
+    inverse: bool,
+) -> [Complex<F>; 4] {
+    let t0 = v0 + v2;
+    let t1 = v0 - v2;
+    let t2 = v1 + v3;
+    let t3 = v1 - v3;
+
+    let rot = if inverse {
+        Complex::new(-t3.im, t3.re)
+    } else {
+        Complex::new(t3.im, -t3.re)
+    };
+
+    [t0 + t2, t1 + rot, t0 - t2, t1 - rot]
+}
+
+#[inline(always)]
+pub(crate) fn fft_4<F: Float>(re: &mut [F], im: &mut [F], inverse: bool) {
+    let y = bfly4_soa(
+        Complex::new(re[0], im[0]),
+        Complex::new(re[1], im[1]),
+        Complex::new(re[2], im[2]),
+        Complex::new(re[3], im[3]),
+        inverse,
+    );
+
+    for (i, &val) in y.iter().enumerate() {
+        re[i] = val.re;
+        im[i] = val.im;
+    }
+}
+
+#[inline(always)]
+pub(crate) fn fft_5<F: Float>(re: &mut [F], im: &mut [F], inverse: bool) {
+    let c1 = F::from_f64(0.309_016_994_374_947_45);
+    let c2 = F::from_f64(-0.809_016_994_374_947_5);
+    let s1_abs = F::from_f64(0.951_056_516_295_153_5);
+    let s2_abs = F::from_f64(0.587_785_252_292_473_1);
+    let (s1, s2) = if inverse {
+        (s1_abs, s2_abs)
+    } else {
+        (-s1_abs, -s2_abs)
+    };
+
+    let y = radix5_butterfly(
+        Complex::new(re[0], im[0]),
+        Complex::new(re[1], im[1]),
+        Complex::new(re[2], im[2]),
+        Complex::new(re[3], im[3]),
+        Complex::new(re[4], im[4]),
+        c1,
+        c2,
+        s1,
+        s2,
+    );
+
+    for (i, &val) in y.iter().enumerate() {
+        re[i] = val.re;
+        im[i] = val.im;
+    }
+}
+
+#[inline(always)]
+pub(crate) fn fft_7<F: Float>(re: &mut [F], im: &mut [F], inverse: bool) {
+    let c1 = F::from_f64(6.234_898_018_587_336e-1);
+    let c2 = F::from_f64(-2.225_209_339_563_143_4e-1);
+    let c3 = F::from_f64(-9.009_688_679_024_19e-1);
+    let s1_abs = F::from_f64(7.818_314_824_680_298e-1);
+    let s2_abs = F::from_f64(9.749_279_121_818_236e-1);
+    let s3_abs = F::from_f64(4.338_837_391_175_582_3e-1);
+    let (s1, s2, s3) = if inverse {
+        (s1_abs, s2_abs, s3_abs)
+    } else {
+        (-s1_abs, -s2_abs, -s3_abs)
+    };
+
+    let y = radix7_butterfly(
+        Complex::new(re[0], im[0]),
+        Complex::new(re[1], im[1]),
+        Complex::new(re[2], im[2]),
+        Complex::new(re[3], im[3]),
+        Complex::new(re[4], im[4]),
+        Complex::new(re[5], im[5]),
+        Complex::new(re[6], im[6]),
+        c1,
+        c2,
+        c3,
+        s1,
+        s2,
+        s3,
+    );
+
+    for (i, &val) in y.iter().enumerate() {
+        re[i] = val.re;
+        im[i] = val.im;
+    }
+}
+
+#[inline(always)]
+pub(crate) fn fft_8<F: Float>(re: &mut [F], im: &mut [F], inverse: bool) {
+    let c = F::from_f64(core::f64::consts::FRAC_1_SQRT_2);
+    let y = radix8_butterfly(
+        Complex::new(re[0], im[0]),
+        Complex::new(re[1], im[1]),
+        Complex::new(re[2], im[2]),
+        Complex::new(re[3], im[3]),
+        Complex::new(re[4], im[4]),
+        Complex::new(re[5], im[5]),
+        Complex::new(re[6], im[6]),
+        Complex::new(re[7], im[7]),
+        c,
+        -c,
+        inverse,
+    );
+
+    for (i, &val) in y.iter().enumerate() {
+        re[i] = val.re;
+        im[i] = val.im;
+    }
+}
+
+#[inline]
+pub(crate) fn fft_16<F: Float>(re: &mut [F], im: &mut [F], inverse: bool) {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if neon_split::try_fft_16(re, im, inverse) {
+            return;
+        }
+    }
+
+    fft_16_portable(re, im, inverse);
+}
+
+fn fft_16_portable<F: Float>(re: &mut [F], im: &mut [F], inverse: bool) {
+    let c8 = F::from_f64(0.923_879_532_511_286_7);
+    let s8 = F::from_f64(0.382_683_432_365_089_8);
+    let sq = F::from_f64(core::f64::consts::FRAC_1_SQRT_2);
+
+    let (w1, w2, w3, w6, w9) = if inverse {
+        (
+            Complex::new(c8, s8),
+            Complex::new(sq, sq),
+            Complex::new(s8, c8),
+            Complex::new(-sq, sq),
+            Complex::new(-c8, -s8),
+        )
+    } else {
+        (
+            Complex::new(c8, -s8),
+            Complex::new(sq, -sq),
+            Complex::new(s8, -c8),
+            Complex::new(-sq, -sq),
+            Complex::new(-c8, s8),
+        )
+    };
+
+    let c0 = bfly4_soa(
+        Complex::new(re[0], im[0]),
+        Complex::new(re[4], im[4]),
+        Complex::new(re[8], im[8]),
+        Complex::new(re[12], im[12]),
+        inverse,
+    );
+    let c1 = bfly4_soa(
+        Complex::new(re[1], im[1]),
+        Complex::new(re[5], im[5]),
+        Complex::new(re[9], im[9]),
+        Complex::new(re[13], im[13]),
+        inverse,
+    );
+    let c2 = bfly4_soa(
+        Complex::new(re[2], im[2]),
+        Complex::new(re[6], im[6]),
+        Complex::new(re[10], im[10]),
+        Complex::new(re[14], im[14]),
+        inverse,
+    );
+    let c3 = bfly4_soa(
+        Complex::new(re[3], im[3]),
+        Complex::new(re[7], im[7]),
+        Complex::new(re[11], im[11]),
+        Complex::new(re[15], im[15]),
+        inverse,
+    );
+
+    let r0 = bfly4_soa(c0[0], c1[0], c2[0], c3[0], inverse);
+    let r1 = bfly4_soa(
+        c0[1],
+        cmul(c1[1], w1),
+        cmul(c2[1], w2),
+        cmul(c3[1], w3),
+        inverse,
+    );
+    let r2 = bfly4_soa(
+        c0[2],
+        cmul(c1[2], w2),
+        if inverse {
+            Complex::new(-c2[2].im, c2[2].re)
+        } else {
+            Complex::new(c2[2].im, -c2[2].re)
+        },
+        cmul(c3[2], w6),
+        inverse,
+    );
+    let r3 = bfly4_soa(
+        c0[3],
+        cmul(c1[3], w3),
+        cmul(c2[3], w6),
+        cmul(c3[3], w9),
+        inverse,
+    );
+
+    let rows = [r0, r1, r2, r3];
+    for k2 in 0..4usize {
+        for (k1, row) in rows.iter().enumerate() {
+            let v = row[k2];
+            re[k1 + 4 * k2] = v.re;
+            im[k1 + 4 * k2] = v.im;
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn fft_32<F: Float>(
+    re: &mut [F],
+    im: &mut [F],
+    twiddles: &[Complex<F>; 24],
+    inverse: bool,
+) {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if neon_split::try_fft_32(re, im, twiddles, inverse) {
+            return;
+        }
+    }
+
+    fft_32_portable(re, im, twiddles, inverse);
+}
+
+fn fft_32_portable<F: Float>(
+    re: &mut [F],
+    im: &mut [F],
+    twiddles: &[Complex<F>; 24],
+    inverse: bool,
+) {
+    let mut rows_re = [[F::ZERO; 8]; 4];
+    let mut rows_im = [[F::ZERO; 8]; 4];
+
+    for n2 in 0..8usize {
+        let [y0, y1, y2, y3] = bfly4_soa(
+            Complex::new(re[n2], im[n2]),
+            Complex::new(re[8 + n2], im[8 + n2]),
+            Complex::new(re[16 + n2], im[16 + n2]),
+            Complex::new(re[24 + n2], im[24 + n2]),
+            inverse,
+        );
+
+        rows_re[0][n2] = y0.re;
+        rows_im[0][n2] = y0.im;
+
+        let z1 = if n2 == 0 {
+            y1
+        } else {
+            cmul_dir(y1, twiddles[n2], inverse)
+        };
+        let z2 = if n2 == 0 {
+            y2
+        } else {
+            cmul_dir(y2, twiddles[8 + n2], inverse)
+        };
+        let z3 = if n2 == 0 {
+            y3
+        } else {
+            cmul_dir(y3, twiddles[16 + n2], inverse)
+        };
+
+        rows_re[1][n2] = z1.re;
+        rows_im[1][n2] = z1.im;
+        rows_re[2][n2] = z2.re;
+        rows_im[2][n2] = z2.im;
+        rows_re[3][n2] = z3.re;
+        rows_im[3][n2] = z3.im;
+    }
+
+    for k1 in 0..4usize {
+        fft_8(&mut rows_re[k1], &mut rows_im[k1], inverse);
+
+        for k2 in 0..8usize {
+            re[k1 + 4 * k2] = rows_re[k1][k2];
+            im[k1 + 4 * k2] = rows_im[k1][k2];
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn fft_64<F: Float>(
+    re: &mut [F],
+    im: &mut [F],
+    twiddles: &[Complex<F>; 56],
+    inverse: bool,
+) {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if neon_split::try_fft_64(re, im, twiddles, inverse) {
+            return;
+        }
+    }
+
+    fft_64_portable(re, im, twiddles, inverse);
+}
+
+fn fft_64_portable<F: Float>(
+    re: &mut [F],
+    im: &mut [F],
+    twiddles: &[Complex<F>; 56],
+    inverse: bool,
+) {
+    let c = F::from_f64(core::f64::consts::FRAC_1_SQRT_2);
+    let mut rows_re = [[F::ZERO; 8]; 8];
+    let mut rows_im = [[F::ZERO; 8]; 8];
+
+    for n2 in 0..8usize {
+        let y = radix8_butterfly(
+            Complex::new(re[n2], im[n2]),
+            Complex::new(re[8 + n2], im[8 + n2]),
+            Complex::new(re[16 + n2], im[16 + n2]),
+            Complex::new(re[24 + n2], im[24 + n2]),
+            Complex::new(re[32 + n2], im[32 + n2]),
+            Complex::new(re[40 + n2], im[40 + n2]),
+            Complex::new(re[48 + n2], im[48 + n2]),
+            Complex::new(re[56 + n2], im[56 + n2]),
+            c,
+            -c,
+            inverse,
+        );
+
+        rows_re[0][n2] = y[0].re;
+        rows_im[0][n2] = y[0].im;
+
+        for k1 in 1..8usize {
+            let z = if n2 == 0 {
+                y[k1]
+            } else {
+                cmul_dir(y[k1], twiddles[(k1 - 1) * 8 + n2], inverse)
+            };
+
+            rows_re[k1][n2] = z.re;
+            rows_im[k1][n2] = z.im;
+        }
+    }
+
+    for k1 in 0..8usize {
+        fft_8(&mut rows_re[k1], &mut rows_im[k1], inverse);
+
+        for k2 in 0..8usize {
+            re[k1 + 8 * k2] = rows_re[k1][k2];
+            im[k1 + 8 * k2] = rows_im[k1][k2];
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn fft_128<F: Float>(
+    re: &mut [F],
+    im: &mut [F],
+    twiddles: &[Complex<F>; 112],
+    inverse: bool,
+) {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if neon_split::try_fft_128(re, im, twiddles, inverse) {
+            return;
+        }
+    }
+
+    fft_128_portable(re, im, twiddles, inverse);
+}
+
+fn fft_128_portable<F: Float>(
+    re: &mut [F],
+    im: &mut [F],
+    twiddles: &[Complex<F>; 112],
+    inverse: bool,
+) {
+    let c = F::from_f64(core::f64::consts::FRAC_1_SQRT_2);
+    let mut rows_re = [[F::ZERO; 16]; 8];
+    let mut rows_im = [[F::ZERO; 16]; 8];
+
+    for n2 in 0..16usize {
+        let y = radix8_butterfly(
+            Complex::new(re[n2], im[n2]),
+            Complex::new(re[16 + n2], im[16 + n2]),
+            Complex::new(re[32 + n2], im[32 + n2]),
+            Complex::new(re[48 + n2], im[48 + n2]),
+            Complex::new(re[64 + n2], im[64 + n2]),
+            Complex::new(re[80 + n2], im[80 + n2]),
+            Complex::new(re[96 + n2], im[96 + n2]),
+            Complex::new(re[112 + n2], im[112 + n2]),
+            c,
+            -c,
+            inverse,
+        );
+
+        rows_re[0][n2] = y[0].re;
+        rows_im[0][n2] = y[0].im;
+
+        for k1 in 1..8usize {
+            let z = if n2 == 0 {
+                y[k1]
+            } else {
+                cmul_dir(y[k1], twiddles[(k1 - 1) * 16 + n2], inverse)
+            };
+
+            rows_re[k1][n2] = z.re;
+            rows_im[k1][n2] = z.im;
+        }
+    }
+
+    for k1 in 0..8usize {
+        fft_16_portable(&mut rows_re[k1], &mut rows_im[k1], inverse);
+
+        for k2 in 0..16usize {
+            re[k1 + 8 * k2] = rows_re[k1][k2];
+            im[k1 + 8 * k2] = rows_im[k1][k2];
+        }
+    }
+}
+
+// ============================================================================
+// Portable SoA Stockham Stages, DIF Split, and Utilities
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn stage_radix2_portable<F: Float>(
+    src_re: &[F],
+    src_im: &[F],
+    dst_re: &mut [MaybeUninit<F>],
+    dst_im: &mut [MaybeUninit<F>],
+    m: usize,
+    q: usize,
+    twiddles: &[Complex<F>],
+    inverse: bool,
+) {
+    let stride_src = 2 * q;
+    let half_dst = m * q;
+
+    if m == 1 {
+        for p in 0..q {
+            let ar = src_re[p];
+            let ai = src_im[p];
+            let br = src_re[q + p];
+            let bi = src_im[q + p];
+
+            dst_re[p].write(ar + br);
+            dst_im[p].write(ai + bi);
+            dst_re[q + p].write(ar - br);
+            dst_im[q + p].write(ai - bi);
+        }
+        return;
+    }
+
+    if q == 1 {
+        for (j, &w1) in twiddles.iter().enumerate().take(m) {
+            let a = Complex::new(src_re[2 * j], src_im[2 * j]);
+            let b = cmul_dir(
+                Complex::new(src_re[2 * j + 1], src_im[2 * j + 1]),
+                w1,
+                inverse,
+            );
+
+            dst_re[j].write(a.re + b.re);
+            dst_im[j].write(a.im + b.im);
+            dst_re[j + m].write(a.re - b.re);
+            dst_im[j + m].write(a.im - b.im);
+        }
+        return;
+    }
+
+    for (j, &w1) in twiddles.iter().enumerate().take(m) {
+        let sb = j * stride_src;
+        let d0 = j * q;
+        let d1 = half_dst + d0;
+
+        for p in 0..q {
+            let a = Complex::new(src_re[sb + p], src_im[sb + p]);
+            let b = cmul_dir(
+                Complex::new(src_re[sb + q + p], src_im[sb + q + p]),
+                w1,
+                inverse,
+            );
+
+            dst_re[d0 + p].write(a.re + b.re);
+            dst_im[d0 + p].write(a.im + b.im);
+            dst_re[d1 + p].write(a.re - b.re);
+            dst_im[d1 + p].write(a.im - b.im);
+        }
+    }
+}
+
+#[inline(always)]
+fn radix3_bfly<F: Float>(
+    v0: Complex<F>,
+    v1: Complex<F>,
+    v2: Complex<F>,
+    neg_half: F,
+    s: F,
+) -> [Complex<F>; 3] {
+    let t1 = v1 + v2;
+    let t2 = v1 - v2;
+
+    let m1 = Complex::new(
+        neg_half.mul_add(t1.re, v0.re),
+        neg_half.mul_add(t1.im, v0.im),
+    );
+    let m2 = Complex::new((-s) * t2.im, s * t2.re);
+
+    [v0 + t1, m1 + m2, m1 - m2]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_radix3_portable<F: Float>(
+    src_re: &[F],
+    src_im: &[F],
+    dst_re: &mut [MaybeUninit<F>],
+    dst_im: &mut [MaybeUninit<F>],
+    m: usize,
+    q: usize,
+    twiddles: &[Complex<F>],
+    inverse: bool,
+) {
+    let neg_half = F::from_f64(-0.5);
+    let sqrt3_2 = F::from_f64(0.866_025_403_784_438_6);
+    let s = if inverse { sqrt3_2 } else { -sqrt3_2 };
+    let stride_src = 3 * q;
+    let qm = m * q;
+
+    if m == 1 {
+        for p in 0..q {
+            let y = radix3_bfly(
+                Complex::new(src_re[p], src_im[p]),
+                Complex::new(src_re[q + p], src_im[q + p]),
+                Complex::new(src_re[2 * q + p], src_im[2 * q + p]),
+                neg_half,
+                s,
+            );
+
+            for (t, &yt) in y.iter().enumerate() {
+                dst_re[t * q + p].write(yt.re);
+                dst_im[t * q + p].write(yt.im);
+            }
+        }
+        return;
+    }
+
+    if q == 1 {
+        for j in 0..m {
+            let b = 3 * j;
+            let y = radix3_bfly(
+                Complex::new(src_re[b], src_im[b]),
+                cmul_dir(
+                    Complex::new(src_re[b + 1], src_im[b + 1]),
+                    twiddles[2 * j],
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[b + 2], src_im[b + 2]),
+                    twiddles[2 * j + 1],
+                    inverse,
+                ),
+                neg_half,
+                s,
+            );
+
+            for (t, &yt) in y.iter().enumerate() {
+                dst_re[t * m + j].write(yt.re);
+                dst_im[t * m + j].write(yt.im);
+            }
+        }
+        return;
+    }
+
+    for j in 0..m {
+        let w1 = twiddles[2 * j];
+        let w2 = twiddles[2 * j + 1];
+        let sb = j * stride_src;
+        let d0 = j * q;
+
+        for p in 0..q {
+            let y = radix3_bfly(
+                Complex::new(src_re[sb + p], src_im[sb + p]),
+                cmul_dir(
+                    Complex::new(src_re[sb + q + p], src_im[sb + q + p]),
+                    w1,
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[sb + 2 * q + p], src_im[sb + 2 * q + p]),
+                    w2,
+                    inverse,
+                ),
+                neg_half,
+                s,
+            );
+
+            for (t, &yt) in y.iter().enumerate() {
+                dst_re[t * qm + d0 + p].write(yt.re);
+                dst_im[t * qm + d0 + p].write(yt.im);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_radix4_portable<F: Float>(
+    src_re: &[F],
+    src_im: &[F],
+    dst_re: &mut [MaybeUninit<F>],
+    dst_im: &mut [MaybeUninit<F>],
+    m: usize,
+    q: usize,
+    twiddles: &[Complex<F>],
+    inverse: bool,
+) {
+    let stride_src = 4 * q;
+    let qm = m * q;
+
+    if m == 1 {
+        for p in 0..q {
+            let y = bfly4_soa(
+                Complex::new(src_re[p], src_im[p]),
+                Complex::new(src_re[q + p], src_im[q + p]),
+                Complex::new(src_re[2 * q + p], src_im[2 * q + p]),
+                Complex::new(src_re[3 * q + p], src_im[3 * q + p]),
+                inverse,
+            );
+
+            for (t, &yt) in y.iter().enumerate() {
+                dst_re[t * q + p].write(yt.re);
+                dst_im[t * q + p].write(yt.im);
+            }
+        }
+        return;
+    }
+
+    if q == 1 {
+        for j in 0..m {
+            let b = 4 * j;
+            let tb = 3 * j;
+            let y = bfly4_soa(
+                Complex::new(src_re[b], src_im[b]),
+                cmul_dir(
+                    Complex::new(src_re[b + 1], src_im[b + 1]),
+                    twiddles[tb],
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[b + 2], src_im[b + 2]),
+                    twiddles[tb + 1],
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[b + 3], src_im[b + 3]),
+                    twiddles[tb + 2],
+                    inverse,
+                ),
+                inverse,
+            );
+
+            for (t, &yt) in y.iter().enumerate() {
+                dst_re[t * m + j].write(yt.re);
+                dst_im[t * m + j].write(yt.im);
+            }
+        }
+        return;
+    }
+
+    for j in 0..m {
+        let tb = 3 * j;
+        let w1 = twiddles[tb];
+        let w2 = twiddles[tb + 1];
+        let w3 = twiddles[tb + 2];
+        let sb = j * stride_src;
+        let d0 = j * q;
+
+        for p in 0..q {
+            let y = bfly4_soa(
+                Complex::new(src_re[sb + p], src_im[sb + p]),
+                cmul_dir(
+                    Complex::new(src_re[sb + q + p], src_im[sb + q + p]),
+                    w1,
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[sb + 2 * q + p], src_im[sb + 2 * q + p]),
+                    w2,
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[sb + 3 * q + p], src_im[sb + 3 * q + p]),
+                    w3,
+                    inverse,
+                ),
+                inverse,
+            );
+
+            for (t, &yt) in y.iter().enumerate() {
+                dst_re[t * qm + d0 + p].write(yt.re);
+                dst_im[t * qm + d0 + p].write(yt.im);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_radix5_portable<F: Float>(
+    src_re: &[F],
+    src_im: &[F],
+    dst_re: &mut [MaybeUninit<F>],
+    dst_im: &mut [MaybeUninit<F>],
+    m: usize,
+    q: usize,
+    twiddles: &[Complex<F>],
+    inverse: bool,
+) {
+    let c1 = F::from_f64(0.309_016_994_374_947_45);
+    let c2 = F::from_f64(-0.809_016_994_374_947_5);
+    let s1_abs = F::from_f64(0.951_056_516_295_153_5);
+    let s2_abs = F::from_f64(0.587_785_252_292_473_1);
+    let (s1, s2) = if inverse {
+        (s1_abs, s2_abs)
+    } else {
+        (-s1_abs, -s2_abs)
+    };
+    let stride_src = 5 * q;
+    let qm = m * q;
+
+    if m == 1 {
+        for p in 0..q {
+            let y = radix5_butterfly(
+                Complex::new(src_re[p], src_im[p]),
+                Complex::new(src_re[q + p], src_im[q + p]),
+                Complex::new(src_re[2 * q + p], src_im[2 * q + p]),
+                Complex::new(src_re[3 * q + p], src_im[3 * q + p]),
+                Complex::new(src_re[4 * q + p], src_im[4 * q + p]),
+                c1,
+                c2,
+                s1,
+                s2,
+            );
+
+            for (t, &yt) in y.iter().enumerate() {
+                dst_re[t * q + p].write(yt.re);
+                dst_im[t * q + p].write(yt.im);
+            }
+        }
+        return;
+    }
+
+    if q == 1 {
+        for j in 0..m {
+            let b = 5 * j;
+            let tb = 4 * j;
+            let y = radix5_butterfly(
+                Complex::new(src_re[b], src_im[b]),
+                cmul_dir(
+                    Complex::new(src_re[b + 1], src_im[b + 1]),
+                    twiddles[tb],
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[b + 2], src_im[b + 2]),
+                    twiddles[tb + 1],
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[b + 3], src_im[b + 3]),
+                    twiddles[tb + 2],
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[b + 4], src_im[b + 4]),
+                    twiddles[tb + 3],
+                    inverse,
+                ),
+                c1,
+                c2,
+                s1,
+                s2,
+            );
+
+            for (t, &yt) in y.iter().enumerate() {
+                dst_re[t * m + j].write(yt.re);
+                dst_im[t * m + j].write(yt.im);
+            }
+        }
+        return;
+    }
+
+    for j in 0..m {
+        let tb = 4 * j;
+        let w1 = twiddles[tb];
+        let w2 = twiddles[tb + 1];
+        let w3 = twiddles[tb + 2];
+        let w4 = twiddles[tb + 3];
+        let sb = j * stride_src;
+        let d0 = j * q;
+
+        for p in 0..q {
+            let y = radix5_butterfly(
+                Complex::new(src_re[sb + p], src_im[sb + p]),
+                cmul_dir(
+                    Complex::new(src_re[sb + q + p], src_im[sb + q + p]),
+                    w1,
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[sb + 2 * q + p], src_im[sb + 2 * q + p]),
+                    w2,
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[sb + 3 * q + p], src_im[sb + 3 * q + p]),
+                    w3,
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[sb + 4 * q + p], src_im[sb + 4 * q + p]),
+                    w4,
+                    inverse,
+                ),
+                c1,
+                c2,
+                s1,
+                s2,
+            );
+
+            for (t, &yt) in y.iter().enumerate() {
+                dst_re[t * qm + d0 + p].write(yt.re);
+                dst_im[t * qm + d0 + p].write(yt.im);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_radix7_portable<F: Float>(
+    src_re: &[F],
+    src_im: &[F],
+    dst_re: &mut [MaybeUninit<F>],
+    dst_im: &mut [MaybeUninit<F>],
+    m: usize,
+    q: usize,
+    twiddles: &[Complex<F>],
+    inverse: bool,
+) {
+    let c1 = F::from_f64(6.234_898_018_587_336e-1);
+    let c2 = F::from_f64(-2.225_209_339_563_143_4e-1);
+    let c3 = F::from_f64(-9.009_688_679_024_19e-1);
+    let s1_abs = F::from_f64(7.818_314_824_680_298e-1);
+    let s2_abs = F::from_f64(9.749_279_121_818_236e-1);
+    let s3_abs = F::from_f64(4.338_837_391_175_582_3e-1);
+    let (s1, s2, s3) = if inverse {
+        (s1_abs, s2_abs, s3_abs)
+    } else {
+        (-s1_abs, -s2_abs, -s3_abs)
+    };
+    let stride_src = 7 * q;
+    let qm = m * q;
+
+    if m == 1 {
+        for p in 0..q {
+            let y = radix7_butterfly(
+                Complex::new(src_re[p], src_im[p]),
+                Complex::new(src_re[q + p], src_im[q + p]),
+                Complex::new(src_re[2 * q + p], src_im[2 * q + p]),
+                Complex::new(src_re[3 * q + p], src_im[3 * q + p]),
+                Complex::new(src_re[4 * q + p], src_im[4 * q + p]),
+                Complex::new(src_re[5 * q + p], src_im[5 * q + p]),
+                Complex::new(src_re[6 * q + p], src_im[6 * q + p]),
+                c1,
+                c2,
+                c3,
+                s1,
+                s2,
+                s3,
+            );
+
+            for (t, &yt) in y.iter().enumerate() {
+                dst_re[t * q + p].write(yt.re);
+                dst_im[t * q + p].write(yt.im);
+            }
+        }
+        return;
+    }
+
+    if q == 1 {
+        for j in 0..m {
+            let b = 7 * j;
+            let tb = 6 * j;
+            let y = radix7_butterfly(
+                Complex::new(src_re[b], src_im[b]),
+                cmul_dir(
+                    Complex::new(src_re[b + 1], src_im[b + 1]),
+                    twiddles[tb],
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[b + 2], src_im[b + 2]),
+                    twiddles[tb + 1],
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[b + 3], src_im[b + 3]),
+                    twiddles[tb + 2],
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[b + 4], src_im[b + 4]),
+                    twiddles[tb + 3],
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[b + 5], src_im[b + 5]),
+                    twiddles[tb + 4],
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[b + 6], src_im[b + 6]),
+                    twiddles[tb + 5],
+                    inverse,
+                ),
+                c1,
+                c2,
+                c3,
+                s1,
+                s2,
+                s3,
+            );
+
+            for (t, &yt) in y.iter().enumerate() {
+                dst_re[t * m + j].write(yt.re);
+                dst_im[t * m + j].write(yt.im);
+            }
+        }
+        return;
+    }
+
+    for j in 0..m {
+        let tb = 6 * j;
+        let w1 = twiddles[tb];
+        let w2 = twiddles[tb + 1];
+        let w3 = twiddles[tb + 2];
+        let w4 = twiddles[tb + 3];
+        let w5 = twiddles[tb + 4];
+        let w6 = twiddles[tb + 5];
+        let sb = j * stride_src;
+        let d0 = j * q;
+
+        for p in 0..q {
+            let y = radix7_butterfly(
+                Complex::new(src_re[sb + p], src_im[sb + p]),
+                cmul_dir(
+                    Complex::new(src_re[sb + q + p], src_im[sb + q + p]),
+                    w1,
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[sb + 2 * q + p], src_im[sb + 2 * q + p]),
+                    w2,
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[sb + 3 * q + p], src_im[sb + 3 * q + p]),
+                    w3,
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[sb + 4 * q + p], src_im[sb + 4 * q + p]),
+                    w4,
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[sb + 5 * q + p], src_im[sb + 5 * q + p]),
+                    w5,
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[sb + 6 * q + p], src_im[sb + 6 * q + p]),
+                    w6,
+                    inverse,
+                ),
+                c1,
+                c2,
+                c3,
+                s1,
+                s2,
+                s3,
+            );
+
+            for (t, &yt) in y.iter().enumerate() {
+                dst_re[t * qm + d0 + p].write(yt.re);
+                dst_im[t * qm + d0 + p].write(yt.im);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_radix8_portable<F: Float>(
+    src_re: &[F],
+    src_im: &[F],
+    dst_re: &mut [MaybeUninit<F>],
+    dst_im: &mut [MaybeUninit<F>],
+    m: usize,
+    q: usize,
+    twiddles: &[Complex<F>],
+    inverse: bool,
+) {
+    let c = F::from_f64(core::f64::consts::FRAC_1_SQRT_2);
+    let neg_c = -c;
+    let stride_src = 8 * q;
+    let qm = m * q;
+
+    if m == 1 {
+        for p in 0..q {
+            let y = radix8_butterfly(
+                Complex::new(src_re[p], src_im[p]),
+                Complex::new(src_re[q + p], src_im[q + p]),
+                Complex::new(src_re[2 * q + p], src_im[2 * q + p]),
+                Complex::new(src_re[3 * q + p], src_im[3 * q + p]),
+                Complex::new(src_re[4 * q + p], src_im[4 * q + p]),
+                Complex::new(src_re[5 * q + p], src_im[5 * q + p]),
+                Complex::new(src_re[6 * q + p], src_im[6 * q + p]),
+                Complex::new(src_re[7 * q + p], src_im[7 * q + p]),
+                c,
+                neg_c,
+                inverse,
+            );
+
+            for (t, &yt) in y.iter().enumerate() {
+                dst_re[t * q + p].write(yt.re);
+                dst_im[t * q + p].write(yt.im);
+            }
+        }
+        return;
+    }
+
+    if q == 1 {
+        for j in 0..m {
+            let b = 8 * j;
+            let tb = 7 * j;
+            let y = radix8_butterfly(
+                Complex::new(src_re[b], src_im[b]),
+                cmul_dir(
+                    Complex::new(src_re[b + 1], src_im[b + 1]),
+                    twiddles[tb],
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[b + 2], src_im[b + 2]),
+                    twiddles[tb + 1],
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[b + 3], src_im[b + 3]),
+                    twiddles[tb + 2],
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[b + 4], src_im[b + 4]),
+                    twiddles[tb + 3],
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[b + 5], src_im[b + 5]),
+                    twiddles[tb + 4],
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[b + 6], src_im[b + 6]),
+                    twiddles[tb + 5],
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[b + 7], src_im[b + 7]),
+                    twiddles[tb + 6],
+                    inverse,
+                ),
+                c,
+                neg_c,
+                inverse,
+            );
+
+            for (t, &yt) in y.iter().enumerate() {
+                dst_re[t * m + j].write(yt.re);
+                dst_im[t * m + j].write(yt.im);
+            }
+        }
+        return;
+    }
+
+    for j in 0..m {
+        let tb = 7 * j;
+        let w1 = twiddles[tb];
+        let w2 = twiddles[tb + 1];
+        let w3 = twiddles[tb + 2];
+        let w4 = twiddles[tb + 3];
+        let w5 = twiddles[tb + 4];
+        let w6 = twiddles[tb + 5];
+        let w7 = twiddles[tb + 6];
+        let sb = j * stride_src;
+        let d0 = j * q;
+
+        for p in 0..q {
+            let y = radix8_butterfly(
+                Complex::new(src_re[sb + p], src_im[sb + p]),
+                cmul_dir(
+                    Complex::new(src_re[sb + q + p], src_im[sb + q + p]),
+                    w1,
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[sb + 2 * q + p], src_im[sb + 2 * q + p]),
+                    w2,
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[sb + 3 * q + p], src_im[sb + 3 * q + p]),
+                    w3,
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[sb + 4 * q + p], src_im[sb + 4 * q + p]),
+                    w4,
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[sb + 5 * q + p], src_im[sb + 5 * q + p]),
+                    w5,
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[sb + 6 * q + p], src_im[sb + 6 * q + p]),
+                    w6,
+                    inverse,
+                ),
+                cmul_dir(
+                    Complex::new(src_re[sb + 7 * q + p], src_im[sb + 7 * q + p]),
+                    w7,
+                    inverse,
+                ),
+                c,
+                neg_c,
+                inverse,
+            );
+
+            for (t, &yt) in y.iter().enumerate() {
+                dst_re[t * qm + d0 + p].write(yt.re);
+                dst_im[t * qm + d0 + p].write(yt.im);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dif_split_radix4_portable<F: Float>(
+    src_re: &[F],
+    src_im: &[F],
+    dst_re: &mut [MaybeUninit<F>],
+    dst_im: &mut [MaybeUninit<F>],
+    m: usize,
+    dst_stride: usize,
+    twiddles: &[Complex<F>],
+    inverse: bool,
+) {
+    for j in 0..m {
+        let y = bfly4_soa(
+            Complex::new(src_re[j], src_im[j]),
+            Complex::new(src_re[m + j], src_im[m + j]),
+            Complex::new(src_re[2 * m + j], src_im[2 * m + j]),
+            Complex::new(src_re[3 * m + j], src_im[3 * m + j]),
+            inverse,
+        );
+
+        dst_re[j].write(y[0].re);
+        dst_im[j].write(y[0].im);
+
+        let z1 = cmul_dir(y[1], twiddles[j], inverse);
+        let z2 = cmul_dir(y[2], twiddles[m + j], inverse);
+        let z3 = cmul_dir(y[3], twiddles[2 * m + j], inverse);
+
+        dst_re[dst_stride + j].write(z1.re);
+        dst_im[dst_stride + j].write(z1.im);
+        dst_re[2 * dst_stride + j].write(z2.re);
+        dst_im[2 * dst_stride + j].write(z2.im);
+        dst_re[3 * dst_stride + j].write(z3.re);
+        dst_im[3 * dst_stride + j].write(z3.im);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dif_split_radix8_portable<F: Float>(
+    src_re: &[F],
+    src_im: &[F],
+    dst_re: &mut [MaybeUninit<F>],
+    dst_im: &mut [MaybeUninit<F>],
+    m: usize,
+    dst_stride: usize,
+    twiddles: &[Complex<F>],
+    inverse: bool,
+) {
+    let c = F::from_f64(core::f64::consts::FRAC_1_SQRT_2);
+    let neg_c = -c;
+
+    for j in 0..m {
+        let y = radix8_butterfly(
+            Complex::new(src_re[j], src_im[j]),
+            Complex::new(src_re[m + j], src_im[m + j]),
+            Complex::new(src_re[2 * m + j], src_im[2 * m + j]),
+            Complex::new(src_re[3 * m + j], src_im[3 * m + j]),
+            Complex::new(src_re[4 * m + j], src_im[4 * m + j]),
+            Complex::new(src_re[5 * m + j], src_im[5 * m + j]),
+            Complex::new(src_re[6 * m + j], src_im[6 * m + j]),
+            Complex::new(src_re[7 * m + j], src_im[7 * m + j]),
+            c,
+            neg_c,
+            inverse,
+        );
+
+        dst_re[j].write(y[0].re);
+        dst_im[j].write(y[0].im);
+
+        for (p, &yp) in y.iter().enumerate().skip(1) {
+            let z = cmul_dir(yp, twiddles[(p - 1) * m + j], inverse);
+            dst_re[p * dst_stride + j].write(z.re);
+            dst_im[p * dst_stride + j].write(z.im);
+        }
+    }
+}
+
+// ============================================================================
+// Public(crate) Dispatchers (NEON SoA on AArch64, Portable SoA Elsewhere)
+// ============================================================================
+
+macro_rules! dispatch_split_stage {
+    ($fn_name:ident, $try_neon:ident, $portable:ident) => {
+        #[allow(clippy::too_many_arguments)]
+        #[inline]
+        pub(crate) fn $fn_name<F: Float>(
+            src_re: &[F],
+            src_im: &[F],
+            dst_re: &mut [MaybeUninit<F>],
+            dst_im: &mut [MaybeUninit<F>],
+            m: usize,
+            q: usize,
+            twiddles: &[Complex<F>],
+            inverse: bool,
+        ) {
+            #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+            {
+                if neon_split::$try_neon(src_re, src_im, dst_re, dst_im, m, q, twiddles, inverse) {
+                    return;
+                }
+            }
+
+            $portable(src_re, src_im, dst_re, dst_im, m, q, twiddles, inverse);
+        }
+    };
+}
+
+dispatch_split_stage!(stage_radix2, try_stage_radix2, stage_radix2_portable);
+dispatch_split_stage!(stage_radix3, try_stage_radix3, stage_radix3_portable);
+dispatch_split_stage!(stage_radix4, try_stage_radix4, stage_radix4_portable);
+dispatch_split_stage!(stage_radix5, try_stage_radix5, stage_radix5_portable);
+dispatch_split_stage!(stage_radix7, try_stage_radix7, stage_radix7_portable);
+dispatch_split_stage!(stage_radix8, try_stage_radix8, stage_radix8_portable);
+dispatch_split_stage!(
+    dif_split_radix4,
+    try_dif_split_radix4,
+    dif_split_radix4_portable
+);
+dispatch_split_stage!(
+    dif_split_radix8,
+    try_dif_split_radix8,
+    dif_split_radix8_portable
+);
+
+/// Interleave `radix` initialized SoA rows (`src_re[p * stride + q]`) into `dst[radix * q + p]`.
+///
+/// # Safety
+/// Every element `src_re[p * stride + q]` and `src_im[p * stride + q]` for `p in 0..radix`,
+/// `q in 0..m` must be initialized.
+pub(crate) unsafe fn dif_interleave_split<F: Float>(
+    src_re: &[MaybeUninit<F>],
+    src_im: &[MaybeUninit<F>],
+    dst_re: &mut [F],
+    dst_im: &mut [F],
+    radix: usize,
+    m: usize,
+    stride: usize,
+) {
+    assert!(radix == 4 || radix == 8);
+    assert!(src_re.len() >= (radix - 1) * stride + m && src_im.len() >= (radix - 1) * stride + m);
+    assert!(dst_re.len() >= radix * m && dst_im.len() >= radix * m);
+
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        // SAFETY: bounds checked above and caller guarantees `0..radix` x `0..m` initialized.
+        if unsafe {
+            neon_split::try_dif_interleave_split(src_re, src_im, dst_re, dst_im, radix, m, stride)
+        } {
+            return;
+        }
+    }
+
+    let sr = src_re.as_ptr().cast::<F>();
+    let si = src_im.as_ptr().cast::<F>();
+
+    match radix {
+        4 => {
+            for q in 0..m {
+                let base = 4 * q;
+                // SAFETY: caller guarantees `p * stride + q` is initialized for `p in 0..4, q < m`.
+                unsafe {
+                    dst_re[base] = *sr.add(q);
+                    dst_re[base + 1] = *sr.add(stride + q);
+                    dst_re[base + 2] = *sr.add(2 * stride + q);
+                    dst_re[base + 3] = *sr.add(3 * stride + q);
+
+                    dst_im[base] = *si.add(q);
+                    dst_im[base + 1] = *si.add(stride + q);
+                    dst_im[base + 2] = *si.add(2 * stride + q);
+                    dst_im[base + 3] = *si.add(3 * stride + q);
+                }
+            }
+        }
+        8 => {
+            for q in 0..m {
+                let base = 8 * q;
+                // SAFETY: caller guarantees `p * stride + q` is initialized for `p in 0..8, q < m`.
+                unsafe {
+                    for p in 0..8usize {
+                        dst_re[base + p] = *sr.add(p * stride + q);
+                        dst_im[base + p] = *si.add(p * stride + q);
+                    }
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Scale split `(re, im)` slices in place by `scale` using contiguous SIMD when available.
+#[inline]
+pub(crate) fn scale_slice<F: Float>(re: &mut [F], im: &mut [F], scale: F) {
+    debug_assert_eq!(re.len(), im.len());
+
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if neon_split::try_scale_slice(re, im, scale) {
+            return;
+        }
+    }
+
+    for v in re.iter_mut() {
+        *v *= scale;
+    }
+
+    for v in im.iter_mut() {
+        *v *= scale;
+    }
+}
+
+/// Pack split `(re, im)` slices into interleaved `dst`, returning the initialized slice.
+#[inline]
+pub(crate) fn pack_split_to_complex<'a, F: Float>(
+    re: &[F],
+    im: &[F],
+    dst: &'a mut [MaybeUninit<Complex<F>>],
+) -> &'a mut [Complex<F>] {
+    let n = re.len();
+    assert!(im.len() == n && dst.len() == n);
+
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if neon_split::try_pack_split_to_complex(re, im, dst) {
+            // SAFETY: `try_pack_split_to_complex` initializes all `n` elements.
+            return unsafe { assume_init_slice_mut(dst) };
+        }
+    }
+
+    for ((d, &r), &i) in dst.iter_mut().zip(re.iter()).zip(im.iter()) {
+        d.write(Complex::new(r, i));
+    }
+
+    // SAFETY: all `n` elements of `dst` were initialized above.
+    unsafe { assume_init_slice_mut(dst) }
+}
+
+/// Unpack interleaved `src` back into split `(re, im)` slices.
+#[inline]
+pub(crate) fn unpack_complex_to_split<F: Float>(src: &[Complex<F>], re: &mut [F], im: &mut [F]) {
+    let n = src.len();
+    assert!(re.len() == n && im.len() == n);
+
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if neon_split::try_unpack_complex_to_split(src, re, im) {
+            return;
+        }
+    }
+
+    for ((&z, r), i) in src.iter().zip(re.iter_mut()).zip(im.iter_mut()) {
+        *r = z.re;
+        *i = z.im;
+    }
+}
+
+// ============================================================================
+// AArch64 NEON Contiguous SoA Backend (`vld1q` / `vst1q`)
+// ============================================================================
+
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+mod neon_split {
+    #![deny(unsafe_op_in_unsafe_fn)]
+
+    use core::any::TypeId;
+    use core::arch::aarch64::{
+        float32x4_t, float32x4x2_t, float64x2_t, float64x2x2_t, vaddq_f32, vaddq_f64, vcombine_f32,
+        vdupq_n_f32, vdupq_n_f64, vfmaq_f32, vfmaq_f64, vld1_f32, vld1q_f32, vld1q_f64, vld2q_f32,
+        vld2q_f64, vld3q_f32, vld3q_f64, vmulq_f32, vmulq_f64, vnegq_f32, vnegq_f64,
+        vreinterpretq_f32_f64, vreinterpretq_f64_f32, vst1q_f32, vst1q_f64, vst2q_f32, vst2q_f64,
+        vsubq_f32, vsubq_f64, vtrn1q_f32, vtrn1q_f64, vtrn2q_f32, vtrn2q_f64, vuzp1q_f32,
+        vuzp2q_f32, vzip1q_f64, vzip2q_f64,
+    };
+    use core::mem::MaybeUninit;
+
+    use broomstick_complex::Complex;
+    use broomstick_core::Float;
+
+    use super::{
+        bfly4_soa, cmul_dir, radix3_bfly, radix5_butterfly, radix7_butterfly, radix8_butterfly,
+    };
+
+    /// Contiguous SoA NEON real vector trait (`vld1q` / `vst1q`, zero `vld2q`/`vst2q` on data).
+    trait SplitVec: Copy {
+        type Scalar: Float;
+        const LANES: usize;
+
+        unsafe fn splat(v: Self::Scalar) -> Self;
+        unsafe fn add(self, rhs: Self) -> Self;
+        unsafe fn sub(self, rhs: Self) -> Self;
+        unsafe fn mul(self, rhs: Self) -> Self;
+        unsafe fn neg(self) -> Self;
+        unsafe fn fmadd(self, b: Self, c: Self) -> Self;
+
+        unsafe fn load_real(ptr: *const Self::Scalar) -> Self;
+        unsafe fn store_real(ptr: *mut MaybeUninit<Self::Scalar>, v: Self);
+
+        unsafe fn load_strided2(ptr: *const Self::Scalar) -> [Self; 2];
+        unsafe fn load_strided3(ptr: *const Self::Scalar) -> [Self; 3];
+        unsafe fn load_strided4(ptr: *const Self::Scalar) -> [Self; 4];
+        unsafe fn load_strided8(ptr: *const Self::Scalar) -> [Self; 8];
+        unsafe fn gather_real<const STRIDE: usize>(ptr: *const Self::Scalar) -> Self;
+
+        /// Load contiguous complex twiddles (`vld2q`) for `r = 2, q = 1` or DIF splits.
+        unsafe fn load_complex(ptr: *const Complex<Self::Scalar>) -> (Self, Self);
+
+        /// Gather strided complex twiddles spaced by `STRIDE` complex elements (`q = 1`).
+        unsafe fn gather_complex<const STRIDE: usize>(
+            ptr: *const Complex<Self::Scalar>,
+        ) -> (Self, Self);
+    }
+
+    #[inline(always)]
+    unsafe fn transpose_4x4_f32(
+        r0: float32x4_t,
+        r1: float32x4_t,
+        r2: float32x4_t,
+        r3: float32x4_t,
+    ) -> [float32x4_t; 4] {
+        unsafe {
+            let t0 = vreinterpretq_f64_f32(vtrn1q_f32(r0, r1));
+            let t1 = vreinterpretq_f64_f32(vtrn2q_f32(r0, r1));
+            let t2 = vreinterpretq_f64_f32(vtrn1q_f32(r2, r3));
+            let t3 = vreinterpretq_f64_f32(vtrn2q_f32(r2, r3));
+
+            [
+                vreinterpretq_f32_f64(vzip1q_f64(t0, t2)),
+                vreinterpretq_f32_f64(vzip1q_f64(t1, t3)),
+                vreinterpretq_f32_f64(vzip2q_f64(t0, t2)),
+                vreinterpretq_f32_f64(vzip2q_f64(t1, t3)),
+            ]
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct NeonF64x2(float64x2_t);
+
+    impl SplitVec for NeonF64x2 {
+        type Scalar = f64;
+        const LANES: usize = 2;
+
+        #[inline(always)]
+        unsafe fn splat(v: f64) -> Self {
+            Self(unsafe { vdupq_n_f64(v) })
+        }
+
+        #[inline(always)]
+        unsafe fn add(self, rhs: Self) -> Self {
+            Self(unsafe { vaddq_f64(self.0, rhs.0) })
+        }
+
+        #[inline(always)]
+        unsafe fn sub(self, rhs: Self) -> Self {
+            Self(unsafe { vsubq_f64(self.0, rhs.0) })
+        }
+
+        #[inline(always)]
+        unsafe fn mul(self, rhs: Self) -> Self {
+            Self(unsafe { vmulq_f64(self.0, rhs.0) })
+        }
+
+        #[inline(always)]
+        unsafe fn neg(self) -> Self {
+            Self(unsafe { vnegq_f64(self.0) })
+        }
+
+        #[inline(always)]
+        unsafe fn fmadd(self, b: Self, c: Self) -> Self {
+            Self(unsafe { vfmaq_f64(c.0, self.0, b.0) })
+        }
+
+        #[inline(always)]
+        unsafe fn load_real(ptr: *const f64) -> Self {
+            Self(unsafe { vld1q_f64(ptr) })
+        }
+
+        #[inline(always)]
+        unsafe fn store_real(ptr: *mut MaybeUninit<f64>, v: Self) {
+            unsafe { vst1q_f64(ptr.cast::<f64>(), v.0) };
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided2(ptr: *const f64) -> [Self; 2] {
+            unsafe {
+                let a = vld1q_f64(ptr);
+                let b = vld1q_f64(ptr.add(2));
+                [Self(vtrn1q_f64(a, b)), Self(vtrn2q_f64(a, b))]
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided3(ptr: *const f64) -> [Self; 3] {
+            let v = unsafe { vld3q_f64(ptr) };
+            [Self(v.0), Self(v.1), Self(v.2)]
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided4(ptr: *const f64) -> [Self; 4] {
+            unsafe {
+                let a0 = vld1q_f64(ptr);
+                let a1 = vld1q_f64(ptr.add(2));
+                let b0 = vld1q_f64(ptr.add(4));
+                let b1 = vld1q_f64(ptr.add(6));
+
+                [
+                    Self(vtrn1q_f64(a0, b0)),
+                    Self(vtrn2q_f64(a0, b0)),
+                    Self(vtrn1q_f64(a1, b1)),
+                    Self(vtrn2q_f64(a1, b1)),
+                ]
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided8(ptr: *const f64) -> [Self; 8] {
+            unsafe {
+                let a0 = vld1q_f64(ptr);
+                let a1 = vld1q_f64(ptr.add(2));
+                let a2 = vld1q_f64(ptr.add(4));
+                let a3 = vld1q_f64(ptr.add(6));
+                let b0 = vld1q_f64(ptr.add(8));
+                let b1 = vld1q_f64(ptr.add(10));
+                let b2 = vld1q_f64(ptr.add(12));
+                let b3 = vld1q_f64(ptr.add(14));
+
+                [
+                    Self(vtrn1q_f64(a0, b0)),
+                    Self(vtrn2q_f64(a0, b0)),
+                    Self(vtrn1q_f64(a1, b1)),
+                    Self(vtrn2q_f64(a1, b1)),
+                    Self(vtrn1q_f64(a2, b2)),
+                    Self(vtrn2q_f64(a2, b2)),
+                    Self(vtrn1q_f64(a3, b3)),
+                    Self(vtrn2q_f64(a3, b3)),
+                ]
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn gather_real<const STRIDE: usize>(ptr: *const f64) -> Self {
+            unsafe {
+                let arr = [*ptr, *ptr.add(STRIDE)];
+                Self(vld1q_f64(arr.as_ptr()))
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_complex(ptr: *const Complex<f64>) -> (Self, Self) {
+            let v = unsafe { vld2q_f64(ptr.cast::<f64>()) };
+            (Self(v.0), Self(v.1))
+        }
+
+        #[inline(always)]
+        unsafe fn gather_complex<const STRIDE: usize>(ptr: *const Complex<f64>) -> (Self, Self) {
+            unsafe {
+                let a = vld1q_f64(ptr.cast::<f64>());
+                let b = vld1q_f64(ptr.add(STRIDE).cast::<f64>());
+                (Self(vtrn1q_f64(a, b)), Self(vtrn2q_f64(a, b)))
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct NeonF32x4(float32x4_t);
+
+    impl SplitVec for NeonF32x4 {
+        type Scalar = f32;
+        const LANES: usize = 4;
+
+        #[inline(always)]
+        unsafe fn splat(v: f32) -> Self {
+            Self(unsafe { vdupq_n_f32(v) })
+        }
+
+        #[inline(always)]
+        unsafe fn add(self, rhs: Self) -> Self {
+            Self(unsafe { vaddq_f32(self.0, rhs.0) })
+        }
+
+        #[inline(always)]
+        unsafe fn sub(self, rhs: Self) -> Self {
+            Self(unsafe { vsubq_f32(self.0, rhs.0) })
+        }
+
+        #[inline(always)]
+        unsafe fn mul(self, rhs: Self) -> Self {
+            Self(unsafe { vmulq_f32(self.0, rhs.0) })
+        }
+
+        #[inline(always)]
+        unsafe fn neg(self) -> Self {
+            Self(unsafe { vnegq_f32(self.0) })
+        }
+
+        #[inline(always)]
+        unsafe fn fmadd(self, b: Self, c: Self) -> Self {
+            Self(unsafe { vfmaq_f32(c.0, self.0, b.0) })
+        }
+
+        #[inline(always)]
+        unsafe fn load_real(ptr: *const f32) -> Self {
+            Self(unsafe { vld1q_f32(ptr) })
+        }
+
+        #[inline(always)]
+        unsafe fn store_real(ptr: *mut MaybeUninit<f32>, v: Self) {
+            unsafe { vst1q_f32(ptr.cast::<f32>(), v.0) };
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided2(ptr: *const f32) -> [Self; 2] {
+            unsafe {
+                let a = vld1q_f32(ptr);
+                let b = vld1q_f32(ptr.add(4));
+                [Self(vuzp1q_f32(a, b)), Self(vuzp2q_f32(a, b))]
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided3(ptr: *const f32) -> [Self; 3] {
+            let v = unsafe { vld3q_f32(ptr) };
+            [Self(v.0), Self(v.1), Self(v.2)]
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided4(ptr: *const f32) -> [Self; 4] {
+            unsafe {
+                let t = transpose_4x4_f32(
+                    vld1q_f32(ptr),
+                    vld1q_f32(ptr.add(4)),
+                    vld1q_f32(ptr.add(8)),
+                    vld1q_f32(ptr.add(12)),
+                );
+                [Self(t[0]), Self(t[1]), Self(t[2]), Self(t[3])]
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided8(ptr: *const f32) -> [Self; 8] {
+            unsafe {
+                let lo = transpose_4x4_f32(
+                    vld1q_f32(ptr),
+                    vld1q_f32(ptr.add(8)),
+                    vld1q_f32(ptr.add(16)),
+                    vld1q_f32(ptr.add(24)),
+                );
+                let hi = transpose_4x4_f32(
+                    vld1q_f32(ptr.add(4)),
+                    vld1q_f32(ptr.add(12)),
+                    vld1q_f32(ptr.add(20)),
+                    vld1q_f32(ptr.add(28)),
+                );
+                [
+                    Self(lo[0]),
+                    Self(lo[1]),
+                    Self(lo[2]),
+                    Self(lo[3]),
+                    Self(hi[0]),
+                    Self(hi[1]),
+                    Self(hi[2]),
+                    Self(hi[3]),
+                ]
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn gather_real<const STRIDE: usize>(ptr: *const f32) -> Self {
+            unsafe {
+                let arr = [
+                    *ptr,
+                    *ptr.add(STRIDE),
+                    *ptr.add(2 * STRIDE),
+                    *ptr.add(3 * STRIDE),
+                ];
+                Self(vld1q_f32(arr.as_ptr()))
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_complex(ptr: *const Complex<f32>) -> (Self, Self) {
+            let v = unsafe { vld2q_f32(ptr.cast::<f32>()) };
+            (Self(v.0), Self(v.1))
+        }
+
+        #[inline(always)]
+        unsafe fn gather_complex<const STRIDE: usize>(ptr: *const Complex<f32>) -> (Self, Self) {
+            unsafe {
+                let lo = vcombine_f32(
+                    vld1_f32(ptr.cast::<f32>()),
+                    vld1_f32(ptr.add(STRIDE).cast::<f32>()),
+                );
+                let hi = vcombine_f32(
+                    vld1_f32(ptr.add(2 * STRIDE).cast::<f32>()),
+                    vld1_f32(ptr.add(3 * STRIDE).cast::<f32>()),
+                );
+                (Self(vuzp1q_f32(lo, hi)), Self(vuzp2q_f32(lo, hi)))
+            }
+        }
+    }
+
+    // ---- Shared Generic Split-Complex Butterflies & Stage Implementations ----
+
+    #[inline(always)]
+    unsafe fn cmul_v<V: SplitVec>(ar: V, ai: V, br: V, bi: V, inverse: bool) -> (V, V) {
+        unsafe {
+            if inverse {
+                (ar.fmadd(br, ai.mul(bi)), ai.fmadd(br, ar.mul(bi).neg()))
+            } else {
+                (ar.fmadd(br, ai.mul(bi).neg()), ar.fmadd(bi, ai.mul(br)))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn bfly3_v<V: SplitVec>(
+        v0r: V,
+        v0i: V,
+        v1r: V,
+        v1i: V,
+        v2r: V,
+        v2i: V,
+        neg_half: V,
+        s: V,
+        neg_s: V,
+    ) -> [(V, V); 3] {
+        unsafe {
+            let t1r = v1r.add(v2r);
+            let t1i = v1i.add(v2i);
+            let t2r = v1r.sub(v2r);
+            let t2i = v1i.sub(v2i);
+
+            let m1r = neg_half.fmadd(t1r, v0r);
+            let m1i = neg_half.fmadd(t1i, v0i);
+            let m2r = neg_s.mul(t2i);
+            let m2i = s.mul(t2r);
+
+            [
+                (v0r.add(t1r), v0i.add(t1i)),
+                (m1r.add(m2r), m1i.add(m2i)),
+                (m1r.sub(m2r), m1i.sub(m2i)),
+            ]
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn bfly4_v<V: SplitVec>(
+        v0r: V,
+        v0i: V,
+        v1r: V,
+        v1i: V,
+        v2r: V,
+        v2i: V,
+        v3r: V,
+        v3i: V,
+        inverse: bool,
+    ) -> [(V, V); 4] {
+        unsafe {
+            let t0r = v0r.add(v2r);
+            let t0i = v0i.add(v2i);
+            let t1r = v0r.sub(v2r);
+            let t1i = v0i.sub(v2i);
+            let t2r = v1r.add(v3r);
+            let t2i = v1i.add(v3i);
+            let t3r = v1r.sub(v3r);
+            let t3i = v1i.sub(v3i);
+
+            let (rot_r, rot_i) = if inverse {
+                (t3i.neg(), t3r)
+            } else {
+                (t3i, t3r.neg())
+            };
+
+            [
+                (t0r.add(t2r), t0i.add(t2i)),
+                (t1r.add(rot_r), t1i.add(rot_i)),
+                (t0r.sub(t2r), t0i.sub(t2i)),
+                (t1r.sub(rot_r), t1i.sub(rot_i)),
+            ]
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn bfly5_v<V: SplitVec>(
+        v: [(V, V); 5],
+        c1: V,
+        c2: V,
+        s1: V,
+        s2: V,
+        neg_s1: V,
+    ) -> [(V, V); 5] {
+        unsafe {
+            let t1r = v[1].0.add(v[4].0);
+            let t1i = v[1].1.add(v[4].1);
+            let t2r = v[2].0.add(v[3].0);
+            let t2i = v[2].1.add(v[3].1);
+            let t3r = v[1].0.sub(v[4].0);
+            let t3i = v[1].1.sub(v[4].1);
+            let t4r = v[2].0.sub(v[3].0);
+            let t4i = v[2].1.sub(v[3].1);
+
+            let r1r = c2.fmadd(t2r, c1.fmadd(t1r, v[0].0));
+            let r1i = c2.fmadd(t2i, c1.fmadd(t1i, v[0].1));
+            let r2r = c1.fmadd(t2r, c2.fmadd(t1r, v[0].0));
+            let r2i = c1.fmadd(t2i, c2.fmadd(t1i, v[0].1));
+
+            let u1r = s2.fmadd(t4r, s1.mul(t3r));
+            let u1i = s2.fmadd(t4i, s1.mul(t3i));
+            let i1r = u1i.neg();
+            let i1i = u1r;
+
+            let u2r = neg_s1.fmadd(t4r, s2.mul(t3r));
+            let u2i = neg_s1.fmadd(t4i, s2.mul(t3i));
+            let i2r = u2i.neg();
+            let i2i = u2r;
+
+            [
+                (v[0].0.add(t1r.add(t2r)), v[0].1.add(t1i.add(t2i))),
+                (r1r.add(i1r), r1i.add(i1i)),
+                (r2r.add(i2r), r2i.add(i2i)),
+                (r2r.sub(i2r), r2i.sub(i2i)),
+                (r1r.sub(i1r), r1i.sub(i1i)),
+            ]
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn bfly7_v<V: SplitVec>(
+        v: [(V, V); 7],
+        c1: V,
+        c2: V,
+        c3: V,
+        s1: V,
+        s2: V,
+        s3: V,
+        neg_s1: V,
+        neg_s3: V,
+    ) -> [(V, V); 7] {
+        unsafe {
+            let t1r = v[1].0.add(v[6].0);
+            let t1i = v[1].1.add(v[6].1);
+            let t2r = v[2].0.add(v[5].0);
+            let t2i = v[2].1.add(v[5].1);
+            let t3r = v[3].0.add(v[4].0);
+            let t3i = v[3].1.add(v[4].1);
+
+            let d1r = v[1].0.sub(v[6].0);
+            let d1i = v[1].1.sub(v[6].1);
+            let d2r = v[2].0.sub(v[5].0);
+            let d2i = v[2].1.sub(v[5].1);
+            let d3r = v[3].0.sub(v[4].0);
+            let d3i = v[3].1.sub(v[4].1);
+
+            let r1r = c3.fmadd(t3r, c2.fmadd(t2r, c1.fmadd(t1r, v[0].0)));
+            let r1i = c3.fmadd(t3i, c2.fmadd(t2i, c1.fmadd(t1i, v[0].1)));
+            let r2r = c1.fmadd(t3r, c3.fmadd(t2r, c2.fmadd(t1r, v[0].0)));
+            let r2i = c1.fmadd(t3i, c3.fmadd(t2i, c2.fmadd(t1i, v[0].1)));
+            let r3r = c2.fmadd(t3r, c1.fmadd(t2r, c3.fmadd(t1r, v[0].0)));
+            let r3i = c2.fmadd(t3i, c1.fmadd(t2i, c3.fmadd(t1i, v[0].1)));
+
+            let u1r = s3.fmadd(d3r, s2.fmadd(d2r, s1.mul(d1r)));
+            let u1i = s3.fmadd(d3i, s2.fmadd(d2i, s1.mul(d1i)));
+            let i1r = u1i.neg();
+            let i1i = u1r;
+
+            let u2r = neg_s1.fmadd(d3r, neg_s3.fmadd(d2r, s2.mul(d1r)));
+            let u2i = neg_s1.fmadd(d3i, neg_s3.fmadd(d2i, s2.mul(d1i)));
+            let i2r = u2i.neg();
+            let i2i = u2r;
+
+            let u3r = s2.fmadd(d3r, neg_s1.fmadd(d2r, s3.mul(d1r)));
+            let u3i = s2.fmadd(d3i, neg_s1.fmadd(d2i, s3.mul(d1i)));
+            let i3r = u3i.neg();
+            let i3i = u3r;
+
+            [
+                (
+                    v[0].0.add(t1r.add(t2r).add(t3r)),
+                    v[0].1.add(t1i.add(t2i).add(t3i)),
+                ),
+                (r1r.add(i1r), r1i.add(i1i)),
+                (r2r.add(i2r), r2i.add(i2i)),
+                (r3r.add(i3r), r3i.add(i3i)),
+                (r3r.sub(i3r), r3i.sub(i3i)),
+                (r2r.sub(i2r), r2i.sub(i2i)),
+                (r1r.sub(i1r), r1i.sub(i1i)),
+            ]
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn bfly8_v<V: SplitVec>(v: [(V, V); 8], c: V, neg_c: V, inverse: bool) -> [(V, V); 8] {
+        unsafe {
+            let e = bfly4_v(
+                v[0].0, v[0].1, v[2].0, v[2].1, v[4].0, v[4].1, v[6].0, v[6].1, inverse,
+            );
+            let o = bfly4_v(
+                v[1].0, v[1].1, v[3].0, v[3].1, v[5].0, v[5].1, v[7].0, v[7].1, inverse,
+            );
+
+            let (u1, u2, u3) = if inverse {
+                (
+                    (c.mul(o[1].0.sub(o[1].1)), c.mul(o[1].1.add(o[1].0))),
+                    (o[2].1.neg(), o[2].0),
+                    (neg_c.mul(o[3].0.add(o[3].1)), c.mul(o[3].0.sub(o[3].1))),
+                )
+            } else {
+                (
+                    (c.mul(o[1].0.add(o[1].1)), c.mul(o[1].1.sub(o[1].0))),
+                    (o[2].1, o[2].0.neg()),
+                    (c.mul(o[3].1.sub(o[3].0)), neg_c.mul(o[3].0.add(o[3].1))),
+                )
+            };
+
+            [
+                (e[0].0.add(o[0].0), e[0].1.add(o[0].1)),
+                (e[1].0.add(u1.0), e[1].1.add(u1.1)),
+                (e[2].0.add(u2.0), e[2].1.add(u2.1)),
+                (e[3].0.add(u3.0), e[3].1.add(u3.1)),
+                (e[0].0.sub(o[0].0), e[0].1.sub(o[0].1)),
+                (e[1].0.sub(u1.0), e[1].1.sub(u1.1)),
+                (e[2].0.sub(u2.0), e[2].1.sub(u2.1)),
+                (e[3].0.sub(u3.0), e[3].1.sub(u3.1)),
+            ]
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn bfly16_v<V: SplitVec>(v: [(V, V); 16], inverse: bool) -> [(V, V); 16] {
+        unsafe {
+            let c8 = V::splat(V::Scalar::from_f64(0.923_879_532_511_286_7));
+            let s8 = V::splat(V::Scalar::from_f64(0.382_683_432_365_089_8));
+            let sq = V::splat(V::Scalar::from_f64(core::f64::consts::FRAC_1_SQRT_2));
+
+            let c0 = bfly4_v(
+                v[0].0, v[0].1, v[4].0, v[4].1, v[8].0, v[8].1, v[12].0, v[12].1, inverse,
+            );
+            let c1 = bfly4_v(
+                v[1].0, v[1].1, v[5].0, v[5].1, v[9].0, v[9].1, v[13].0, v[13].1, inverse,
+            );
+            let c2 = bfly4_v(
+                v[2].0, v[2].1, v[6].0, v[6].1, v[10].0, v[10].1, v[14].0, v[14].1, inverse,
+            );
+            let c3 = bfly4_v(
+                v[3].0, v[3].1, v[7].0, v[7].1, v[11].0, v[11].1, v[15].0, v[15].1, inverse,
+            );
+
+            let (w1i, w2i, w3i, w6i, w9i) = if inverse {
+                (s8, sq, c8, sq, s8.neg())
+            } else {
+                (s8.neg(), sq.neg(), c8.neg(), sq.neg(), s8)
+            };
+            let neg_sq = sq.neg();
+            let neg_c8 = c8.neg();
+
+            let m11 = cmul_v(c1[1].0, c1[1].1, c8, w1i, false);
+            let m21 = cmul_v(c2[1].0, c2[1].1, sq, w2i, false);
+            let m31 = cmul_v(c3[1].0, c3[1].1, s8, w3i, false);
+
+            let m12 = cmul_v(c1[2].0, c1[2].1, sq, w2i, false);
+            let m22 = if inverse {
+                (c2[2].1.neg(), c2[2].0)
+            } else {
+                (c2[2].1, c2[2].0.neg())
+            };
+            let m32 = cmul_v(c3[2].0, c3[2].1, neg_sq, w6i, false);
+
+            let m13 = cmul_v(c1[3].0, c1[3].1, s8, w3i, false);
+            let m23 = cmul_v(c2[3].0, c2[3].1, neg_sq, w6i, false);
+            let m33 = cmul_v(c3[3].0, c3[3].1, neg_c8, w9i, false);
+
+            let r0 = bfly4_v(
+                c0[0].0, c0[0].1, c1[0].0, c1[0].1, c2[0].0, c2[0].1, c3[0].0, c3[0].1, inverse,
+            );
+            let r1 = bfly4_v(
+                c0[1].0, c0[1].1, m11.0, m11.1, m21.0, m21.1, m31.0, m31.1, inverse,
+            );
+            let r2 = bfly4_v(
+                c0[2].0, c0[2].1, m12.0, m12.1, m22.0, m22.1, m32.0, m32.1, inverse,
+            );
+            let r3 = bfly4_v(
+                c0[3].0, c0[3].1, m13.0, m13.1, m23.0, m23.1, m33.0, m33.1, inverse,
+            );
+
+            [
+                r0[0], r1[0], r2[0], r3[0], r0[1], r1[1], r2[1], r3[1], r0[2], r1[2], r2[2], r3[2],
+                r0[3], r1[3], r2[3], r3[3],
+            ]
+        }
+    }
+
+    // ---- Native SoA Stockham Stages (Generic over SplitVec) ----
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_radix2_v<V: SplitVec>(
+        src_re: &[V::Scalar],
+        src_im: &[V::Scalar],
+        dst_re: &mut [MaybeUninit<V::Scalar>],
+        dst_im: &mut [MaybeUninit<V::Scalar>],
+        m: usize,
+        q: usize,
+        twiddles: &[Complex<V::Scalar>],
+        inverse: bool,
+    ) {
+        let n = 2 * m * q;
+        assert!(
+            src_re.len() >= n
+                && src_im.len() >= n
+                && dst_re.len() >= n
+                && dst_im.len() >= n
+                && twiddles.len() >= m
+        );
+
+        let l = V::LANES;
+        let sr = src_re.as_ptr();
+        let si = src_im.as_ptr();
+        let dr = dst_re.as_mut_ptr();
+        let di = dst_im.as_mut_ptr();
+        let tp = twiddles.as_ptr();
+
+        unsafe {
+            if m == 1 {
+                let mut p = 0;
+                while p + l <= q {
+                    let ar = V::load_real(sr.add(p));
+                    let ai = V::load_real(si.add(p));
+                    let br = V::load_real(sr.add(q + p));
+                    let bi = V::load_real(si.add(q + p));
+
+                    V::store_real(dr.add(p), ar.add(br));
+                    V::store_real(di.add(p), ai.add(bi));
+                    V::store_real(dr.add(q + p), ar.sub(br));
+                    V::store_real(di.add(q + p), ai.sub(bi));
+                    p += l;
+                }
+
+                while p < q {
+                    dst_re[p].write(src_re[p] + src_re[q + p]);
+                    dst_im[p].write(src_im[p] + src_im[q + p]);
+                    dst_re[q + p].write(src_re[p] - src_re[q + p]);
+                    dst_im[q + p].write(src_im[p] - src_im[q + p]);
+                    p += 1;
+                }
+                return;
+            }
+
+            if q == 1 {
+                let mut j = 0;
+                while j + l <= m {
+                    let [ar, br_raw] = V::load_strided2(sr.add(2 * j));
+                    let [ai, bi_raw] = V::load_strided2(si.add(2 * j));
+                    let (wr, wi) = V::load_complex(tp.add(j));
+                    let (br, bi) = cmul_v(br_raw, bi_raw, wr, wi, inverse);
+
+                    V::store_real(dr.add(j), ar.add(br));
+                    V::store_real(di.add(j), ai.add(bi));
+                    V::store_real(dr.add(m + j), ar.sub(br));
+                    V::store_real(di.add(m + j), ai.sub(bi));
+                    j += l;
+                }
+
+                while j < m {
+                    let a = Complex::new(src_re[2 * j], src_im[2 * j]);
+                    let b = cmul_dir(
+                        Complex::new(src_re[2 * j + 1], src_im[2 * j + 1]),
+                        twiddles[j],
+                        inverse,
+                    );
+                    dst_re[j].write(a.re + b.re);
+                    dst_im[j].write(a.im + b.im);
+                    dst_re[m + j].write(a.re - b.re);
+                    dst_im[m + j].write(a.im - b.im);
+                    j += 1;
+                }
+                return;
+            }
+
+            let qm = m * q;
+            let stride = 2 * q;
+
+            for (j, &w) in twiddles.iter().enumerate().take(m) {
+                let wr = V::splat(w.re);
+                let wi = V::splat(w.im);
+                let sb = j * stride;
+                let d0 = j * q;
+                let d1 = qm + d0;
+                let mut p = 0;
+
+                while p + l <= q {
+                    let ar = V::load_real(sr.add(sb + p));
+                    let ai = V::load_real(si.add(sb + p));
+                    let xr = V::load_real(sr.add(sb + q + p));
+                    let xi = V::load_real(si.add(sb + q + p));
+                    let (br, bi) = cmul_v(xr, xi, wr, wi, inverse);
+
+                    V::store_real(dr.add(d0 + p), ar.add(br));
+                    V::store_real(di.add(d0 + p), ai.add(bi));
+                    V::store_real(dr.add(d1 + p), ar.sub(br));
+                    V::store_real(di.add(d1 + p), ai.sub(bi));
+                    p += l;
+                }
+
+                while p < q {
+                    let a = Complex::new(src_re[sb + p], src_im[sb + p]);
+                    let b = cmul_dir(
+                        Complex::new(src_re[sb + q + p], src_im[sb + q + p]),
+                        w,
+                        inverse,
+                    );
+                    dst_re[d0 + p].write(a.re + b.re);
+                    dst_im[d0 + p].write(a.im + b.im);
+                    dst_re[d1 + p].write(a.re - b.re);
+                    dst_im[d1 + p].write(a.im - b.im);
+                    p += 1;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_radix3_v<V: SplitVec>(
+        src_re: &[V::Scalar],
+        src_im: &[V::Scalar],
+        dst_re: &mut [MaybeUninit<V::Scalar>],
+        dst_im: &mut [MaybeUninit<V::Scalar>],
+        m: usize,
+        q: usize,
+        twiddles: &[Complex<V::Scalar>],
+        inverse: bool,
+    ) {
+        let n = 3 * m * q;
+        assert!(
+            src_re.len() >= n
+                && src_im.len() >= n
+                && dst_re.len() >= n
+                && dst_im.len() >= n
+                && twiddles.len() >= 2 * m
+        );
+
+        let l = V::LANES;
+        let sr = src_re.as_ptr();
+        let si = src_im.as_ptr();
+        let dr = dst_re.as_mut_ptr();
+        let di = dst_im.as_mut_ptr();
+        let tp = twiddles.as_ptr();
+
+        let neg_half_s = V::Scalar::from_f64(-0.5);
+        let sqrt3_2 = V::Scalar::from_f64(0.866_025_403_784_438_6);
+        let s_s = if inverse { sqrt3_2 } else { -sqrt3_2 };
+
+        unsafe {
+            let neg_half = V::splat(neg_half_s);
+            let s = V::splat(s_s);
+            let neg_s = V::splat(-s_s);
+
+            if m == 1 {
+                let mut p = 0;
+                while p + l <= q {
+                    let y = bfly3_v(
+                        V::load_real(sr.add(p)),
+                        V::load_real(si.add(p)),
+                        V::load_real(sr.add(q + p)),
+                        V::load_real(si.add(q + p)),
+                        V::load_real(sr.add(2 * q + p)),
+                        V::load_real(si.add(2 * q + p)),
+                        neg_half,
+                        s,
+                        neg_s,
+                    );
+
+                    for (t, &(yr, yi)) in y.iter().enumerate() {
+                        V::store_real(dr.add(t * q + p), yr);
+                        V::store_real(di.add(t * q + p), yi);
+                    }
+                    p += l;
+                }
+
+                while p < q {
+                    let y = radix3_bfly(
+                        Complex::new(src_re[p], src_im[p]),
+                        Complex::new(src_re[q + p], src_im[q + p]),
+                        Complex::new(src_re[2 * q + p], src_im[2 * q + p]),
+                        neg_half_s,
+                        s_s,
+                    );
+                    for (t, &yt) in y.iter().enumerate() {
+                        dst_re[t * q + p].write(yt.re);
+                        dst_im[t * q + p].write(yt.im);
+                    }
+                    p += 1;
+                }
+                return;
+            }
+
+            if q == 1 {
+                let mut j = 0;
+                while j + l <= m {
+                    let vr = V::load_strided3(sr.add(3 * j));
+                    let vi = V::load_strided3(si.add(3 * j));
+                    let (w1r, w1i) = V::gather_complex::<2>(tp.add(2 * j));
+                    let (w2r, w2i) = V::gather_complex::<2>(tp.add(2 * j + 1));
+                    let (v1r, v1i) = cmul_v(vr[1], vi[1], w1r, w1i, inverse);
+                    let (v2r, v2i) = cmul_v(vr[2], vi[2], w2r, w2i, inverse);
+
+                    let y = bfly3_v(vr[0], vi[0], v1r, v1i, v2r, v2i, neg_half, s, neg_s);
+
+                    for (t, &(yr, yi)) in y.iter().enumerate() {
+                        V::store_real(dr.add(t * m + j), yr);
+                        V::store_real(di.add(t * m + j), yi);
+                    }
+                    j += l;
+                }
+
+                while j < m {
+                    let b = 3 * j;
+                    let y = radix3_bfly(
+                        Complex::new(src_re[b], src_im[b]),
+                        cmul_dir(
+                            Complex::new(src_re[b + 1], src_im[b + 1]),
+                            twiddles[2 * j],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[b + 2], src_im[b + 2]),
+                            twiddles[2 * j + 1],
+                            inverse,
+                        ),
+                        neg_half_s,
+                        s_s,
+                    );
+                    for (t, &yt) in y.iter().enumerate() {
+                        dst_re[t * m + j].write(yt.re);
+                        dst_im[t * m + j].write(yt.im);
+                    }
+                    j += 1;
+                }
+                return;
+            }
+
+            let qm = m * q;
+            let stride = 3 * q;
+
+            for j in 0..m {
+                let w1 = twiddles[2 * j];
+                let w2 = twiddles[2 * j + 1];
+                let (w1r, w1i) = (V::splat(w1.re), V::splat(w1.im));
+                let (w2r, w2i) = (V::splat(w2.re), V::splat(w2.im));
+                let sb = j * stride;
+                let d0 = j * q;
+                let mut p = 0;
+
+                while p + l <= q {
+                    let v0r = V::load_real(sr.add(sb + p));
+                    let v0i = V::load_real(si.add(sb + p));
+                    let (v1r, v1i) = cmul_v(
+                        V::load_real(sr.add(sb + q + p)),
+                        V::load_real(si.add(sb + q + p)),
+                        w1r,
+                        w1i,
+                        inverse,
+                    );
+                    let (v2r, v2i) = cmul_v(
+                        V::load_real(sr.add(sb + 2 * q + p)),
+                        V::load_real(si.add(sb + 2 * q + p)),
+                        w2r,
+                        w2i,
+                        inverse,
+                    );
+
+                    let y = bfly3_v(v0r, v0i, v1r, v1i, v2r, v2i, neg_half, s, neg_s);
+
+                    for (t, &(yr, yi)) in y.iter().enumerate() {
+                        V::store_real(dr.add(t * qm + d0 + p), yr);
+                        V::store_real(di.add(t * qm + d0 + p), yi);
+                    }
+                    p += l;
+                }
+
+                while p < q {
+                    let y = radix3_bfly(
+                        Complex::new(src_re[sb + p], src_im[sb + p]),
+                        cmul_dir(
+                            Complex::new(src_re[sb + q + p], src_im[sb + q + p]),
+                            w1,
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[sb + 2 * q + p], src_im[sb + 2 * q + p]),
+                            w2,
+                            inverse,
+                        ),
+                        neg_half_s,
+                        s_s,
+                    );
+                    for (t, &yt) in y.iter().enumerate() {
+                        dst_re[t * qm + d0 + p].write(yt.re);
+                        dst_im[t * qm + d0 + p].write(yt.im);
+                    }
+                    p += 1;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_radix4_v<V: SplitVec>(
+        src_re: &[V::Scalar],
+        src_im: &[V::Scalar],
+        dst_re: &mut [MaybeUninit<V::Scalar>],
+        dst_im: &mut [MaybeUninit<V::Scalar>],
+        m: usize,
+        q: usize,
+        twiddles: &[Complex<V::Scalar>],
+        inverse: bool,
+    ) {
+        let n = 4 * m * q;
+        assert!(
+            src_re.len() >= n
+                && src_im.len() >= n
+                && dst_re.len() >= n
+                && dst_im.len() >= n
+                && twiddles.len() >= 3 * m
+        );
+
+        let l = V::LANES;
+        let sr = src_re.as_ptr();
+        let si = src_im.as_ptr();
+        let dr = dst_re.as_mut_ptr();
+        let di = dst_im.as_mut_ptr();
+        let tp = twiddles.as_ptr();
+
+        unsafe {
+            if m == 1 {
+                let mut p = 0;
+                while p + l <= q {
+                    let y = bfly4_v(
+                        V::load_real(sr.add(p)),
+                        V::load_real(si.add(p)),
+                        V::load_real(sr.add(q + p)),
+                        V::load_real(si.add(q + p)),
+                        V::load_real(sr.add(2 * q + p)),
+                        V::load_real(si.add(2 * q + p)),
+                        V::load_real(sr.add(3 * q + p)),
+                        V::load_real(si.add(3 * q + p)),
+                        inverse,
+                    );
+
+                    for (t, &(yr, yi)) in y.iter().enumerate() {
+                        V::store_real(dr.add(t * q + p), yr);
+                        V::store_real(di.add(t * q + p), yi);
+                    }
+                    p += l;
+                }
+
+                while p < q {
+                    let y = bfly4_soa(
+                        Complex::new(src_re[p], src_im[p]),
+                        Complex::new(src_re[q + p], src_im[q + p]),
+                        Complex::new(src_re[2 * q + p], src_im[2 * q + p]),
+                        Complex::new(src_re[3 * q + p], src_im[3 * q + p]),
+                        inverse,
+                    );
+                    for (t, &yt) in y.iter().enumerate() {
+                        dst_re[t * q + p].write(yt.re);
+                        dst_im[t * q + p].write(yt.im);
+                    }
+                    p += 1;
+                }
+                return;
+            }
+
+            if q == 1 {
+                let mut j = 0;
+                while j + l <= m {
+                    let vr = V::load_strided4(sr.add(4 * j));
+                    let vi = V::load_strided4(si.add(4 * j));
+                    let (w1r, w1i) = V::gather_complex::<3>(tp.add(3 * j));
+                    let (w2r, w2i) = V::gather_complex::<3>(tp.add(3 * j + 1));
+                    let (w3r, w3i) = V::gather_complex::<3>(tp.add(3 * j + 2));
+
+                    let (v1r, v1i) = cmul_v(vr[1], vi[1], w1r, w1i, inverse);
+                    let (v2r, v2i) = cmul_v(vr[2], vi[2], w2r, w2i, inverse);
+                    let (v3r, v3i) = cmul_v(vr[3], vi[3], w3r, w3i, inverse);
+
+                    let y = bfly4_v(vr[0], vi[0], v1r, v1i, v2r, v2i, v3r, v3i, inverse);
+
+                    for (t, &(yr, yi)) in y.iter().enumerate() {
+                        V::store_real(dr.add(t * m + j), yr);
+                        V::store_real(di.add(t * m + j), yi);
+                    }
+                    j += l;
+                }
+
+                while j < m {
+                    let b = 4 * j;
+                    let tb = 3 * j;
+                    let y = bfly4_soa(
+                        Complex::new(src_re[b], src_im[b]),
+                        cmul_dir(
+                            Complex::new(src_re[b + 1], src_im[b + 1]),
+                            twiddles[tb],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[b + 2], src_im[b + 2]),
+                            twiddles[tb + 1],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[b + 3], src_im[b + 3]),
+                            twiddles[tb + 2],
+                            inverse,
+                        ),
+                        inverse,
+                    );
+                    for (t, &yt) in y.iter().enumerate() {
+                        dst_re[t * m + j].write(yt.re);
+                        dst_im[t * m + j].write(yt.im);
+                    }
+                    j += 1;
+                }
+                return;
+            }
+
+            let qm = m * q;
+            let stride = 4 * q;
+
+            for j in 0..m {
+                let tb = 3 * j;
+                let w1 = twiddles[tb];
+                let w2 = twiddles[tb + 1];
+                let w3 = twiddles[tb + 2];
+                let (w1r, w1i) = (V::splat(w1.re), V::splat(w1.im));
+                let (w2r, w2i) = (V::splat(w2.re), V::splat(w2.im));
+                let (w3r, w3i) = (V::splat(w3.re), V::splat(w3.im));
+                let sb = j * stride;
+                let d0 = j * q;
+                let mut p = 0;
+
+                while p + l <= q {
+                    let v0r = V::load_real(sr.add(sb + p));
+                    let v0i = V::load_real(si.add(sb + p));
+                    let (v1r, v1i) = cmul_v(
+                        V::load_real(sr.add(sb + q + p)),
+                        V::load_real(si.add(sb + q + p)),
+                        w1r,
+                        w1i,
+                        inverse,
+                    );
+                    let (v2r, v2i) = cmul_v(
+                        V::load_real(sr.add(sb + 2 * q + p)),
+                        V::load_real(si.add(sb + 2 * q + p)),
+                        w2r,
+                        w2i,
+                        inverse,
+                    );
+                    let (v3r, v3i) = cmul_v(
+                        V::load_real(sr.add(sb + 3 * q + p)),
+                        V::load_real(si.add(sb + 3 * q + p)),
+                        w3r,
+                        w3i,
+                        inverse,
+                    );
+
+                    let y = bfly4_v(v0r, v0i, v1r, v1i, v2r, v2i, v3r, v3i, inverse);
+
+                    for (t, &(yr, yi)) in y.iter().enumerate() {
+                        V::store_real(dr.add(t * qm + d0 + p), yr);
+                        V::store_real(di.add(t * qm + d0 + p), yi);
+                    }
+                    p += l;
+                }
+
+                while p < q {
+                    let y = bfly4_soa(
+                        Complex::new(src_re[sb + p], src_im[sb + p]),
+                        cmul_dir(
+                            Complex::new(src_re[sb + q + p], src_im[sb + q + p]),
+                            w1,
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[sb + 2 * q + p], src_im[sb + 2 * q + p]),
+                            w2,
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[sb + 3 * q + p], src_im[sb + 3 * q + p]),
+                            w3,
+                            inverse,
+                        ),
+                        inverse,
+                    );
+                    for (t, &yt) in y.iter().enumerate() {
+                        dst_re[t * qm + d0 + p].write(yt.re);
+                        dst_im[t * qm + d0 + p].write(yt.im);
+                    }
+                    p += 1;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_radix5_v<V: SplitVec>(
+        src_re: &[V::Scalar],
+        src_im: &[V::Scalar],
+        dst_re: &mut [MaybeUninit<V::Scalar>],
+        dst_im: &mut [MaybeUninit<V::Scalar>],
+        m: usize,
+        q: usize,
+        twiddles: &[Complex<V::Scalar>],
+        inverse: bool,
+    ) {
+        let n = 5 * m * q;
+        assert!(
+            src_re.len() >= n
+                && src_im.len() >= n
+                && dst_re.len() >= n
+                && dst_im.len() >= n
+                && twiddles.len() >= 4 * m
+        );
+
+        let l = V::LANES;
+        let sr = src_re.as_ptr();
+        let si = src_im.as_ptr();
+        let dr = dst_re.as_mut_ptr();
+        let di = dst_im.as_mut_ptr();
+        let tp = twiddles.as_ptr();
+
+        let c1_s = V::Scalar::from_f64(0.309_016_994_374_947_45);
+        let c2_s = V::Scalar::from_f64(-0.809_016_994_374_947_5);
+        let s1_abs = V::Scalar::from_f64(0.951_056_516_295_153_5);
+        let s2_abs = V::Scalar::from_f64(0.587_785_252_292_473_1);
+        let (s1_s, s2_s) = if inverse {
+            (s1_abs, s2_abs)
+        } else {
+            (-s1_abs, -s2_abs)
+        };
+
+        unsafe {
+            let (c1, c2) = (V::splat(c1_s), V::splat(c2_s));
+            let (s1, s2, neg_s1) = (V::splat(s1_s), V::splat(s2_s), V::splat(-s1_s));
+
+            if m == 1 {
+                let mut p = 0;
+                while p + l <= q {
+                    let v0 = (V::load_real(sr.add(p)), V::load_real(si.add(p)));
+                    let mut v = [v0; 5];
+                    for (t, slot) in v.iter_mut().enumerate().skip(1) {
+                        *slot = (
+                            V::load_real(sr.add(t * q + p)),
+                            V::load_real(si.add(t * q + p)),
+                        );
+                    }
+
+                    let y = bfly5_v(v, c1, c2, s1, s2, neg_s1);
+
+                    for (t, &(yr, yi)) in y.iter().enumerate() {
+                        V::store_real(dr.add(t * q + p), yr);
+                        V::store_real(di.add(t * q + p), yi);
+                    }
+                    p += l;
+                }
+
+                while p < q {
+                    let y = radix5_butterfly(
+                        Complex::new(src_re[p], src_im[p]),
+                        Complex::new(src_re[q + p], src_im[q + p]),
+                        Complex::new(src_re[2 * q + p], src_im[2 * q + p]),
+                        Complex::new(src_re[3 * q + p], src_im[3 * q + p]),
+                        Complex::new(src_re[4 * q + p], src_im[4 * q + p]),
+                        c1_s,
+                        c2_s,
+                        s1_s,
+                        s2_s,
+                    );
+                    for (t, &yt) in y.iter().enumerate() {
+                        dst_re[t * q + p].write(yt.re);
+                        dst_im[t * q + p].write(yt.im);
+                    }
+                    p += 1;
+                }
+                return;
+            }
+
+            if q == 1 {
+                let mut j = 0;
+                while j + l <= m {
+                    let v0 = (
+                        V::gather_real::<5>(sr.add(5 * j)),
+                        V::gather_real::<5>(si.add(5 * j)),
+                    );
+                    let mut v = [v0; 5];
+                    for (t, slot) in v.iter_mut().enumerate().skip(1) {
+                        let xr = V::gather_real::<5>(sr.add(5 * j + t));
+                        let xi = V::gather_real::<5>(si.add(5 * j + t));
+                        let (wr, wi) = V::gather_complex::<4>(tp.add(4 * j + t - 1));
+                        *slot = cmul_v(xr, xi, wr, wi, inverse);
+                    }
+
+                    let y = bfly5_v(v, c1, c2, s1, s2, neg_s1);
+
+                    for (t, &(yr, yi)) in y.iter().enumerate() {
+                        V::store_real(dr.add(t * m + j), yr);
+                        V::store_real(di.add(t * m + j), yi);
+                    }
+                    j += l;
+                }
+
+                while j < m {
+                    let b = 5 * j;
+                    let tb = 4 * j;
+                    let y = radix5_butterfly(
+                        Complex::new(src_re[b], src_im[b]),
+                        cmul_dir(
+                            Complex::new(src_re[b + 1], src_im[b + 1]),
+                            twiddles[tb],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[b + 2], src_im[b + 2]),
+                            twiddles[tb + 1],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[b + 3], src_im[b + 3]),
+                            twiddles[tb + 2],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[b + 4], src_im[b + 4]),
+                            twiddles[tb + 3],
+                            inverse,
+                        ),
+                        c1_s,
+                        c2_s,
+                        s1_s,
+                        s2_s,
+                    );
+                    for (t, &yt) in y.iter().enumerate() {
+                        dst_re[t * m + j].write(yt.re);
+                        dst_im[t * m + j].write(yt.im);
+                    }
+                    j += 1;
+                }
+                return;
+            }
+
+            let qm = m * q;
+            let stride = 5 * q;
+
+            for j in 0..m {
+                let tb = 4 * j;
+                let ws = [
+                    twiddles[tb],
+                    twiddles[tb + 1],
+                    twiddles[tb + 2],
+                    twiddles[tb + 3],
+                ];
+                let sb = j * stride;
+                let d0 = j * q;
+                let mut p = 0;
+
+                while p + l <= q {
+                    let v0 = (V::load_real(sr.add(sb + p)), V::load_real(si.add(sb + p)));
+                    let mut v = [v0; 5];
+                    for t in 1..5usize {
+                        let xr = V::load_real(sr.add(sb + t * q + p));
+                        let xi = V::load_real(si.add(sb + t * q + p));
+                        let w = ws[t - 1];
+                        v[t] = cmul_v(xr, xi, V::splat(w.re), V::splat(w.im), inverse);
+                    }
+
+                    let y = bfly5_v(v, c1, c2, s1, s2, neg_s1);
+
+                    for (t, &(yr, yi)) in y.iter().enumerate() {
+                        V::store_real(dr.add(t * qm + d0 + p), yr);
+                        V::store_real(di.add(t * qm + d0 + p), yi);
+                    }
+                    p += l;
+                }
+
+                while p < q {
+                    let y = radix5_butterfly(
+                        Complex::new(src_re[sb + p], src_im[sb + p]),
+                        cmul_dir(
+                            Complex::new(src_re[sb + q + p], src_im[sb + q + p]),
+                            ws[0],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[sb + 2 * q + p], src_im[sb + 2 * q + p]),
+                            ws[1],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[sb + 3 * q + p], src_im[sb + 3 * q + p]),
+                            ws[2],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[sb + 4 * q + p], src_im[sb + 4 * q + p]),
+                            ws[3],
+                            inverse,
+                        ),
+                        c1_s,
+                        c2_s,
+                        s1_s,
+                        s2_s,
+                    );
+                    for (t, &yt) in y.iter().enumerate() {
+                        dst_re[t * qm + d0 + p].write(yt.re);
+                        dst_im[t * qm + d0 + p].write(yt.im);
+                    }
+                    p += 1;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_radix7_v<V: SplitVec>(
+        src_re: &[V::Scalar],
+        src_im: &[V::Scalar],
+        dst_re: &mut [MaybeUninit<V::Scalar>],
+        dst_im: &mut [MaybeUninit<V::Scalar>],
+        m: usize,
+        q: usize,
+        twiddles: &[Complex<V::Scalar>],
+        inverse: bool,
+    ) {
+        let n = 7 * m * q;
+        assert!(
+            src_re.len() >= n
+                && src_im.len() >= n
+                && dst_re.len() >= n
+                && dst_im.len() >= n
+                && twiddles.len() >= 6 * m
+        );
+
+        let l = V::LANES;
+        let sr = src_re.as_ptr();
+        let si = src_im.as_ptr();
+        let dr = dst_re.as_mut_ptr();
+        let di = dst_im.as_mut_ptr();
+        let tp = twiddles.as_ptr();
+
+        let c1_s = V::Scalar::from_f64(6.234_898_018_587_336e-1);
+        let c2_s = V::Scalar::from_f64(-2.225_209_339_563_143_4e-1);
+        let c3_s = V::Scalar::from_f64(-9.009_688_679_024_19e-1);
+        let s1_abs = V::Scalar::from_f64(7.818_314_824_680_298e-1);
+        let s2_abs = V::Scalar::from_f64(9.749_279_121_818_236e-1);
+        let s3_abs = V::Scalar::from_f64(4.338_837_391_175_582_3e-1);
+        let (s1_s, s2_s, s3_s) = if inverse {
+            (s1_abs, s2_abs, s3_abs)
+        } else {
+            (-s1_abs, -s2_abs, -s3_abs)
+        };
+
+        unsafe {
+            let (c1, c2, c3) = (V::splat(c1_s), V::splat(c2_s), V::splat(c3_s));
+            let (s1, s2, s3) = (V::splat(s1_s), V::splat(s2_s), V::splat(s3_s));
+            let (neg_s1, neg_s3) = (V::splat(-s1_s), V::splat(-s3_s));
+
+            if m == 1 {
+                let mut p = 0;
+                while p + l <= q {
+                    let v0 = (V::load_real(sr.add(p)), V::load_real(si.add(p)));
+                    let mut v = [v0; 7];
+                    for (t, slot) in v.iter_mut().enumerate().skip(1) {
+                        *slot = (
+                            V::load_real(sr.add(t * q + p)),
+                            V::load_real(si.add(t * q + p)),
+                        );
+                    }
+
+                    let y = bfly7_v(v, c1, c2, c3, s1, s2, s3, neg_s1, neg_s3);
+
+                    for (t, &(yr, yi)) in y.iter().enumerate() {
+                        V::store_real(dr.add(t * q + p), yr);
+                        V::store_real(di.add(t * q + p), yi);
+                    }
+                    p += l;
+                }
+
+                while p < q {
+                    let y = radix7_butterfly(
+                        Complex::new(src_re[p], src_im[p]),
+                        Complex::new(src_re[q + p], src_im[q + p]),
+                        Complex::new(src_re[2 * q + p], src_im[2 * q + p]),
+                        Complex::new(src_re[3 * q + p], src_im[3 * q + p]),
+                        Complex::new(src_re[4 * q + p], src_im[4 * q + p]),
+                        Complex::new(src_re[5 * q + p], src_im[5 * q + p]),
+                        Complex::new(src_re[6 * q + p], src_im[6 * q + p]),
+                        c1_s,
+                        c2_s,
+                        c3_s,
+                        s1_s,
+                        s2_s,
+                        s3_s,
+                    );
+                    for (t, &yt) in y.iter().enumerate() {
+                        dst_re[t * q + p].write(yt.re);
+                        dst_im[t * q + p].write(yt.im);
+                    }
+                    p += 1;
+                }
+                return;
+            }
+
+            if q == 1 {
+                let mut j = 0;
+                while j + l <= m {
+                    let v0 = (
+                        V::gather_real::<7>(sr.add(7 * j)),
+                        V::gather_real::<7>(si.add(7 * j)),
+                    );
+                    let mut v = [v0; 7];
+                    for (t, slot) in v.iter_mut().enumerate().skip(1) {
+                        let xr = V::gather_real::<7>(sr.add(7 * j + t));
+                        let xi = V::gather_real::<7>(si.add(7 * j + t));
+                        let (wr, wi) = V::gather_complex::<6>(tp.add(6 * j + t - 1));
+                        *slot = cmul_v(xr, xi, wr, wi, inverse);
+                    }
+
+                    let y = bfly7_v(v, c1, c2, c3, s1, s2, s3, neg_s1, neg_s3);
+
+                    for (t, &(yr, yi)) in y.iter().enumerate() {
+                        V::store_real(dr.add(t * m + j), yr);
+                        V::store_real(di.add(t * m + j), yi);
+                    }
+                    j += l;
+                }
+
+                while j < m {
+                    let b = 7 * j;
+                    let tb = 6 * j;
+                    let y = radix7_butterfly(
+                        Complex::new(src_re[b], src_im[b]),
+                        cmul_dir(
+                            Complex::new(src_re[b + 1], src_im[b + 1]),
+                            twiddles[tb],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[b + 2], src_im[b + 2]),
+                            twiddles[tb + 1],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[b + 3], src_im[b + 3]),
+                            twiddles[tb + 2],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[b + 4], src_im[b + 4]),
+                            twiddles[tb + 3],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[b + 5], src_im[b + 5]),
+                            twiddles[tb + 4],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[b + 6], src_im[b + 6]),
+                            twiddles[tb + 5],
+                            inverse,
+                        ),
+                        c1_s,
+                        c2_s,
+                        c3_s,
+                        s1_s,
+                        s2_s,
+                        s3_s,
+                    );
+                    for (t, &yt) in y.iter().enumerate() {
+                        dst_re[t * m + j].write(yt.re);
+                        dst_im[t * m + j].write(yt.im);
+                    }
+                    j += 1;
+                }
+                return;
+            }
+
+            let qm = m * q;
+            let stride = 7 * q;
+
+            for j in 0..m {
+                let tb = 6 * j;
+                let ws = [
+                    twiddles[tb],
+                    twiddles[tb + 1],
+                    twiddles[tb + 2],
+                    twiddles[tb + 3],
+                    twiddles[tb + 4],
+                    twiddles[tb + 5],
+                ];
+                let sb = j * stride;
+                let d0 = j * q;
+                let mut p = 0;
+
+                while p + l <= q {
+                    let v0 = (V::load_real(sr.add(sb + p)), V::load_real(si.add(sb + p)));
+                    let mut v = [v0; 7];
+                    for (t, slot) in v.iter_mut().enumerate().skip(1) {
+                        let xr = V::load_real(sr.add(sb + t * q + p));
+                        let xi = V::load_real(si.add(sb + t * q + p));
+                        let w = ws[t - 1];
+                        *slot = cmul_v(xr, xi, V::splat(w.re), V::splat(w.im), inverse);
+                    }
+
+                    let y = bfly7_v(v, c1, c2, c3, s1, s2, s3, neg_s1, neg_s3);
+
+                    for (t, &(yr, yi)) in y.iter().enumerate() {
+                        V::store_real(dr.add(t * qm + d0 + p), yr);
+                        V::store_real(di.add(t * qm + d0 + p), yi);
+                    }
+                    p += l;
+                }
+
+                while p < q {
+                    let y = radix7_butterfly(
+                        Complex::new(src_re[sb + p], src_im[sb + p]),
+                        cmul_dir(
+                            Complex::new(src_re[sb + q + p], src_im[sb + q + p]),
+                            ws[0],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[sb + 2 * q + p], src_im[sb + 2 * q + p]),
+                            ws[1],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[sb + 3 * q + p], src_im[sb + 3 * q + p]),
+                            ws[2],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[sb + 4 * q + p], src_im[sb + 4 * q + p]),
+                            ws[3],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[sb + 5 * q + p], src_im[sb + 5 * q + p]),
+                            ws[4],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[sb + 6 * q + p], src_im[sb + 6 * q + p]),
+                            ws[5],
+                            inverse,
+                        ),
+                        c1_s,
+                        c2_s,
+                        c3_s,
+                        s1_s,
+                        s2_s,
+                        s3_s,
+                    );
+                    for (t, &yt) in y.iter().enumerate() {
+                        dst_re[t * qm + d0 + p].write(yt.re);
+                        dst_im[t * qm + d0 + p].write(yt.im);
+                    }
+                    p += 1;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_radix8_v<V: SplitVec>(
+        src_re: &[V::Scalar],
+        src_im: &[V::Scalar],
+        dst_re: &mut [MaybeUninit<V::Scalar>],
+        dst_im: &mut [MaybeUninit<V::Scalar>],
+        m: usize,
+        q: usize,
+        twiddles: &[Complex<V::Scalar>],
+        inverse: bool,
+    ) {
+        let n = 8 * m * q;
+        assert!(
+            src_re.len() >= n
+                && src_im.len() >= n
+                && dst_re.len() >= n
+                && dst_im.len() >= n
+                && twiddles.len() >= 7 * m
+        );
+
+        let l = V::LANES;
+        let sr = src_re.as_ptr();
+        let si = src_im.as_ptr();
+        let dr = dst_re.as_mut_ptr();
+        let di = dst_im.as_mut_ptr();
+        let tp = twiddles.as_ptr();
+
+        let c_s = V::Scalar::from_f64(core::f64::consts::FRAC_1_SQRT_2);
+        let neg_c_s = -c_s;
+
+        unsafe {
+            let (cv, neg_cv) = (V::splat(c_s), V::splat(neg_c_s));
+
+            if m == 1 {
+                let mut p = 0;
+                while p + l <= q {
+                    let v0 = (V::load_real(sr.add(p)), V::load_real(si.add(p)));
+                    let mut v = [v0; 8];
+                    for (t, slot) in v.iter_mut().enumerate().skip(1) {
+                        *slot = (
+                            V::load_real(sr.add(t * q + p)),
+                            V::load_real(si.add(t * q + p)),
+                        );
+                    }
+
+                    let y = bfly8_v(v, cv, neg_cv, inverse);
+
+                    for (t, &(yr, yi)) in y.iter().enumerate() {
+                        V::store_real(dr.add(t * q + p), yr);
+                        V::store_real(di.add(t * q + p), yi);
+                    }
+                    p += l;
+                }
+
+                while p < q {
+                    let y = radix8_butterfly(
+                        Complex::new(src_re[p], src_im[p]),
+                        Complex::new(src_re[q + p], src_im[q + p]),
+                        Complex::new(src_re[2 * q + p], src_im[2 * q + p]),
+                        Complex::new(src_re[3 * q + p], src_im[3 * q + p]),
+                        Complex::new(src_re[4 * q + p], src_im[4 * q + p]),
+                        Complex::new(src_re[5 * q + p], src_im[5 * q + p]),
+                        Complex::new(src_re[6 * q + p], src_im[6 * q + p]),
+                        Complex::new(src_re[7 * q + p], src_im[7 * q + p]),
+                        c_s,
+                        neg_c_s,
+                        inverse,
+                    );
+                    for (t, &yt) in y.iter().enumerate() {
+                        dst_re[t * q + p].write(yt.re);
+                        dst_im[t * q + p].write(yt.im);
+                    }
+                    p += 1;
+                }
+                return;
+            }
+
+            if q == 1 {
+                let mut j = 0;
+                while j + l <= m {
+                    let vr = V::load_strided8(sr.add(8 * j));
+                    let vi = V::load_strided8(si.add(8 * j));
+                    let mut v = [(vr[0], vi[0]); 8];
+
+                    for (t, slot) in v.iter_mut().enumerate().skip(1) {
+                        let (wr, wi) = V::gather_complex::<7>(tp.add(7 * j + t - 1));
+                        *slot = cmul_v(vr[t], vi[t], wr, wi, inverse);
+                    }
+
+                    let y = bfly8_v(v, cv, neg_cv, inverse);
+
+                    for (t, &(yr, yi)) in y.iter().enumerate() {
+                        V::store_real(dr.add(t * m + j), yr);
+                        V::store_real(di.add(t * m + j), yi);
+                    }
+                    j += l;
+                }
+
+                while j < m {
+                    let b = 8 * j;
+                    let tb = 7 * j;
+                    let y = radix8_butterfly(
+                        Complex::new(src_re[b], src_im[b]),
+                        cmul_dir(
+                            Complex::new(src_re[b + 1], src_im[b + 1]),
+                            twiddles[tb],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[b + 2], src_im[b + 2]),
+                            twiddles[tb + 1],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[b + 3], src_im[b + 3]),
+                            twiddles[tb + 2],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[b + 4], src_im[b + 4]),
+                            twiddles[tb + 3],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[b + 5], src_im[b + 5]),
+                            twiddles[tb + 4],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[b + 6], src_im[b + 6]),
+                            twiddles[tb + 5],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[b + 7], src_im[b + 7]),
+                            twiddles[tb + 6],
+                            inverse,
+                        ),
+                        c_s,
+                        neg_c_s,
+                        inverse,
+                    );
+                    for (t, &yt) in y.iter().enumerate() {
+                        dst_re[t * m + j].write(yt.re);
+                        dst_im[t * m + j].write(yt.im);
+                    }
+                    j += 1;
+                }
+                return;
+            }
+
+            let qm = m * q;
+            let stride = 8 * q;
+
+            for j in 0..m {
+                let tb = 7 * j;
+                let ws = [
+                    twiddles[tb],
+                    twiddles[tb + 1],
+                    twiddles[tb + 2],
+                    twiddles[tb + 3],
+                    twiddles[tb + 4],
+                    twiddles[tb + 5],
+                    twiddles[tb + 6],
+                ];
+                let sb = j * stride;
+                let d0 = j * q;
+                let mut p = 0;
+
+                while p + l <= q {
+                    let v0 = (V::load_real(sr.add(sb + p)), V::load_real(si.add(sb + p)));
+                    let mut v = [v0; 8];
+                    for (t, slot) in v.iter_mut().enumerate().skip(1) {
+                        let xr = V::load_real(sr.add(sb + t * q + p));
+                        let xi = V::load_real(si.add(sb + t * q + p));
+                        let w = ws[t - 1];
+                        *slot = cmul_v(xr, xi, V::splat(w.re), V::splat(w.im), inverse);
+                    }
+
+                    let y = bfly8_v(v, cv, neg_cv, inverse);
+
+                    for (t, &(yr, yi)) in y.iter().enumerate() {
+                        V::store_real(dr.add(t * qm + d0 + p), yr);
+                        V::store_real(di.add(t * qm + d0 + p), yi);
+                    }
+                    p += l;
+                }
+
+                while p < q {
+                    let y = radix8_butterfly(
+                        Complex::new(src_re[sb + p], src_im[sb + p]),
+                        cmul_dir(
+                            Complex::new(src_re[sb + q + p], src_im[sb + q + p]),
+                            ws[0],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[sb + 2 * q + p], src_im[sb + 2 * q + p]),
+                            ws[1],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[sb + 3 * q + p], src_im[sb + 3 * q + p]),
+                            ws[2],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[sb + 4 * q + p], src_im[sb + 4 * q + p]),
+                            ws[3],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[sb + 5 * q + p], src_im[sb + 5 * q + p]),
+                            ws[4],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[sb + 6 * q + p], src_im[sb + 6 * q + p]),
+                            ws[5],
+                            inverse,
+                        ),
+                        cmul_dir(
+                            Complex::new(src_re[sb + 7 * q + p], src_im[sb + 7 * q + p]),
+                            ws[6],
+                            inverse,
+                        ),
+                        c_s,
+                        neg_c_s,
+                        inverse,
+                    );
+                    for (t, &yt) in y.iter().enumerate() {
+                        dst_re[t * qm + d0 + p].write(yt.re);
+                        dst_im[t * qm + d0 + p].write(yt.im);
+                    }
+                    p += 1;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dif_split_radix4_v<V: SplitVec>(
+        src_re: &[V::Scalar],
+        src_im: &[V::Scalar],
+        dst_re: &mut [MaybeUninit<V::Scalar>],
+        dst_im: &mut [MaybeUninit<V::Scalar>],
+        m: usize,
+        dst_stride: usize,
+        twiddles: &[Complex<V::Scalar>],
+        inverse: bool,
+    ) {
+        assert!(
+            src_re.len() >= 4 * m
+                && src_im.len() >= 4 * m
+                && dst_re.len() >= 3 * dst_stride + m
+                && dst_im.len() >= 3 * dst_stride + m
+                && twiddles.len() >= 3 * m
+        );
+
+        let l = V::LANES;
+        let sr = src_re.as_ptr();
+        let si = src_im.as_ptr();
+        let dr = dst_re.as_mut_ptr();
+        let di = dst_im.as_mut_ptr();
+        let tp = twiddles.as_ptr();
+
+        unsafe {
+            let mut j = 0;
+
+            while j + l <= m {
+                let y = bfly4_v(
+                    V::load_real(sr.add(j)),
+                    V::load_real(si.add(j)),
+                    V::load_real(sr.add(m + j)),
+                    V::load_real(si.add(m + j)),
+                    V::load_real(sr.add(2 * m + j)),
+                    V::load_real(si.add(2 * m + j)),
+                    V::load_real(sr.add(3 * m + j)),
+                    V::load_real(si.add(3 * m + j)),
+                    inverse,
+                );
+
+                let (w1r, w1i) = V::load_complex(tp.add(j));
+                let (w2r, w2i) = V::load_complex(tp.add(m + j));
+                let (w3r, w3i) = V::load_complex(tp.add(2 * m + j));
+
+                let (z1r, z1i) = cmul_v(y[1].0, y[1].1, w1r, w1i, inverse);
+                let (z2r, z2i) = cmul_v(y[2].0, y[2].1, w2r, w2i, inverse);
+                let (z3r, z3i) = cmul_v(y[3].0, y[3].1, w3r, w3i, inverse);
+
+                V::store_real(dr.add(j), y[0].0);
+                V::store_real(di.add(j), y[0].1);
+                V::store_real(dr.add(dst_stride + j), z1r);
+                V::store_real(di.add(dst_stride + j), z1i);
+                V::store_real(dr.add(2 * dst_stride + j), z2r);
+                V::store_real(di.add(2 * dst_stride + j), z2i);
+                V::store_real(dr.add(3 * dst_stride + j), z3r);
+                V::store_real(di.add(3 * dst_stride + j), z3i);
+
+                j += l;
+            }
+
+            while j < m {
+                let y = bfly4_soa(
+                    Complex::new(src_re[j], src_im[j]),
+                    Complex::new(src_re[m + j], src_im[m + j]),
+                    Complex::new(src_re[2 * m + j], src_im[2 * m + j]),
+                    Complex::new(src_re[3 * m + j], src_im[3 * m + j]),
+                    inverse,
+                );
+
+                dst_re[j].write(y[0].re);
+                dst_im[j].write(y[0].im);
+
+                let z1 = cmul_dir(y[1], twiddles[j], inverse);
+                let z2 = cmul_dir(y[2], twiddles[m + j], inverse);
+                let z3 = cmul_dir(y[3], twiddles[2 * m + j], inverse);
+
+                dst_re[dst_stride + j].write(z1.re);
+                dst_im[dst_stride + j].write(z1.im);
+                dst_re[2 * dst_stride + j].write(z2.re);
+                dst_im[2 * dst_stride + j].write(z2.im);
+                dst_re[3 * dst_stride + j].write(z3.re);
+                dst_im[3 * dst_stride + j].write(z3.im);
+
+                j += 1;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dif_split_radix8_v<V: SplitVec>(
+        src_re: &[V::Scalar],
+        src_im: &[V::Scalar],
+        dst_re: &mut [MaybeUninit<V::Scalar>],
+        dst_im: &mut [MaybeUninit<V::Scalar>],
+        m: usize,
+        dst_stride: usize,
+        twiddles: &[Complex<V::Scalar>],
+        inverse: bool,
+    ) {
+        assert!(
+            src_re.len() >= 8 * m
+                && src_im.len() >= 8 * m
+                && dst_re.len() >= 7 * dst_stride + m
+                && dst_im.len() >= 7 * dst_stride + m
+                && twiddles.len() >= 7 * m
+        );
+
+        let c_s = V::Scalar::from_f64(core::f64::consts::FRAC_1_SQRT_2);
+        let neg_c_s = -c_s;
+        let l = V::LANES;
+        let sr = src_re.as_ptr();
+        let si = src_im.as_ptr();
+        let dr = dst_re.as_mut_ptr();
+        let di = dst_im.as_mut_ptr();
+        let tp = twiddles.as_ptr();
+
+        unsafe {
+            let cv = V::splat(c_s);
+            let neg_cv = V::splat(neg_c_s);
+            let mut j = 0;
+
+            while j + l <= m {
+                let v = [
+                    (V::load_real(sr.add(j)), V::load_real(si.add(j))),
+                    (V::load_real(sr.add(m + j)), V::load_real(si.add(m + j))),
+                    (
+                        V::load_real(sr.add(2 * m + j)),
+                        V::load_real(si.add(2 * m + j)),
+                    ),
+                    (
+                        V::load_real(sr.add(3 * m + j)),
+                        V::load_real(si.add(3 * m + j)),
+                    ),
+                    (
+                        V::load_real(sr.add(4 * m + j)),
+                        V::load_real(si.add(4 * m + j)),
+                    ),
+                    (
+                        V::load_real(sr.add(5 * m + j)),
+                        V::load_real(si.add(5 * m + j)),
+                    ),
+                    (
+                        V::load_real(sr.add(6 * m + j)),
+                        V::load_real(si.add(6 * m + j)),
+                    ),
+                    (
+                        V::load_real(sr.add(7 * m + j)),
+                        V::load_real(si.add(7 * m + j)),
+                    ),
+                ];
+
+                let y = bfly8_v(v, cv, neg_cv, inverse);
+
+                V::store_real(dr.add(j), y[0].0);
+                V::store_real(di.add(j), y[0].1);
+
+                for (p, &(yr, yi)) in y.iter().enumerate().skip(1) {
+                    let (wr, wi) = V::load_complex(tp.add((p - 1) * m + j));
+                    let (zr, zi) = cmul_v(yr, yi, wr, wi, inverse);
+                    V::store_real(dr.add(p * dst_stride + j), zr);
+                    V::store_real(di.add(p * dst_stride + j), zi);
+                }
+
+                j += l;
+            }
+
+            while j < m {
+                let y = radix8_butterfly(
+                    Complex::new(src_re[j], src_im[j]),
+                    Complex::new(src_re[m + j], src_im[m + j]),
+                    Complex::new(src_re[2 * m + j], src_im[2 * m + j]),
+                    Complex::new(src_re[3 * m + j], src_im[3 * m + j]),
+                    Complex::new(src_re[4 * m + j], src_im[4 * m + j]),
+                    Complex::new(src_re[5 * m + j], src_im[5 * m + j]),
+                    Complex::new(src_re[6 * m + j], src_im[6 * m + j]),
+                    Complex::new(src_re[7 * m + j], src_im[7 * m + j]),
+                    c_s,
+                    neg_c_s,
+                    inverse,
+                );
+
+                dst_re[j].write(y[0].re);
+                dst_im[j].write(y[0].im);
+
+                for (p, &yp) in y.iter().enumerate().skip(1) {
+                    let z = cmul_dir(yp, twiddles[(p - 1) * m + j], inverse);
+                    dst_re[p * dst_stride + j].write(z.re);
+                    dst_im[p * dst_stride + j].write(z.im);
+                }
+
+                j += 1;
+            }
+        }
+    }
+
+    macro_rules! dispatch_neon_stage {
+        ($try_name:ident, $impl_v:ident) => {
+            #[allow(clippy::too_many_arguments)]
+            #[inline]
+            pub(super) fn $try_name<F: Float>(
+                src_re: &[F],
+                src_im: &[F],
+                dst_re: &mut [MaybeUninit<F>],
+                dst_im: &mut [MaybeUninit<F>],
+                m: usize,
+                q: usize,
+                twiddles: &[Complex<F>],
+                inverse: bool,
+            ) -> bool {
+                if TypeId::of::<F>() == TypeId::of::<f64>() {
+                    unsafe {
+                        let sr = core::slice::from_raw_parts(
+                            src_re.as_ptr().cast::<f64>(),
+                            src_re.len(),
+                        );
+                        let si = core::slice::from_raw_parts(
+                            src_im.as_ptr().cast::<f64>(),
+                            src_im.len(),
+                        );
+                        let dr = core::slice::from_raw_parts_mut(
+                            dst_re.as_mut_ptr().cast::<MaybeUninit<f64>>(),
+                            dst_re.len(),
+                        );
+                        let di = core::slice::from_raw_parts_mut(
+                            dst_im.as_mut_ptr().cast::<MaybeUninit<f64>>(),
+                            dst_im.len(),
+                        );
+                        let tw = core::slice::from_raw_parts(
+                            twiddles.as_ptr().cast::<Complex<f64>>(),
+                            twiddles.len(),
+                        );
+
+                        $impl_v::<NeonF64x2>(sr, si, dr, di, m, q, tw, inverse);
+                    }
+                    return true;
+                }
+
+                if TypeId::of::<F>() == TypeId::of::<f32>() {
+                    unsafe {
+                        let sr = core::slice::from_raw_parts(
+                            src_re.as_ptr().cast::<f32>(),
+                            src_re.len(),
+                        );
+                        let si = core::slice::from_raw_parts(
+                            src_im.as_ptr().cast::<f32>(),
+                            src_im.len(),
+                        );
+                        let dr = core::slice::from_raw_parts_mut(
+                            dst_re.as_mut_ptr().cast::<MaybeUninit<f32>>(),
+                            dst_re.len(),
+                        );
+                        let di = core::slice::from_raw_parts_mut(
+                            dst_im.as_mut_ptr().cast::<MaybeUninit<f32>>(),
+                            dst_im.len(),
+                        );
+                        let tw = core::slice::from_raw_parts(
+                            twiddles.as_ptr().cast::<Complex<f32>>(),
+                            twiddles.len(),
+                        );
+
+                        $impl_v::<NeonF32x4>(sr, si, dr, di, m, q, tw, inverse);
+                    }
+                    return true;
+                }
+
+                false
+            }
+        };
+    }
+
+    dispatch_neon_stage!(try_stage_radix2, stage_radix2_v);
+    dispatch_neon_stage!(try_stage_radix3, stage_radix3_v);
+    dispatch_neon_stage!(try_stage_radix4, stage_radix4_v);
+    dispatch_neon_stage!(try_stage_radix5, stage_radix5_v);
+    dispatch_neon_stage!(try_stage_radix7, stage_radix7_v);
+    dispatch_neon_stage!(try_stage_radix8, stage_radix8_v);
+    dispatch_neon_stage!(try_dif_split_radix4, dif_split_radix4_v);
+    dispatch_neon_stage!(try_dif_split_radix8, dif_split_radix8_v);
+
+    // ---- Native SoA NEON Small Codelets (16, 32, 64, 128) ----
+
+    #[inline]
+    pub(super) fn try_fft_16<F: Float>(re: &mut [F], im: &mut [F], inverse: bool) -> bool {
+        assert!(re.len() >= 16 && im.len() >= 16);
+
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            unsafe {
+                let r = core::slice::from_raw_parts_mut(re.as_mut_ptr().cast::<f64>(), 16);
+                let i = core::slice::from_raw_parts_mut(im.as_mut_ptr().cast::<f64>(), 16);
+                fft_16_f64(r, i, inverse);
+            }
+            return true;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            unsafe {
+                let r = core::slice::from_raw_parts_mut(re.as_mut_ptr().cast::<f32>(), 16);
+                let i = core::slice::from_raw_parts_mut(im.as_mut_ptr().cast::<f32>(), 16);
+                fft_16_f32(r, i, inverse);
+            }
+            return true;
+        }
+
+        false
+    }
+
+    fn fft_16_f64(re: &mut [f64], im: &mut [f64], inverse: bool) {
+        let rp = re.as_mut_ptr();
+        let ip = im.as_mut_ptr();
+        let c8 = 0.923_879_532_511_286_7_f64;
+        let s8 = 0.382_683_432_365_089_8_f64;
+        let sq = core::f64::consts::FRAC_1_SQRT_2;
+        let sgn = if inverse { 1.0_f64 } else { -1.0_f64 };
+
+        unsafe {
+            let mut ya = bfly4_v(
+                NeonF64x2(vld1q_f64(rp)),
+                NeonF64x2(vld1q_f64(ip)),
+                NeonF64x2(vld1q_f64(rp.add(4))),
+                NeonF64x2(vld1q_f64(ip.add(4))),
+                NeonF64x2(vld1q_f64(rp.add(8))),
+                NeonF64x2(vld1q_f64(ip.add(8))),
+                NeonF64x2(vld1q_f64(rp.add(12))),
+                NeonF64x2(vld1q_f64(ip.add(12))),
+                inverse,
+            );
+            let mut yb = bfly4_v(
+                NeonF64x2(vld1q_f64(rp.add(2))),
+                NeonF64x2(vld1q_f64(ip.add(2))),
+                NeonF64x2(vld1q_f64(rp.add(6))),
+                NeonF64x2(vld1q_f64(ip.add(6))),
+                NeonF64x2(vld1q_f64(rp.add(10))),
+                NeonF64x2(vld1q_f64(ip.add(10))),
+                NeonF64x2(vld1q_f64(rp.add(14))),
+                NeonF64x2(vld1q_f64(ip.add(14))),
+                inverse,
+            );
+
+            let w1a_r = [1.0, c8];
+            let w1a_i = [0.0, sgn * s8];
+            let w1b_r = [sq, s8];
+            let w1b_i = [sgn * sq, sgn * c8];
+
+            let w2a_r = [1.0, sq];
+            let w2a_i = [0.0, sgn * sq];
+            let w2b_r = [0.0, -sq];
+            let w2b_i = [sgn, sgn * sq];
+
+            let w3a_r = [1.0, s8];
+            let w3a_i = [0.0, sgn * c8];
+            let w3b_r = [-sq, -c8];
+            let w3b_i = [sgn * sq, -sgn * s8];
+
+            ya[1] = cmul_v(
+                ya[1].0,
+                ya[1].1,
+                NeonF64x2(vld1q_f64(w1a_r.as_ptr())),
+                NeonF64x2(vld1q_f64(w1a_i.as_ptr())),
+                false,
+            );
+            yb[1] = cmul_v(
+                yb[1].0,
+                yb[1].1,
+                NeonF64x2(vld1q_f64(w1b_r.as_ptr())),
+                NeonF64x2(vld1q_f64(w1b_i.as_ptr())),
+                false,
+            );
+            ya[2] = cmul_v(
+                ya[2].0,
+                ya[2].1,
+                NeonF64x2(vld1q_f64(w2a_r.as_ptr())),
+                NeonF64x2(vld1q_f64(w2a_i.as_ptr())),
+                false,
+            );
+            yb[2] = cmul_v(
+                yb[2].0,
+                yb[2].1,
+                NeonF64x2(vld1q_f64(w2b_r.as_ptr())),
+                NeonF64x2(vld1q_f64(w2b_i.as_ptr())),
+                false,
+            );
+            ya[3] = cmul_v(
+                ya[3].0,
+                ya[3].1,
+                NeonF64x2(vld1q_f64(w3a_r.as_ptr())),
+                NeonF64x2(vld1q_f64(w3a_i.as_ptr())),
+                false,
+            );
+            yb[3] = cmul_v(
+                yb[3].0,
+                yb[3].1,
+                NeonF64x2(vld1q_f64(w3b_r.as_ptr())),
+                NeonF64x2(vld1q_f64(w3b_i.as_ptr())),
+                false,
+            );
+
+            let oa = bfly4_v(
+                NeonF64x2(vtrn1q_f64(ya[0].0.0, ya[1].0.0)),
+                NeonF64x2(vtrn1q_f64(ya[0].1.0, ya[1].1.0)),
+                NeonF64x2(vtrn2q_f64(ya[0].0.0, ya[1].0.0)),
+                NeonF64x2(vtrn2q_f64(ya[0].1.0, ya[1].1.0)),
+                NeonF64x2(vtrn1q_f64(yb[0].0.0, yb[1].0.0)),
+                NeonF64x2(vtrn1q_f64(yb[0].1.0, yb[1].1.0)),
+                NeonF64x2(vtrn2q_f64(yb[0].0.0, yb[1].0.0)),
+                NeonF64x2(vtrn2q_f64(yb[0].1.0, yb[1].1.0)),
+                inverse,
+            );
+            let ob = bfly4_v(
+                NeonF64x2(vtrn1q_f64(ya[2].0.0, ya[3].0.0)),
+                NeonF64x2(vtrn1q_f64(ya[2].1.0, ya[3].1.0)),
+                NeonF64x2(vtrn2q_f64(ya[2].0.0, ya[3].0.0)),
+                NeonF64x2(vtrn2q_f64(ya[2].1.0, ya[3].1.0)),
+                NeonF64x2(vtrn1q_f64(yb[2].0.0, yb[3].0.0)),
+                NeonF64x2(vtrn1q_f64(yb[2].1.0, yb[3].1.0)),
+                NeonF64x2(vtrn2q_f64(yb[2].0.0, yb[3].0.0)),
+                NeonF64x2(vtrn2q_f64(yb[2].1.0, yb[3].1.0)),
+                inverse,
+            );
+
+            for k2 in 0..4usize {
+                vst1q_f64(rp.add(4 * k2), oa[k2].0.0);
+                vst1q_f64(ip.add(4 * k2), oa[k2].1.0);
+                vst1q_f64(rp.add(4 * k2 + 2), ob[k2].0.0);
+                vst1q_f64(ip.add(4 * k2 + 2), ob[k2].1.0);
+            }
+        }
+    }
+
+    fn fft_16_f32(re: &mut [f32], im: &mut [f32], inverse: bool) {
+        let rp = re.as_mut_ptr();
+        let ip = im.as_mut_ptr();
+        let c8 = 0.923_879_532_511_286_7_f64 as f32;
+        let s8 = 0.382_683_432_365_089_8_f64 as f32;
+        let sq = core::f64::consts::FRAC_1_SQRT_2 as f32;
+        let sgn = if inverse { 1.0_f32 } else { -1.0_f32 };
+
+        unsafe {
+            let mut y = bfly4_v(
+                NeonF32x4(vld1q_f32(rp)),
+                NeonF32x4(vld1q_f32(ip)),
+                NeonF32x4(vld1q_f32(rp.add(4))),
+                NeonF32x4(vld1q_f32(ip.add(4))),
+                NeonF32x4(vld1q_f32(rp.add(8))),
+                NeonF32x4(vld1q_f32(ip.add(8))),
+                NeonF32x4(vld1q_f32(rp.add(12))),
+                NeonF32x4(vld1q_f32(ip.add(12))),
+                inverse,
+            );
+
+            let w1r = [1.0_f32, c8, sq, s8];
+            let w1i = [0.0_f32, sgn * s8, sgn * sq, sgn * c8];
+            let w2r = [1.0_f32, sq, 0.0, -sq];
+            let w2i = [0.0_f32, sgn * sq, sgn, sgn * sq];
+            let w3r = [1.0_f32, s8, -sq, -c8];
+            let w3i = [0.0_f32, sgn * c8, sgn * sq, -sgn * s8];
+
+            y[1] = cmul_v(
+                y[1].0,
+                y[1].1,
+                NeonF32x4(vld1q_f32(w1r.as_ptr())),
+                NeonF32x4(vld1q_f32(w1i.as_ptr())),
+                false,
+            );
+            y[2] = cmul_v(
+                y[2].0,
+                y[2].1,
+                NeonF32x4(vld1q_f32(w2r.as_ptr())),
+                NeonF32x4(vld1q_f32(w2i.as_ptr())),
+                false,
+            );
+            y[3] = cmul_v(
+                y[3].0,
+                y[3].1,
+                NeonF32x4(vld1q_f32(w3r.as_ptr())),
+                NeonF32x4(vld1q_f32(w3i.as_ptr())),
+                false,
+            );
+
+            let tr = transpose_4x4_f32(y[0].0.0, y[1].0.0, y[2].0.0, y[3].0.0);
+            let ti = transpose_4x4_f32(y[0].1.0, y[1].1.0, y[2].1.0, y[3].1.0);
+
+            let out = bfly4_v(
+                NeonF32x4(tr[0]),
+                NeonF32x4(ti[0]),
+                NeonF32x4(tr[1]),
+                NeonF32x4(ti[1]),
+                NeonF32x4(tr[2]),
+                NeonF32x4(ti[2]),
+                NeonF32x4(tr[3]),
+                NeonF32x4(ti[3]),
+                inverse,
+            );
+
+            for (k2, &(or, oi)) in out.iter().enumerate() {
+                vst1q_f32(rp.add(4 * k2), or.0);
+                vst1q_f32(ip.add(4 * k2), oi.0);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn try_fft_32<F: Float>(
+        re: &mut [F],
+        im: &mut [F],
+        twiddles: &[Complex<F>; 24],
+        inverse: bool,
+    ) -> bool {
+        assert!(re.len() >= 32 && im.len() >= 32);
+
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            unsafe {
+                let r = core::slice::from_raw_parts_mut(re.as_mut_ptr().cast::<f64>(), 32);
+                let i = core::slice::from_raw_parts_mut(im.as_mut_ptr().cast::<f64>(), 32);
+                let tw = &*(twiddles.as_ptr().cast::<[Complex<f64>; 24]>());
+                fft_32_f64(r, i, tw, inverse);
+            }
+            return true;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            unsafe {
+                let r = core::slice::from_raw_parts_mut(re.as_mut_ptr().cast::<f32>(), 32);
+                let i = core::slice::from_raw_parts_mut(im.as_mut_ptr().cast::<f32>(), 32);
+                let tw = &*(twiddles.as_ptr().cast::<[Complex<f32>; 24]>());
+                fft_32_f32(r, i, tw, inverse);
+            }
+            return true;
+        }
+
+        false
+    }
+
+    fn fft_32_f64(re: &mut [f64], im: &mut [f64], twiddles: &[Complex<f64>; 24], inverse: bool) {
+        let mut tmp_re = [MaybeUninit::<f64>::uninit(); 32];
+        let mut tmp_im = [MaybeUninit::<f64>::uninit(); 32];
+        let rp = re.as_mut_ptr();
+        let ip = im.as_mut_ptr();
+        let tw_ptr = twiddles.as_ptr().cast::<f64>();
+        let tr = tmp_re.as_mut_ptr().cast::<f64>();
+        let ti = tmp_im.as_mut_ptr().cast::<f64>();
+
+        unsafe {
+            for c_pair in 0..4usize {
+                let col = 2 * c_pair;
+                let mut y = bfly4_v(
+                    NeonF64x2(vld1q_f64(rp.add(col))),
+                    NeonF64x2(vld1q_f64(ip.add(col))),
+                    NeonF64x2(vld1q_f64(rp.add(8 + col))),
+                    NeonF64x2(vld1q_f64(ip.add(8 + col))),
+                    NeonF64x2(vld1q_f64(rp.add(16 + col))),
+                    NeonF64x2(vld1q_f64(ip.add(16 + col))),
+                    NeonF64x2(vld1q_f64(rp.add(24 + col))),
+                    NeonF64x2(vld1q_f64(ip.add(24 + col))),
+                    inverse,
+                );
+
+                let w1 = vld2q_f64(tw_ptr.add(2 * col));
+                let w2 = vld2q_f64(tw_ptr.add(2 * (8 + col)));
+                let w3 = vld2q_f64(tw_ptr.add(2 * (16 + col)));
+                y[1] = cmul_v(y[1].0, y[1].1, NeonF64x2(w1.0), NeonF64x2(w1.1), inverse);
+                y[2] = cmul_v(y[2].0, y[2].1, NeonF64x2(w2.0), NeonF64x2(w2.1), inverse);
+                y[3] = cmul_v(y[3].0, y[3].1, NeonF64x2(w3.0), NeonF64x2(w3.1), inverse);
+
+                let off0 = 4 * col;
+                let off1 = 4 * (col + 1);
+                vst1q_f64(tr.add(off0), vtrn1q_f64(y[0].0.0, y[1].0.0));
+                vst1q_f64(ti.add(off0), vtrn1q_f64(y[0].1.0, y[1].1.0));
+                vst1q_f64(tr.add(off0 + 2), vtrn1q_f64(y[2].0.0, y[3].0.0));
+                vst1q_f64(ti.add(off0 + 2), vtrn1q_f64(y[2].1.0, y[3].1.0));
+
+                vst1q_f64(tr.add(off1), vtrn2q_f64(y[0].0.0, y[1].0.0));
+                vst1q_f64(ti.add(off1), vtrn2q_f64(y[0].1.0, y[1].1.0));
+                vst1q_f64(tr.add(off1 + 2), vtrn2q_f64(y[2].0.0, y[3].0.0));
+                vst1q_f64(ti.add(off1 + 2), vtrn2q_f64(y[2].1.0, y[3].1.0));
+            }
+
+            let c = NeonF64x2(vdupq_n_f64(core::f64::consts::FRAC_1_SQRT_2));
+            let neg_c = NeonF64x2(vdupq_n_f64(-core::f64::consts::FRAC_1_SQRT_2));
+            let zero = NeonF64x2(vdupq_n_f64(0.0));
+
+            for k_pair in 0..2usize {
+                let k_off = 2 * k_pair;
+                let mut x = [(zero, zero); 8];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = 4 * n2 + k_off;
+                    *slot = (
+                        NeonF64x2(vld1q_f64(tr.add(off))),
+                        NeonF64x2(vld1q_f64(ti.add(off))),
+                    );
+                }
+
+                let out = bfly8_v(x, c, neg_c, inverse);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    vst1q_f64(rp.add(4 * k2 + k_off), or.0);
+                    vst1q_f64(ip.add(4 * k2 + k_off), oi.0);
+                }
+            }
+        }
+    }
+
+    /// Zero-stack-buffer NEON SoA 32-point `f32` FFT (entire transform stays in registers!).
+    fn fft_32_f32(re: &mut [f32], im: &mut [f32], twiddles: &[Complex<f32>; 24], inverse: bool) {
+        let rp = re.as_mut_ptr();
+        let ip = im.as_mut_ptr();
+        let tw_ptr = twiddles.as_ptr().cast::<f32>();
+
+        unsafe {
+            let mut ya = bfly4_v(
+                NeonF32x4(vld1q_f32(rp)),
+                NeonF32x4(vld1q_f32(ip)),
+                NeonF32x4(vld1q_f32(rp.add(8))),
+                NeonF32x4(vld1q_f32(ip.add(8))),
+                NeonF32x4(vld1q_f32(rp.add(16))),
+                NeonF32x4(vld1q_f32(ip.add(16))),
+                NeonF32x4(vld1q_f32(rp.add(24))),
+                NeonF32x4(vld1q_f32(ip.add(24))),
+                inverse,
+            );
+            let wa1 = vld2q_f32(tw_ptr);
+            let wa2 = vld2q_f32(tw_ptr.add(16));
+            let wa3 = vld2q_f32(tw_ptr.add(32));
+            ya[1] = cmul_v(
+                ya[1].0,
+                ya[1].1,
+                NeonF32x4(wa1.0),
+                NeonF32x4(wa1.1),
+                inverse,
+            );
+            ya[2] = cmul_v(
+                ya[2].0,
+                ya[2].1,
+                NeonF32x4(wa2.0),
+                NeonF32x4(wa2.1),
+                inverse,
+            );
+            ya[3] = cmul_v(
+                ya[3].0,
+                ya[3].1,
+                NeonF32x4(wa3.0),
+                NeonF32x4(wa3.1),
+                inverse,
+            );
+            let tra = transpose_4x4_f32(ya[0].0.0, ya[1].0.0, ya[2].0.0, ya[3].0.0);
+            let tia = transpose_4x4_f32(ya[0].1.0, ya[1].1.0, ya[2].1.0, ya[3].1.0);
+
+            let mut yb = bfly4_v(
+                NeonF32x4(vld1q_f32(rp.add(4))),
+                NeonF32x4(vld1q_f32(ip.add(4))),
+                NeonF32x4(vld1q_f32(rp.add(12))),
+                NeonF32x4(vld1q_f32(ip.add(12))),
+                NeonF32x4(vld1q_f32(rp.add(20))),
+                NeonF32x4(vld1q_f32(ip.add(20))),
+                NeonF32x4(vld1q_f32(rp.add(28))),
+                NeonF32x4(vld1q_f32(ip.add(28))),
+                inverse,
+            );
+            let wb1 = vld2q_f32(tw_ptr.add(8));
+            let wb2 = vld2q_f32(tw_ptr.add(24));
+            let wb3 = vld2q_f32(tw_ptr.add(40));
+            yb[1] = cmul_v(
+                yb[1].0,
+                yb[1].1,
+                NeonF32x4(wb1.0),
+                NeonF32x4(wb1.1),
+                inverse,
+            );
+            yb[2] = cmul_v(
+                yb[2].0,
+                yb[2].1,
+                NeonF32x4(wb2.0),
+                NeonF32x4(wb2.1),
+                inverse,
+            );
+            yb[3] = cmul_v(
+                yb[3].0,
+                yb[3].1,
+                NeonF32x4(wb3.0),
+                NeonF32x4(wb3.1),
+                inverse,
+            );
+            let trb = transpose_4x4_f32(yb[0].0.0, yb[1].0.0, yb[2].0.0, yb[3].0.0);
+            let tib = transpose_4x4_f32(yb[0].1.0, yb[1].1.0, yb[2].1.0, yb[3].1.0);
+
+            let c = NeonF32x4(vdupq_n_f32(core::f64::consts::FRAC_1_SQRT_2 as f32));
+            let neg_c = NeonF32x4(vdupq_n_f32(-(core::f64::consts::FRAC_1_SQRT_2 as f32)));
+            let out = bfly8_v(
+                [
+                    (NeonF32x4(tra[0]), NeonF32x4(tia[0])),
+                    (NeonF32x4(tra[1]), NeonF32x4(tia[1])),
+                    (NeonF32x4(tra[2]), NeonF32x4(tia[2])),
+                    (NeonF32x4(tra[3]), NeonF32x4(tia[3])),
+                    (NeonF32x4(trb[0]), NeonF32x4(tib[0])),
+                    (NeonF32x4(trb[1]), NeonF32x4(tib[1])),
+                    (NeonF32x4(trb[2]), NeonF32x4(tib[2])),
+                    (NeonF32x4(trb[3]), NeonF32x4(tib[3])),
+                ],
+                c,
+                neg_c,
+                inverse,
+            );
+
+            for (k2, &(or, oi)) in out.iter().enumerate() {
+                vst1q_f32(rp.add(4 * k2), or.0);
+                vst1q_f32(ip.add(4 * k2), oi.0);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn try_fft_64<F: Float>(
+        re: &mut [F],
+        im: &mut [F],
+        twiddles: &[Complex<F>; 56],
+        inverse: bool,
+    ) -> bool {
+        assert!(re.len() >= 64 && im.len() >= 64);
+
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            unsafe {
+                let r = core::slice::from_raw_parts_mut(re.as_mut_ptr().cast::<f64>(), 64);
+                let i = core::slice::from_raw_parts_mut(im.as_mut_ptr().cast::<f64>(), 64);
+                let tw = &*(twiddles.as_ptr().cast::<[Complex<f64>; 56]>());
+                fft_64_f64(r, i, tw, inverse);
+            }
+            return true;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            unsafe {
+                let r = core::slice::from_raw_parts_mut(re.as_mut_ptr().cast::<f32>(), 64);
+                let i = core::slice::from_raw_parts_mut(im.as_mut_ptr().cast::<f32>(), 64);
+                let tw = &*(twiddles.as_ptr().cast::<[Complex<f32>; 56]>());
+                fft_64_f32(r, i, tw, inverse);
+            }
+            return true;
+        }
+
+        false
+    }
+
+    fn fft_64_f64(re: &mut [f64], im: &mut [f64], twiddles: &[Complex<f64>; 56], inverse: bool) {
+        let mut tmp_re = [MaybeUninit::<f64>::uninit(); 64];
+        let mut tmp_im = [MaybeUninit::<f64>::uninit(); 64];
+        let rp = re.as_mut_ptr();
+        let ip = im.as_mut_ptr();
+        let tw_ptr = twiddles.as_ptr().cast::<f64>();
+        let tr = tmp_re.as_mut_ptr().cast::<f64>();
+        let ti = tmp_im.as_mut_ptr().cast::<f64>();
+
+        unsafe {
+            let c = NeonF64x2(vdupq_n_f64(core::f64::consts::FRAC_1_SQRT_2));
+            let neg_c = NeonF64x2(vdupq_n_f64(-core::f64::consts::FRAC_1_SQRT_2));
+            let zero = NeonF64x2(vdupq_n_f64(0.0));
+
+            for c_pair in 0..4usize {
+                let col = 2 * c_pair;
+                let mut x = [(zero, zero); 8];
+
+                for (n1, slot) in x.iter_mut().enumerate() {
+                    let off = 8 * n1 + col;
+                    *slot = (
+                        NeonF64x2(vld1q_f64(rp.add(off))),
+                        NeonF64x2(vld1q_f64(ip.add(off))),
+                    );
+                }
+
+                let mut y = bfly8_v(x, c, neg_c, inverse);
+
+                for (k1, slot) in y.iter_mut().enumerate().skip(1) {
+                    let w = vld2q_f64(tw_ptr.add(2 * ((k1 - 1) * 8 + col)));
+                    *slot = cmul_v(slot.0, slot.1, NeonF64x2(w.0), NeonF64x2(w.1), inverse);
+                }
+
+                for k_pair in 0..4usize {
+                    let k0 = 2 * k_pair;
+                    vst1q_f64(tr.add(8 * col + k0), vtrn1q_f64(y[k0].0.0, y[k0 + 1].0.0));
+                    vst1q_f64(ti.add(8 * col + k0), vtrn1q_f64(y[k0].1.0, y[k0 + 1].1.0));
+                    vst1q_f64(
+                        tr.add(8 * (col + 1) + k0),
+                        vtrn2q_f64(y[k0].0.0, y[k0 + 1].0.0),
+                    );
+                    vst1q_f64(
+                        ti.add(8 * (col + 1) + k0),
+                        vtrn2q_f64(y[k0].1.0, y[k0 + 1].1.0),
+                    );
+                }
+            }
+
+            for k_pair in 0..4usize {
+                let k_off = 2 * k_pair;
+                let mut x = [(zero, zero); 8];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = 8 * n2 + k_off;
+                    *slot = (
+                        NeonF64x2(vld1q_f64(tr.add(off))),
+                        NeonF64x2(vld1q_f64(ti.add(off))),
+                    );
+                }
+
+                let out = bfly8_v(x, c, neg_c, inverse);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    vst1q_f64(rp.add(8 * k2 + k_off), or.0);
+                    vst1q_f64(ip.add(8 * k2 + k_off), oi.0);
+                }
+            }
+        }
+    }
+
+    fn fft_64_f32(re: &mut [f32], im: &mut [f32], twiddles: &[Complex<f32>; 56], inverse: bool) {
+        let mut tmp_re = [MaybeUninit::<f32>::uninit(); 64];
+        let mut tmp_im = [MaybeUninit::<f32>::uninit(); 64];
+        let rp = re.as_mut_ptr();
+        let ip = im.as_mut_ptr();
+        let tw_ptr = twiddles.as_ptr().cast::<f32>();
+        let tr = tmp_re.as_mut_ptr().cast::<f32>();
+        let ti = tmp_im.as_mut_ptr().cast::<f32>();
+
+        unsafe {
+            let c = NeonF32x4(vdupq_n_f32(core::f64::consts::FRAC_1_SQRT_2 as f32));
+            let neg_c = NeonF32x4(vdupq_n_f32(-(core::f64::consts::FRAC_1_SQRT_2 as f32)));
+            let zero = NeonF32x4(vdupq_n_f32(0.0));
+
+            for half in 0..2usize {
+                let col = 4 * half;
+                let mut x = [(zero, zero); 8];
+
+                for (n1, slot) in x.iter_mut().enumerate() {
+                    let off = 8 * n1 + col;
+                    *slot = (
+                        NeonF32x4(vld1q_f32(rp.add(off))),
+                        NeonF32x4(vld1q_f32(ip.add(off))),
+                    );
+                }
+
+                let mut y = bfly8_v(x, c, neg_c, inverse);
+
+                for (k1, slot) in y.iter_mut().enumerate().skip(1) {
+                    let w = vld2q_f32(tw_ptr.add(2 * ((k1 - 1) * 8 + col)));
+                    *slot = cmul_v(slot.0, slot.1, NeonF32x4(w.0), NeonF32x4(w.1), inverse);
+                }
+
+                let tr0 = transpose_4x4_f32(y[0].0.0, y[1].0.0, y[2].0.0, y[3].0.0);
+                let ti0 = transpose_4x4_f32(y[0].1.0, y[1].1.0, y[2].1.0, y[3].1.0);
+                let tr1 = transpose_4x4_f32(y[4].0.0, y[5].0.0, y[6].0.0, y[7].0.0);
+                let ti1 = transpose_4x4_f32(y[4].1.0, y[5].1.0, y[6].1.0, y[7].1.0);
+
+                for r in 0..4 {
+                    vst1q_f32(tr.add(8 * (col + r)), tr0[r]);
+                    vst1q_f32(ti.add(8 * (col + r)), ti0[r]);
+                    vst1q_f32(tr.add(8 * (col + r) + 4), tr1[r]);
+                    vst1q_f32(ti.add(8 * (col + r) + 4), ti1[r]);
+                }
+            }
+
+            for half in 0..2usize {
+                let k_off = 4 * half;
+                let mut x = [(zero, zero); 8];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = 8 * n2 + k_off;
+                    *slot = (
+                        NeonF32x4(vld1q_f32(tr.add(off))),
+                        NeonF32x4(vld1q_f32(ti.add(off))),
+                    );
+                }
+
+                let out = bfly8_v(x, c, neg_c, inverse);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    vst1q_f32(rp.add(8 * k2 + k_off), or.0);
+                    vst1q_f32(ip.add(8 * k2 + k_off), oi.0);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn try_fft_128<F: Float>(
+        re: &mut [F],
+        im: &mut [F],
+        twiddles: &[Complex<F>; 112],
+        inverse: bool,
+    ) -> bool {
+        assert!(re.len() >= 128 && im.len() >= 128);
+
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            unsafe {
+                let r = core::slice::from_raw_parts_mut(re.as_mut_ptr().cast::<f64>(), 128);
+                let i = core::slice::from_raw_parts_mut(im.as_mut_ptr().cast::<f64>(), 128);
+                let tw = &*(twiddles.as_ptr().cast::<[Complex<f64>; 112]>());
+                fft_128_f64(r, i, tw, inverse);
+            }
+            return true;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            unsafe {
+                let r = core::slice::from_raw_parts_mut(re.as_mut_ptr().cast::<f32>(), 128);
+                let i = core::slice::from_raw_parts_mut(im.as_mut_ptr().cast::<f32>(), 128);
+                let tw = &*(twiddles.as_ptr().cast::<[Complex<f32>; 112]>());
+                fft_128_f32(r, i, tw, inverse);
+            }
+            return true;
+        }
+
+        false
+    }
+
+    fn fft_128_f64(re: &mut [f64], im: &mut [f64], twiddles: &[Complex<f64>; 112], inverse: bool) {
+        let mut tmp_re = [MaybeUninit::<f64>::uninit(); 128];
+        let mut tmp_im = [MaybeUninit::<f64>::uninit(); 128];
+        let rp = re.as_mut_ptr();
+        let ip = im.as_mut_ptr();
+        let tw_ptr = twiddles.as_ptr().cast::<f64>();
+        let tr = tmp_re.as_mut_ptr().cast::<f64>();
+        let ti = tmp_im.as_mut_ptr().cast::<f64>();
+
+        unsafe {
+            let c = NeonF64x2(vdupq_n_f64(core::f64::consts::FRAC_1_SQRT_2));
+            let neg_c = NeonF64x2(vdupq_n_f64(-core::f64::consts::FRAC_1_SQRT_2));
+            let zero = NeonF64x2(vdupq_n_f64(0.0));
+
+            for c_pair in 0..8usize {
+                let col = 2 * c_pair;
+                let mut x = [(zero, zero); 8];
+
+                for (n1, slot) in x.iter_mut().enumerate() {
+                    let off = 16 * n1 + col;
+                    *slot = (
+                        NeonF64x2(vld1q_f64(rp.add(off))),
+                        NeonF64x2(vld1q_f64(ip.add(off))),
+                    );
+                }
+
+                let mut y = bfly8_v(x, c, neg_c, inverse);
+
+                for (k1, slot) in y.iter_mut().enumerate().skip(1) {
+                    let w = vld2q_f64(tw_ptr.add(2 * ((k1 - 1) * 16 + col)));
+                    *slot = cmul_v(slot.0, slot.1, NeonF64x2(w.0), NeonF64x2(w.1), inverse);
+                }
+
+                for k_pair in 0..4usize {
+                    let k0 = 2 * k_pair;
+                    vst1q_f64(tr.add(8 * col + k0), vtrn1q_f64(y[k0].0.0, y[k0 + 1].0.0));
+                    vst1q_f64(ti.add(8 * col + k0), vtrn1q_f64(y[k0].1.0, y[k0 + 1].1.0));
+                    vst1q_f64(
+                        tr.add(8 * (col + 1) + k0),
+                        vtrn2q_f64(y[k0].0.0, y[k0 + 1].0.0),
+                    );
+                    vst1q_f64(
+                        ti.add(8 * (col + 1) + k0),
+                        vtrn2q_f64(y[k0].1.0, y[k0 + 1].1.0),
+                    );
+                }
+            }
+
+            for k_pair in 0..4usize {
+                let k_off = 2 * k_pair;
+                let mut x = [(zero, zero); 16];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = 8 * n2 + k_off;
+                    *slot = (
+                        NeonF64x2(vld1q_f64(tr.add(off))),
+                        NeonF64x2(vld1q_f64(ti.add(off))),
+                    );
+                }
+
+                let out = bfly16_v(x, inverse);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    vst1q_f64(rp.add(8 * k2 + k_off), or.0);
+                    vst1q_f64(ip.add(8 * k2 + k_off), oi.0);
+                }
+            }
+        }
+    }
+
+    fn fft_128_f32(re: &mut [f32], im: &mut [f32], twiddles: &[Complex<f32>; 112], inverse: bool) {
+        let mut tmp_re = [MaybeUninit::<f32>::uninit(); 128];
+        let mut tmp_im = [MaybeUninit::<f32>::uninit(); 128];
+        let rp = re.as_mut_ptr();
+        let ip = im.as_mut_ptr();
+        let tw_ptr = twiddles.as_ptr().cast::<f32>();
+        let tr = tmp_re.as_mut_ptr().cast::<f32>();
+        let ti = tmp_im.as_mut_ptr().cast::<f32>();
+
+        unsafe {
+            let c = NeonF32x4(vdupq_n_f32(core::f64::consts::FRAC_1_SQRT_2 as f32));
+            let neg_c = NeonF32x4(vdupq_n_f32(-(core::f64::consts::FRAC_1_SQRT_2 as f32)));
+            let zero = NeonF32x4(vdupq_n_f32(0.0));
+
+            for quarter in 0..4usize {
+                let col = 4 * quarter;
+                let mut x = [(zero, zero); 8];
+
+                for (n1, slot) in x.iter_mut().enumerate() {
+                    let off = 16 * n1 + col;
+                    *slot = (
+                        NeonF32x4(vld1q_f32(rp.add(off))),
+                        NeonF32x4(vld1q_f32(ip.add(off))),
+                    );
+                }
+
+                let mut y = bfly8_v(x, c, neg_c, inverse);
+
+                for (k1, slot) in y.iter_mut().enumerate().skip(1) {
+                    let w = vld2q_f32(tw_ptr.add(2 * ((k1 - 1) * 16 + col)));
+                    *slot = cmul_v(slot.0, slot.1, NeonF32x4(w.0), NeonF32x4(w.1), inverse);
+                }
+
+                let tr0 = transpose_4x4_f32(y[0].0.0, y[1].0.0, y[2].0.0, y[3].0.0);
+                let ti0 = transpose_4x4_f32(y[0].1.0, y[1].1.0, y[2].1.0, y[3].1.0);
+                let tr1 = transpose_4x4_f32(y[4].0.0, y[5].0.0, y[6].0.0, y[7].0.0);
+                let ti1 = transpose_4x4_f32(y[4].1.0, y[5].1.0, y[6].1.0, y[7].1.0);
+
+                for r in 0..4 {
+                    vst1q_f32(tr.add(8 * (col + r)), tr0[r]);
+                    vst1q_f32(ti.add(8 * (col + r)), ti0[r]);
+                    vst1q_f32(tr.add(8 * (col + r) + 4), tr1[r]);
+                    vst1q_f32(ti.add(8 * (col + r) + 4), ti1[r]);
+                }
+            }
+
+            for half in 0..2usize {
+                let k_off = 4 * half;
+                let mut x = [(zero, zero); 16];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = 8 * n2 + k_off;
+                    *slot = (
+                        NeonF32x4(vld1q_f32(tr.add(off))),
+                        NeonF32x4(vld1q_f32(ti.add(off))),
+                    );
+                }
+
+                let out = bfly16_v(x, inverse);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    vst1q_f32(rp.add(8 * k2 + k_off), or.0);
+                    vst1q_f32(ip.add(8 * k2 + k_off), oi.0);
+                }
+            }
+        }
+    }
+
+    // ---- NEON Contiguous SoA DIF Interleave, Scale, and Pack/Unpack ----
+
+    unsafe fn interleave_plane_f64(
+        src: *const f64,
+        dst: *mut f64,
+        radix: usize,
+        m: usize,
+        stride: usize,
+    ) {
+        unsafe {
+            let mut q = 0usize;
+
+            if radix == 4 {
+                while q + 2 <= m {
+                    let r0 = vld1q_f64(src.add(q));
+                    let r1 = vld1q_f64(src.add(stride + q));
+                    let r2 = vld1q_f64(src.add(2 * stride + q));
+                    let r3 = vld1q_f64(src.add(3 * stride + q));
+
+                    let d = dst.add(4 * q);
+                    vst1q_f64(d, vtrn1q_f64(r0, r1));
+                    vst1q_f64(d.add(2), vtrn1q_f64(r2, r3));
+                    vst1q_f64(d.add(4), vtrn2q_f64(r0, r1));
+                    vst1q_f64(d.add(6), vtrn2q_f64(r2, r3));
+                    q += 2;
+                }
+
+                while q < m {
+                    let d = dst.add(4 * q);
+                    *d = *src.add(q);
+                    *d.add(1) = *src.add(stride + q);
+                    *d.add(2) = *src.add(2 * stride + q);
+                    *d.add(3) = *src.add(3 * stride + q);
+                    q += 1;
+                }
+            } else {
+                while q + 2 <= m {
+                    let r0 = vld1q_f64(src.add(q));
+                    let r1 = vld1q_f64(src.add(stride + q));
+                    let r2 = vld1q_f64(src.add(2 * stride + q));
+                    let r3 = vld1q_f64(src.add(3 * stride + q));
+                    let r4 = vld1q_f64(src.add(4 * stride + q));
+                    let r5 = vld1q_f64(src.add(5 * stride + q));
+                    let r6 = vld1q_f64(src.add(6 * stride + q));
+                    let r7 = vld1q_f64(src.add(7 * stride + q));
+
+                    let d = dst.add(8 * q);
+                    vst1q_f64(d, vtrn1q_f64(r0, r1));
+                    vst1q_f64(d.add(2), vtrn1q_f64(r2, r3));
+                    vst1q_f64(d.add(4), vtrn1q_f64(r4, r5));
+                    vst1q_f64(d.add(6), vtrn1q_f64(r6, r7));
+
+                    vst1q_f64(d.add(8), vtrn2q_f64(r0, r1));
+                    vst1q_f64(d.add(10), vtrn2q_f64(r2, r3));
+                    vst1q_f64(d.add(12), vtrn2q_f64(r4, r5));
+                    vst1q_f64(d.add(14), vtrn2q_f64(r6, r7));
+                    q += 2;
+                }
+
+                while q < m {
+                    let d = dst.add(8 * q);
+                    for p in 0..8usize {
+                        *d.add(p) = *src.add(p * stride + q);
+                    }
+                    q += 1;
+                }
+            }
+        }
+    }
+
+    unsafe fn interleave_plane_f32(
+        src: *const f32,
+        dst: *mut f32,
+        radix: usize,
+        m: usize,
+        stride: usize,
+    ) {
+        unsafe {
+            let mut q = 0usize;
+
+            if radix == 4 {
+                while q + 4 <= m {
+                    let t = transpose_4x4_f32(
+                        vld1q_f32(src.add(q)),
+                        vld1q_f32(src.add(stride + q)),
+                        vld1q_f32(src.add(2 * stride + q)),
+                        vld1q_f32(src.add(3 * stride + q)),
+                    );
+
+                    let d = dst.add(4 * q);
+                    vst1q_f32(d, t[0]);
+                    vst1q_f32(d.add(4), t[1]);
+                    vst1q_f32(d.add(8), t[2]);
+                    vst1q_f32(d.add(12), t[3]);
+                    q += 4;
+                }
+
+                while q < m {
+                    let d = dst.add(4 * q);
+                    *d = *src.add(q);
+                    *d.add(1) = *src.add(stride + q);
+                    *d.add(2) = *src.add(2 * stride + q);
+                    *d.add(3) = *src.add(3 * stride + q);
+                    q += 1;
+                }
+            } else {
+                while q + 4 <= m {
+                    let lo = transpose_4x4_f32(
+                        vld1q_f32(src.add(q)),
+                        vld1q_f32(src.add(stride + q)),
+                        vld1q_f32(src.add(2 * stride + q)),
+                        vld1q_f32(src.add(3 * stride + q)),
+                    );
+                    let hi = transpose_4x4_f32(
+                        vld1q_f32(src.add(4 * stride + q)),
+                        vld1q_f32(src.add(5 * stride + q)),
+                        vld1q_f32(src.add(6 * stride + q)),
+                        vld1q_f32(src.add(7 * stride + q)),
+                    );
+
+                    let d = dst.add(8 * q);
+                    for k in 0..4usize {
+                        vst1q_f32(d.add(8 * k), lo[k]);
+                        vst1q_f32(d.add(8 * k + 4), hi[k]);
+                    }
+                    q += 4;
+                }
+
+                while q < m {
+                    let d = dst.add(8 * q);
+                    for p in 0..8usize {
+                        *d.add(p) = *src.add(p * stride + q);
+                    }
+                    q += 1;
+                }
+            }
+        }
+    }
+
+    pub(super) unsafe fn try_dif_interleave_split<F: Float>(
+        src_re: &[MaybeUninit<F>],
+        src_im: &[MaybeUninit<F>],
+        dst_re: &mut [F],
+        dst_im: &mut [F],
+        radix: usize,
+        m: usize,
+        stride: usize,
+    ) -> bool {
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            unsafe {
+                interleave_plane_f64(
+                    src_re.as_ptr().cast::<f64>(),
+                    dst_re.as_mut_ptr().cast::<f64>(),
+                    radix,
+                    m,
+                    stride,
+                );
+                interleave_plane_f64(
+                    src_im.as_ptr().cast::<f64>(),
+                    dst_im.as_mut_ptr().cast::<f64>(),
+                    radix,
+                    m,
+                    stride,
+                );
+            }
+            return true;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            unsafe {
+                interleave_plane_f32(
+                    src_re.as_ptr().cast::<f32>(),
+                    dst_re.as_mut_ptr().cast::<f32>(),
+                    radix,
+                    m,
+                    stride,
+                );
+                interleave_plane_f32(
+                    src_im.as_ptr().cast::<f32>(),
+                    dst_im.as_mut_ptr().cast::<f32>(),
+                    radix,
+                    m,
+                    stride,
+                );
+            }
+            return true;
+        }
+
+        false
+    }
+
+    #[inline]
+    pub(super) fn try_scale_slice<F: Float>(re: &mut [F], im: &mut [F], scale: F) -> bool {
+        let n = re.len();
+
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            let s = scale.to_f64();
+            let rp = re.as_mut_ptr().cast::<f64>();
+            let ip = im.as_mut_ptr().cast::<f64>();
+
+            unsafe {
+                let sv = vdupq_n_f64(s);
+                let mut i = 0;
+
+                while i + 2 <= n {
+                    vst1q_f64(rp.add(i), vmulq_f64(vld1q_f64(rp.add(i)), sv));
+                    vst1q_f64(ip.add(i), vmulq_f64(vld1q_f64(ip.add(i)), sv));
+                    i += 2;
+                }
+
+                while i < n {
+                    *rp.add(i) *= s;
+                    *ip.add(i) *= s;
+                    i += 1;
+                }
+            }
+            return true;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            let s = scale.to_f64() as f32;
+            let rp = re.as_mut_ptr().cast::<f32>();
+            let ip = im.as_mut_ptr().cast::<f32>();
+
+            unsafe {
+                let sv = vdupq_n_f32(s);
+                let mut i = 0;
+
+                while i + 4 <= n {
+                    vst1q_f32(rp.add(i), vmulq_f32(vld1q_f32(rp.add(i)), sv));
+                    vst1q_f32(ip.add(i), vmulq_f32(vld1q_f32(ip.add(i)), sv));
+                    i += 4;
+                }
+
+                while i < n {
+                    *rp.add(i) *= s;
+                    *ip.add(i) *= s;
+                    i += 1;
+                }
+            }
+            return true;
+        }
+
+        false
+    }
+
+    #[inline]
+    pub(super) fn try_pack_split_to_complex<F: Float>(
+        re: &[F],
+        im: &[F],
+        dst: &mut [MaybeUninit<Complex<F>>],
+    ) -> bool {
+        let n = re.len();
+
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            let rp = re.as_ptr().cast::<f64>();
+            let ip = im.as_ptr().cast::<f64>();
+            let dp = dst.as_mut_ptr().cast::<f64>();
+
+            unsafe {
+                let mut i = 0;
+
+                while i + 2 <= n {
+                    vst2q_f64(
+                        dp.add(2 * i),
+                        float64x2x2_t(vld1q_f64(rp.add(i)), vld1q_f64(ip.add(i))),
+                    );
+                    i += 2;
+                }
+
+                while i < n {
+                    dp.add(2 * i).write(*rp.add(i));
+                    dp.add(2 * i + 1).write(*ip.add(i));
+                    i += 1;
+                }
+            }
+            return true;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            let rp = re.as_ptr().cast::<f32>();
+            let ip = im.as_ptr().cast::<f32>();
+            let dp = dst.as_mut_ptr().cast::<f32>();
+
+            unsafe {
+                let mut i = 0;
+
+                while i + 4 <= n {
+                    vst2q_f32(
+                        dp.add(2 * i),
+                        float32x4x2_t(vld1q_f32(rp.add(i)), vld1q_f32(ip.add(i))),
+                    );
+                    i += 4;
+                }
+
+                while i < n {
+                    dp.add(2 * i).write(*rp.add(i));
+                    dp.add(2 * i + 1).write(*ip.add(i));
+                    i += 1;
+                }
+            }
+            return true;
+        }
+
+        false
+    }
+
+    #[inline]
+    pub(super) fn try_unpack_complex_to_split<F: Float>(
+        src: &[Complex<F>],
+        re: &mut [F],
+        im: &mut [F],
+    ) -> bool {
+        let n = src.len();
+
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            let sp = src.as_ptr().cast::<f64>();
+            let rp = re.as_mut_ptr().cast::<f64>();
+            let ip = im.as_mut_ptr().cast::<f64>();
+
+            unsafe {
+                let mut i = 0;
+
+                while i + 2 <= n {
+                    let v = vld2q_f64(sp.add(2 * i));
+                    vst1q_f64(rp.add(i), v.0);
+                    vst1q_f64(ip.add(i), v.1);
+                    i += 2;
+                }
+
+                while i < n {
+                    *rp.add(i) = *sp.add(2 * i);
+                    *ip.add(i) = *sp.add(2 * i + 1);
+                    i += 1;
+                }
+            }
+            return true;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            let sp = src.as_ptr().cast::<f32>();
+            let rp = re.as_mut_ptr().cast::<f32>();
+            let ip = im.as_mut_ptr().cast::<f32>();
+
+            unsafe {
+                let mut i = 0;
+
+                while i + 4 <= n {
+                    let v = vld2q_f32(sp.add(2 * i));
+                    vst1q_f32(rp.add(i), v.0);
+                    vst1q_f32(ip.add(i), v.1);
+                    i += 4;
+                }
+
+                while i < n {
+                    *rp.add(i) = *sp.add(2 * i);
+                    *ip.add(i) = *sp.add(2 * i + 1);
+                    i += 1;
+                }
+            }
+            return true;
+        }
+
+        false
+    }
+}

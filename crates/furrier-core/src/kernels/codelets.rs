@@ -7,7 +7,7 @@
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 
-use super::portable::{cmul, cmul_dir, radix7_butterfly};
+use super::portable::{cmul, cmul_conj, cmul_dir, radix7_butterfly};
 
 #[inline(always)]
 pub(crate) fn fft_2<F: Float>(buf: &mut [Complex<F>]) {
@@ -443,6 +443,525 @@ fn fft_128_portable<F: Float>(buf: &mut [Complex<F>], twiddles: &[Complex<F>; 11
     }
 }
 
+/// Portable fused unpack from half-length complex FFT output `z[0..half]` into `output[0..=half]`.
+#[inline]
+fn rfft_unpack_from_slice<F: Float>(
+    z: &[Complex<F>],
+    output: &mut [Complex<F>],
+    twiddles_fwd: &[Complex<F>],
+) {
+    let half = z.len();
+    debug_assert_eq!(output.len(), half + 1);
+    debug_assert!(twiddles_fwd.len() >= half);
+
+    let z0 = z[0];
+    output[0] = Complex::new(z0.re + z0.im, F::ZERO);
+    output[half] = Complex::new(z0.re - z0.im, F::ZERO);
+
+    let half_f = F::from_f64(0.5);
+    let pairs = (half - 1) / 2;
+
+    for k in 1..=pairs {
+        let mk = half - k;
+        let a = z[k];
+        let b = z[mk];
+
+        let even = Complex::new((a.re + b.re) * half_f, (a.im - b.im) * half_f);
+        let odd = Complex::new((a.im + b.im) * half_f, (b.re - a.re) * half_f);
+        let tw_odd = cmul(odd, twiddles_fwd[k]);
+
+        output[k] = Complex::new(even.re + tw_odd.re, even.im + tw_odd.im);
+        output[mk] = Complex::new(even.re - tw_odd.re, tw_odd.im - even.im);
+    }
+
+    if half.is_multiple_of(2) {
+        let mid = half / 2;
+        let a = z[mid];
+        output[mid] = Complex::new(a.re, -a.im);
+    }
+}
+
+/// Portable fused pack from Hermitian `spectrum[0..=half]` into stack buffer `z[0..half]`.
+#[inline]
+fn rfft_pack_into_slice<F: Float>(
+    spectrum: &[Complex<F>],
+    twiddles_fwd: &[Complex<F>],
+    z: &mut [Complex<F>],
+    scale: Option<F>,
+) {
+    let half = z.len();
+    debug_assert_eq!(spectrum.len(), half + 1);
+    debug_assert!(twiddles_fwd.len() >= half);
+
+    let dc = spectrum[0].re;
+    let nyq = spectrum[half].re;
+    let pairs = (half - 1) / 2;
+
+    if let Some(s) = scale {
+        z[0] = Complex::new((dc + nyq) * s, (dc - nyq) * s);
+
+        for k in 1..=pairs {
+            let mk = half - k;
+            let a = spectrum[k];
+            let b = spectrum[mk];
+
+            let sum = Complex::new(a.re + b.re, a.im - b.im);
+            let diff = Complex::new(a.re - b.re, a.im + b.im);
+            let rot = cmul_conj(diff, twiddles_fwd[k]);
+
+            z[k] = Complex::new((sum.re - rot.im) * s, (sum.im + rot.re) * s);
+            z[mk] = Complex::new((sum.re + rot.im) * s, (rot.re - sum.im) * s);
+        }
+
+        if half.is_multiple_of(2) {
+            let mid = half / 2;
+            let a = spectrum[mid];
+            z[mid] = Complex::new((a.re + a.re) * s, -(a.im + a.im) * s);
+        }
+    } else {
+        z[0] = Complex::new(dc + nyq, dc - nyq);
+
+        for k in 1..=pairs {
+            let mk = half - k;
+            let a = spectrum[k];
+            let b = spectrum[mk];
+
+            let sum = Complex::new(a.re + b.re, a.im - b.im);
+            let diff = Complex::new(a.re - b.re, a.im + b.im);
+            let rot = cmul_conj(diff, twiddles_fwd[k]);
+
+            z[k] = Complex::new(sum.re - rot.im, sum.im + rot.re);
+            z[mk] = Complex::new(sum.re + rot.im, rot.re - sum.im);
+        }
+
+        if half.is_multiple_of(2) {
+            let mid = half / 2;
+            let a = spectrum[mid];
+            z[mid] = Complex::new(a.re + a.re, -(a.im + a.im));
+        }
+    }
+}
+
+/// Fused out-of-place 16-point real-to-complex FFT (`input[0..16]` -> `output[0..9]`).
+#[inline]
+pub(crate) fn rfft_forward_16<F: Float>(
+    input: &[F],
+    output: &mut [Complex<F>],
+    twiddles_fwd: &[Complex<F>],
+) {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if neon_codelets::try_rfft_forward_16(input, output, twiddles_fwd) {
+            return;
+        }
+    }
+
+    rfft_forward_16_portable(input, output, twiddles_fwd);
+}
+
+fn rfft_forward_16_portable<F: Float>(
+    input: &[F],
+    output: &mut [Complex<F>],
+    twiddles_fwd: &[Complex<F>],
+) {
+    let z = bfly8(
+        Complex::new(input[0], input[1]),
+        Complex::new(input[2], input[3]),
+        Complex::new(input[4], input[5]),
+        Complex::new(input[6], input[7]),
+        Complex::new(input[8], input[9]),
+        Complex::new(input[10], input[11]),
+        Complex::new(input[12], input[13]),
+        Complex::new(input[14], input[15]),
+        false,
+    );
+
+    rfft_unpack_from_slice(&z, output, twiddles_fwd);
+}
+
+/// Fused out-of-place 16-point complex-to-real IFFT (`spectrum[0..9]` -> `output[0..16]`).
+#[inline]
+pub(crate) fn irfft_inverse_16<F: Float>(
+    spectrum: &[Complex<F>],
+    output: &mut [F],
+    twiddles_fwd: &[Complex<F>],
+    scale: Option<F>,
+) {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if neon_codelets::try_irfft_inverse_16(spectrum, output, twiddles_fwd, scale) {
+            return;
+        }
+    }
+
+    irfft_inverse_16_portable(spectrum, output, twiddles_fwd, scale);
+}
+
+fn irfft_inverse_16_portable<F: Float>(
+    spectrum: &[Complex<F>],
+    output: &mut [F],
+    twiddles_fwd: &[Complex<F>],
+    scale: Option<F>,
+) {
+    let mut z = [Complex::new(F::ZERO, F::ZERO); 8];
+    rfft_pack_into_slice(spectrum, twiddles_fwd, &mut z, scale);
+
+    let y = bfly8(z[0], z[1], z[2], z[3], z[4], z[5], z[6], z[7], true);
+
+    for (i, val) in y.iter().enumerate() {
+        output[2 * i] = val.re;
+        output[2 * i + 1] = val.im;
+    }
+}
+
+/// Fused out-of-place 32-point real-to-complex FFT (`input[0..32]` -> `output[0..17]`).
+#[inline]
+pub(crate) fn rfft_forward_32<F: Float>(
+    input: &[F],
+    output: &mut [Complex<F>],
+    twiddles_fwd: &[Complex<F>],
+) {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if neon_codelets::try_rfft_forward_32(input, output, twiddles_fwd) {
+            return;
+        }
+    }
+
+    rfft_forward_32_portable(input, output, twiddles_fwd);
+}
+
+fn rfft_forward_32_portable<F: Float>(
+    input: &[F],
+    output: &mut [Complex<F>],
+    twiddles_fwd: &[Complex<F>],
+) {
+    let mut z = [Complex::new(F::ZERO, F::ZERO); 16];
+
+    for (i, slot) in z.iter_mut().enumerate() {
+        *slot = Complex::new(input[2 * i], input[2 * i + 1]);
+    }
+
+    fft_16_portable(&mut z, false);
+    rfft_unpack_from_slice(&z, output, twiddles_fwd);
+}
+
+/// Fused out-of-place 32-point complex-to-real IFFT (`spectrum[0..17]` -> `output[0..32]`).
+#[inline]
+pub(crate) fn irfft_inverse_32<F: Float>(
+    spectrum: &[Complex<F>],
+    output: &mut [F],
+    twiddles_fwd: &[Complex<F>],
+    scale: Option<F>,
+) {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if neon_codelets::try_irfft_inverse_32(spectrum, output, twiddles_fwd, scale) {
+            return;
+        }
+    }
+
+    irfft_inverse_32_portable(spectrum, output, twiddles_fwd, scale);
+}
+
+fn irfft_inverse_32_portable<F: Float>(
+    spectrum: &[Complex<F>],
+    output: &mut [F],
+    twiddles_fwd: &[Complex<F>],
+    scale: Option<F>,
+) {
+    let mut z = [Complex::new(F::ZERO, F::ZERO); 16];
+    rfft_pack_into_slice(spectrum, twiddles_fwd, &mut z, scale);
+
+    fft_16_portable(&mut z, true);
+
+    for (i, val) in z.iter().enumerate() {
+        output[2 * i] = val.re;
+        output[2 * i + 1] = val.im;
+    }
+}
+
+/// Fused out-of-place 64-point real-to-complex FFT (`input[0..64]` -> `output[0..33]`).
+#[inline]
+pub(crate) fn rfft_forward_64<F: Float>(
+    input: &[F],
+    output: &mut [Complex<F>],
+    tw32: &[Complex<F>; 24],
+    twiddles_fwd: &[Complex<F>],
+) {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if neon_codelets::try_rfft_forward_64(input, output, tw32, twiddles_fwd) {
+            return;
+        }
+    }
+
+    rfft_forward_64_portable(input, output, tw32, twiddles_fwd);
+}
+
+fn rfft_forward_64_portable<F: Float>(
+    input: &[F],
+    output: &mut [Complex<F>],
+    tw32: &[Complex<F>; 24],
+    twiddles_fwd: &[Complex<F>],
+) {
+    let mut rows = [[Complex::new(F::ZERO, F::ZERO); 8]; 4];
+
+    for n2 in 0..8 {
+        let v0 = Complex::new(input[2 * n2], input[2 * n2 + 1]);
+        let v1 = Complex::new(input[2 * (8 + n2)], input[2 * (8 + n2) + 1]);
+        let v2 = Complex::new(input[2 * (16 + n2)], input[2 * (16 + n2) + 1]);
+        let v3 = Complex::new(input[2 * (24 + n2)], input[2 * (24 + n2) + 1]);
+        let [y0, y1, y2, y3] = bfly4(v0, v1, v2, v3, false);
+
+        rows[0][n2] = y0;
+        rows[1][n2] = if n2 == 0 { y1 } else { cmul(y1, tw32[n2]) };
+        rows[2][n2] = if n2 == 0 { y2 } else { cmul(y2, tw32[8 + n2]) };
+        rows[3][n2] = if n2 == 0 { y3 } else { cmul(y3, tw32[16 + n2]) };
+    }
+
+    let mut z = [Complex::new(F::ZERO, F::ZERO); 32];
+    for (k1, row) in rows.iter_mut().enumerate() {
+        fft_8(row, false);
+        for (k2, &val) in row.iter().enumerate() {
+            z[k1 + 4 * k2] = val;
+        }
+    }
+
+    rfft_unpack_from_slice(&z, output, twiddles_fwd);
+}
+
+/// Fused out-of-place 64-point complex-to-real IFFT (`spectrum[0..33]` -> `output[0..64]`).
+#[inline]
+pub(crate) fn irfft_inverse_64<F: Float>(
+    spectrum: &[Complex<F>],
+    output: &mut [F],
+    tw32: &[Complex<F>; 24],
+    twiddles_fwd: &[Complex<F>],
+    scale: Option<F>,
+) {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if neon_codelets::try_irfft_inverse_64(spectrum, output, tw32, twiddles_fwd, scale) {
+            return;
+        }
+    }
+
+    irfft_inverse_64_portable(spectrum, output, tw32, twiddles_fwd, scale);
+}
+
+fn irfft_inverse_64_portable<F: Float>(
+    spectrum: &[Complex<F>],
+    output: &mut [F],
+    tw32: &[Complex<F>; 24],
+    twiddles_fwd: &[Complex<F>],
+    scale: Option<F>,
+) {
+    let mut z = [Complex::new(F::ZERO, F::ZERO); 32];
+    rfft_pack_into_slice(spectrum, twiddles_fwd, &mut z, scale);
+
+    fft_32_portable(&mut z, tw32, true);
+
+    for (i, val) in z.iter().enumerate() {
+        output[2 * i] = val.re;
+        output[2 * i + 1] = val.im;
+    }
+}
+
+/// Fused out-of-place 128-point real-to-complex FFT (`input[0..128]` -> `output[0..65]`).
+#[inline]
+pub(crate) fn rfft_forward_128<F: Float>(
+    input: &[F],
+    output: &mut [Complex<F>],
+    tw64: &[Complex<F>; 56],
+    twiddles_fwd: &[Complex<F>],
+) {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if neon_codelets::try_rfft_forward_128(input, output, tw64, twiddles_fwd) {
+            return;
+        }
+    }
+
+    rfft_forward_128_portable(input, output, tw64, twiddles_fwd);
+}
+
+fn rfft_forward_128_portable<F: Float>(
+    input: &[F],
+    output: &mut [Complex<F>],
+    tw64: &[Complex<F>; 56],
+    twiddles_fwd: &[Complex<F>],
+) {
+    let mut rows = [[Complex::new(F::ZERO, F::ZERO); 8]; 8];
+
+    for n2 in 0..8 {
+        let y = bfly8(
+            Complex::new(input[2 * n2], input[2 * n2 + 1]),
+            Complex::new(input[2 * (8 + n2)], input[2 * (8 + n2) + 1]),
+            Complex::new(input[2 * (16 + n2)], input[2 * (16 + n2) + 1]),
+            Complex::new(input[2 * (24 + n2)], input[2 * (24 + n2) + 1]),
+            Complex::new(input[2 * (32 + n2)], input[2 * (32 + n2) + 1]),
+            Complex::new(input[2 * (40 + n2)], input[2 * (40 + n2) + 1]),
+            Complex::new(input[2 * (48 + n2)], input[2 * (48 + n2) + 1]),
+            Complex::new(input[2 * (56 + n2)], input[2 * (56 + n2) + 1]),
+            false,
+        );
+
+        rows[0][n2] = y[0];
+        for k1 in 1..8 {
+            rows[k1][n2] = if n2 == 0 {
+                y[k1]
+            } else {
+                cmul(y[k1], tw64[(k1 - 1) * 8 + n2])
+            };
+        }
+    }
+
+    let mut z = [Complex::new(F::ZERO, F::ZERO); 64];
+    for (k1, row) in rows.iter_mut().enumerate() {
+        fft_8(row, false);
+        for (k2, &val) in row.iter().enumerate() {
+            z[k1 + 8 * k2] = val;
+        }
+    }
+
+    rfft_unpack_from_slice(&z, output, twiddles_fwd);
+}
+
+/// Fused out-of-place 128-point complex-to-real IFFT (`spectrum[0..65]` -> `output[0..128]`).
+#[inline]
+pub(crate) fn irfft_inverse_128<F: Float>(
+    spectrum: &[Complex<F>],
+    output: &mut [F],
+    tw64: &[Complex<F>; 56],
+    twiddles_fwd: &[Complex<F>],
+    scale: Option<F>,
+) {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if neon_codelets::try_irfft_inverse_128(spectrum, output, tw64, twiddles_fwd, scale) {
+            return;
+        }
+    }
+
+    irfft_inverse_128_portable(spectrum, output, tw64, twiddles_fwd, scale);
+}
+
+fn irfft_inverse_128_portable<F: Float>(
+    spectrum: &[Complex<F>],
+    output: &mut [F],
+    tw64: &[Complex<F>; 56],
+    twiddles_fwd: &[Complex<F>],
+    scale: Option<F>,
+) {
+    let mut z = [Complex::new(F::ZERO, F::ZERO); 64];
+    rfft_pack_into_slice(spectrum, twiddles_fwd, &mut z, scale);
+
+    fft_64_portable(&mut z, tw64, true);
+
+    for (i, val) in z.iter().enumerate() {
+        output[2 * i] = val.re;
+        output[2 * i + 1] = val.im;
+    }
+}
+
+/// Fused out-of-place 256-point real-to-complex FFT (`input[0..256]` -> `output[0..129]`).
+#[inline]
+pub(crate) fn rfft_forward_256<F: Float>(
+    input: &[F],
+    output: &mut [Complex<F>],
+    tw128: &[Complex<F>; 112],
+    twiddles_fwd: &[Complex<F>],
+) {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if neon_codelets::try_rfft_forward_256(input, output, tw128, twiddles_fwd) {
+            return;
+        }
+    }
+
+    rfft_forward_256_portable(input, output, tw128, twiddles_fwd);
+}
+
+fn rfft_forward_256_portable<F: Float>(
+    input: &[F],
+    output: &mut [Complex<F>],
+    tw128: &[Complex<F>; 112],
+    twiddles_fwd: &[Complex<F>],
+) {
+    let mut rows = [[Complex::new(F::ZERO, F::ZERO); 16]; 8];
+
+    for n2 in 0..16 {
+        let y = bfly8(
+            Complex::new(input[2 * n2], input[2 * n2 + 1]),
+            Complex::new(input[2 * (16 + n2)], input[2 * (16 + n2) + 1]),
+            Complex::new(input[2 * (32 + n2)], input[2 * (32 + n2) + 1]),
+            Complex::new(input[2 * (48 + n2)], input[2 * (48 + n2) + 1]),
+            Complex::new(input[2 * (64 + n2)], input[2 * (64 + n2) + 1]),
+            Complex::new(input[2 * (80 + n2)], input[2 * (80 + n2) + 1]),
+            Complex::new(input[2 * (96 + n2)], input[2 * (96 + n2) + 1]),
+            Complex::new(input[2 * (112 + n2)], input[2 * (112 + n2) + 1]),
+            false,
+        );
+
+        rows[0][n2] = y[0];
+        for k1 in 1..8 {
+            rows[k1][n2] = if n2 == 0 {
+                y[k1]
+            } else {
+                cmul(y[k1], tw128[(k1 - 1) * 16 + n2])
+            };
+        }
+    }
+
+    let mut z = [Complex::new(F::ZERO, F::ZERO); 128];
+    for (k1, row) in rows.iter_mut().enumerate() {
+        fft_16_portable(row, false);
+        for (k2, &val) in row.iter().enumerate() {
+            z[k1 + 8 * k2] = val;
+        }
+    }
+
+    rfft_unpack_from_slice(&z, output, twiddles_fwd);
+}
+
+/// Fused out-of-place 256-point complex-to-real IFFT (`spectrum[0..129]` -> `output[0..256]`).
+#[inline]
+pub(crate) fn irfft_inverse_256<F: Float>(
+    spectrum: &[Complex<F>],
+    output: &mut [F],
+    tw128: &[Complex<F>; 112],
+    twiddles_fwd: &[Complex<F>],
+    scale: Option<F>,
+) {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if neon_codelets::try_irfft_inverse_256(spectrum, output, tw128, twiddles_fwd, scale) {
+            return;
+        }
+    }
+
+    irfft_inverse_256_portable(spectrum, output, tw128, twiddles_fwd, scale);
+}
+
+fn irfft_inverse_256_portable<F: Float>(
+    spectrum: &[Complex<F>],
+    output: &mut [F],
+    tw128: &[Complex<F>; 112],
+    twiddles_fwd: &[Complex<F>],
+    scale: Option<F>,
+) {
+    let mut z = [Complex::new(F::ZERO, F::ZERO); 128];
+    rfft_pack_into_slice(spectrum, twiddles_fwd, &mut z, scale);
+
+    fft_128_portable(&mut z, tw128, true);
+
+    for (i, val) in z.iter().enumerate() {
+        output[2 * i] = val.re;
+        output[2 * i + 1] = val.im;
+    }
+}
+
 /// Returns `true` when [`try_fft_cols_direct`] handles the vertical column pass for a
 /// contiguous row-major `rows x cols` grid directly in place without transposing.
 #[allow(clippy::extra_unused_type_parameters)]
@@ -492,11 +1011,13 @@ mod neon_codelets {
     use core::any::TypeId;
     use core::arch::aarch64::{
         float32x4_t, float32x4x2_t, float64x2_t, float64x2x2_t, vaddq_f32, vaddq_f64, vdupq_n_f32,
-        vdupq_n_f64, vfmaq_f32, vfmaq_f64, vld1q_f32, vld2q_f32, vld2q_f64, vmulq_f32, vmulq_f64,
-        vnegq_f32, vnegq_f64, vreinterpretq_f32_f64, vreinterpretq_f64_f32, vst2q_f32, vst2q_f64,
-        vsubq_f32, vsubq_f64, vtrn1q_f32, vtrn1q_f64, vtrn2q_f32, vtrn2q_f64, vzip1q_f64,
-        vzip2q_f64,
+        vdupq_n_f64, vextq_f32, vextq_f64, vfmaq_f32, vfmaq_f64, vgetq_lane_f32, vgetq_lane_f64,
+        vld1q_f32, vld1q_f64, vld2q_f32, vld2q_f64, vmulq_f32, vmulq_f64, vnegq_f32, vnegq_f64,
+        vreinterpretq_f32_f64, vreinterpretq_f64_f32, vrev64q_f32, vst1q_f32, vst1q_f64, vst2q_f32,
+        vst2q_f64, vsubq_f32, vsubq_f64, vtrn1q_f32, vtrn1q_f64, vtrn2q_f32, vtrn2q_f64,
+        vuzp1q_f32, vuzp2q_f32, vzip1q_f64, vzip2q_f64,
     };
+    use core::mem::MaybeUninit;
 
     use broomstick_complex::Complex;
     use broomstick_core::Float;
@@ -2230,6 +2751,2365 @@ mod neon_codelets {
             }
         }
     }
+
+    // ========================================================================
+    // Fused Small-N RFFT / IRFFT NEON Codelets (N = 16, 32, 64, 128, 256)
+    // ========================================================================
+
+    #[inline(always)]
+    unsafe fn rev_f64x2(v: float64x2_t) -> float64x2_t {
+        unsafe { vextq_f64::<1>(v, v) }
+    }
+
+    #[inline(always)]
+    unsafe fn rev_f32x4(v: float32x4_t) -> float32x4_t {
+        unsafe {
+            let r = vrev64q_f32(v);
+            vextq_f32::<2>(r, r)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn rfft_unpack_pair_f64x2(
+        ar: float64x2_t,
+        ai: float64x2_t,
+        br: float64x2_t,
+        bi: float64x2_t,
+        wr: float64x2_t,
+        wi: float64x2_t,
+        half_v: float64x2_t,
+    ) -> (float64x2_t, float64x2_t, float64x2_t, float64x2_t) {
+        unsafe {
+            let er = vmulq_f64(vaddq_f64(ar, br), half_v);
+            let ei = vmulq_f64(vsubq_f64(ai, bi), half_v);
+            let or = vmulq_f64(vaddq_f64(ai, bi), half_v);
+            let oi = vmulq_f64(vsubq_f64(br, ar), half_v);
+            let (twr, twi) = cmul_dir_f64x2(or, oi, wr, wi, false);
+
+            (
+                vaddq_f64(er, twr),
+                vaddq_f64(ei, twi),
+                vsubq_f64(er, twr),
+                vsubq_f64(twi, ei),
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn rfft_unpack_pair_f32x4(
+        ar: float32x4_t,
+        ai: float32x4_t,
+        br: float32x4_t,
+        bi: float32x4_t,
+        wr: float32x4_t,
+        wi: float32x4_t,
+        half_v: float32x4_t,
+    ) -> (float32x4_t, float32x4_t, float32x4_t, float32x4_t) {
+        unsafe {
+            let er = vmulq_f32(vaddq_f32(ar, br), half_v);
+            let ei = vmulq_f32(vsubq_f32(ai, bi), half_v);
+            let or = vmulq_f32(vaddq_f32(ai, bi), half_v);
+            let oi = vmulq_f32(vsubq_f32(br, ar), half_v);
+            let (twr, twi) = cmul_dir_f32x4(or, oi, wr, wi, false);
+
+            (
+                vaddq_f32(er, twr),
+                vaddq_f32(ei, twi),
+                vsubq_f32(er, twr),
+                vsubq_f32(twi, ei),
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn rfft_pack_pair_f64x2<const SCALED: bool>(
+        ar: float64x2_t,
+        ai: float64x2_t,
+        br: float64x2_t,
+        bi: float64x2_t,
+        wr: float64x2_t,
+        wi: float64x2_t,
+        sv: float64x2_t,
+    ) -> (float64x2_t, float64x2_t, float64x2_t, float64x2_t) {
+        unsafe {
+            let sum_r = vaddq_f64(ar, br);
+            let sum_i = vsubq_f64(ai, bi);
+            let diff_r = vsubq_f64(ar, br);
+            let diff_i = vaddq_f64(ai, bi);
+            let (rot_r, rot_i) = cmul_dir_f64x2(diff_r, diff_i, wr, wi, true);
+
+            let kr = vsubq_f64(sum_r, rot_i);
+            let ki = vaddq_f64(sum_i, rot_r);
+            let mkr = vaddq_f64(sum_r, rot_i);
+            let mki = vsubq_f64(rot_r, sum_i);
+
+            if SCALED {
+                (
+                    vmulq_f64(kr, sv),
+                    vmulq_f64(ki, sv),
+                    vmulq_f64(mkr, sv),
+                    vmulq_f64(mki, sv),
+                )
+            } else {
+                (kr, ki, mkr, mki)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn rfft_pack_pair_f32x4<const SCALED: bool>(
+        ar: float32x4_t,
+        ai: float32x4_t,
+        br: float32x4_t,
+        bi: float32x4_t,
+        wr: float32x4_t,
+        wi: float32x4_t,
+        sv: float32x4_t,
+    ) -> (float32x4_t, float32x4_t, float32x4_t, float32x4_t) {
+        unsafe {
+            let sum_r = vaddq_f32(ar, br);
+            let sum_i = vsubq_f32(ai, bi);
+            let diff_r = vsubq_f32(ar, br);
+            let diff_i = vaddq_f32(ai, bi);
+            let (rot_r, rot_i) = cmul_dir_f32x4(diff_r, diff_i, wr, wi, true);
+
+            let kr = vsubq_f32(sum_r, rot_i);
+            let ki = vaddq_f32(sum_i, rot_r);
+            let mkr = vaddq_f32(sum_r, rot_i);
+            let mki = vsubq_f32(rot_r, sum_i);
+
+            if SCALED {
+                (
+                    vmulq_f32(kr, sv),
+                    vmulq_f32(ki, sv),
+                    vmulq_f32(mkr, sv),
+                    vmulq_f32(mki, sv),
+                )
+            } else {
+                (kr, ki, mkr, mki)
+            }
+        }
+    }
+
+    /// In-register 8-point `f64` FFT over 4 pairs `v[i] = [z_{2i}, z_{2i+1}]`.
+    #[inline(always)]
+    unsafe fn bfly8_inreg_f64(
+        v: [(float64x2_t, float64x2_t); 4],
+        inverse: bool,
+    ) -> [(float64x2_t, float64x2_t); 4] {
+        unsafe {
+            let y = bfly4_f64x2(
+                v[0].0, v[0].1, v[1].0, v[1].1, v[2].0, v[2].1, v[3].0, v[3].1, inverse,
+            );
+
+            let e01 = (vtrn1q_f64(y[0].0, y[1].0), vtrn1q_f64(y[0].1, y[1].1));
+            let o01 = (vtrn2q_f64(y[0].0, y[1].0), vtrn2q_f64(y[0].1, y[1].1));
+            let e23 = (vtrn1q_f64(y[2].0, y[3].0), vtrn1q_f64(y[2].1, y[3].1));
+            let o23 = (vtrn2q_f64(y[2].0, y[3].0), vtrn2q_f64(y[2].1, y[3].1));
+
+            let sq = core::f64::consts::FRAC_1_SQRT_2;
+            let sgn = if inverse { 1.0_f64 } else { -1.0_f64 };
+
+            let w01_r = [1.0_f64, sq];
+            let w01_i = [0.0_f64, sgn * sq];
+            let w23_r = [0.0_f64, -sq];
+            let w23_i = [sgn, sgn * sq];
+
+            let t01 = cmul_dir_f64x2(
+                o01.0,
+                o01.1,
+                vld1q_f64(w01_r.as_ptr()),
+                vld1q_f64(w01_i.as_ptr()),
+                false,
+            );
+            let t23 = cmul_dir_f64x2(
+                o23.0,
+                o23.1,
+                vld1q_f64(w23_r.as_ptr()),
+                vld1q_f64(w23_i.as_ptr()),
+                false,
+            );
+
+            [
+                (vaddq_f64(e01.0, t01.0), vaddq_f64(e01.1, t01.1)),
+                (vaddq_f64(e23.0, t23.0), vaddq_f64(e23.1, t23.1)),
+                (vsubq_f64(e01.0, t01.0), vsubq_f64(e01.1, t01.1)),
+                (vsubq_f64(e23.0, t23.0), vsubq_f64(e23.1, t23.1)),
+            ]
+        }
+    }
+
+    /// In-register 8-point `f32` DIF FFT over `a = z[0..4]`, `b = z[4..8]`.
+    #[inline(always)]
+    unsafe fn bfly8_inreg_f32(
+        a: (float32x4_t, float32x4_t),
+        b: (float32x4_t, float32x4_t),
+        inverse: bool,
+    ) -> [(float32x4_t, float32x4_t); 2] {
+        unsafe {
+            let sq = core::f64::consts::FRAC_1_SQRT_2 as f32;
+            let sgn = if inverse { 1.0_f32 } else { -1.0_f32 };
+
+            let ur = vaddq_f32(a.0, b.0);
+            let ui = vaddq_f32(a.1, b.1);
+            let dr = vsubq_f32(a.0, b.0);
+            let di = vsubq_f32(a.1, b.1);
+
+            let wr = [1.0_f32, sq, 0.0, -sq];
+            let wi = [0.0_f32, sgn * sq, sgn, sgn * sq];
+            let (vr, vi) = cmul_dir_f32x4(
+                dr,
+                di,
+                vld1q_f32(wr.as_ptr()),
+                vld1q_f32(wi.as_ptr()),
+                false,
+            );
+
+            let lo_r = vreinterpretq_f32_f64(vtrn1q_f64(
+                vreinterpretq_f64_f32(ur),
+                vreinterpretq_f64_f32(vr),
+            ));
+            let lo_i = vreinterpretq_f32_f64(vtrn1q_f64(
+                vreinterpretq_f64_f32(ui),
+                vreinterpretq_f64_f32(vi),
+            ));
+            let hi_r = vreinterpretq_f32_f64(vtrn2q_f64(
+                vreinterpretq_f64_f32(ur),
+                vreinterpretq_f64_f32(vr),
+            ));
+            let hi_i = vreinterpretq_f32_f64(vtrn2q_f64(
+                vreinterpretq_f64_f32(ui),
+                vreinterpretq_f64_f32(vi),
+            ));
+
+            let pr = vaddq_f32(lo_r, hi_r);
+            let pi = vaddq_f32(lo_i, hi_i);
+            let qr = vsubq_f32(lo_r, hi_r);
+            let qi = vsubq_f32(lo_i, hi_i);
+
+            let (qr_rot, qi_rot) = if inverse {
+                (vnegq_f32(qi), qr)
+            } else {
+                (qi, vnegq_f32(qr))
+            };
+
+            let ev_r = vuzp1q_f32(pr, qr);
+            let ev_i = vuzp1q_f32(pi, qi);
+            let od_r = vuzp2q_f32(pr, qr_rot);
+            let od_i = vuzp2q_f32(pi, qi_rot);
+
+            [
+                (vaddq_f32(ev_r, od_r), vaddq_f32(ev_i, od_i)),
+                (vsubq_f32(ev_r, od_r), vsubq_f32(ev_i, od_i)),
+            ]
+        }
+    }
+
+    /// In-register 16-point `f64` FFT over 8 pairs `z[0..8]` where `z[i] = [x_{2i}, x_{2i+1}]`.
+    #[inline(always)]
+    unsafe fn fft_16_inreg_f64(
+        z: [(float64x2_t, float64x2_t); 8],
+        inverse: bool,
+    ) -> [(float64x2_t, float64x2_t); 8] {
+        let c8 = 0.923_879_532_511_286_7_f64;
+        let s8 = 0.382_683_432_365_089_8_f64;
+        let sq = core::f64::consts::FRAC_1_SQRT_2;
+        let sgn = if inverse { 1.0_f64 } else { -1.0_f64 };
+
+        unsafe {
+            let mut ya = bfly4_f64x2(
+                z[0].0, z[0].1, z[2].0, z[2].1, z[4].0, z[4].1, z[6].0, z[6].1, inverse,
+            );
+            let mut yb = bfly4_f64x2(
+                z[1].0, z[1].1, z[3].0, z[3].1, z[5].0, z[5].1, z[7].0, z[7].1, inverse,
+            );
+
+            let w1a_r = [1.0, c8];
+            let w1a_i = [0.0, sgn * s8];
+            let w1b_r = [sq, s8];
+            let w1b_i = [sgn * sq, sgn * c8];
+
+            let w2a_r = [1.0, sq];
+            let w2a_i = [0.0, sgn * sq];
+            let w2b_r = [0.0, -sq];
+            let w2b_i = [sgn, sgn * sq];
+
+            let w3a_r = [1.0, s8];
+            let w3a_i = [0.0, sgn * c8];
+            let w3b_r = [-sq, -c8];
+            let w3b_i = [sgn * sq, -sgn * s8];
+
+            ya[1] = cmul_dir_f64x2(
+                ya[1].0,
+                ya[1].1,
+                vld1q_f64(w1a_r.as_ptr()),
+                vld1q_f64(w1a_i.as_ptr()),
+                false,
+            );
+            yb[1] = cmul_dir_f64x2(
+                yb[1].0,
+                yb[1].1,
+                vld1q_f64(w1b_r.as_ptr()),
+                vld1q_f64(w1b_i.as_ptr()),
+                false,
+            );
+            ya[2] = cmul_dir_f64x2(
+                ya[2].0,
+                ya[2].1,
+                vld1q_f64(w2a_r.as_ptr()),
+                vld1q_f64(w2a_i.as_ptr()),
+                false,
+            );
+            yb[2] = cmul_dir_f64x2(
+                yb[2].0,
+                yb[2].1,
+                vld1q_f64(w2b_r.as_ptr()),
+                vld1q_f64(w2b_i.as_ptr()),
+                false,
+            );
+            ya[3] = cmul_dir_f64x2(
+                ya[3].0,
+                ya[3].1,
+                vld1q_f64(w3a_r.as_ptr()),
+                vld1q_f64(w3a_i.as_ptr()),
+                false,
+            );
+            yb[3] = cmul_dir_f64x2(
+                yb[3].0,
+                yb[3].1,
+                vld1q_f64(w3b_r.as_ptr()),
+                vld1q_f64(w3b_i.as_ptr()),
+                false,
+            );
+
+            let oa = bfly4_f64x2(
+                vtrn1q_f64(ya[0].0, ya[1].0),
+                vtrn1q_f64(ya[0].1, ya[1].1),
+                vtrn2q_f64(ya[0].0, ya[1].0),
+                vtrn2q_f64(ya[0].1, ya[1].1),
+                vtrn1q_f64(yb[0].0, yb[1].0),
+                vtrn1q_f64(yb[0].1, yb[1].1),
+                vtrn2q_f64(yb[0].0, yb[1].0),
+                vtrn2q_f64(yb[0].1, yb[1].1),
+                inverse,
+            );
+            let ob = bfly4_f64x2(
+                vtrn1q_f64(ya[2].0, ya[3].0),
+                vtrn1q_f64(ya[2].1, ya[3].1),
+                vtrn2q_f64(ya[2].0, ya[3].0),
+                vtrn2q_f64(ya[2].1, ya[3].1),
+                vtrn1q_f64(yb[2].0, yb[3].0),
+                vtrn1q_f64(yb[2].1, yb[3].1),
+                vtrn2q_f64(yb[2].0, yb[3].0),
+                vtrn2q_f64(yb[2].1, yb[3].1),
+                inverse,
+            );
+
+            [oa[0], ob[0], oa[1], ob[1], oa[2], ob[2], oa[3], ob[3]]
+        }
+    }
+
+    /// In-register 16-point `f32` FFT over 4 quads `r[0..4]`.
+    #[inline(always)]
+    unsafe fn fft_16_inreg_f32(
+        r: [(float32x4_t, float32x4_t); 4],
+        inverse: bool,
+    ) -> [(float32x4_t, float32x4_t); 4] {
+        let c8 = 0.923_879_532_511_286_7_f64 as f32;
+        let s8 = 0.382_683_432_365_089_8_f64 as f32;
+        let sq = core::f64::consts::FRAC_1_SQRT_2 as f32;
+        let sgn = if inverse { 1.0_f32 } else { -1.0_f32 };
+
+        unsafe {
+            let mut y = bfly4_f32x4(
+                r[0].0, r[0].1, r[1].0, r[1].1, r[2].0, r[2].1, r[3].0, r[3].1, inverse,
+            );
+
+            let w1r = [1.0_f32, c8, sq, s8];
+            let w1i = [0.0_f32, sgn * s8, sgn * sq, sgn * c8];
+            let w2r = [1.0_f32, sq, 0.0, -sq];
+            let w2i = [0.0_f32, sgn * sq, sgn, sgn * sq];
+            let w3r = [1.0_f32, s8, -sq, -c8];
+            let w3i = [0.0_f32, sgn * c8, sgn * sq, -sgn * s8];
+
+            y[1] = cmul_dir_f32x4(
+                y[1].0,
+                y[1].1,
+                vld1q_f32(w1r.as_ptr()),
+                vld1q_f32(w1i.as_ptr()),
+                false,
+            );
+            y[2] = cmul_dir_f32x4(
+                y[2].0,
+                y[2].1,
+                vld1q_f32(w2r.as_ptr()),
+                vld1q_f32(w2i.as_ptr()),
+                false,
+            );
+            y[3] = cmul_dir_f32x4(
+                y[3].0,
+                y[3].1,
+                vld1q_f32(w3r.as_ptr()),
+                vld1q_f32(w3i.as_ptr()),
+                false,
+            );
+
+            let tr = transpose_4x4_f32(y[0].0, y[1].0, y[2].0, y[3].0);
+            let ti = transpose_4x4_f32(y[0].1, y[1].1, y[2].1, y[3].1);
+
+            bfly4_f32x4(
+                tr[0], ti[0], tr[1], ti[1], tr[2], ti[2], tr[3], ti[3], inverse,
+            )
+        }
+    }
+
+    /// Unpack SoA `z_re[0..HALF], z_im[0..HALF]` directly into AoS `output[0..=HALF]` (`HALF % 4 == 0`).
+    ///
+    /// # Safety
+    /// `zr` and `zi` must point to `HALF` initialized `f64` values each.
+    #[inline(always)]
+    unsafe fn rfft_unpack_soa_to_aos_f64<const HALF: usize>(
+        zr: *const f64,
+        zi: *const f64,
+        twiddles_fwd: &[Complex<f64>],
+        output: &mut [Complex<f64>],
+    ) {
+        unsafe {
+            let z0_re = *zr;
+            let z0_im = *zi;
+            output[0] = Complex::new(z0_re + z0_im, 0.0);
+            output[HALF] = Complex::new(z0_re - z0_im, 0.0);
+
+            let tp = twiddles_fwd.as_ptr().cast::<f64>();
+            let op = output.as_mut_ptr().cast::<f64>();
+            let half_v = vdupq_n_f64(0.5);
+            let mid = HALF / 2;
+            let mut k = 1usize;
+
+            while k < mid {
+                let mk_lo = HALF - (k + 1);
+                let ar = vld1q_f64(zr.add(k));
+                let ai = vld1q_f64(zi.add(k));
+                let br = rev_f64x2(vld1q_f64(zr.add(mk_lo)));
+                let bi = rev_f64x2(vld1q_f64(zi.add(mk_lo)));
+                let w = vld2q_f64(tp.add(2 * k));
+
+                let (kr, ki, mkr, mki) = rfft_unpack_pair_f64x2(ar, ai, br, bi, w.0, w.1, half_v);
+
+                vst2q_f64(op.add(2 * k), float64x2x2_t(kr, ki));
+                vst2q_f64(
+                    op.add(2 * mk_lo),
+                    float64x2x2_t(rev_f64x2(mkr), rev_f64x2(mki)),
+                );
+                k += 2;
+            }
+        }
+    }
+
+    /// Unpack SoA `z_re[0..HALF], z_im[0..HALF]` directly into AoS `output[0..=HALF]` (`HALF % 8 == 0`).
+    ///
+    /// # Safety
+    /// `zr` and `zi` must point to `HALF` initialized `f32` values each.
+    #[inline(always)]
+    unsafe fn rfft_unpack_soa_to_aos_f32<const HALF: usize>(
+        zr: *const f32,
+        zi: *const f32,
+        twiddles_fwd: &[Complex<f32>],
+        output: &mut [Complex<f32>],
+    ) {
+        unsafe {
+            let z0_re = *zr;
+            let z0_im = *zi;
+            output[0] = Complex::new(z0_re + z0_im, 0.0);
+            output[HALF] = Complex::new(z0_re - z0_im, 0.0);
+
+            let tp = twiddles_fwd.as_ptr().cast::<f32>();
+            let op = output.as_mut_ptr().cast::<f32>();
+            let half_v = vdupq_n_f32(0.5);
+            let mid = HALF / 2;
+            let mut k = 1usize;
+
+            while k < mid {
+                let mk_lo = HALF - (k + 3);
+                let ar = vld1q_f32(zr.add(k));
+                let ai = vld1q_f32(zi.add(k));
+                let br = rev_f32x4(vld1q_f32(zr.add(mk_lo)));
+                let bi = rev_f32x4(vld1q_f32(zi.add(mk_lo)));
+                let w = vld2q_f32(tp.add(2 * k));
+
+                let (kr, ki, mkr, mki) = rfft_unpack_pair_f32x4(ar, ai, br, bi, w.0, w.1, half_v);
+
+                vst2q_f32(op.add(2 * k), float32x4x2_t(kr, ki));
+                vst2q_f32(
+                    op.add(2 * mk_lo),
+                    float32x4x2_t(rev_f32x4(mkr), rev_f32x4(mki)),
+                );
+                k += 4;
+            }
+        }
+    }
+
+    /// Pack AoS `spectrum[0..=HALF]` into uninitialized SoA `zr[0..HALF], zi[0..HALF]` (`HALF % 4 == 0`).
+    ///
+    /// # Safety
+    /// `zr` and `zi` must be valid for writing `HALF` `f64` values each.
+    #[inline(always)]
+    unsafe fn rfft_pack_aos_to_soa_f64<const HALF: usize, const SCALED: bool>(
+        spectrum: &[Complex<f64>],
+        twiddles_fwd: &[Complex<f64>],
+        zr: *mut f64,
+        zi: *mut f64,
+        scale: f64,
+    ) {
+        let dc = spectrum[0].re;
+        let nyq = spectrum[HALF].re;
+        let sp = spectrum.as_ptr().cast::<f64>();
+        let tp = twiddles_fwd.as_ptr().cast::<f64>();
+
+        unsafe {
+            if SCALED {
+                zr.write((dc + nyq) * scale);
+                zi.write((dc - nyq) * scale);
+            } else {
+                zr.write(dc + nyq);
+                zi.write(dc - nyq);
+            }
+
+            let sv = vdupq_n_f64(scale);
+            let mid = HALF / 2;
+            let mut k = 1usize;
+
+            while k < mid {
+                let mk_lo = HALF - (k + 1);
+                let a = vld2q_f64(sp.add(2 * k));
+                let b_raw = vld2q_f64(sp.add(2 * mk_lo));
+                let br = rev_f64x2(b_raw.0);
+                let bi = rev_f64x2(b_raw.1);
+                let w = vld2q_f64(tp.add(2 * k));
+
+                let (kr, ki, mkr, mki) =
+                    rfft_pack_pair_f64x2::<SCALED>(a.0, a.1, br, bi, w.0, w.1, sv);
+
+                vst1q_f64(zr.add(k), kr);
+                vst1q_f64(zi.add(k), ki);
+                vst1q_f64(zr.add(mk_lo), rev_f64x2(mkr));
+                vst1q_f64(zi.add(mk_lo), rev_f64x2(mki));
+                k += 2;
+            }
+        }
+    }
+
+    /// Pack AoS `spectrum[0..=HALF]` into uninitialized SoA `zr[0..HALF], zi[0..HALF]` (`HALF % 8 == 0`).
+    ///
+    /// # Safety
+    /// `zr` and `zi` must be valid for writing `HALF` `f32` values each.
+    #[inline(always)]
+    unsafe fn rfft_pack_aos_to_soa_f32<const HALF: usize, const SCALED: bool>(
+        spectrum: &[Complex<f32>],
+        twiddles_fwd: &[Complex<f32>],
+        zr: *mut f32,
+        zi: *mut f32,
+        scale: f32,
+    ) {
+        let dc = spectrum[0].re;
+        let nyq = spectrum[HALF].re;
+        let sp = spectrum.as_ptr().cast::<f32>();
+        let tp = twiddles_fwd.as_ptr().cast::<f32>();
+
+        unsafe {
+            if SCALED {
+                zr.write((dc + nyq) * scale);
+                zi.write((dc - nyq) * scale);
+            } else {
+                zr.write(dc + nyq);
+                zi.write(dc - nyq);
+            }
+
+            let sv = vdupq_n_f32(scale);
+            let mid = HALF / 2;
+            let mut k = 1usize;
+
+            while k < mid {
+                let mk_lo = HALF - (k + 3);
+                let a = vld2q_f32(sp.add(2 * k));
+                let b_raw = vld2q_f32(sp.add(2 * mk_lo));
+                let br = rev_f32x4(b_raw.0);
+                let bi = rev_f32x4(b_raw.1);
+                let w = vld2q_f32(tp.add(2 * k));
+
+                let (kr, ki, mkr, mki) =
+                    rfft_pack_pair_f32x4::<SCALED>(a.0, a.1, br, bi, w.0, w.1, sv);
+
+                vst1q_f32(zr.add(k), kr);
+                vst1q_f32(zi.add(k), ki);
+                vst1q_f32(zr.add(mk_lo), rev_f32x4(mkr));
+                vst1q_f32(zi.add(mk_lo), rev_f32x4(mki));
+                k += 4;
+            }
+        }
+    }
+
+    // ---- N = 16 (HALF = 8) ----
+
+    #[inline]
+    pub(crate) fn try_rfft_forward_16<F: Float>(
+        input: &[F],
+        output: &mut [Complex<F>],
+        twiddles_fwd: &[Complex<F>],
+    ) -> bool {
+        assert!(input.len() >= 16 && output.len() >= 9 && twiddles_fwd.len() >= 8);
+
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            unsafe {
+                let inp = core::slice::from_raw_parts(input.as_ptr().cast::<f64>(), 16);
+                let out =
+                    core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<Complex<f64>>(), 9);
+                let tw =
+                    core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f64>>(), 8);
+                rfft_forward_16_f64(inp, out, tw);
+            }
+            return true;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            unsafe {
+                let inp = core::slice::from_raw_parts(input.as_ptr().cast::<f32>(), 16);
+                let out =
+                    core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<Complex<f32>>(), 9);
+                let tw =
+                    core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f32>>(), 8);
+                rfft_forward_16_f32(inp, out, tw);
+            }
+            return true;
+        }
+
+        false
+    }
+
+    fn rfft_forward_16_f64(
+        input: &[f64],
+        output: &mut [Complex<f64>],
+        twiddles_fwd: &[Complex<f64>],
+    ) {
+        let ip = input.as_ptr();
+        let tp = twiddles_fwd.as_ptr().cast::<f64>();
+        let op = output.as_mut_ptr().cast::<f64>();
+
+        unsafe {
+            let v0 = vld2q_f64(ip);
+            let v1 = vld2q_f64(ip.add(4));
+            let v2 = vld2q_f64(ip.add(8));
+            let v3 = vld2q_f64(ip.add(12));
+
+            let z = bfly8_inreg_f64(
+                [(v0.0, v0.1), (v1.0, v1.1), (v2.0, v2.1), (v3.0, v3.1)],
+                false,
+            );
+
+            let z0_re = vgetq_lane_f64::<0>(z[0].0);
+            let z0_im = vgetq_lane_f64::<0>(z[0].1);
+            output[0] = Complex::new(z0_re + z0_im, 0.0);
+            output[8] = Complex::new(z0_re - z0_im, 0.0);
+
+            let half_v = vdupq_n_f64(0.5);
+
+            // k = 1, 2 paired with 7, 6
+            let a0_r = vextq_f64::<1>(z[0].0, z[1].0);
+            let a0_i = vextq_f64::<1>(z[0].1, z[1].1);
+            let b0_r = rev_f64x2(z[3].0);
+            let b0_i = rev_f64x2(z[3].1);
+            let w0 = vld2q_f64(tp.add(2));
+            let (k0r, k0i, m0r, m0i) =
+                rfft_unpack_pair_f64x2(a0_r, a0_i, b0_r, b0_i, w0.0, w0.1, half_v);
+            vst2q_f64(op.add(2), float64x2x2_t(k0r, k0i));
+            vst2q_f64(op.add(12), float64x2x2_t(rev_f64x2(m0r), rev_f64x2(m0i)));
+
+            // k = 3, 4 paired with 5, 4
+            let a1_r = vextq_f64::<1>(z[1].0, z[2].0);
+            let a1_i = vextq_f64::<1>(z[1].1, z[2].1);
+            let b1_r = rev_f64x2(z[2].0);
+            let b1_i = rev_f64x2(z[2].1);
+            let w1 = vld2q_f64(tp.add(6));
+            let (k1r, k1i, m1r, m1i) =
+                rfft_unpack_pair_f64x2(a1_r, a1_i, b1_r, b1_i, w1.0, w1.1, half_v);
+            vst2q_f64(op.add(6), float64x2x2_t(k1r, k1i));
+            vst2q_f64(op.add(8), float64x2x2_t(rev_f64x2(m1r), rev_f64x2(m1i)));
+        }
+    }
+
+    fn rfft_forward_16_f32(
+        input: &[f32],
+        output: &mut [Complex<f32>],
+        twiddles_fwd: &[Complex<f32>],
+    ) {
+        let ip = input.as_ptr();
+        let tp = twiddles_fwd.as_ptr().cast::<f32>();
+        let op = output.as_mut_ptr().cast::<f32>();
+
+        unsafe {
+            let a = vld2q_f32(ip);
+            let b = vld2q_f32(ip.add(8));
+            let z = bfly8_inreg_f32((a.0, a.1), (b.0, b.1), false);
+
+            let z0_re = vgetq_lane_f32::<0>(z[0].0);
+            let z0_im = vgetq_lane_f32::<0>(z[0].1);
+            output[0] = Complex::new(z0_re + z0_im, 0.0);
+            output[8] = Complex::new(z0_re - z0_im, 0.0);
+
+            let half_v = vdupq_n_f32(0.5);
+            let ar = vextq_f32::<1>(z[0].0, z[1].0);
+            let ai = vextq_f32::<1>(z[0].1, z[1].1);
+            let br = rev_f32x4(z[1].0);
+            let bi = rev_f32x4(z[1].1);
+            let w = vld2q_f32(tp.add(2));
+
+            let (kr, ki, mkr, mki) = rfft_unpack_pair_f32x4(ar, ai, br, bi, w.0, w.1, half_v);
+
+            vst2q_f32(op.add(2), float32x4x2_t(kr, ki));
+            vst2q_f32(op.add(8), float32x4x2_t(rev_f32x4(mkr), rev_f32x4(mki)));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_irfft_inverse_16<F: Float>(
+        spectrum: &[Complex<F>],
+        output: &mut [F],
+        twiddles_fwd: &[Complex<F>],
+        scale: Option<F>,
+    ) -> bool {
+        assert!(spectrum.len() >= 9 && output.len() >= 16 && twiddles_fwd.len() >= 8);
+
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            unsafe {
+                let spec = core::slice::from_raw_parts(spectrum.as_ptr().cast::<Complex<f64>>(), 9);
+                let out = core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<f64>(), 16);
+                let tw =
+                    core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f64>>(), 8);
+                if let Some(s) = scale {
+                    irfft_inverse_16_f64::<true>(spec, out, tw, s.to_f64());
+                } else {
+                    irfft_inverse_16_f64::<false>(spec, out, tw, 1.0);
+                }
+            }
+            return true;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            unsafe {
+                let spec = core::slice::from_raw_parts(spectrum.as_ptr().cast::<Complex<f32>>(), 9);
+                let out = core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<f32>(), 16);
+                let tw =
+                    core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f32>>(), 8);
+                if let Some(s) = scale {
+                    irfft_inverse_16_f32::<true>(spec, out, tw, s.to_f64() as f32);
+                } else {
+                    irfft_inverse_16_f32::<false>(spec, out, tw, 1.0);
+                }
+            }
+            return true;
+        }
+
+        false
+    }
+
+    fn irfft_inverse_16_f64<const SCALED: bool>(
+        spectrum: &[Complex<f64>],
+        output: &mut [f64],
+        twiddles_fwd: &[Complex<f64>],
+        scale: f64,
+    ) {
+        let sp = spectrum.as_ptr().cast::<f64>();
+        let tp = twiddles_fwd.as_ptr().cast::<f64>();
+        let op = output.as_mut_ptr();
+        let dc = spectrum[0].re;
+        let nyq = spectrum[8].re;
+        let (z0r, z0i) = if SCALED {
+            ((dc + nyq) * scale, (dc - nyq) * scale)
+        } else {
+            (dc + nyq, dc - nyq)
+        };
+
+        unsafe {
+            let sv = vdupq_n_f64(scale);
+
+            let a0 = vld2q_f64(sp.add(2));
+            let b0 = vld2q_f64(sp.add(12));
+            let w0 = vld2q_f64(tp.add(2));
+            let (k0r, k0i, m0r, m0i) = rfft_pack_pair_f64x2::<SCALED>(
+                a0.0,
+                a0.1,
+                rev_f64x2(b0.0),
+                rev_f64x2(b0.1),
+                w0.0,
+                w0.1,
+                sv,
+            );
+
+            let a1 = vld2q_f64(sp.add(6));
+            let b1 = vld2q_f64(sp.add(8));
+            let w1 = vld2q_f64(tp.add(6));
+            let (k1r, k1i, m1r, m1i) = rfft_pack_pair_f64x2::<SCALED>(
+                a1.0,
+                a1.1,
+                rev_f64x2(b1.0),
+                rev_f64x2(b1.1),
+                w1.0,
+                w1.1,
+                sv,
+            );
+
+            let z0 = (
+                vextq_f64::<1>(vdupq_n_f64(z0r), k0r),
+                vextq_f64::<1>(vdupq_n_f64(z0i), k0i),
+            );
+            let z1 = (vextq_f64::<1>(k0r, k1r), vextq_f64::<1>(k0i, k1i));
+            let z2 = (rev_f64x2(m1r), rev_f64x2(m1i));
+            let z3 = (rev_f64x2(m0r), rev_f64x2(m0i));
+
+            let out = bfly8_inreg_f64([z0, z1, z2, z3], true);
+
+            vst2q_f64(op, float64x2x2_t(out[0].0, out[0].1));
+            vst2q_f64(op.add(4), float64x2x2_t(out[1].0, out[1].1));
+            vst2q_f64(op.add(8), float64x2x2_t(out[2].0, out[2].1));
+            vst2q_f64(op.add(12), float64x2x2_t(out[3].0, out[3].1));
+        }
+    }
+
+    fn irfft_inverse_16_f32<const SCALED: bool>(
+        spectrum: &[Complex<f32>],
+        output: &mut [f32],
+        twiddles_fwd: &[Complex<f32>],
+        scale: f32,
+    ) {
+        let sp = spectrum.as_ptr().cast::<f32>();
+        let tp = twiddles_fwd.as_ptr().cast::<f32>();
+        let op = output.as_mut_ptr();
+        let dc = spectrum[0].re;
+        let nyq = spectrum[8].re;
+        let (z0r, z0i) = if SCALED {
+            ((dc + nyq) * scale, (dc - nyq) * scale)
+        } else {
+            (dc + nyq, dc - nyq)
+        };
+
+        unsafe {
+            let sv = vdupq_n_f32(scale);
+            let a = vld2q_f32(sp.add(2));
+            let b = vld2q_f32(sp.add(8));
+            let w = vld2q_f32(tp.add(2));
+
+            let (kr, ki, mkr, mki) = rfft_pack_pair_f32x4::<SCALED>(
+                a.0,
+                a.1,
+                rev_f32x4(b.0),
+                rev_f32x4(b.1),
+                w.0,
+                w.1,
+                sv,
+            );
+
+            let z0 = (
+                vextq_f32::<3>(vdupq_n_f32(z0r), kr),
+                vextq_f32::<3>(vdupq_n_f32(z0i), ki),
+            );
+            let z1 = (rev_f32x4(mkr), rev_f32x4(mki));
+
+            let out = bfly8_inreg_f32(z0, z1, true);
+
+            vst2q_f32(op, float32x4x2_t(out[0].0, out[0].1));
+            vst2q_f32(op.add(8), float32x4x2_t(out[1].0, out[1].1));
+        }
+    }
+
+    // ---- N = 32 (HALF = 16) ----
+
+    #[inline]
+    pub(crate) fn try_rfft_forward_32<F: Float>(
+        input: &[F],
+        output: &mut [Complex<F>],
+        twiddles_fwd: &[Complex<F>],
+    ) -> bool {
+        assert!(input.len() >= 32 && output.len() >= 17 && twiddles_fwd.len() >= 16);
+
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            unsafe {
+                let inp = core::slice::from_raw_parts(input.as_ptr().cast::<f64>(), 32);
+                let out =
+                    core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<Complex<f64>>(), 17);
+                let tw =
+                    core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f64>>(), 16);
+                rfft_forward_32_f64(inp, out, tw);
+            }
+            return true;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            unsafe {
+                let inp = core::slice::from_raw_parts(input.as_ptr().cast::<f32>(), 32);
+                let out =
+                    core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<Complex<f32>>(), 17);
+                let tw =
+                    core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f32>>(), 16);
+                rfft_forward_32_f32(inp, out, tw);
+            }
+            return true;
+        }
+
+        false
+    }
+
+    fn rfft_forward_32_f64(
+        input: &[f64],
+        output: &mut [Complex<f64>],
+        twiddles_fwd: &[Complex<f64>],
+    ) {
+        let ip = input.as_ptr();
+        let tp = twiddles_fwd.as_ptr().cast::<f64>();
+        let op = output.as_mut_ptr().cast::<f64>();
+
+        unsafe {
+            let inp_z = [
+                {
+                    let v = vld2q_f64(ip);
+                    (v.0, v.1)
+                },
+                {
+                    let v = vld2q_f64(ip.add(4));
+                    (v.0, v.1)
+                },
+                {
+                    let v = vld2q_f64(ip.add(8));
+                    (v.0, v.1)
+                },
+                {
+                    let v = vld2q_f64(ip.add(12));
+                    (v.0, v.1)
+                },
+                {
+                    let v = vld2q_f64(ip.add(16));
+                    (v.0, v.1)
+                },
+                {
+                    let v = vld2q_f64(ip.add(20));
+                    (v.0, v.1)
+                },
+                {
+                    let v = vld2q_f64(ip.add(24));
+                    (v.0, v.1)
+                },
+                {
+                    let v = vld2q_f64(ip.add(28));
+                    (v.0, v.1)
+                },
+            ];
+
+            let z = fft_16_inreg_f64(inp_z, false);
+
+            let z0_re = vgetq_lane_f64::<0>(z[0].0);
+            let z0_im = vgetq_lane_f64::<0>(z[0].1);
+            output[0] = Complex::new(z0_re + z0_im, 0.0);
+            output[16] = Complex::new(z0_re - z0_im, 0.0);
+
+            let half_v = vdupq_n_f64(0.5);
+
+            for p in 0..4usize {
+                let k = 2 * p + 1;
+                let mk_lo = 16 - (k + 1);
+                let ar = vextq_f64::<1>(z[p].0, z[p + 1].0);
+                let ai = vextq_f64::<1>(z[p].1, z[p + 1].1);
+                let br = rev_f64x2(z[7 - p].0);
+                let bi = rev_f64x2(z[7 - p].1);
+                let w = vld2q_f64(tp.add(2 * k));
+
+                let (kr, ki, mkr, mki) = rfft_unpack_pair_f64x2(ar, ai, br, bi, w.0, w.1, half_v);
+
+                vst2q_f64(op.add(2 * k), float64x2x2_t(kr, ki));
+                vst2q_f64(
+                    op.add(2 * mk_lo),
+                    float64x2x2_t(rev_f64x2(mkr), rev_f64x2(mki)),
+                );
+            }
+        }
+    }
+
+    fn rfft_forward_32_f32(
+        input: &[f32],
+        output: &mut [Complex<f32>],
+        twiddles_fwd: &[Complex<f32>],
+    ) {
+        let ip = input.as_ptr();
+        let tp = twiddles_fwd.as_ptr().cast::<f32>();
+        let op = output.as_mut_ptr().cast::<f32>();
+
+        unsafe {
+            let r0 = vld2q_f32(ip);
+            let r1 = vld2q_f32(ip.add(8));
+            let r2 = vld2q_f32(ip.add(16));
+            let r3 = vld2q_f32(ip.add(24));
+
+            let z = fft_16_inreg_f32(
+                [(r0.0, r0.1), (r1.0, r1.1), (r2.0, r2.1), (r3.0, r3.1)],
+                false,
+            );
+
+            let z0_re = vgetq_lane_f32::<0>(z[0].0);
+            let z0_im = vgetq_lane_f32::<0>(z[0].1);
+            output[0] = Complex::new(z0_re + z0_im, 0.0);
+            output[16] = Complex::new(z0_re - z0_im, 0.0);
+
+            let half_v = vdupq_n_f32(0.5);
+
+            // k = 1..5 paired with 15..11
+            let a0_r = vextq_f32::<1>(z[0].0, z[1].0);
+            let a0_i = vextq_f32::<1>(z[0].1, z[1].1);
+            let b0_r = rev_f32x4(z[3].0);
+            let b0_i = rev_f32x4(z[3].1);
+            let w0 = vld2q_f32(tp.add(2));
+            let (k0r, k0i, m0r, m0i) =
+                rfft_unpack_pair_f32x4(a0_r, a0_i, b0_r, b0_i, w0.0, w0.1, half_v);
+            vst2q_f32(op.add(2), float32x4x2_t(k0r, k0i));
+            vst2q_f32(op.add(24), float32x4x2_t(rev_f32x4(m0r), rev_f32x4(m0i)));
+
+            // k = 5..9 paired with 11..7
+            let a1_r = vextq_f32::<1>(z[1].0, z[2].0);
+            let a1_i = vextq_f32::<1>(z[1].1, z[2].1);
+            let b1_r = rev_f32x4(z[2].0);
+            let b1_i = rev_f32x4(z[2].1);
+            let w1 = vld2q_f32(tp.add(10));
+            let (k1r, k1i, m1r, m1i) =
+                rfft_unpack_pair_f32x4(a1_r, a1_i, b1_r, b1_i, w1.0, w1.1, half_v);
+            vst2q_f32(op.add(10), float32x4x2_t(k1r, k1i));
+            vst2q_f32(op.add(16), float32x4x2_t(rev_f32x4(m1r), rev_f32x4(m1i)));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_irfft_inverse_32<F: Float>(
+        spectrum: &[Complex<F>],
+        output: &mut [F],
+        twiddles_fwd: &[Complex<F>],
+        scale: Option<F>,
+    ) -> bool {
+        assert!(spectrum.len() >= 17 && output.len() >= 32 && twiddles_fwd.len() >= 16);
+
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            unsafe {
+                let spec =
+                    core::slice::from_raw_parts(spectrum.as_ptr().cast::<Complex<f64>>(), 17);
+                let out = core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<f64>(), 32);
+                let tw =
+                    core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f64>>(), 16);
+                if let Some(s) = scale {
+                    irfft_inverse_32_f64::<true>(spec, out, tw, s.to_f64());
+                } else {
+                    irfft_inverse_32_f64::<false>(spec, out, tw, 1.0);
+                }
+            }
+            return true;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            unsafe {
+                let spec =
+                    core::slice::from_raw_parts(spectrum.as_ptr().cast::<Complex<f32>>(), 17);
+                let out = core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<f32>(), 32);
+                let tw =
+                    core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f32>>(), 16);
+                if let Some(s) = scale {
+                    irfft_inverse_32_f32::<true>(spec, out, tw, s.to_f64() as f32);
+                } else {
+                    irfft_inverse_32_f32::<false>(spec, out, tw, 1.0);
+                }
+            }
+            return true;
+        }
+
+        false
+    }
+
+    fn irfft_inverse_32_f64<const SCALED: bool>(
+        spectrum: &[Complex<f64>],
+        output: &mut [f64],
+        twiddles_fwd: &[Complex<f64>],
+        scale: f64,
+    ) {
+        let sp = spectrum.as_ptr().cast::<f64>();
+        let tp = twiddles_fwd.as_ptr().cast::<f64>();
+        let op = output.as_mut_ptr();
+        let dc = spectrum[0].re;
+        let nyq = spectrum[16].re;
+        let (z0r, z0i) = if SCALED {
+            ((dc + nyq) * scale, (dc - nyq) * scale)
+        } else {
+            (dc + nyq, dc - nyq)
+        };
+
+        unsafe {
+            let sv = vdupq_n_f64(scale);
+            let zero = vdupq_n_f64(0.0);
+            let mut k_arr = [(zero, zero); 4];
+            let mut z = [(zero, zero); 8];
+
+            for p in 0..4usize {
+                let k = 2 * p + 1;
+                let mk_lo = 16 - (k + 1);
+                let a = vld2q_f64(sp.add(2 * k));
+                let b = vld2q_f64(sp.add(2 * mk_lo));
+                let w = vld2q_f64(tp.add(2 * k));
+
+                let (kr, ki, mkr, mki) = rfft_pack_pair_f64x2::<SCALED>(
+                    a.0,
+                    a.1,
+                    rev_f64x2(b.0),
+                    rev_f64x2(b.1),
+                    w.0,
+                    w.1,
+                    sv,
+                );
+
+                k_arr[p] = (kr, ki);
+                z[7 - p] = (rev_f64x2(mkr), rev_f64x2(mki));
+            }
+
+            z[0] = (
+                vextq_f64::<1>(vdupq_n_f64(z0r), k_arr[0].0),
+                vextq_f64::<1>(vdupq_n_f64(z0i), k_arr[0].1),
+            );
+            z[1] = (
+                vextq_f64::<1>(k_arr[0].0, k_arr[1].0),
+                vextq_f64::<1>(k_arr[0].1, k_arr[1].1),
+            );
+            z[2] = (
+                vextq_f64::<1>(k_arr[1].0, k_arr[2].0),
+                vextq_f64::<1>(k_arr[1].1, k_arr[2].1),
+            );
+            z[3] = (
+                vextq_f64::<1>(k_arr[2].0, k_arr[3].0),
+                vextq_f64::<1>(k_arr[2].1, k_arr[3].1),
+            );
+
+            let out = fft_16_inreg_f64(z, true);
+
+            for (i, &(or, oi)) in out.iter().enumerate() {
+                vst2q_f64(op.add(4 * i), float64x2x2_t(or, oi));
+            }
+        }
+    }
+
+    fn irfft_inverse_32_f32<const SCALED: bool>(
+        spectrum: &[Complex<f32>],
+        output: &mut [f32],
+        twiddles_fwd: &[Complex<f32>],
+        scale: f32,
+    ) {
+        let sp = spectrum.as_ptr().cast::<f32>();
+        let tp = twiddles_fwd.as_ptr().cast::<f32>();
+        let op = output.as_mut_ptr();
+        let dc = spectrum[0].re;
+        let nyq = spectrum[16].re;
+        let (z0r, z0i) = if SCALED {
+            ((dc + nyq) * scale, (dc - nyq) * scale)
+        } else {
+            (dc + nyq, dc - nyq)
+        };
+
+        unsafe {
+            let sv = vdupq_n_f32(scale);
+
+            let a0 = vld2q_f32(sp.add(2));
+            let b0 = vld2q_f32(sp.add(24));
+            let w0 = vld2q_f32(tp.add(2));
+            let (k0r, k0i, m0r, m0i) = rfft_pack_pair_f32x4::<SCALED>(
+                a0.0,
+                a0.1,
+                rev_f32x4(b0.0),
+                rev_f32x4(b0.1),
+                w0.0,
+                w0.1,
+                sv,
+            );
+
+            let a1 = vld2q_f32(sp.add(10));
+            let b1 = vld2q_f32(sp.add(16));
+            let w1 = vld2q_f32(tp.add(10));
+            let (k1r, k1i, m1r, m1i) = rfft_pack_pair_f32x4::<SCALED>(
+                a1.0,
+                a1.1,
+                rev_f32x4(b1.0),
+                rev_f32x4(b1.1),
+                w1.0,
+                w1.1,
+                sv,
+            );
+
+            let z = [
+                (
+                    vextq_f32::<3>(vdupq_n_f32(z0r), k0r),
+                    vextq_f32::<3>(vdupq_n_f32(z0i), k0i),
+                ),
+                (vextq_f32::<3>(k0r, k1r), vextq_f32::<3>(k0i, k1i)),
+                (rev_f32x4(m1r), rev_f32x4(m1i)),
+                (rev_f32x4(m0r), rev_f32x4(m0i)),
+            ];
+
+            let out = fft_16_inreg_f32(z, true);
+
+            vst2q_f32(op, float32x4x2_t(out[0].0, out[0].1));
+            vst2q_f32(op.add(8), float32x4x2_t(out[1].0, out[1].1));
+            vst2q_f32(op.add(16), float32x4x2_t(out[2].0, out[2].1));
+            vst2q_f32(op.add(24), float32x4x2_t(out[3].0, out[3].1));
+        }
+    }
+
+    // ---- N = 64 (HALF = 32) ----
+
+    #[inline]
+    pub(crate) fn try_rfft_forward_64<F: Float>(
+        input: &[F],
+        output: &mut [Complex<F>],
+        tw32: &[Complex<F>; 24],
+        twiddles_fwd: &[Complex<F>],
+    ) -> bool {
+        assert!(input.len() >= 64 && output.len() >= 33 && twiddles_fwd.len() >= 32);
+
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            unsafe {
+                let inp = core::slice::from_raw_parts(input.as_ptr().cast::<f64>(), 64);
+                let out =
+                    core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<Complex<f64>>(), 33);
+                let tw = &*(tw32.as_ptr().cast::<[Complex<f64>; 24]>());
+                let tw_r =
+                    core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f64>>(), 32);
+                rfft_forward_64_f64(inp, out, tw, tw_r);
+            }
+            return true;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            unsafe {
+                let inp = core::slice::from_raw_parts(input.as_ptr().cast::<f32>(), 64);
+                let out =
+                    core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<Complex<f32>>(), 33);
+                let tw = &*(tw32.as_ptr().cast::<[Complex<f32>; 24]>());
+                let tw_r =
+                    core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f32>>(), 32);
+                rfft_forward_64_f32(inp, out, tw, tw_r);
+            }
+            return true;
+        }
+
+        false
+    }
+
+    fn rfft_forward_64_f64(
+        input: &[f64],
+        output: &mut [Complex<f64>],
+        tw32: &[Complex<f64>; 24],
+        twiddles_fwd: &[Complex<f64>],
+    ) {
+        let mut tmp_re = [MaybeUninit::<f64>::uninit(); 32];
+        let mut tmp_im = [MaybeUninit::<f64>::uninit(); 32];
+        let ip = input.as_ptr();
+        let tw_ptr = tw32.as_ptr().cast::<f64>();
+        let tr = tmp_re.as_mut_ptr().cast::<f64>();
+        let ti = tmp_im.as_mut_ptr().cast::<f64>();
+
+        unsafe {
+            // Pass 1: 4x8 vertical radix-4 directly from `input` -> twiddle -> SoA `tmp_re/im`
+            for c_pair in 0..4usize {
+                let col = 2 * c_pair;
+                let s0 = vld2q_f64(ip.add(2 * col));
+                let s1 = vld2q_f64(ip.add(2 * (8 + col)));
+                let s2 = vld2q_f64(ip.add(2 * (16 + col)));
+                let s3 = vld2q_f64(ip.add(2 * (24 + col)));
+                let mut y = bfly4_f64x2(s0.0, s0.1, s1.0, s1.1, s2.0, s2.1, s3.0, s3.1, false);
+
+                let w1 = vld2q_f64(tw_ptr.add(2 * col));
+                let w2 = vld2q_f64(tw_ptr.add(2 * (8 + col)));
+                let w3 = vld2q_f64(tw_ptr.add(2 * (16 + col)));
+                y[1] = cmul_dir_f64x2(y[1].0, y[1].1, w1.0, w1.1, false);
+                y[2] = cmul_dir_f64x2(y[2].0, y[2].1, w2.0, w2.1, false);
+                y[3] = cmul_dir_f64x2(y[3].0, y[3].1, w3.0, w3.1, false);
+
+                let off0 = 4 * col;
+                let off1 = 4 * (col + 1);
+                vst1q_f64(tr.add(off0), vtrn1q_f64(y[0].0, y[1].0));
+                vst1q_f64(ti.add(off0), vtrn1q_f64(y[0].1, y[1].1));
+                vst1q_f64(tr.add(off0 + 2), vtrn1q_f64(y[2].0, y[3].0));
+                vst1q_f64(ti.add(off0 + 2), vtrn1q_f64(y[2].1, y[3].1));
+
+                vst1q_f64(tr.add(off1), vtrn2q_f64(y[0].0, y[1].0));
+                vst1q_f64(ti.add(off1), vtrn2q_f64(y[0].1, y[1].1));
+                vst1q_f64(tr.add(off1 + 2), vtrn2q_f64(y[2].0, y[3].0));
+                vst1q_f64(ti.add(off1 + 2), vtrn2q_f64(y[2].1, y[3].1));
+            }
+
+            // Pass 2: vertical radix-8 in place on SoA `tmp_re/im` (pure `vld1q`/`vst1q`)
+            let zero = vdupq_n_f64(0.0);
+            for k_pair in 0..2usize {
+                let k_off = 2 * k_pair;
+                let mut x = [(zero, zero); 8];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = 4 * n2 + k_off;
+                    *slot = (vld1q_f64(tr.add(off)), vld1q_f64(ti.add(off)));
+                }
+
+                let out = bfly8_f64x2(x, false);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    let off = 4 * k2 + k_off;
+                    vst1q_f64(tr.add(off), or);
+                    vst1q_f64(ti.add(off), oi);
+                }
+            }
+
+            rfft_unpack_soa_to_aos_f64::<32>(tr, ti, twiddles_fwd, output);
+        }
+    }
+
+    /// Zero-stack-buffer fused NEON `f32` 64-point RFFT (`half = 32` stays 100% in registers!).
+    fn rfft_forward_64_f32(
+        input: &[f32],
+        output: &mut [Complex<f32>],
+        tw32: &[Complex<f32>; 24],
+        twiddles_fwd: &[Complex<f32>],
+    ) {
+        let ip = input.as_ptr();
+        let tw_ptr = tw32.as_ptr().cast::<f32>();
+        let tw_r_ptr = twiddles_fwd.as_ptr().cast::<f32>();
+        let op = output.as_mut_ptr().cast::<f32>();
+
+        unsafe {
+            // Pass 1 half 0 (`col = 0..4`): 4x4 transposed -> t[0..4]
+            let a0 = vld2q_f32(ip);
+            let a1 = vld2q_f32(ip.add(16));
+            let a2 = vld2q_f32(ip.add(32));
+            let a3 = vld2q_f32(ip.add(48));
+            let mut ya = bfly4_f32x4(a0.0, a0.1, a1.0, a1.1, a2.0, a2.1, a3.0, a3.1, false);
+
+            let wa1 = vld2q_f32(tw_ptr);
+            let wa2 = vld2q_f32(tw_ptr.add(16));
+            let wa3 = vld2q_f32(tw_ptr.add(32));
+            ya[1] = cmul_dir_f32x4(ya[1].0, ya[1].1, wa1.0, wa1.1, false);
+            ya[2] = cmul_dir_f32x4(ya[2].0, ya[2].1, wa2.0, wa2.1, false);
+            ya[3] = cmul_dir_f32x4(ya[3].0, ya[3].1, wa3.0, wa3.1, false);
+
+            let tra = transpose_4x4_f32(ya[0].0, ya[1].0, ya[2].0, ya[3].0);
+            let tia = transpose_4x4_f32(ya[0].1, ya[1].1, ya[2].1, ya[3].1);
+
+            // Pass 1 half 1 (`col = 4..8`): 4x4 transposed -> t[4..8]
+            let b0 = vld2q_f32(ip.add(8));
+            let b1 = vld2q_f32(ip.add(24));
+            let b2 = vld2q_f32(ip.add(40));
+            let b3 = vld2q_f32(ip.add(56));
+            let mut yb = bfly4_f32x4(b0.0, b0.1, b1.0, b1.1, b2.0, b2.1, b3.0, b3.1, false);
+
+            let wb1 = vld2q_f32(tw_ptr.add(8));
+            let wb2 = vld2q_f32(tw_ptr.add(24));
+            let wb3 = vld2q_f32(tw_ptr.add(40));
+            yb[1] = cmul_dir_f32x4(yb[1].0, yb[1].1, wb1.0, wb1.1, false);
+            yb[2] = cmul_dir_f32x4(yb[2].0, yb[2].1, wb2.0, wb2.1, false);
+            yb[3] = cmul_dir_f32x4(yb[3].0, yb[3].1, wb3.0, wb3.1, false);
+
+            let trb = transpose_4x4_f32(yb[0].0, yb[1].0, yb[2].0, yb[3].0);
+            let tib = transpose_4x4_f32(yb[0].1, yb[1].1, yb[2].1, yb[3].1);
+
+            // Pass 2: single 4-wide vertical radix-8 -> `z[0..8]` ALL in registers!
+            let z = bfly8_f32x4(
+                [
+                    (tra[0], tia[0]),
+                    (tra[1], tia[1]),
+                    (tra[2], tia[2]),
+                    (tra[3], tia[3]),
+                    (trb[0], tib[0]),
+                    (trb[1], tib[1]),
+                    (trb[2], tib[2]),
+                    (trb[3], tib[3]),
+                ],
+                false,
+            );
+
+            // Fused in-register RFFT unpack straight to `output[0..=32]`!
+            let z0_re = vgetq_lane_f32::<0>(z[0].0);
+            let z0_im = vgetq_lane_f32::<0>(z[0].1);
+            output[0] = Complex::new(z0_re + z0_im, 0.0);
+            output[32] = Complex::new(z0_re - z0_im, 0.0);
+
+            let half_v = vdupq_n_f32(0.5);
+
+            for p in 0..4usize {
+                let k = 4 * p + 1;
+                let mk_lo = 32 - (k + 3);
+                let ar = vextq_f32::<1>(z[p].0, z[p + 1].0);
+                let ai = vextq_f32::<1>(z[p].1, z[p + 1].1);
+                let br = rev_f32x4(z[7 - p].0);
+                let bi = rev_f32x4(z[7 - p].1);
+                let w = vld2q_f32(tw_r_ptr.add(2 * k));
+
+                let (kr, ki, mkr, mki) = rfft_unpack_pair_f32x4(ar, ai, br, bi, w.0, w.1, half_v);
+
+                vst2q_f32(op.add(2 * k), float32x4x2_t(kr, ki));
+                vst2q_f32(
+                    op.add(2 * mk_lo),
+                    float32x4x2_t(rev_f32x4(mkr), rev_f32x4(mki)),
+                );
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_irfft_inverse_64<F: Float>(
+        spectrum: &[Complex<F>],
+        output: &mut [F],
+        tw32: &[Complex<F>; 24],
+        twiddles_fwd: &[Complex<F>],
+        scale: Option<F>,
+    ) -> bool {
+        assert!(spectrum.len() >= 33 && output.len() >= 64 && twiddles_fwd.len() >= 32);
+
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            unsafe {
+                let spec =
+                    core::slice::from_raw_parts(spectrum.as_ptr().cast::<Complex<f64>>(), 33);
+                let out = core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<f64>(), 64);
+                let tw = &*(tw32.as_ptr().cast::<[Complex<f64>; 24]>());
+                let tw_r =
+                    core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f64>>(), 32);
+                if let Some(s) = scale {
+                    irfft_inverse_64_f64::<true>(spec, out, tw, tw_r, s.to_f64());
+                } else {
+                    irfft_inverse_64_f64::<false>(spec, out, tw, tw_r, 1.0);
+                }
+            }
+            return true;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            unsafe {
+                let spec =
+                    core::slice::from_raw_parts(spectrum.as_ptr().cast::<Complex<f32>>(), 33);
+                let out = core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<f32>(), 64);
+                let tw = &*(tw32.as_ptr().cast::<[Complex<f32>; 24]>());
+                let tw_r =
+                    core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f32>>(), 32);
+                if let Some(s) = scale {
+                    irfft_inverse_64_f32::<true>(spec, out, tw, tw_r, s.to_f64() as f32);
+                } else {
+                    irfft_inverse_64_f32::<false>(spec, out, tw, tw_r, 1.0);
+                }
+            }
+            return true;
+        }
+
+        false
+    }
+
+    fn irfft_inverse_64_f64<const SCALED: bool>(
+        spectrum: &[Complex<f64>],
+        output: &mut [f64],
+        tw32: &[Complex<f64>; 24],
+        twiddles_fwd: &[Complex<f64>],
+        scale: f64,
+    ) {
+        let mut z_re = [MaybeUninit::<f64>::uninit(); 32];
+        let mut z_im = [MaybeUninit::<f64>::uninit(); 32];
+        let mut tmp_re = [MaybeUninit::<f64>::uninit(); 32];
+        let mut tmp_im = [MaybeUninit::<f64>::uninit(); 32];
+
+        let tw_ptr = tw32.as_ptr().cast::<f64>();
+        let zr = z_re.as_mut_ptr().cast::<f64>();
+        let zi = z_im.as_mut_ptr().cast::<f64>();
+        let tr = tmp_re.as_mut_ptr().cast::<f64>();
+        let ti = tmp_im.as_mut_ptr().cast::<f64>();
+        let op = output.as_mut_ptr();
+
+        unsafe {
+            rfft_pack_aos_to_soa_f64::<32, SCALED>(spectrum, twiddles_fwd, zr, zi, scale);
+
+            for c_pair in 0..4usize {
+                let col = 2 * c_pair;
+                let s0r = vld1q_f64(zr.add(col));
+                let s0i = vld1q_f64(zi.add(col));
+                let s1r = vld1q_f64(zr.add(8 + col));
+                let s1i = vld1q_f64(zi.add(8 + col));
+                let s2r = vld1q_f64(zr.add(16 + col));
+                let s2i = vld1q_f64(zi.add(16 + col));
+                let s3r = vld1q_f64(zr.add(24 + col));
+                let s3i = vld1q_f64(zi.add(24 + col));
+
+                let mut y = bfly4_f64x2(s0r, s0i, s1r, s1i, s2r, s2i, s3r, s3i, true);
+
+                let w1 = vld2q_f64(tw_ptr.add(2 * col));
+                let w2 = vld2q_f64(tw_ptr.add(2 * (8 + col)));
+                let w3 = vld2q_f64(tw_ptr.add(2 * (16 + col)));
+                y[1] = cmul_dir_f64x2(y[1].0, y[1].1, w1.0, w1.1, true);
+                y[2] = cmul_dir_f64x2(y[2].0, y[2].1, w2.0, w2.1, true);
+                y[3] = cmul_dir_f64x2(y[3].0, y[3].1, w3.0, w3.1, true);
+
+                let off0 = 4 * col;
+                let off1 = 4 * (col + 1);
+                vst1q_f64(tr.add(off0), vtrn1q_f64(y[0].0, y[1].0));
+                vst1q_f64(ti.add(off0), vtrn1q_f64(y[0].1, y[1].1));
+                vst1q_f64(tr.add(off0 + 2), vtrn1q_f64(y[2].0, y[3].0));
+                vst1q_f64(ti.add(off0 + 2), vtrn1q_f64(y[2].1, y[3].1));
+
+                vst1q_f64(tr.add(off1), vtrn2q_f64(y[0].0, y[1].0));
+                vst1q_f64(ti.add(off1), vtrn2q_f64(y[0].1, y[1].1));
+                vst1q_f64(tr.add(off1 + 2), vtrn2q_f64(y[2].0, y[3].0));
+                vst1q_f64(ti.add(off1 + 2), vtrn2q_f64(y[2].1, y[3].1));
+            }
+
+            let zero = vdupq_n_f64(0.0);
+            for k_pair in 0..2usize {
+                let k_off = 2 * k_pair;
+                let mut x = [(zero, zero); 8];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = 4 * n2 + k_off;
+                    *slot = (vld1q_f64(tr.add(off)), vld1q_f64(ti.add(off)));
+                }
+
+                let out = bfly8_f64x2(x, true);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    vst2q_f64(op.add(2 * (4 * k2 + k_off)), float64x2x2_t(or, oi));
+                }
+            }
+        }
+    }
+
+    /// Zero-stack-buffer fused NEON `f32` 64-point IRFFT (pack + 32-pt IFFT 100% in registers!).
+    fn irfft_inverse_64_f32<const SCALED: bool>(
+        spectrum: &[Complex<f32>],
+        output: &mut [f32],
+        tw32: &[Complex<f32>; 24],
+        twiddles_fwd: &[Complex<f32>],
+        scale: f32,
+    ) {
+        let sp = spectrum.as_ptr().cast::<f32>();
+        let tw_ptr = tw32.as_ptr().cast::<f32>();
+        let tw_r_ptr = twiddles_fwd.as_ptr().cast::<f32>();
+        let op = output.as_mut_ptr();
+
+        let dc = spectrum[0].re;
+        let nyq = spectrum[32].re;
+        let (z0r, z0i) = if SCALED {
+            ((dc + nyq) * scale, (dc - nyq) * scale)
+        } else {
+            (dc + nyq, dc - nyq)
+        };
+
+        unsafe {
+            let sv = vdupq_n_f32(scale);
+            let zero = vdupq_n_f32(0.0);
+            let mut k_arr = [(zero, zero); 4];
+            let mut z = [(zero, zero); 8];
+
+            for p in 0..4usize {
+                let k = 4 * p + 1;
+                let mk_lo = 32 - (k + 3);
+                let a = vld2q_f32(sp.add(2 * k));
+                let b = vld2q_f32(sp.add(2 * mk_lo));
+                let w = vld2q_f32(tw_r_ptr.add(2 * k));
+
+                let (kr, ki, mkr, mki) = rfft_pack_pair_f32x4::<SCALED>(
+                    a.0,
+                    a.1,
+                    rev_f32x4(b.0),
+                    rev_f32x4(b.1),
+                    w.0,
+                    w.1,
+                    sv,
+                );
+
+                k_arr[p] = (kr, ki);
+                z[7 - p] = (rev_f32x4(mkr), rev_f32x4(mki));
+            }
+
+            z[0] = (
+                vextq_f32::<3>(vdupq_n_f32(z0r), k_arr[0].0),
+                vextq_f32::<3>(vdupq_n_f32(z0i), k_arr[0].1),
+            );
+            z[1] = (
+                vextq_f32::<3>(k_arr[0].0, k_arr[1].0),
+                vextq_f32::<3>(k_arr[0].1, k_arr[1].1),
+            );
+            z[2] = (
+                vextq_f32::<3>(k_arr[1].0, k_arr[2].0),
+                vextq_f32::<3>(k_arr[1].1, k_arr[2].1),
+            );
+            z[3] = (
+                vextq_f32::<3>(k_arr[2].0, k_arr[3].0),
+                vextq_f32::<3>(k_arr[2].1, k_arr[3].1),
+            );
+
+            // Pass 1 half 0 (`col = 0..4`): rows z[0], z[2], z[4], z[6]
+            let mut ya = bfly4_f32x4(
+                z[0].0, z[0].1, z[2].0, z[2].1, z[4].0, z[4].1, z[6].0, z[6].1, true,
+            );
+            let wa1 = vld2q_f32(tw_ptr);
+            let wa2 = vld2q_f32(tw_ptr.add(16));
+            let wa3 = vld2q_f32(tw_ptr.add(32));
+            ya[1] = cmul_dir_f32x4(ya[1].0, ya[1].1, wa1.0, wa1.1, true);
+            ya[2] = cmul_dir_f32x4(ya[2].0, ya[2].1, wa2.0, wa2.1, true);
+            ya[3] = cmul_dir_f32x4(ya[3].0, ya[3].1, wa3.0, wa3.1, true);
+
+            let tra = transpose_4x4_f32(ya[0].0, ya[1].0, ya[2].0, ya[3].0);
+            let tia = transpose_4x4_f32(ya[0].1, ya[1].1, ya[2].1, ya[3].1);
+
+            // Pass 1 half 1 (`col = 4..8`): rows z[1], z[3], z[5], z[7]
+            let mut yb = bfly4_f32x4(
+                z[1].0, z[1].1, z[3].0, z[3].1, z[5].0, z[5].1, z[7].0, z[7].1, true,
+            );
+            let wb1 = vld2q_f32(tw_ptr.add(8));
+            let wb2 = vld2q_f32(tw_ptr.add(24));
+            let wb3 = vld2q_f32(tw_ptr.add(40));
+            yb[1] = cmul_dir_f32x4(yb[1].0, yb[1].1, wb1.0, wb1.1, true);
+            yb[2] = cmul_dir_f32x4(yb[2].0, yb[2].1, wb2.0, wb2.1, true);
+            yb[3] = cmul_dir_f32x4(yb[3].0, yb[3].1, wb3.0, wb3.1, true);
+
+            let trb = transpose_4x4_f32(yb[0].0, yb[1].0, yb[2].0, yb[3].0);
+            let tib = transpose_4x4_f32(yb[0].1, yb[1].1, yb[2].1, yb[3].1);
+
+            // Pass 2: single 4-wide vertical radix-8 -> store straight to `output`
+            let out = bfly8_f32x4(
+                [
+                    (tra[0], tia[0]),
+                    (tra[1], tia[1]),
+                    (tra[2], tia[2]),
+                    (tra[3], tia[3]),
+                    (trb[0], tib[0]),
+                    (trb[1], tib[1]),
+                    (trb[2], tib[2]),
+                    (trb[3], tib[3]),
+                ],
+                true,
+            );
+
+            for (k2, &(or, oi)) in out.iter().enumerate() {
+                vst2q_f32(op.add(8 * k2), float32x4x2_t(or, oi));
+            }
+        }
+    }
+
+    // ---- N = 128 (HALF = 64) ----
+
+    #[inline]
+    pub(crate) fn try_rfft_forward_128<F: Float>(
+        input: &[F],
+        output: &mut [Complex<F>],
+        tw64: &[Complex<F>; 56],
+        twiddles_fwd: &[Complex<F>],
+    ) -> bool {
+        assert!(input.len() >= 128 && output.len() >= 65 && twiddles_fwd.len() >= 64);
+
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            unsafe {
+                let inp = core::slice::from_raw_parts(input.as_ptr().cast::<f64>(), 128);
+                let out =
+                    core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<Complex<f64>>(), 65);
+                let tw = &*(tw64.as_ptr().cast::<[Complex<f64>; 56]>());
+                let tw_r =
+                    core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f64>>(), 64);
+                rfft_forward_128_f64(inp, out, tw, tw_r);
+            }
+            return true;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            unsafe {
+                let inp = core::slice::from_raw_parts(input.as_ptr().cast::<f32>(), 128);
+                let out =
+                    core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<Complex<f32>>(), 65);
+                let tw = &*(tw64.as_ptr().cast::<[Complex<f32>; 56]>());
+                let tw_r =
+                    core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f32>>(), 64);
+                rfft_forward_128_f32(inp, out, tw, tw_r);
+            }
+            return true;
+        }
+
+        false
+    }
+
+    fn rfft_forward_128_f64(
+        input: &[f64],
+        output: &mut [Complex<f64>],
+        tw64: &[Complex<f64>; 56],
+        twiddles_fwd: &[Complex<f64>],
+    ) {
+        let mut tmp_re = [MaybeUninit::<f64>::uninit(); 64];
+        let mut tmp_im = [MaybeUninit::<f64>::uninit(); 64];
+        let ip = input.as_ptr();
+        let tw_ptr = tw64.as_ptr().cast::<f64>();
+        let tr = tmp_re.as_mut_ptr().cast::<f64>();
+        let ti = tmp_im.as_mut_ptr().cast::<f64>();
+
+        unsafe {
+            let zero = vdupq_n_f64(0.0);
+
+            for c_pair in 0..4usize {
+                let col = 2 * c_pair;
+                let mut x = [(zero, zero); 8];
+
+                for (n1, slot) in x.iter_mut().enumerate() {
+                    let v = vld2q_f64(ip.add(2 * (8 * n1 + col)));
+                    *slot = (v.0, v.1);
+                }
+
+                let mut y = bfly8_f64x2(x, false);
+
+                for (k1, slot) in y.iter_mut().enumerate().skip(1) {
+                    let w = vld2q_f64(tw_ptr.add(2 * ((k1 - 1) * 8 + col)));
+                    *slot = cmul_dir_f64x2(slot.0, slot.1, w.0, w.1, false);
+                }
+
+                for k_pair in 0..4usize {
+                    let k0 = 2 * k_pair;
+                    vst1q_f64(tr.add(8 * col + k0), vtrn1q_f64(y[k0].0, y[k0 + 1].0));
+                    vst1q_f64(ti.add(8 * col + k0), vtrn1q_f64(y[k0].1, y[k0 + 1].1));
+                    vst1q_f64(tr.add(8 * (col + 1) + k0), vtrn2q_f64(y[k0].0, y[k0 + 1].0));
+                    vst1q_f64(ti.add(8 * (col + 1) + k0), vtrn2q_f64(y[k0].1, y[k0 + 1].1));
+                }
+            }
+
+            for k_pair in 0..4usize {
+                let k_off = 2 * k_pair;
+                let mut x = [(zero, zero); 8];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = 8 * n2 + k_off;
+                    *slot = (vld1q_f64(tr.add(off)), vld1q_f64(ti.add(off)));
+                }
+
+                let out = bfly8_f64x2(x, false);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    let off = 8 * k2 + k_off;
+                    vst1q_f64(tr.add(off), or);
+                    vst1q_f64(ti.add(off), oi);
+                }
+            }
+
+            rfft_unpack_soa_to_aos_f64::<64>(tr, ti, twiddles_fwd, output);
+        }
+    }
+
+    fn rfft_forward_128_f32(
+        input: &[f32],
+        output: &mut [Complex<f32>],
+        tw64: &[Complex<f32>; 56],
+        twiddles_fwd: &[Complex<f32>],
+    ) {
+        let mut tmp_re = [MaybeUninit::<f32>::uninit(); 64];
+        let mut tmp_im = [MaybeUninit::<f32>::uninit(); 64];
+        let ip = input.as_ptr();
+        let tw_ptr = tw64.as_ptr().cast::<f32>();
+        let tr = tmp_re.as_mut_ptr().cast::<f32>();
+        let ti = tmp_im.as_mut_ptr().cast::<f32>();
+
+        unsafe {
+            let zero = vdupq_n_f32(0.0);
+
+            for half in 0..2usize {
+                let col = 4 * half;
+                let mut x = [(zero, zero); 8];
+
+                for (n1, slot) in x.iter_mut().enumerate() {
+                    let v = vld2q_f32(ip.add(2 * (8 * n1 + col)));
+                    *slot = (v.0, v.1);
+                }
+
+                let mut y = bfly8_f32x4(x, false);
+
+                for (k1, slot) in y.iter_mut().enumerate().skip(1) {
+                    let w = vld2q_f32(tw_ptr.add(2 * ((k1 - 1) * 8 + col)));
+                    *slot = cmul_dir_f32x4(slot.0, slot.1, w.0, w.1, false);
+                }
+
+                let tr0 = transpose_4x4_f32(y[0].0, y[1].0, y[2].0, y[3].0);
+                let ti0 = transpose_4x4_f32(y[0].1, y[1].1, y[2].1, y[3].1);
+                let tr1 = transpose_4x4_f32(y[4].0, y[5].0, y[6].0, y[7].0);
+                let ti1 = transpose_4x4_f32(y[4].1, y[5].1, y[6].1, y[7].1);
+
+                for r in 0..4 {
+                    vst1q_f32(tr.add(8 * (col + r)), tr0[r]);
+                    vst1q_f32(ti.add(8 * (col + r)), ti0[r]);
+                    vst1q_f32(tr.add(8 * (col + r) + 4), tr1[r]);
+                    vst1q_f32(ti.add(8 * (col + r) + 4), ti1[r]);
+                }
+            }
+
+            for half in 0..2usize {
+                let k_off = 4 * half;
+                let mut x = [(zero, zero); 8];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = 8 * n2 + k_off;
+                    *slot = (vld1q_f32(tr.add(off)), vld1q_f32(ti.add(off)));
+                }
+
+                let out = bfly8_f32x4(x, false);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    let off = 8 * k2 + k_off;
+                    vst1q_f32(tr.add(off), or);
+                    vst1q_f32(ti.add(off), oi);
+                }
+            }
+
+            rfft_unpack_soa_to_aos_f32::<64>(tr, ti, twiddles_fwd, output);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_irfft_inverse_128<F: Float>(
+        spectrum: &[Complex<F>],
+        output: &mut [F],
+        tw64: &[Complex<F>; 56],
+        twiddles_fwd: &[Complex<F>],
+        scale: Option<F>,
+    ) -> bool {
+        assert!(spectrum.len() >= 65 && output.len() >= 128 && twiddles_fwd.len() >= 64);
+
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            unsafe {
+                let spec =
+                    core::slice::from_raw_parts(spectrum.as_ptr().cast::<Complex<f64>>(), 65);
+                let out = core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<f64>(), 128);
+                let tw = &*(tw64.as_ptr().cast::<[Complex<f64>; 56]>());
+                let tw_r =
+                    core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f64>>(), 64);
+                if let Some(s) = scale {
+                    irfft_inverse_128_f64::<true>(spec, out, tw, tw_r, s.to_f64());
+                } else {
+                    irfft_inverse_128_f64::<false>(spec, out, tw, tw_r, 1.0);
+                }
+            }
+            return true;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            unsafe {
+                let spec =
+                    core::slice::from_raw_parts(spectrum.as_ptr().cast::<Complex<f32>>(), 65);
+                let out = core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<f32>(), 128);
+                let tw = &*(tw64.as_ptr().cast::<[Complex<f32>; 56]>());
+                let tw_r =
+                    core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f32>>(), 64);
+                if let Some(s) = scale {
+                    irfft_inverse_128_f32::<true>(spec, out, tw, tw_r, s.to_f64() as f32);
+                } else {
+                    irfft_inverse_128_f32::<false>(spec, out, tw, tw_r, 1.0);
+                }
+            }
+            return true;
+        }
+
+        false
+    }
+
+    fn irfft_inverse_128_f64<const SCALED: bool>(
+        spectrum: &[Complex<f64>],
+        output: &mut [f64],
+        tw64: &[Complex<f64>; 56],
+        twiddles_fwd: &[Complex<f64>],
+        scale: f64,
+    ) {
+        let mut z_re = [MaybeUninit::<f64>::uninit(); 64];
+        let mut z_im = [MaybeUninit::<f64>::uninit(); 64];
+        let mut tmp_re = [MaybeUninit::<f64>::uninit(); 64];
+        let mut tmp_im = [MaybeUninit::<f64>::uninit(); 64];
+
+        let tw_ptr = tw64.as_ptr().cast::<f64>();
+        let zr = z_re.as_mut_ptr().cast::<f64>();
+        let zi = z_im.as_mut_ptr().cast::<f64>();
+        let tr = tmp_re.as_mut_ptr().cast::<f64>();
+        let ti = tmp_im.as_mut_ptr().cast::<f64>();
+        let op = output.as_mut_ptr();
+
+        unsafe {
+            rfft_pack_aos_to_soa_f64::<64, SCALED>(spectrum, twiddles_fwd, zr, zi, scale);
+
+            let zero = vdupq_n_f64(0.0);
+
+            for c_pair in 0..4usize {
+                let col = 2 * c_pair;
+                let mut x = [(zero, zero); 8];
+
+                for (n1, slot) in x.iter_mut().enumerate() {
+                    let off = 8 * n1 + col;
+                    *slot = (vld1q_f64(zr.add(off)), vld1q_f64(zi.add(off)));
+                }
+
+                let mut y = bfly8_f64x2(x, true);
+
+                for (k1, slot) in y.iter_mut().enumerate().skip(1) {
+                    let w = vld2q_f64(tw_ptr.add(2 * ((k1 - 1) * 8 + col)));
+                    *slot = cmul_dir_f64x2(slot.0, slot.1, w.0, w.1, true);
+                }
+
+                for k_pair in 0..4usize {
+                    let k0 = 2 * k_pair;
+                    vst1q_f64(tr.add(8 * col + k0), vtrn1q_f64(y[k0].0, y[k0 + 1].0));
+                    vst1q_f64(ti.add(8 * col + k0), vtrn1q_f64(y[k0].1, y[k0 + 1].1));
+                    vst1q_f64(tr.add(8 * (col + 1) + k0), vtrn2q_f64(y[k0].0, y[k0 + 1].0));
+                    vst1q_f64(ti.add(8 * (col + 1) + k0), vtrn2q_f64(y[k0].1, y[k0 + 1].1));
+                }
+            }
+
+            for k_pair in 0..4usize {
+                let k_off = 2 * k_pair;
+                let mut x = [(zero, zero); 8];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = 8 * n2 + k_off;
+                    *slot = (vld1q_f64(tr.add(off)), vld1q_f64(ti.add(off)));
+                }
+
+                let out = bfly8_f64x2(x, true);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    vst2q_f64(op.add(2 * (8 * k2 + k_off)), float64x2x2_t(or, oi));
+                }
+            }
+        }
+    }
+
+    fn irfft_inverse_128_f32<const SCALED: bool>(
+        spectrum: &[Complex<f32>],
+        output: &mut [f32],
+        tw64: &[Complex<f32>; 56],
+        twiddles_fwd: &[Complex<f32>],
+        scale: f32,
+    ) {
+        let mut z_re = [MaybeUninit::<f32>::uninit(); 64];
+        let mut z_im = [MaybeUninit::<f32>::uninit(); 64];
+        let mut tmp_re = [MaybeUninit::<f32>::uninit(); 64];
+        let mut tmp_im = [MaybeUninit::<f32>::uninit(); 64];
+
+        let tw_ptr = tw64.as_ptr().cast::<f32>();
+        let zr = z_re.as_mut_ptr().cast::<f32>();
+        let zi = z_im.as_mut_ptr().cast::<f32>();
+        let tr = tmp_re.as_mut_ptr().cast::<f32>();
+        let ti = tmp_im.as_mut_ptr().cast::<f32>();
+        let op = output.as_mut_ptr();
+
+        unsafe {
+            rfft_pack_aos_to_soa_f32::<64, SCALED>(spectrum, twiddles_fwd, zr, zi, scale);
+
+            let zero = vdupq_n_f32(0.0);
+
+            for half in 0..2usize {
+                let col = 4 * half;
+                let mut x = [(zero, zero); 8];
+
+                for (n1, slot) in x.iter_mut().enumerate() {
+                    let off = 8 * n1 + col;
+                    *slot = (vld1q_f32(zr.add(off)), vld1q_f32(zi.add(off)));
+                }
+
+                let mut y = bfly8_f32x4(x, true);
+
+                for (k1, slot) in y.iter_mut().enumerate().skip(1) {
+                    let w = vld2q_f32(tw_ptr.add(2 * ((k1 - 1) * 8 + col)));
+                    *slot = cmul_dir_f32x4(slot.0, slot.1, w.0, w.1, true);
+                }
+
+                let tr0 = transpose_4x4_f32(y[0].0, y[1].0, y[2].0, y[3].0);
+                let ti0 = transpose_4x4_f32(y[0].1, y[1].1, y[2].1, y[3].1);
+                let tr1 = transpose_4x4_f32(y[4].0, y[5].0, y[6].0, y[7].0);
+                let ti1 = transpose_4x4_f32(y[4].1, y[5].1, y[6].1, y[7].1);
+
+                for r in 0..4 {
+                    vst1q_f32(tr.add(8 * (col + r)), tr0[r]);
+                    vst1q_f32(ti.add(8 * (col + r)), ti0[r]);
+                    vst1q_f32(tr.add(8 * (col + r) + 4), tr1[r]);
+                    vst1q_f32(ti.add(8 * (col + r) + 4), ti1[r]);
+                }
+            }
+
+            for half in 0..2usize {
+                let k_off = 4 * half;
+                let mut x = [(zero, zero); 8];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = 8 * n2 + k_off;
+                    *slot = (vld1q_f32(tr.add(off)), vld1q_f32(ti.add(off)));
+                }
+
+                let out = bfly8_f32x4(x, true);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    vst2q_f32(op.add(2 * (8 * k2 + k_off)), float32x4x2_t(or, oi));
+                }
+            }
+        }
+    }
+
+    // ---- N = 256 (HALF = 128) ----
+
+    #[inline]
+    pub(crate) fn try_rfft_forward_256<F: Float>(
+        input: &[F],
+        output: &mut [Complex<F>],
+        tw128: &[Complex<F>; 112],
+        twiddles_fwd: &[Complex<F>],
+    ) -> bool {
+        assert!(input.len() >= 256 && output.len() >= 129 && twiddles_fwd.len() >= 128);
+
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            unsafe {
+                let inp = core::slice::from_raw_parts(input.as_ptr().cast::<f64>(), 256);
+                let out = core::slice::from_raw_parts_mut(
+                    output.as_mut_ptr().cast::<Complex<f64>>(),
+                    129,
+                );
+                let tw = &*(tw128.as_ptr().cast::<[Complex<f64>; 112]>());
+                let tw_r =
+                    core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f64>>(), 128);
+                rfft_forward_256_f64(inp, out, tw, tw_r);
+            }
+            return true;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            unsafe {
+                let inp = core::slice::from_raw_parts(input.as_ptr().cast::<f32>(), 256);
+                let out = core::slice::from_raw_parts_mut(
+                    output.as_mut_ptr().cast::<Complex<f32>>(),
+                    129,
+                );
+                let tw = &*(tw128.as_ptr().cast::<[Complex<f32>; 112]>());
+                let tw_r =
+                    core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f32>>(), 128);
+                rfft_forward_256_f32(inp, out, tw, tw_r);
+            }
+            return true;
+        }
+
+        false
+    }
+
+    fn rfft_forward_256_f64(
+        input: &[f64],
+        output: &mut [Complex<f64>],
+        tw128: &[Complex<f64>; 112],
+        twiddles_fwd: &[Complex<f64>],
+    ) {
+        let mut tmp_re = [MaybeUninit::<f64>::uninit(); 128];
+        let mut tmp_im = [MaybeUninit::<f64>::uninit(); 128];
+        let ip = input.as_ptr();
+        let tw_ptr = tw128.as_ptr().cast::<f64>();
+        let tr = tmp_re.as_mut_ptr().cast::<f64>();
+        let ti = tmp_im.as_mut_ptr().cast::<f64>();
+
+        unsafe {
+            let zero = vdupq_n_f64(0.0);
+
+            for c_pair in 0..8usize {
+                let col = 2 * c_pair;
+                let mut x = [(zero, zero); 8];
+
+                for (n1, slot) in x.iter_mut().enumerate() {
+                    let v = vld2q_f64(ip.add(2 * (16 * n1 + col)));
+                    *slot = (v.0, v.1);
+                }
+
+                let mut y = bfly8_f64x2(x, false);
+
+                for (k1, slot) in y.iter_mut().enumerate().skip(1) {
+                    let w = vld2q_f64(tw_ptr.add(2 * ((k1 - 1) * 16 + col)));
+                    *slot = cmul_dir_f64x2(slot.0, slot.1, w.0, w.1, false);
+                }
+
+                for k_pair in 0..4usize {
+                    let k0 = 2 * k_pair;
+                    vst1q_f64(tr.add(8 * col + k0), vtrn1q_f64(y[k0].0, y[k0 + 1].0));
+                    vst1q_f64(ti.add(8 * col + k0), vtrn1q_f64(y[k0].1, y[k0 + 1].1));
+                    vst1q_f64(tr.add(8 * (col + 1) + k0), vtrn2q_f64(y[k0].0, y[k0 + 1].0));
+                    vst1q_f64(ti.add(8 * (col + 1) + k0), vtrn2q_f64(y[k0].1, y[k0 + 1].1));
+                }
+            }
+
+            for k_pair in 0..4usize {
+                let k_off = 2 * k_pair;
+                let mut x = [(zero, zero); 16];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = 8 * n2 + k_off;
+                    *slot = (vld1q_f64(tr.add(off)), vld1q_f64(ti.add(off)));
+                }
+
+                let out = bfly16_f64x2(x, false);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    let off = 8 * k2 + k_off;
+                    vst1q_f64(tr.add(off), or);
+                    vst1q_f64(ti.add(off), oi);
+                }
+            }
+
+            rfft_unpack_soa_to_aos_f64::<128>(tr, ti, twiddles_fwd, output);
+        }
+    }
+
+    fn rfft_forward_256_f32(
+        input: &[f32],
+        output: &mut [Complex<f32>],
+        tw128: &[Complex<f32>; 112],
+        twiddles_fwd: &[Complex<f32>],
+    ) {
+        let mut tmp_re = [MaybeUninit::<f32>::uninit(); 128];
+        let mut tmp_im = [MaybeUninit::<f32>::uninit(); 128];
+        let ip = input.as_ptr();
+        let tw_ptr = tw128.as_ptr().cast::<f32>();
+        let tr = tmp_re.as_mut_ptr().cast::<f32>();
+        let ti = tmp_im.as_mut_ptr().cast::<f32>();
+
+        unsafe {
+            let zero = vdupq_n_f32(0.0);
+
+            for quarter in 0..4usize {
+                let col = 4 * quarter;
+                let mut x = [(zero, zero); 8];
+
+                for (n1, slot) in x.iter_mut().enumerate() {
+                    let v = vld2q_f32(ip.add(2 * (16 * n1 + col)));
+                    *slot = (v.0, v.1);
+                }
+
+                let mut y = bfly8_f32x4(x, false);
+
+                for (k1, slot) in y.iter_mut().enumerate().skip(1) {
+                    let w = vld2q_f32(tw_ptr.add(2 * ((k1 - 1) * 16 + col)));
+                    *slot = cmul_dir_f32x4(slot.0, slot.1, w.0, w.1, false);
+                }
+
+                let tr0 = transpose_4x4_f32(y[0].0, y[1].0, y[2].0, y[3].0);
+                let ti0 = transpose_4x4_f32(y[0].1, y[1].1, y[2].1, y[3].1);
+                let tr1 = transpose_4x4_f32(y[4].0, y[5].0, y[6].0, y[7].0);
+                let ti1 = transpose_4x4_f32(y[4].1, y[5].1, y[6].1, y[7].1);
+
+                for r in 0..4 {
+                    vst1q_f32(tr.add(8 * (col + r)), tr0[r]);
+                    vst1q_f32(ti.add(8 * (col + r)), ti0[r]);
+                    vst1q_f32(tr.add(8 * (col + r) + 4), tr1[r]);
+                    vst1q_f32(ti.add(8 * (col + r) + 4), ti1[r]);
+                }
+            }
+
+            for half in 0..2usize {
+                let k_off = 4 * half;
+                let mut x = [(zero, zero); 16];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = 8 * n2 + k_off;
+                    *slot = (vld1q_f32(tr.add(off)), vld1q_f32(ti.add(off)));
+                }
+
+                let out = bfly16_f32x4(x, false);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    let off = 8 * k2 + k_off;
+                    vst1q_f32(tr.add(off), or);
+                    vst1q_f32(ti.add(off), oi);
+                }
+            }
+
+            rfft_unpack_soa_to_aos_f32::<128>(tr, ti, twiddles_fwd, output);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_irfft_inverse_256<F: Float>(
+        spectrum: &[Complex<F>],
+        output: &mut [F],
+        tw128: &[Complex<F>; 112],
+        twiddles_fwd: &[Complex<F>],
+        scale: Option<F>,
+    ) -> bool {
+        assert!(spectrum.len() >= 129 && output.len() >= 256 && twiddles_fwd.len() >= 128);
+
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            unsafe {
+                let spec =
+                    core::slice::from_raw_parts(spectrum.as_ptr().cast::<Complex<f64>>(), 129);
+                let out = core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<f64>(), 256);
+                let tw = &*(tw128.as_ptr().cast::<[Complex<f64>; 112]>());
+                let tw_r =
+                    core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f64>>(), 128);
+                if let Some(s) = scale {
+                    irfft_inverse_256_f64::<true>(spec, out, tw, tw_r, s.to_f64());
+                } else {
+                    irfft_inverse_256_f64::<false>(spec, out, tw, tw_r, 1.0);
+                }
+            }
+            return true;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            unsafe {
+                let spec =
+                    core::slice::from_raw_parts(spectrum.as_ptr().cast::<Complex<f32>>(), 129);
+                let out = core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<f32>(), 256);
+                let tw = &*(tw128.as_ptr().cast::<[Complex<f32>; 112]>());
+                let tw_r =
+                    core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f32>>(), 128);
+                if let Some(s) = scale {
+                    irfft_inverse_256_f32::<true>(spec, out, tw, tw_r, s.to_f64() as f32);
+                } else {
+                    irfft_inverse_256_f32::<false>(spec, out, tw, tw_r, 1.0);
+                }
+            }
+            return true;
+        }
+
+        false
+    }
+
+    fn irfft_inverse_256_f64<const SCALED: bool>(
+        spectrum: &[Complex<f64>],
+        output: &mut [f64],
+        tw128: &[Complex<f64>; 112],
+        twiddles_fwd: &[Complex<f64>],
+        scale: f64,
+    ) {
+        let mut z_re = [MaybeUninit::<f64>::uninit(); 128];
+        let mut z_im = [MaybeUninit::<f64>::uninit(); 128];
+        let mut tmp_re = [MaybeUninit::<f64>::uninit(); 128];
+        let mut tmp_im = [MaybeUninit::<f64>::uninit(); 128];
+
+        let tw_ptr = tw128.as_ptr().cast::<f64>();
+        let zr = z_re.as_mut_ptr().cast::<f64>();
+        let zi = z_im.as_mut_ptr().cast::<f64>();
+        let tr = tmp_re.as_mut_ptr().cast::<f64>();
+        let ti = tmp_im.as_mut_ptr().cast::<f64>();
+        let op = output.as_mut_ptr();
+
+        unsafe {
+            rfft_pack_aos_to_soa_f64::<128, SCALED>(spectrum, twiddles_fwd, zr, zi, scale);
+
+            let zero = vdupq_n_f64(0.0);
+
+            for c_pair in 0..8usize {
+                let col = 2 * c_pair;
+                let mut x = [(zero, zero); 8];
+
+                for (n1, slot) in x.iter_mut().enumerate() {
+                    let off = 16 * n1 + col;
+                    *slot = (vld1q_f64(zr.add(off)), vld1q_f64(zi.add(off)));
+                }
+
+                let mut y = bfly8_f64x2(x, true);
+
+                for (k1, slot) in y.iter_mut().enumerate().skip(1) {
+                    let w = vld2q_f64(tw_ptr.add(2 * ((k1 - 1) * 16 + col)));
+                    *slot = cmul_dir_f64x2(slot.0, slot.1, w.0, w.1, true);
+                }
+
+                for k_pair in 0..4usize {
+                    let k0 = 2 * k_pair;
+                    vst1q_f64(tr.add(8 * col + k0), vtrn1q_f64(y[k0].0, y[k0 + 1].0));
+                    vst1q_f64(ti.add(8 * col + k0), vtrn1q_f64(y[k0].1, y[k0 + 1].1));
+                    vst1q_f64(tr.add(8 * (col + 1) + k0), vtrn2q_f64(y[k0].0, y[k0 + 1].0));
+                    vst1q_f64(ti.add(8 * (col + 1) + k0), vtrn2q_f64(y[k0].1, y[k0 + 1].1));
+                }
+            }
+
+            for k_pair in 0..4usize {
+                let k_off = 2 * k_pair;
+                let mut x = [(zero, zero); 16];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = 8 * n2 + k_off;
+                    *slot = (vld1q_f64(tr.add(off)), vld1q_f64(ti.add(off)));
+                }
+
+                let out = bfly16_f64x2(x, true);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    vst2q_f64(op.add(2 * (8 * k2 + k_off)), float64x2x2_t(or, oi));
+                }
+            }
+        }
+    }
+
+    fn irfft_inverse_256_f32<const SCALED: bool>(
+        spectrum: &[Complex<f32>],
+        output: &mut [f32],
+        tw128: &[Complex<f32>; 112],
+        twiddles_fwd: &[Complex<f32>],
+        scale: f32,
+    ) {
+        let mut z_re = [MaybeUninit::<f32>::uninit(); 128];
+        let mut z_im = [MaybeUninit::<f32>::uninit(); 128];
+        let mut tmp_re = [MaybeUninit::<f32>::uninit(); 128];
+        let mut tmp_im = [MaybeUninit::<f32>::uninit(); 128];
+
+        let tw_ptr = tw128.as_ptr().cast::<f32>();
+        let zr = z_re.as_mut_ptr().cast::<f32>();
+        let zi = z_im.as_mut_ptr().cast::<f32>();
+        let tr = tmp_re.as_mut_ptr().cast::<f32>();
+        let ti = tmp_im.as_mut_ptr().cast::<f32>();
+        let op = output.as_mut_ptr();
+
+        unsafe {
+            rfft_pack_aos_to_soa_f32::<128, SCALED>(spectrum, twiddles_fwd, zr, zi, scale);
+
+            let zero = vdupq_n_f32(0.0);
+
+            for quarter in 0..4usize {
+                let col = 4 * quarter;
+                let mut x = [(zero, zero); 8];
+
+                for (n1, slot) in x.iter_mut().enumerate() {
+                    let off = 16 * n1 + col;
+                    *slot = (vld1q_f32(zr.add(off)), vld1q_f32(zi.add(off)));
+                }
+
+                let mut y = bfly8_f32x4(x, true);
+
+                for (k1, slot) in y.iter_mut().enumerate().skip(1) {
+                    let w = vld2q_f32(tw_ptr.add(2 * ((k1 - 1) * 16 + col)));
+                    *slot = cmul_dir_f32x4(slot.0, slot.1, w.0, w.1, true);
+                }
+
+                let tr0 = transpose_4x4_f32(y[0].0, y[1].0, y[2].0, y[3].0);
+                let ti0 = transpose_4x4_f32(y[0].1, y[1].1, y[2].1, y[3].1);
+                let tr1 = transpose_4x4_f32(y[4].0, y[5].0, y[6].0, y[7].0);
+                let ti1 = transpose_4x4_f32(y[4].1, y[5].1, y[6].1, y[7].1);
+
+                for r in 0..4 {
+                    vst1q_f32(tr.add(8 * (col + r)), tr0[r]);
+                    vst1q_f32(ti.add(8 * (col + r)), ti0[r]);
+                    vst1q_f32(tr.add(8 * (col + r) + 4), tr1[r]);
+                    vst1q_f32(ti.add(8 * (col + r) + 4), ti1[r]);
+                }
+            }
+
+            for half in 0..2usize {
+                let k_off = 4 * half;
+                let mut x = [(zero, zero); 16];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = 8 * n2 + k_off;
+                    *slot = (vld1q_f32(tr.add(off)), vld1q_f32(ti.add(off)));
+                }
+
+                let out = bfly16_f32x4(x, true);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    vst2q_f32(op.add(2 * (8 * k2 + k_off)), float32x4x2_t(or, oi));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(all(test, feature = "simd", target_arch = "aarch64"))]
@@ -2498,6 +5378,278 @@ mod tests {
                             "f32 {rows}x{cols} inv={inverse} scale={scale_on} i={i}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn neon_small_rfft_and_irfft_match_portable() {
+        use crate::twiddle::half_twiddle;
+
+        let mut tw32_64 = [Complex::new(1.0_f64, 0.0); 24];
+        let mut tw32_32 = [Complex::new(1.0_f32, 0.0); 24];
+        for k1 in 1..4 {
+            for n2 in 0..8 {
+                tw32_64[(k1 - 1) * 8 + n2] = twiddle(k1 * n2, 32, false);
+                tw32_32[(k1 - 1) * 8 + n2] = twiddle(k1 * n2, 32, false);
+            }
+        }
+
+        let mut tw64_64 = [Complex::new(1.0_f64, 0.0); 56];
+        let mut tw64_32 = [Complex::new(1.0_f32, 0.0); 56];
+        for k1 in 1..8 {
+            for n2 in 0..8 {
+                tw64_64[(k1 - 1) * 8 + n2] = twiddle(k1 * n2, 64, false);
+                tw64_32[(k1 - 1) * 8 + n2] = twiddle(k1 * n2, 64, false);
+            }
+        }
+
+        let mut tw128_64 = [Complex::new(1.0_f64, 0.0); 112];
+        let mut tw128_32 = [Complex::new(1.0_f32, 0.0); 112];
+        for k1 in 1..8 {
+            for n2 in 0..16 {
+                tw128_64[(k1 - 1) * 16 + n2] = twiddle(k1 * n2, 128, false);
+                tw128_32[(k1 - 1) * 16 + n2] = twiddle(k1 * n2, 128, false);
+            }
+        }
+
+        for &n in &[16usize, 32, 64, 128, 256] {
+            let half = n / 2;
+            let tw_r64: Vec<Complex<f64>> =
+                (0..half).map(|k| half_twiddle(k, half, false)).collect();
+            let tw_r32: Vec<Complex<f32>> =
+                (0..half).map(|k| half_twiddle(k, half, false)).collect();
+
+            let inp64: Vec<f64> = (0..n)
+                .map(|i| ((i as f64) * 0.41 + 0.2).sin() * 2.0)
+                .collect();
+            let inp32: Vec<f32> = inp64.iter().map(|&v| v as f32).collect();
+
+            let mut p_spec64 = vec![Complex::new(0.0_f64, 0.0); half + 1];
+            let mut n_spec64 = vec![Complex::new(0.0_f64, 0.0); half + 1];
+            let mut p_spec32 = vec![Complex::new(0.0_f32, 0.0); half + 1];
+            let mut n_spec32 = vec![Complex::new(0.0_f32, 0.0); half + 1];
+
+            match n {
+                16 => {
+                    rfft_forward_16_portable(&inp64, &mut p_spec64, &tw_r64);
+                    assert!(neon_codelets::try_rfft_forward_16(
+                        &inp64,
+                        &mut n_spec64,
+                        &tw_r64
+                    ));
+                    rfft_forward_16_portable(&inp32, &mut p_spec32, &tw_r32);
+                    assert!(neon_codelets::try_rfft_forward_16(
+                        &inp32,
+                        &mut n_spec32,
+                        &tw_r32
+                    ));
+                }
+                32 => {
+                    rfft_forward_32_portable(&inp64, &mut p_spec64, &tw_r64);
+                    assert!(neon_codelets::try_rfft_forward_32(
+                        &inp64,
+                        &mut n_spec64,
+                        &tw_r64
+                    ));
+                    rfft_forward_32_portable(&inp32, &mut p_spec32, &tw_r32);
+                    assert!(neon_codelets::try_rfft_forward_32(
+                        &inp32,
+                        &mut n_spec32,
+                        &tw_r32
+                    ));
+                }
+                64 => {
+                    rfft_forward_64_portable(&inp64, &mut p_spec64, &tw32_64, &tw_r64);
+                    assert!(neon_codelets::try_rfft_forward_64(
+                        &inp64,
+                        &mut n_spec64,
+                        &tw32_64,
+                        &tw_r64
+                    ));
+                    rfft_forward_64_portable(&inp32, &mut p_spec32, &tw32_32, &tw_r32);
+                    assert!(neon_codelets::try_rfft_forward_64(
+                        &inp32,
+                        &mut n_spec32,
+                        &tw32_32,
+                        &tw_r32
+                    ));
+                }
+                128 => {
+                    rfft_forward_128_portable(&inp64, &mut p_spec64, &tw64_64, &tw_r64);
+                    assert!(neon_codelets::try_rfft_forward_128(
+                        &inp64,
+                        &mut n_spec64,
+                        &tw64_64,
+                        &tw_r64
+                    ));
+                    rfft_forward_128_portable(&inp32, &mut p_spec32, &tw64_32, &tw_r32);
+                    assert!(neon_codelets::try_rfft_forward_128(
+                        &inp32,
+                        &mut n_spec32,
+                        &tw64_32,
+                        &tw_r32
+                    ));
+                }
+                256 => {
+                    rfft_forward_256_portable(&inp64, &mut p_spec64, &tw128_64, &tw_r64);
+                    assert!(neon_codelets::try_rfft_forward_256(
+                        &inp64,
+                        &mut n_spec64,
+                        &tw128_64,
+                        &tw_r64
+                    ));
+                    rfft_forward_256_portable(&inp32, &mut p_spec32, &tw128_32, &tw_r32);
+                    assert!(neon_codelets::try_rfft_forward_256(
+                        &inp32,
+                        &mut n_spec32,
+                        &tw128_32,
+                        &tw_r32
+                    ));
+                }
+                _ => unreachable!(),
+            }
+
+            for (i, (a, b)) in p_spec64.iter().zip(n_spec64.iter()).enumerate() {
+                assert!(
+                    (a.re - b.re).abs() < 1e-12 && (a.im - b.im).abs() < 1e-12,
+                    "rfft f64 n={n} i={i}: p={a:?} n={b:?}"
+                );
+            }
+
+            for (i, (a, b)) in p_spec32.iter().zip(n_spec32.iter()).enumerate() {
+                assert!(
+                    (a.re - b.re).abs() < 3e-5 && (a.im - b.im).abs() < 3e-5,
+                    "rfft f32 n={n} i={i}: p={a:?} n={b:?}"
+                );
+            }
+
+            for scaled in [false, true] {
+                let s64 = scaled.then_some(1.0 / (n as f64));
+                let s32 = scaled.then_some(1.0 / (n as f32));
+                let mut p_out64 = vec![0.0_f64; n];
+                let mut n_out64 = vec![0.0_f64; n];
+                let mut p_out32 = vec![0.0_f32; n];
+                let mut n_out32 = vec![0.0_f32; n];
+
+                match n {
+                    16 => {
+                        irfft_inverse_16_portable(&p_spec64, &mut p_out64, &tw_r64, s64);
+                        assert!(neon_codelets::try_irfft_inverse_16(
+                            &p_spec64,
+                            &mut n_out64,
+                            &tw_r64,
+                            s64
+                        ));
+                        irfft_inverse_16_portable(&p_spec32, &mut p_out32, &tw_r32, s32);
+                        assert!(neon_codelets::try_irfft_inverse_16(
+                            &p_spec32,
+                            &mut n_out32,
+                            &tw_r32,
+                            s32
+                        ));
+                    }
+                    32 => {
+                        irfft_inverse_32_portable(&p_spec64, &mut p_out64, &tw_r64, s64);
+                        assert!(neon_codelets::try_irfft_inverse_32(
+                            &p_spec64,
+                            &mut n_out64,
+                            &tw_r64,
+                            s64
+                        ));
+                        irfft_inverse_32_portable(&p_spec32, &mut p_out32, &tw_r32, s32);
+                        assert!(neon_codelets::try_irfft_inverse_32(
+                            &p_spec32,
+                            &mut n_out32,
+                            &tw_r32,
+                            s32
+                        ));
+                    }
+                    64 => {
+                        irfft_inverse_64_portable(&p_spec64, &mut p_out64, &tw32_64, &tw_r64, s64);
+                        assert!(neon_codelets::try_irfft_inverse_64(
+                            &p_spec64,
+                            &mut n_out64,
+                            &tw32_64,
+                            &tw_r64,
+                            s64
+                        ));
+                        irfft_inverse_64_portable(&p_spec32, &mut p_out32, &tw32_32, &tw_r32, s32);
+                        assert!(neon_codelets::try_irfft_inverse_64(
+                            &p_spec32,
+                            &mut n_out32,
+                            &tw32_32,
+                            &tw_r32,
+                            s32
+                        ));
+                    }
+                    128 => {
+                        irfft_inverse_128_portable(&p_spec64, &mut p_out64, &tw64_64, &tw_r64, s64);
+                        assert!(neon_codelets::try_irfft_inverse_128(
+                            &p_spec64,
+                            &mut n_out64,
+                            &tw64_64,
+                            &tw_r64,
+                            s64
+                        ));
+                        irfft_inverse_128_portable(&p_spec32, &mut p_out32, &tw64_32, &tw_r32, s32);
+                        assert!(neon_codelets::try_irfft_inverse_128(
+                            &p_spec32,
+                            &mut n_out32,
+                            &tw64_32,
+                            &tw_r32,
+                            s32
+                        ));
+                    }
+                    256 => {
+                        irfft_inverse_256_portable(
+                            &p_spec64,
+                            &mut p_out64,
+                            &tw128_64,
+                            &tw_r64,
+                            s64,
+                        );
+                        assert!(neon_codelets::try_irfft_inverse_256(
+                            &p_spec64,
+                            &mut n_out64,
+                            &tw128_64,
+                            &tw_r64,
+                            s64
+                        ));
+                        irfft_inverse_256_portable(
+                            &p_spec32,
+                            &mut p_out32,
+                            &tw128_32,
+                            &tw_r32,
+                            s32,
+                        );
+                        assert!(neon_codelets::try_irfft_inverse_256(
+                            &p_spec32,
+                            &mut n_out32,
+                            &tw128_32,
+                            &tw_r32,
+                            s32
+                        ));
+                    }
+                    _ => unreachable!(),
+                }
+
+                let tol64 = if scaled { 1e-12 } else { 1e-10 };
+                let tol32 = if scaled { 3e-5 } else { 3e-3 };
+
+                for (i, (&a, &b)) in p_out64.iter().zip(n_out64.iter()).enumerate() {
+                    assert!(
+                        (a - b).abs() < tol64,
+                        "irfft f64 n={n} scaled={scaled} i={i}: p={a} n={b}"
+                    );
+                }
+
+                for (i, (&a, &b)) in p_out32.iter().zip(n_out32.iter()).enumerate() {
+                    assert!(
+                        (a - b).abs() < tol32,
+                        "irfft f32 n={n} scaled={scaled} i={i}: p={a} n={b}"
+                    );
                 }
             }
         }

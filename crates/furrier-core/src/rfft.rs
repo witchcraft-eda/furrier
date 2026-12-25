@@ -220,6 +220,36 @@ impl<F: Float> RfftPlan<F> {
                 twiddles_fwd,
                 ..
             } => {
+                match *half {
+                    8 => {
+                        kernels::codelets::rfft_forward_16(input, output, twiddles_fwd);
+                        return Ok(());
+                    }
+                    16 => {
+                        kernels::codelets::rfft_forward_32(input, output, twiddles_fwd);
+                        return Ok(());
+                    }
+                    32 => {
+                        if let Some(tw32) = plan.fixed_32_twiddles() {
+                            kernels::codelets::rfft_forward_64(input, output, tw32, twiddles_fwd);
+                            return Ok(());
+                        }
+                    }
+                    64 => {
+                        if let Some(tw64) = plan.fixed_64_twiddles() {
+                            kernels::codelets::rfft_forward_128(input, output, tw64, twiddles_fwd);
+                            return Ok(());
+                        }
+                    }
+                    128 => {
+                        if let Some(tw128) = plan.fixed_128_twiddles() {
+                            kernels::codelets::rfft_forward_256(input, output, tw128, twiddles_fwd);
+                            return Ok(());
+                        }
+                    }
+                    _ => {}
+                }
+
                 // SAFETY: `input.len() == self.len == 2 * half`.
                 let packed = unsafe { as_complex_slice(input, *half) };
 
@@ -320,6 +350,54 @@ impl<F: Float> RfftPlan<F> {
                 plan,
                 twiddles_fwd,
             } => {
+                match *half {
+                    8 => {
+                        kernels::codelets::irfft_inverse_16(spectrum, output, twiddles_fwd, scale);
+                        return Ok(());
+                    }
+                    16 => {
+                        kernels::codelets::irfft_inverse_32(spectrum, output, twiddles_fwd, scale);
+                        return Ok(());
+                    }
+                    32 => {
+                        if let Some(tw32) = plan.fixed_32_twiddles() {
+                            kernels::codelets::irfft_inverse_64(
+                                spectrum,
+                                output,
+                                tw32,
+                                twiddles_fwd,
+                                scale,
+                            );
+                            return Ok(());
+                        }
+                    }
+                    64 => {
+                        if let Some(tw64) = plan.fixed_64_twiddles() {
+                            kernels::codelets::irfft_inverse_128(
+                                spectrum,
+                                output,
+                                tw64,
+                                twiddles_fwd,
+                                scale,
+                            );
+                            return Ok(());
+                        }
+                    }
+                    128 => {
+                        if let Some(tw128) = plan.fixed_128_twiddles() {
+                            kernels::codelets::irfft_inverse_256(
+                                spectrum,
+                                output,
+                                tw128,
+                                twiddles_fwd,
+                                scale,
+                            );
+                            return Ok(());
+                        }
+                    }
+                    _ => {}
+                }
+
                 // SAFETY: `output.len() == self.len == 2 * half`.
                 let out_c = unsafe { as_complex_slice_mut(output, *half) };
                 plan.process_rfft_inverse_even_unchecked(

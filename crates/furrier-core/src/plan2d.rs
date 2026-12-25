@@ -6,6 +6,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
 
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+use core::any::TypeId;
+
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use broomstick_views::{MatrixView, MatrixViewMut};
@@ -249,15 +252,837 @@ pub(crate) unsafe fn transpose_strided_from_uninit<T: Copy>(
     }
 }
 
-/// Cache-blocked 8x8 stack-buffered transpose from initialized prefix `rows x cols`
-/// (with row stride `src_stride >= cols`) inside `&[MaybeUninit<T>]` into `&mut [MaybeUninit<T>]`.
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+mod neon_transpose {
+    #![deny(unsafe_op_in_unsafe_fn)]
+
+    use core::arch::aarch64::{
+        vld1q_f32, vld1q_f64, vreinterpretq_f32_u64, vreinterpretq_u64_f32, vst1q_f32, vst1q_f64,
+        vtrn1q_u64, vtrn2q_u64,
+    };
+
+    use broomstick_complex::Complex;
+
+    /// In-register 4x4 transpose of `Complex<f64>` (16x `float64x2_t`, zero stack spills).
+    #[inline(always)]
+    unsafe fn transpose_4x4_f64_tile(
+        src: *const f64,
+        src_stride_f64: usize,
+        dst: *mut f64,
+        dst_stride_f64: usize,
+    ) {
+        unsafe {
+            let s0 = src;
+            let s1 = src.add(src_stride_f64);
+            let s2 = src.add(2 * src_stride_f64);
+            let s3 = src.add(3 * src_stride_f64);
+
+            let a00 = vld1q_f64(s0);
+            let a01 = vld1q_f64(s0.add(2));
+            let a02 = vld1q_f64(s0.add(4));
+            let a03 = vld1q_f64(s0.add(6));
+
+            let a10 = vld1q_f64(s1);
+            let a11 = vld1q_f64(s1.add(2));
+            let a12 = vld1q_f64(s1.add(4));
+            let a13 = vld1q_f64(s1.add(6));
+
+            let a20 = vld1q_f64(s2);
+            let a21 = vld1q_f64(s2.add(2));
+            let a22 = vld1q_f64(s2.add(4));
+            let a23 = vld1q_f64(s2.add(6));
+
+            let a30 = vld1q_f64(s3);
+            let a31 = vld1q_f64(s3.add(2));
+            let a32 = vld1q_f64(s3.add(4));
+            let a33 = vld1q_f64(s3.add(6));
+
+            let d0 = dst;
+            let d1 = dst.add(dst_stride_f64);
+            let d2 = dst.add(2 * dst_stride_f64);
+            let d3 = dst.add(3 * dst_stride_f64);
+
+            vst1q_f64(d0, a00);
+            vst1q_f64(d0.add(2), a10);
+            vst1q_f64(d0.add(4), a20);
+            vst1q_f64(d0.add(6), a30);
+
+            vst1q_f64(d1, a01);
+            vst1q_f64(d1.add(2), a11);
+            vst1q_f64(d1.add(4), a21);
+            vst1q_f64(d1.add(6), a31);
+
+            vst1q_f64(d2, a02);
+            vst1q_f64(d2.add(2), a12);
+            vst1q_f64(d2.add(4), a22);
+            vst1q_f64(d2.add(6), a32);
+
+            vst1q_f64(d3, a03);
+            vst1q_f64(d3.add(2), a13);
+            vst1q_f64(d3.add(4), a23);
+            vst1q_f64(d3.add(6), a33);
+        }
+    }
+
+    /// In-register diagonal 4x4 in-place transpose of `Complex<f64>`.
+    #[inline(always)]
+    unsafe fn transpose_diag_4x4_f64(tile: *mut f64, stride_f64: usize) {
+        unsafe {
+            transpose_4x4_f64_tile(tile, stride_f64, tile, stride_f64);
+        }
+    }
+
+    /// In-register off-diagonal 4x4 transposed swap of two disjoint `Complex<f64>` tiles.
+    #[inline(always)]
+    unsafe fn swap_transpose_4x4_f64_tiles(pa: *mut f64, pb: *mut f64, stride_f64: usize) {
+        unsafe {
+            let a0 = pa;
+            let a1 = pa.add(stride_f64);
+            let a2 = pa.add(2 * stride_f64);
+            let a3 = pa.add(3 * stride_f64);
+
+            let a00 = vld1q_f64(a0);
+            let a01 = vld1q_f64(a0.add(2));
+            let a02 = vld1q_f64(a0.add(4));
+            let a03 = vld1q_f64(a0.add(6));
+
+            let a10 = vld1q_f64(a1);
+            let a11 = vld1q_f64(a1.add(2));
+            let a12 = vld1q_f64(a1.add(4));
+            let a13 = vld1q_f64(a1.add(6));
+
+            let a20 = vld1q_f64(a2);
+            let a21 = vld1q_f64(a2.add(2));
+            let a22 = vld1q_f64(a2.add(4));
+            let a23 = vld1q_f64(a2.add(6));
+
+            let a30 = vld1q_f64(a3);
+            let a31 = vld1q_f64(a3.add(2));
+            let a32 = vld1q_f64(a3.add(4));
+            let a33 = vld1q_f64(a3.add(6));
+
+            let b0 = pb;
+            let b1 = pb.add(stride_f64);
+            let b2 = pb.add(2 * stride_f64);
+            let b3 = pb.add(3 * stride_f64);
+
+            let b00 = vld1q_f64(b0);
+            let b01 = vld1q_f64(b0.add(2));
+            let b02 = vld1q_f64(b0.add(4));
+            let b03 = vld1q_f64(b0.add(6));
+
+            let b10 = vld1q_f64(b1);
+            let b11 = vld1q_f64(b1.add(2));
+            let b12 = vld1q_f64(b1.add(4));
+            let b13 = vld1q_f64(b1.add(6));
+
+            let b20 = vld1q_f64(b2);
+            let b21 = vld1q_f64(b2.add(2));
+            let b22 = vld1q_f64(b2.add(4));
+            let b23 = vld1q_f64(b2.add(6));
+
+            let b30 = vld1q_f64(b3);
+            let b31 = vld1q_f64(b3.add(2));
+            let b32 = vld1q_f64(b3.add(4));
+            let b33 = vld1q_f64(b3.add(6));
+
+            vst1q_f64(b0, a00);
+            vst1q_f64(b0.add(2), a10);
+            vst1q_f64(b0.add(4), a20);
+            vst1q_f64(b0.add(6), a30);
+
+            vst1q_f64(b1, a01);
+            vst1q_f64(b1.add(2), a11);
+            vst1q_f64(b1.add(4), a21);
+            vst1q_f64(b1.add(6), a31);
+
+            vst1q_f64(b2, a02);
+            vst1q_f64(b2.add(2), a12);
+            vst1q_f64(b2.add(4), a22);
+            vst1q_f64(b2.add(6), a32);
+
+            vst1q_f64(b3, a03);
+            vst1q_f64(b3.add(2), a13);
+            vst1q_f64(b3.add(4), a23);
+            vst1q_f64(b3.add(6), a33);
+
+            vst1q_f64(a0, b00);
+            vst1q_f64(a0.add(2), b10);
+            vst1q_f64(a0.add(4), b20);
+            vst1q_f64(a0.add(6), b30);
+
+            vst1q_f64(a1, b01);
+            vst1q_f64(a1.add(2), b11);
+            vst1q_f64(a1.add(4), b21);
+            vst1q_f64(a1.add(6), b31);
+
+            vst1q_f64(a2, b02);
+            vst1q_f64(a2.add(2), b12);
+            vst1q_f64(a2.add(4), b22);
+            vst1q_f64(a2.add(6), b32);
+
+            vst1q_f64(a3, b03);
+            vst1q_f64(a3.add(2), b13);
+            vst1q_f64(a3.add(4), b23);
+            vst1q_f64(a3.add(6), b33);
+        }
+    }
+
+    /// In-register 4x4 transpose of `Complex<f32>` (8x 128-bit loads/stores via 64-bit `vtrn`).
+    ///
+    /// Uses `vld1q_f32` / `vst1q_f32` so 4-byte `Complex<f32>` alignment is always satisfied.
+    #[inline(always)]
+    unsafe fn transpose_4x4_f32_tile(
+        src: *const f32,
+        src_stride_f32: usize,
+        dst: *mut f32,
+        dst_stride_f32: usize,
+    ) {
+        unsafe {
+            let s0 = src;
+            let s1 = src.add(src_stride_f32);
+            let s2 = src.add(2 * src_stride_f32);
+            let s3 = src.add(3 * src_stride_f32);
+
+            let r0_lo = vreinterpretq_u64_f32(vld1q_f32(s0));
+            let r0_hi = vreinterpretq_u64_f32(vld1q_f32(s0.add(4)));
+            let r1_lo = vreinterpretq_u64_f32(vld1q_f32(s1));
+            let r1_hi = vreinterpretq_u64_f32(vld1q_f32(s1.add(4)));
+            let r2_lo = vreinterpretq_u64_f32(vld1q_f32(s2));
+            let r2_hi = vreinterpretq_u64_f32(vld1q_f32(s2.add(4)));
+            let r3_lo = vreinterpretq_u64_f32(vld1q_f32(s3));
+            let r3_hi = vreinterpretq_u64_f32(vld1q_f32(s3.add(4)));
+
+            let d0_lo = vtrn1q_u64(r0_lo, r1_lo);
+            let d1_lo = vtrn2q_u64(r0_lo, r1_lo);
+            let d0_hi = vtrn1q_u64(r2_lo, r3_lo);
+            let d1_hi = vtrn2q_u64(r2_lo, r3_lo);
+
+            let d2_lo = vtrn1q_u64(r0_hi, r1_hi);
+            let d3_lo = vtrn2q_u64(r0_hi, r1_hi);
+            let d2_hi = vtrn1q_u64(r2_hi, r3_hi);
+            let d3_hi = vtrn2q_u64(r2_hi, r3_hi);
+
+            let d0 = dst;
+            let d1 = dst.add(dst_stride_f32);
+            let d2 = dst.add(2 * dst_stride_f32);
+            let d3 = dst.add(3 * dst_stride_f32);
+
+            vst1q_f32(d0, vreinterpretq_f32_u64(d0_lo));
+            vst1q_f32(d0.add(4), vreinterpretq_f32_u64(d0_hi));
+            vst1q_f32(d1, vreinterpretq_f32_u64(d1_lo));
+            vst1q_f32(d1.add(4), vreinterpretq_f32_u64(d1_hi));
+            vst1q_f32(d2, vreinterpretq_f32_u64(d2_lo));
+            vst1q_f32(d2.add(4), vreinterpretq_f32_u64(d2_hi));
+            vst1q_f32(d3, vreinterpretq_f32_u64(d3_lo));
+            vst1q_f32(d3.add(4), vreinterpretq_f32_u64(d3_hi));
+        }
+    }
+
+    /// In-register diagonal 4x4 in-place transpose of `Complex<f32>`.
+    #[inline(always)]
+    unsafe fn transpose_diag_4x4_f32(tile: *mut f32, stride_f32: usize) {
+        unsafe {
+            transpose_4x4_f32_tile(tile, stride_f32, tile, stride_f32);
+        }
+    }
+
+    /// In-register off-diagonal 4x4 transposed swap of two disjoint `Complex<f32>` tiles.
+    #[inline(always)]
+    unsafe fn swap_transpose_4x4_f32_tiles(pa: *mut f32, pb: *mut f32, stride_f32: usize) {
+        unsafe {
+            let a0 = pa;
+            let a1 = pa.add(stride_f32);
+            let a2 = pa.add(2 * stride_f32);
+            let a3 = pa.add(3 * stride_f32);
+
+            let ar0_lo = vreinterpretq_u64_f32(vld1q_f32(a0));
+            let ar0_hi = vreinterpretq_u64_f32(vld1q_f32(a0.add(4)));
+            let ar1_lo = vreinterpretq_u64_f32(vld1q_f32(a1));
+            let ar1_hi = vreinterpretq_u64_f32(vld1q_f32(a1.add(4)));
+            let ar2_lo = vreinterpretq_u64_f32(vld1q_f32(a2));
+            let ar2_hi = vreinterpretq_u64_f32(vld1q_f32(a2.add(4)));
+            let ar3_lo = vreinterpretq_u64_f32(vld1q_f32(a3));
+            let ar3_hi = vreinterpretq_u64_f32(vld1q_f32(a3.add(4)));
+
+            let b0 = pb;
+            let b1 = pb.add(stride_f32);
+            let b2 = pb.add(2 * stride_f32);
+            let b3 = pb.add(3 * stride_f32);
+
+            let br0_lo = vreinterpretq_u64_f32(vld1q_f32(b0));
+            let br0_hi = vreinterpretq_u64_f32(vld1q_f32(b0.add(4)));
+            let br1_lo = vreinterpretq_u64_f32(vld1q_f32(b1));
+            let br1_hi = vreinterpretq_u64_f32(vld1q_f32(b1.add(4)));
+            let br2_lo = vreinterpretq_u64_f32(vld1q_f32(b2));
+            let br2_hi = vreinterpretq_u64_f32(vld1q_f32(b2.add(4)));
+            let br3_lo = vreinterpretq_u64_f32(vld1q_f32(b3));
+            let br3_hi = vreinterpretq_u64_f32(vld1q_f32(b3.add(4)));
+
+            // Write transposed A -> B
+            vst1q_f32(b0, vreinterpretq_f32_u64(vtrn1q_u64(ar0_lo, ar1_lo)));
+            vst1q_f32(b0.add(4), vreinterpretq_f32_u64(vtrn1q_u64(ar2_lo, ar3_lo)));
+            vst1q_f32(b1, vreinterpretq_f32_u64(vtrn2q_u64(ar0_lo, ar1_lo)));
+            vst1q_f32(b1.add(4), vreinterpretq_f32_u64(vtrn2q_u64(ar2_lo, ar3_lo)));
+            vst1q_f32(b2, vreinterpretq_f32_u64(vtrn1q_u64(ar0_hi, ar1_hi)));
+            vst1q_f32(b2.add(4), vreinterpretq_f32_u64(vtrn1q_u64(ar2_hi, ar3_hi)));
+            vst1q_f32(b3, vreinterpretq_f32_u64(vtrn2q_u64(ar0_hi, ar1_hi)));
+            vst1q_f32(b3.add(4), vreinterpretq_f32_u64(vtrn2q_u64(ar2_hi, ar3_hi)));
+
+            // Write transposed B -> A
+            vst1q_f32(a0, vreinterpretq_f32_u64(vtrn1q_u64(br0_lo, br1_lo)));
+            vst1q_f32(a0.add(4), vreinterpretq_f32_u64(vtrn1q_u64(br2_lo, br3_lo)));
+            vst1q_f32(a1, vreinterpretq_f32_u64(vtrn2q_u64(br0_lo, br1_lo)));
+            vst1q_f32(a1.add(4), vreinterpretq_f32_u64(vtrn2q_u64(br2_lo, br3_lo)));
+            vst1q_f32(a2, vreinterpretq_f32_u64(vtrn1q_u64(br0_hi, br1_hi)));
+            vst1q_f32(a2.add(4), vreinterpretq_f32_u64(vtrn1q_u64(br2_hi, br3_hi)));
+            vst1q_f32(a3, vreinterpretq_f32_u64(vtrn2q_u64(br0_hi, br1_hi)));
+            vst1q_f32(a3.add(4), vreinterpretq_f32_u64(vtrn2q_u64(br2_hi, br3_hi)));
+        }
+    }
+
+    /// Cache-blocked 8x8 NEON transpose for `Complex<f64>` using 4x4 in-register sub-tiles.
+    ///
+    /// # Safety
+    /// Same preconditions as `transpose_strided_raw`.
+    pub(super) unsafe fn transpose_strided_complex_f64(
+        src: *const Complex<f64>,
+        src_stride: usize,
+        dst: *mut Complex<f64>,
+        dst_stride: usize,
+        rows: usize,
+        cols: usize,
+    ) {
+        let sp = src.cast::<f64>();
+        let dp = dst.cast::<f64>();
+        let s_stride = 2 * src_stride;
+        let d_stride = 2 * dst_stride;
+
+        let mut r0 = 0usize;
+        while r0 + 8 <= rows {
+            let mut c0 = 0usize;
+            while c0 + 8 <= cols {
+                unsafe {
+                    transpose_4x4_f64_tile(
+                        sp.add(r0 * s_stride + 2 * c0),
+                        s_stride,
+                        dp.add(c0 * d_stride + 2 * r0),
+                        d_stride,
+                    );
+                    transpose_4x4_f64_tile(
+                        sp.add(r0 * s_stride + 2 * (c0 + 4)),
+                        s_stride,
+                        dp.add((c0 + 4) * d_stride + 2 * r0),
+                        d_stride,
+                    );
+                    transpose_4x4_f64_tile(
+                        sp.add((r0 + 4) * s_stride + 2 * c0),
+                        s_stride,
+                        dp.add(c0 * d_stride + 2 * (r0 + 4)),
+                        d_stride,
+                    );
+                    transpose_4x4_f64_tile(
+                        sp.add((r0 + 4) * s_stride + 2 * (c0 + 4)),
+                        s_stride,
+                        dp.add((c0 + 4) * d_stride + 2 * (r0 + 4)),
+                        d_stride,
+                    );
+                }
+                c0 += 8;
+            }
+
+            if c0 + 4 <= cols {
+                unsafe {
+                    transpose_4x4_f64_tile(
+                        sp.add(r0 * s_stride + 2 * c0),
+                        s_stride,
+                        dp.add(c0 * d_stride + 2 * r0),
+                        d_stride,
+                    );
+                    transpose_4x4_f64_tile(
+                        sp.add((r0 + 4) * s_stride + 2 * c0),
+                        s_stride,
+                        dp.add(c0 * d_stride + 2 * (r0 + 4)),
+                        d_stride,
+                    );
+                }
+                c0 += 4;
+            }
+
+            if c0 < cols {
+                for r in r0..r0 + 8 {
+                    let s_off = r * src_stride;
+                    for c in c0..cols {
+                        unsafe { dst.add(c * dst_stride + r).write(*src.add(s_off + c)) };
+                    }
+                }
+            }
+
+            r0 += 8;
+        }
+
+        if r0 + 4 <= rows {
+            let mut c0 = 0usize;
+            while c0 + 4 <= cols {
+                unsafe {
+                    transpose_4x4_f64_tile(
+                        sp.add(r0 * s_stride + 2 * c0),
+                        s_stride,
+                        dp.add(c0 * d_stride + 2 * r0),
+                        d_stride,
+                    );
+                }
+                c0 += 4;
+            }
+
+            if c0 < cols {
+                for r in r0..r0 + 4 {
+                    let s_off = r * src_stride;
+                    for c in c0..cols {
+                        unsafe { dst.add(c * dst_stride + r).write(*src.add(s_off + c)) };
+                    }
+                }
+            }
+
+            r0 += 4;
+        }
+
+        if r0 < rows {
+            for r in r0..rows {
+                let s_off = r * src_stride;
+                for c in 0..cols {
+                    unsafe { dst.add(c * dst_stride + r).write(*src.add(s_off + c)) };
+                }
+            }
+        }
+    }
+
+    /// Cache-blocked 8x8 NEON transpose for `Complex<f32>` using 4x4 in-register sub-tiles.
+    ///
+    /// # Safety
+    /// Same preconditions as `transpose_strided_raw`.
+    pub(super) unsafe fn transpose_strided_complex_f32(
+        src: *const Complex<f32>,
+        src_stride: usize,
+        dst: *mut Complex<f32>,
+        dst_stride: usize,
+        rows: usize,
+        cols: usize,
+    ) {
+        let sp = src.cast::<f32>();
+        let dp = dst.cast::<f32>();
+        let s_stride = 2 * src_stride;
+        let d_stride = 2 * dst_stride;
+
+        let mut r0 = 0usize;
+        while r0 + 8 <= rows {
+            let mut c0 = 0usize;
+            while c0 + 8 <= cols {
+                unsafe {
+                    transpose_4x4_f32_tile(
+                        sp.add(r0 * s_stride + 2 * c0),
+                        s_stride,
+                        dp.add(c0 * d_stride + 2 * r0),
+                        d_stride,
+                    );
+                    transpose_4x4_f32_tile(
+                        sp.add(r0 * s_stride + 2 * (c0 + 4)),
+                        s_stride,
+                        dp.add((c0 + 4) * d_stride + 2 * r0),
+                        d_stride,
+                    );
+                    transpose_4x4_f32_tile(
+                        sp.add((r0 + 4) * s_stride + 2 * c0),
+                        s_stride,
+                        dp.add(c0 * d_stride + 2 * (r0 + 4)),
+                        d_stride,
+                    );
+                    transpose_4x4_f32_tile(
+                        sp.add((r0 + 4) * s_stride + 2 * (c0 + 4)),
+                        s_stride,
+                        dp.add((c0 + 4) * d_stride + 2 * (r0 + 4)),
+                        d_stride,
+                    );
+                }
+                c0 += 8;
+            }
+
+            if c0 + 4 <= cols {
+                unsafe {
+                    transpose_4x4_f32_tile(
+                        sp.add(r0 * s_stride + 2 * c0),
+                        s_stride,
+                        dp.add(c0 * d_stride + 2 * r0),
+                        d_stride,
+                    );
+                    transpose_4x4_f32_tile(
+                        sp.add((r0 + 4) * s_stride + 2 * c0),
+                        s_stride,
+                        dp.add(c0 * d_stride + 2 * (r0 + 4)),
+                        d_stride,
+                    );
+                }
+                c0 += 4;
+            }
+
+            if c0 < cols {
+                for r in r0..r0 + 8 {
+                    let s_off = r * src_stride;
+                    for c in c0..cols {
+                        unsafe { dst.add(c * dst_stride + r).write(*src.add(s_off + c)) };
+                    }
+                }
+            }
+
+            r0 += 8;
+        }
+
+        if r0 + 4 <= rows {
+            let mut c0 = 0usize;
+            while c0 + 4 <= cols {
+                unsafe {
+                    transpose_4x4_f32_tile(
+                        sp.add(r0 * s_stride + 2 * c0),
+                        s_stride,
+                        dp.add(c0 * d_stride + 2 * r0),
+                        d_stride,
+                    );
+                }
+                c0 += 4;
+            }
+
+            if c0 < cols {
+                for r in r0..r0 + 4 {
+                    let s_off = r * src_stride;
+                    for c in c0..cols {
+                        unsafe { dst.add(c * dst_stride + r).write(*src.add(s_off + c)) };
+                    }
+                }
+            }
+
+            r0 += 4;
+        }
+
+        if r0 < rows {
+            for r in r0..rows {
+                let s_off = r * src_stride;
+                for c in 0..cols {
+                    unsafe { dst.add(c * dst_stride + r).write(*src.add(s_off + c)) };
+                }
+            }
+        }
+    }
+
+    /// Cache-blocked 8x8 NEON in-place transpose of a contiguous square `n x n` `Complex<f64>` matrix.
+    pub(super) fn transpose_square_in_place_complex_f64(data: &mut [Complex<f64>], n: usize) {
+        assert_eq!(data.len(), n * n);
+
+        let ptr = data.as_mut_ptr();
+        let base = ptr.cast::<f64>();
+        let stride = 2 * n;
+
+        // SAFETY: `data.len() == n * n`, all tile coordinates stay within `0..n`, and off-diagonal
+        // pairs satisfy `c0 >= r0 + 4` so their 4x4 row/col footprints are disjoint.
+        unsafe {
+            let mut r0 = 0usize;
+            while r0 + 8 <= n {
+                // Diagonal 8x8 block: two diagonal 4x4 tiles + one off-diagonal 4x4 swap
+                transpose_diag_4x4_f64(base.add(r0 * stride + 2 * r0), stride);
+                transpose_diag_4x4_f64(base.add((r0 + 4) * stride + 2 * (r0 + 4)), stride);
+                swap_transpose_4x4_f64_tiles(
+                    base.add(r0 * stride + 2 * (r0 + 4)),
+                    base.add((r0 + 4) * stride + 2 * r0),
+                    stride,
+                );
+
+                // Strictly upper-triangular 8x8 off-diagonal blocks
+                let mut c0 = r0 + 8;
+                while c0 + 8 <= n {
+                    swap_transpose_4x4_f64_tiles(
+                        base.add(r0 * stride + 2 * c0),
+                        base.add(c0 * stride + 2 * r0),
+                        stride,
+                    );
+                    swap_transpose_4x4_f64_tiles(
+                        base.add(r0 * stride + 2 * (c0 + 4)),
+                        base.add((c0 + 4) * stride + 2 * r0),
+                        stride,
+                    );
+                    swap_transpose_4x4_f64_tiles(
+                        base.add((r0 + 4) * stride + 2 * c0),
+                        base.add(c0 * stride + 2 * (r0 + 4)),
+                        stride,
+                    );
+                    swap_transpose_4x4_f64_tiles(
+                        base.add((r0 + 4) * stride + 2 * (c0 + 4)),
+                        base.add((c0 + 4) * stride + 2 * (r0 + 4)),
+                        stride,
+                    );
+                    c0 += 8;
+                }
+
+                if c0 + 4 <= n {
+                    swap_transpose_4x4_f64_tiles(
+                        base.add(r0 * stride + 2 * c0),
+                        base.add(c0 * stride + 2 * r0),
+                        stride,
+                    );
+                    swap_transpose_4x4_f64_tiles(
+                        base.add((r0 + 4) * stride + 2 * c0),
+                        base.add(c0 * stride + 2 * (r0 + 4)),
+                        stride,
+                    );
+                    c0 += 4;
+                }
+
+                for r in r0..r0 + 8 {
+                    for c in c0..n {
+                        core::ptr::swap(ptr.add(r * n + c), ptr.add(c * n + r));
+                    }
+                }
+
+                r0 += 8;
+            }
+
+            if r0 + 4 <= n {
+                transpose_diag_4x4_f64(base.add(r0 * stride + 2 * r0), stride);
+
+                for r in r0..r0 + 4 {
+                    for c in (r0 + 4)..n {
+                        core::ptr::swap(ptr.add(r * n + c), ptr.add(c * n + r));
+                    }
+                }
+
+                r0 += 4;
+            }
+
+            for r in r0..n {
+                for c in (r + 1)..n {
+                    core::ptr::swap(ptr.add(r * n + c), ptr.add(c * n + r));
+                }
+            }
+        }
+    }
+
+    /// Cache-blocked 8x8 NEON in-place transpose of a contiguous square `n x n` `Complex<f32>` matrix.
+    pub(super) fn transpose_square_in_place_complex_f32(data: &mut [Complex<f32>], n: usize) {
+        assert_eq!(data.len(), n * n);
+
+        let ptr = data.as_mut_ptr();
+        let base = ptr.cast::<f32>();
+        let stride = 2 * n;
+
+        // SAFETY: `data.len() == n * n`, all tile coordinates stay within `0..n`, and off-diagonal
+        // pairs satisfy `c0 >= r0 + 4` so their 4x4 row/col footprints are disjoint.
+        unsafe {
+            let mut r0 = 0usize;
+            while r0 + 8 <= n {
+                transpose_diag_4x4_f32(base.add(r0 * stride + 2 * r0), stride);
+                transpose_diag_4x4_f32(base.add((r0 + 4) * stride + 2 * (r0 + 4)), stride);
+                swap_transpose_4x4_f32_tiles(
+                    base.add(r0 * stride + 2 * (r0 + 4)),
+                    base.add((r0 + 4) * stride + 2 * r0),
+                    stride,
+                );
+
+                let mut c0 = r0 + 8;
+                while c0 + 8 <= n {
+                    swap_transpose_4x4_f32_tiles(
+                        base.add(r0 * stride + 2 * c0),
+                        base.add(c0 * stride + 2 * r0),
+                        stride,
+                    );
+                    swap_transpose_4x4_f32_tiles(
+                        base.add(r0 * stride + 2 * (c0 + 4)),
+                        base.add((c0 + 4) * stride + 2 * r0),
+                        stride,
+                    );
+                    swap_transpose_4x4_f32_tiles(
+                        base.add((r0 + 4) * stride + 2 * c0),
+                        base.add(c0 * stride + 2 * (r0 + 4)),
+                        stride,
+                    );
+                    swap_transpose_4x4_f32_tiles(
+                        base.add((r0 + 4) * stride + 2 * (c0 + 4)),
+                        base.add((c0 + 4) * stride + 2 * (r0 + 4)),
+                        stride,
+                    );
+                    c0 += 8;
+                }
+
+                if c0 + 4 <= n {
+                    swap_transpose_4x4_f32_tiles(
+                        base.add(r0 * stride + 2 * c0),
+                        base.add(c0 * stride + 2 * r0),
+                        stride,
+                    );
+                    swap_transpose_4x4_f32_tiles(
+                        base.add((r0 + 4) * stride + 2 * c0),
+                        base.add(c0 * stride + 2 * (r0 + 4)),
+                        stride,
+                    );
+                    c0 += 4;
+                }
+
+                for r in r0..r0 + 8 {
+                    for c in c0..n {
+                        core::ptr::swap(ptr.add(r * n + c), ptr.add(c * n + r));
+                    }
+                }
+
+                r0 += 8;
+            }
+
+            if r0 + 4 <= n {
+                transpose_diag_4x4_f32(base.add(r0 * stride + 2 * r0), stride);
+
+                for r in r0..r0 + 4 {
+                    for c in (r0 + 4)..n {
+                        core::ptr::swap(ptr.add(r * n + c), ptr.add(c * n + r));
+                    }
+                }
+
+                r0 += 4;
+            }
+
+            for r in r0..n {
+                for c in (r + 1)..n {
+                    core::ptr::swap(ptr.add(r * n + c), ptr.add(c * n + r));
+                }
+            }
+        }
+    }
+}
+
+/// Core cache-blocked transpose kernel specialized for `Complex<F>` (SIMD-accelerated on AArch64).
+///
+/// # Safety
+/// - `src` must be valid to read for all `r * src_stride + c` (`r < rows`, `c < cols`).
+/// - `dst` must be valid to write for all `c * dst_stride + r` (`c < cols`, `r < rows`).
+/// - `src` and `dst` must not overlap.
+unsafe fn transpose_complex_strided_raw<F: Float>(
+    src: *const Complex<F>,
+    src_stride: usize,
+    dst: *mut Complex<F>,
+    dst_stride: usize,
+    rows: usize,
+    cols: usize,
+) {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            // SAFETY: `TypeId` proves `F == f64`; caller upholds pointer bounds and non-overlap.
+            unsafe {
+                neon_transpose::transpose_strided_complex_f64(
+                    src.cast::<Complex<f64>>(),
+                    src_stride,
+                    dst.cast::<Complex<f64>>(),
+                    dst_stride,
+                    rows,
+                    cols,
+                );
+            }
+            return;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            // SAFETY: `TypeId` proves `F == f32`; caller upholds pointer bounds and non-overlap.
+            unsafe {
+                neon_transpose::transpose_strided_complex_f32(
+                    src.cast::<Complex<f32>>(),
+                    src_stride,
+                    dst.cast::<Complex<f32>>(),
+                    dst_stride,
+                    rows,
+                    cols,
+                );
+            }
+            return;
+        }
+    }
+
+    // SAFETY: caller upholds all raw transpose preconditions.
+    unsafe { transpose_strided_raw(src, src_stride, dst, dst_stride, rows, cols) };
+}
+
+/// Cache-blocked in-place transpose of a contiguous square `n x n` `Complex<F>` matrix
+/// (NEON register-tiled on AArch64, scalar 8x8 fallback elsewhere).
+pub(crate) fn transpose_complex_square_in_place<F: Float>(data: &mut [Complex<F>], n: usize) {
+    debug_assert_eq!(data.len(), n * n);
+
+    if n <= 1 {
+        return;
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            // SAFETY: `TypeId` proves `F == f64`.
+            let s = unsafe {
+                core::slice::from_raw_parts_mut(
+                    data.as_mut_ptr().cast::<Complex<f64>>(),
+                    data.len(),
+                )
+            };
+            neon_transpose::transpose_square_in_place_complex_f64(s, n);
+            return;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            // SAFETY: `TypeId` proves `F == f32`.
+            let s = unsafe {
+                core::slice::from_raw_parts_mut(
+                    data.as_mut_ptr().cast::<Complex<f32>>(),
+                    data.len(),
+                )
+            };
+            neon_transpose::transpose_square_in_place_complex_f32(s, n);
+            return;
+        }
+    }
+
+    transpose_square_in_place(data, n);
+}
+
+/// Cache-blocked transpose of `Complex<F>` from `rows x cols` (`src_stride`) into uninitialized
+/// `cols x rows` (`dst_stride`), using NEON 4x4 register tiles on AArch64.
+pub(crate) fn transpose_complex_strided_uninit<F: Float>(
+    src: &[Complex<F>],
+    src_stride: usize,
+    dst: &mut [MaybeUninit<Complex<F>>],
+    dst_stride: usize,
+    rows: usize,
+    cols: usize,
+) {
+    if rows == 0 || cols == 0 {
+        return;
+    }
+
+    assert!(src.len() >= (rows - 1) * src_stride + cols);
+    assert!(dst.len() >= (cols - 1) * dst_stride + rows);
+
+    // SAFETY: bounds checked above and Rust aliasing guarantees non-overlapping `src` / `dst`.
+    unsafe {
+        transpose_complex_strided_raw(
+            src.as_ptr(),
+            src_stride,
+            dst.as_mut_ptr().cast::<Complex<F>>(),
+            dst_stride,
+            rows,
+            cols,
+        );
+    }
+}
+
+/// Cache-blocked transpose of initialized prefix `rows x cols` inside `&[MaybeUninit<Complex<F>>]`
+/// into initialized `dst`, using NEON 4x4 register tiles on AArch64.
 ///
 /// # Safety
 /// Every element `src[r * src_stride + c]` for `r in 0..rows`, `c in 0..cols` must be initialized.
-pub(crate) unsafe fn transpose_strided_uninit_to_uninit<T: Copy>(
-    src: &[MaybeUninit<T>],
+pub(crate) unsafe fn transpose_complex_strided_from_uninit<F: Float>(
+    src: &[MaybeUninit<Complex<F>>],
     src_stride: usize,
-    dst: &mut [MaybeUninit<T>],
+    dst: &mut [Complex<F>],
     dst_stride: usize,
     rows: usize,
     cols: usize,
@@ -271,10 +1096,43 @@ pub(crate) unsafe fn transpose_strided_uninit_to_uninit<T: Copy>(
 
     // SAFETY: caller guarantees `src[..rows, ..cols]` is initialized; bounds checked above.
     unsafe {
-        transpose_strided_raw(
-            src.as_ptr().cast::<T>(),
+        transpose_complex_strided_raw(
+            src.as_ptr().cast::<Complex<F>>(),
             src_stride,
-            dst.as_mut_ptr().cast::<T>(),
+            dst.as_mut_ptr(),
+            dst_stride,
+            rows,
+            cols,
+        );
+    }
+}
+
+/// Cache-blocked transpose of initialized prefix `rows x cols` inside `&[MaybeUninit<Complex<F>>]`
+/// into `&mut [MaybeUninit<Complex<F>>]`, using NEON 4x4 register tiles on AArch64.
+///
+/// # Safety
+/// Every element `src[r * src_stride + c]` for `r in 0..rows`, `c in 0..cols` must be initialized.
+pub(crate) unsafe fn transpose_complex_strided_uninit_to_uninit<F: Float>(
+    src: &[MaybeUninit<Complex<F>>],
+    src_stride: usize,
+    dst: &mut [MaybeUninit<Complex<F>>],
+    dst_stride: usize,
+    rows: usize,
+    cols: usize,
+) {
+    if rows == 0 || cols == 0 {
+        return;
+    }
+
+    assert!(src.len() >= (rows - 1) * src_stride + cols);
+    assert!(dst.len() >= (cols - 1) * dst_stride + rows);
+
+    // SAFETY: caller guarantees `src[..rows, ..cols]` is initialized; bounds checked above.
+    unsafe {
+        transpose_complex_strided_raw(
+            src.as_ptr().cast::<Complex<F>>(),
+            src_stride,
+            dst.as_mut_ptr().cast::<Complex<F>>(),
             dst_stride,
             rows,
             cols,
@@ -359,17 +1217,17 @@ fn run_2d_row_major<F: Float>(
     let trans_stride = padded_trans_stride(rows);
     let (transposed, rest) = stack.make_uninit::<Complex<F>>(cols * trans_stride);
 
-    transpose_strided_uninit(data, cols, transposed, trans_stride, rows, cols);
+    transpose_complex_strided_uninit(data, cols, transposed, trans_stride, rows, cols);
 
     for col_padded in transposed.chunks_exact_mut(trans_stride) {
-        // SAFETY: `transpose_strided_uninit` initialized `col_padded[..rows]` for every column.
+        // SAFETY: `transpose_complex_strided_uninit` initialized `col_padded[..rows]` for every column.
         let col = unsafe { assume_init_slice_mut(&mut col_padded[..rows]) };
         col_plan.process_scaled_unchecked(col, direction, scale, rest);
     }
 
     // SAFETY: `transposed[c * trans_stride + r]` for `c < cols, r < rows` is initialized.
     unsafe {
-        transpose_strided_from_uninit(transposed, trans_stride, data, cols, cols, rows);
+        transpose_complex_strided_from_uninit(transposed, trans_stride, data, cols, cols, rows);
     }
 }
 
@@ -974,7 +1832,7 @@ impl<F: Float> RfftPlan2D<F> {
         let trans_stride = padded_trans_stride(self.rows);
         let (transposed, rest) = stack.make_uninit::<Complex<F>>(spec_cols * trans_stride);
 
-        transpose_strided_uninit(
+        transpose_complex_strided_uninit(
             output,
             spec_cols,
             transposed,
@@ -984,7 +1842,7 @@ impl<F: Float> RfftPlan2D<F> {
         );
 
         for col_padded in transposed.chunks_exact_mut(trans_stride) {
-            // SAFETY: `transpose_strided_uninit` initialized `col_padded[..self.rows]`.
+            // SAFETY: `transpose_complex_strided_uninit` initialized `col_padded[..self.rows]`.
             let col = unsafe { assume_init_slice_mut(&mut col_padded[..self.rows]) };
             self.col_plan
                 .process_unchecked(col, Direction::Forward, rest);
@@ -992,7 +1850,7 @@ impl<F: Float> RfftPlan2D<F> {
 
         // SAFETY: `transposed[c * trans_stride + r]` for `c < spec_cols, r < self.rows` is initialized.
         unsafe {
-            transpose_strided_from_uninit(
+            transpose_complex_strided_from_uninit(
                 transposed,
                 trans_stride,
                 output,
@@ -1102,7 +1960,7 @@ impl<F: Float> RfftPlan2D<F> {
         let trans_stride = padded_trans_stride(self.rows);
         let (transposed, rest) = rest.make_uninit::<Complex<F>>(spec_cols * trans_stride);
 
-        transpose_strided_uninit(
+        transpose_complex_strided_uninit(
             spectrum,
             spec_cols,
             transposed,
@@ -1112,7 +1970,7 @@ impl<F: Float> RfftPlan2D<F> {
         );
 
         for col_padded in transposed.chunks_exact_mut(trans_stride) {
-            // SAFETY: `transpose_strided_uninit` initialized `col_padded[..self.rows]`.
+            // SAFETY: `transpose_complex_strided_uninit` initialized `col_padded[..self.rows]`.
             let col = unsafe { assume_init_slice_mut(&mut col_padded[..self.rows]) };
             self.col_plan
                 .process_scaled_unchecked(col, Direction::Inverse, scale, rest);
@@ -1121,7 +1979,7 @@ impl<F: Float> RfftPlan2D<F> {
         // Transpose initialized `spec_cols x rows` into `work_uninit` (`rows x spec_cols`).
         // SAFETY: `transposed[c * trans_stride + r]` for `c < spec_cols, r < self.rows` is initialized.
         unsafe {
-            transpose_strided_uninit_to_uninit(
+            transpose_complex_strided_uninit_to_uninit(
                 transposed,
                 trans_stride,
                 work_uninit,
@@ -1357,5 +2215,116 @@ impl<F: Float> RfftPlan2D<F> {
         let mut mem = MemBuffer::new(self.inverse_scratch_req());
         self.inverse_normalized_with_stack(spectrum, &mut out, MemStack::new(&mut mem))?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_matrix<F: Float>(rows: usize, stride: usize) -> Vec<Complex<F>> {
+        (0..rows * stride)
+            .map(|i| {
+                let t = (i as f64) + 1.0;
+                Complex::new(F::from_f64((t * 0.37).sin()), F::from_f64((t * 0.71).cos()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn complex_strided_transpose_matches_scalar_bit_for_bit() {
+        let shapes = [
+            (1usize, 1usize, 1usize, 1usize),
+            (3, 5, 5, 3),
+            (4, 4, 4, 4),
+            (5, 7, 9, 8),
+            (8, 8, 8, 8),
+            (9, 13, 15, 11),
+            (12, 16, 16, 16),
+            (17, 23, 25, 19),
+            (32, 32, 32, 40),
+            (64, 65, 65, 72),
+        ];
+
+        for &(rows, cols, src_stride, dst_stride) in &shapes {
+            let src64 = sample_matrix::<f64>(rows, src_stride);
+            let mut ref64 = vec![MaybeUninit::uninit(); cols * dst_stride];
+            let mut got64 = vec![MaybeUninit::uninit(); cols * dst_stride];
+
+            transpose_strided_uninit(&src64, src_stride, &mut ref64, dst_stride, rows, cols);
+            transpose_complex_strided_uninit(
+                &src64, src_stride, &mut got64, dst_stride, rows, cols,
+            );
+
+            for c in 0..cols {
+                for r in 0..rows {
+                    let a = unsafe { ref64[c * dst_stride + r].assume_init() };
+                    let b = unsafe { got64[c * dst_stride + r].assume_init() };
+                    assert_eq!(
+                        (a.re.to_bits(), a.im.to_bits()),
+                        (b.re.to_bits(), b.im.to_bits()),
+                        "f64 strided ({rows}x{cols}) at ({c},{r})"
+                    );
+                }
+            }
+
+            let src32 = sample_matrix::<f32>(rows, src_stride);
+            let mut ref32 = vec![MaybeUninit::uninit(); cols * dst_stride];
+            let mut got32 = vec![MaybeUninit::uninit(); cols * dst_stride];
+
+            transpose_strided_uninit(&src32, src_stride, &mut ref32, dst_stride, rows, cols);
+            transpose_complex_strided_uninit(
+                &src32, src_stride, &mut got32, dst_stride, rows, cols,
+            );
+
+            for c in 0..cols {
+                for r in 0..rows {
+                    let a = unsafe { ref32[c * dst_stride + r].assume_init() };
+                    let b = unsafe { got32[c * dst_stride + r].assume_init() };
+                    assert_eq!(
+                        (a.re.to_bits(), a.im.to_bits()),
+                        (b.re.to_bits(), b.im.to_bits()),
+                        "f32 strided ({rows}x{cols}) at ({c},{r})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn complex_square_in_place_transpose_matches_scalar_bit_for_bit() {
+        for &n in &[
+            1usize, 2, 3, 4, 5, 7, 8, 9, 11, 12, 15, 16, 17, 20, 23, 32, 64, 65,
+        ] {
+            let orig64 = sample_matrix::<f64>(n, n);
+            let mut ref64 = orig64.clone();
+            let mut got64 = orig64;
+
+            transpose_square_in_place(&mut ref64, n);
+            transpose_complex_square_in_place(&mut got64, n);
+
+            for (i, (a, b)) in ref64.iter().zip(got64.iter()).enumerate() {
+                assert_eq!(
+                    (a.re.to_bits(), a.im.to_bits()),
+                    (b.re.to_bits(), b.im.to_bits()),
+                    "f64 square n={n} i={i}"
+                );
+            }
+
+            let orig32 = sample_matrix::<f32>(n, n);
+            let mut ref32 = orig32.clone();
+            let mut got32 = orig32;
+
+            transpose_square_in_place(&mut ref32, n);
+            transpose_complex_square_in_place(&mut got32, n);
+
+            for (i, (a, b)) in ref32.iter().zip(got32.iter()).enumerate() {
+                assert_eq!(
+                    (a.re.to_bits(), a.im.to_bits()),
+                    (b.re.to_bits(), b.im.to_bits()),
+                    "f32 square n={n} i={i}"
+                );
+            }
+        }
     }
 }
