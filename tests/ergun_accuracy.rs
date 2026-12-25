@@ -1237,12 +1237,896 @@ fn ergun_parallel_2d_3d_and_batched() {
         &spec,
         &mut back,
         Normalization::Normalized,
-        opts,
+        opts.clone(),
     )
     .unwrap();
 
     let (rt_l2, _) = rel_errors_f64(&back, &real);
     assert!(rt_l2 < 1e-12, "parallel 3D RFFT round-trip: {rt_l2:.3e}");
+
+    // Parallel NUFFT 1D / 2D / 3D Types 1 & 2 vs serial NUFFT
+    let opts_nu = NufftOptions::new(1e-12);
+
+    let x1 = rand_real64(97, 0x1D00_AA01)
+        .into_iter()
+        .map(|v| v * std::f64::consts::TAU)
+        .collect::<Vec<_>>();
+    let c1 = rand_complex64(97, 0x1D00_AA02);
+    let nu1 = NufftPlan1D::<f64>::new(48, opts_nu).unwrap();
+
+    let s1_t1 = nu1.type1(&x1, &c1, Direction::Forward).unwrap();
+    let mut p1_t1 = vec![Complex64::ZERO; 48];
+    par_nufft_1d_type1(
+        sched,
+        &nu1,
+        &x1,
+        &c1,
+        &mut p1_t1,
+        Direction::Forward,
+        opts.clone(),
+    )
+    .unwrap();
+    assert!(rel_errors_c64(&p1_t1, &s1_t1).0 < 1e-13);
+
+    let s1_t2 = nu1.type2(&x1, &s1_t1, Direction::Inverse).unwrap();
+    let mut p1_t2 = vec![Complex64::ZERO; 97];
+    par_nufft_1d_type2(
+        sched,
+        &nu1,
+        &x1,
+        &s1_t1,
+        &mut p1_t2,
+        Direction::Inverse,
+        opts.clone(),
+    )
+    .unwrap();
+    assert!(rel_errors_c64(&p1_t2, &s1_t2).0 < 1e-13);
+
+    let x2 = rand_real64(64, 0x2D00_AA01)
+        .into_iter()
+        .map(|v| v * std::f64::consts::TAU)
+        .collect::<Vec<_>>();
+    let y2 = rand_real64(64, 0x2D00_AA02)
+        .into_iter()
+        .map(|v| v * std::f64::consts::TAU)
+        .collect::<Vec<_>>();
+    let c2 = rand_complex64(64, 0x2D00_AA03);
+    let nu2 = NufftPlan2D::<f64>::new(16, 12, opts_nu).unwrap();
+
+    let s2_t1 = nu2.type1(&x2, &y2, &c2, Direction::Forward).unwrap();
+    let mut p2_t1 = vec![Complex64::ZERO; 16 * 12];
+    par_nufft_2d_type1(
+        sched,
+        &nu2,
+        &x2,
+        &y2,
+        &c2,
+        &mut p2_t1,
+        Direction::Forward,
+        opts.clone(),
+    )
+    .unwrap();
+    assert!(rel_errors_c64(&p2_t1, &s2_t1).0 < 1e-13);
+
+    let s2_t2 = nu2.type2(&x2, &y2, &s2_t1, Direction::Inverse).unwrap();
+    let mut p2_t2 = vec![Complex64::ZERO; 64];
+    par_nufft_2d_type2(
+        sched,
+        &nu2,
+        &x2,
+        &y2,
+        &s2_t1,
+        &mut p2_t2,
+        Direction::Inverse,
+        opts.clone(),
+    )
+    .unwrap();
+    assert!(rel_errors_c64(&p2_t2, &s2_t2).0 < 1e-13);
+
+    let x3 = rand_real64(48, 0x3D00_AA01)
+        .into_iter()
+        .map(|v| v * std::f64::consts::TAU)
+        .collect::<Vec<_>>();
+    let y3 = rand_real64(48, 0x3D00_AA02)
+        .into_iter()
+        .map(|v| v * std::f64::consts::TAU)
+        .collect::<Vec<_>>();
+    let z3 = rand_real64(48, 0x3D00_AA03)
+        .into_iter()
+        .map(|v| v * std::f64::consts::TAU)
+        .collect::<Vec<_>>();
+    let c3 = rand_complex64(48, 0x3D00_AA04);
+    let nu3 = NufftPlan3D::<f64>::new(6, 5, 4, opts_nu).unwrap();
+
+    let s3_t1 = nu3.type1(&x3, &y3, &z3, &c3, Direction::Forward).unwrap();
+    let mut p3_t1 = vec![Complex64::ZERO; 6 * 5 * 4];
+    par_nufft_3d_type1(
+        sched,
+        &nu3,
+        &x3,
+        &y3,
+        &z3,
+        &c3,
+        &mut p3_t1,
+        Direction::Forward,
+        opts.clone(),
+    )
+    .unwrap();
+    assert!(rel_errors_c64(&p3_t1, &s3_t1).0 < 1e-13);
+
+    let s3_t2 = nu3
+        .type2(&x3, &y3, &z3, &s3_t1, Direction::Inverse)
+        .unwrap();
+    let mut p3_t2 = vec![Complex64::ZERO; 48];
+    par_nufft_3d_type2(
+        sched,
+        &nu3,
+        &x3,
+        &y3,
+        &z3,
+        &s3_t1,
+        &mut p3_t2,
+        Direction::Inverse,
+        opts.clone(),
+    )
+    .unwrap();
+    assert!(rel_errors_c64(&p3_t2, &s3_t2).0 < 1e-13);
+
+    // Parallel batched CZT vs serial CztPlan
+    let czt_plan = CztPlan::<f64>::zoom_fft_hz(64, 40, 50.0, 180.0, 1024.0, true).unwrap();
+    let batch = 8usize;
+    let czt_in = rand_complex64(batch * 64, 0xC27B_A7C4);
+    let mut czt_par = vec![Complex64::ZERO; batch * 40];
+
+    par_czt_batch(sched, &czt_plan, &czt_in, &mut czt_par, opts.clone()).unwrap();
+
+    for b in 0..batch {
+        let serial = czt_plan.process(&czt_in[b * 64..(b + 1) * 64]).unwrap();
+        assert!(rel_errors_c64(&czt_par[b * 40..(b + 1) * 40], &serial).0 < 1e-13);
+    }
+
+    // Parallel 2D convolution vs serial convolve_fft_2d
+    #[cfg(feature = "spectral")]
+    {
+        let a2 = rand_real64(19 * 23, 0x2DC0_4001);
+        let b2 = rand_real64(7 * 9, 0x2DC0_4002);
+
+        let (ser, ser_shape) =
+            convolve_fft_2d(&a2, (19, 23), &b2, (7, 9), ConvolveMode::Full).unwrap();
+        let (par, par_shape) =
+            par_convolve_fft_2d(sched, &a2, (19, 23), &b2, (7, 9), ConvolveMode::Full, opts)
+                .unwrap();
+
+        assert_eq!(par_shape, ser_shape);
+        assert!(rel_errors_f64(&par, &ser).0 < 1e-13);
+    }
+}
+
+#[test]
+fn ergun_split_complex_soa_vertical_four_step_and_radix16() {
+    // Exercise every 1D execution path via both Ergün self-check AND AoS-vs-SoA parity:
+    // codelets (2..128), Radix::R16, VerticalFourStep (256..4096/8192), DifSplit (8192..32768),
+    // FourStep (65536), 7-smooth Stockham, Rader small primes (11..61), and Bluestein primes.
+    let sizes_f64 = [
+        2usize, 3, 4, 5, 7, 8, 9, 11, 13, 15, 16, 17, 19, 23, 24, 29, 31, 32, 37, 41, 43, 47, 48,
+        49, 53, 59, 61, 64, 80, 96, 127, 128, 147, 240, 256, 257, 343, 512, 1021, 1024, 1050, 2048,
+        4093, 4096, 8192, 16384, 32768, 65536,
+    ];
+
+    for &n in &sizes_f64 {
+        let plan = FftPlan::<f64>::new(n).unwrap();
+        let mut mem_aos = MemBuffer::new(plan.scratch_req());
+        let mut mem_soa = MemBuffer::new(plan.split_scratch_req());
+
+        for dir in [Direction::Forward, Direction::Inverse] {
+            let report = verify_ergun_1d(n, dir, |inp| {
+                let mut re: Vec<f64> = inp.iter().map(|z| z.re).collect();
+                let mut im: Vec<f64> = inp.iter().map(|z| z.im).collect();
+
+                plan.process_split_with_stack(&mut re, &mut im, dir, MemStack::new(&mut mem_soa))
+                    .unwrap();
+
+                re.into_iter()
+                    .zip(im)
+                    .map(|(r, i)| Complex64::new(r, i))
+                    .collect()
+            });
+
+            assert!(
+                report.max_err() < 2e-12,
+                "Ergün SoA f64 failed N={n} {dir:?}: {report:?}"
+            );
+
+            // Direct AoS-vs-SoA parity check on the same pseudo-random input.
+            let x = rand_complex64(n, 0x50A0_F640_u64 ^ (n as u64));
+            let mut aos = x.clone();
+            plan.process_with_stack(&mut aos, dir, MemStack::new(&mut mem_aos))
+                .unwrap();
+
+            let mut re: Vec<f64> = x.iter().map(|z| z.re).collect();
+            let mut im: Vec<f64> = x.iter().map(|z| z.im).collect();
+            plan.process_split_with_stack(&mut re, &mut im, dir, MemStack::new(&mut mem_soa))
+                .unwrap();
+
+            let soa: Vec<Complex64> = re
+                .into_iter()
+                .zip(im)
+                .map(|(r, i)| Complex64::new(r, i))
+                .collect();
+            let (l2, linf) = rel_errors_c64(&soa, &aos);
+
+            assert!(
+                l2 < 1e-13 && linf < 1e-13,
+                "AoS vs SoA f64 mismatch N={n} {dir:?}: l2={l2:.3e}, linf={linf:.3e}"
+            );
+        }
+    }
+
+    // f32 SoA Ergün & AoS parity across codelets, VerticalFourStep (up to 8192), R16, and primes.
+    let sizes_f32 = [
+        16usize, 48, 64, 80, 127, 128, 240, 256, 512, 1024, 2048, 4096, 8192, 16384,
+    ];
+
+    for &n in &sizes_f32 {
+        let plan = FftPlan::<f32>::new(n).unwrap();
+        let mut mem_aos = MemBuffer::new(plan.scratch_req());
+        let mut mem_soa = MemBuffer::new(plan.split_scratch_req());
+
+        let report = verify_ergun_1d(n, Direction::Forward, |inp| {
+            let mut re: Vec<f32> = inp.iter().map(|z| z.re as f32).collect();
+            let mut im: Vec<f32> = inp.iter().map(|z| z.im as f32).collect();
+
+            plan.forward_split_with_stack(&mut re, &mut im, MemStack::new(&mut mem_soa))
+                .unwrap();
+
+            re.into_iter()
+                .zip(im)
+                .map(|(r, i)| Complex64::new(r as f64, i as f64))
+                .collect()
+        });
+
+        assert!(
+            report.max_err() < 5e-5,
+            "Ergün SoA f32 failed N={n}: {report:?}"
+        );
+
+        let x = rand_complex64(n, 0x50A0_F320_u64 ^ (n as u64));
+        let mut aos: Vec<Complex32> = x
+            .iter()
+            .map(|z| Complex32::new(z.re as f32, z.im as f32))
+            .collect();
+        plan.forward_with_stack(&mut aos, MemStack::new(&mut mem_aos))
+            .unwrap();
+
+        let mut re: Vec<f32> = x.iter().map(|z| z.re as f32).collect();
+        let mut im: Vec<f32> = x.iter().map(|z| z.im as f32).collect();
+        plan.forward_split_with_stack(&mut re, &mut im, MemStack::new(&mut mem_soa))
+            .unwrap();
+
+        let aos64: Vec<Complex64> = aos
+            .iter()
+            .map(|z| Complex64::new(z.re as f64, z.im as f64))
+            .collect();
+        let soa64: Vec<Complex64> = re
+            .into_iter()
+            .zip(im)
+            .map(|(r, i)| Complex64::new(r as f64, i as f64))
+            .collect();
+        let (l2, _) = rel_errors_c64(&soa64, &aos64);
+
+        assert!(l2 < 5e-6, "AoS vs SoA f32 mismatch N={n}: l2={l2:.3e}");
+    }
+}
+
+/// Apply a 1D complex transform along a chosen `axis` of a row-major ND tensor (for DD oracle).
+fn apply_1d_along_axis_c64(
+    data: &[Complex64],
+    shape: &[usize],
+    axis: usize,
+    f: impl Fn(&[Complex64]) -> Vec<Complex64>,
+) -> Vec<Complex64> {
+    let n = shape[axis];
+    let outer: usize = shape[..axis].iter().product();
+    let inner: usize = shape[axis + 1..].iter().product();
+    let mut out = vec![Complex64::ZERO; data.len()];
+    let mut line = vec![Complex64::ZERO; n];
+
+    for o in 0..outer {
+        for i in 0..inner {
+            let base = o * n * inner + i;
+            for k in 0..n {
+                line[k] = data[base + k * inner];
+            }
+
+            let y = f(&line);
+
+            for k in 0..n {
+                out[base + k * inner] = y[k];
+            }
+        }
+    }
+
+    out
+}
+
+/// Apply a 1D real transform along a chosen `axis` of a row-major ND tensor (for DD oracle).
+fn apply_1d_along_axis_f64(
+    data: &[f64],
+    shape: &[usize],
+    axis: usize,
+    f: impl Fn(&[f64]) -> Vec<f64>,
+) -> Vec<f64> {
+    let n = shape[axis];
+    let outer: usize = shape[..axis].iter().product();
+    let inner: usize = shape[axis + 1..].iter().product();
+    let mut out = vec![0.0_f64; data.len()];
+    let mut line = vec![0.0_f64; n];
+
+    for o in 0..outer {
+        for i in 0..inner {
+            let base = o * n * inner + i;
+            for k in 0..n {
+                line[k] = data[base + k * inner];
+            }
+
+            let y = f(&line);
+
+            for k in 0..n {
+                out[base + k * inner] = y[k];
+            }
+        }
+    }
+
+    out
+}
+
+/// Evaluate `exp(i * theta)` using 106-bit double-double quadrant reduction (`dd_sin_cos_pi`).
+fn dd_cis(theta: Dd) -> (Dd, Dd) {
+    let arg = theta.div(Dd::PI);
+    let (s, c) = dd_sin_cos_pi(arg);
+    (c, s)
+}
+
+#[test]
+fn ergun_nd_fft_dct_dst_czt_and_nufft_1d_2d_3d() {
+    // 1. 4D FftPlanNd & axis-selective FftPlanNd vs separable 106-bit DD DFT oracle
+    let shape4 = [2usize, 3, 4, 5];
+    let total4: usize = shape4.iter().product();
+    let x4 = rand_complex64(total4, 0x4D00_0001);
+
+    let mut oracle4 = x4.clone();
+    for axis in 0..shape4.len() {
+        oracle4 = apply_1d_along_axis_c64(&oracle4, &shape4, axis, |line| {
+            dd_reference_dft(line, Direction::Forward)
+        });
+    }
+
+    let nd_plan = FftPlanNd::<f64>::new(&shape4).unwrap();
+    let mut got4 = x4.clone();
+    nd_plan.forward_in_place(&mut got4).unwrap();
+    assert!(rel_errors_c64(&got4, &oracle4).0 < 1e-13);
+
+    nd_plan.inverse_normalized_in_place(&mut got4).unwrap();
+    assert!(rel_errors_c64(&got4, &x4).0 < 1e-13);
+
+    // Axis-selective ND FFT on axes [0, 2] of [3, 4, 5]
+    let shape3_sel = [3usize, 4, 5];
+    let x3_sel = rand_complex64(60, 0x4D00_0002);
+    let mut oracle_sel = x3_sel.clone();
+    for &axis in &[0usize, 2] {
+        oracle_sel = apply_1d_along_axis_c64(&oracle_sel, &shape3_sel, axis, |line| {
+            dd_reference_dft(line, Direction::Forward)
+        });
+    }
+
+    let sel_plan = FftPlanNd::<f64>::new_axes(&shape3_sel, &[0, 2]).unwrap();
+    let mut got_sel = x3_sel;
+    sel_plan.forward_in_place(&mut got_sel).unwrap();
+    assert!(rel_errors_c64(&got_sel, &oracle_sel).0 < 1e-13);
+
+    // 4D RfftPlanNd vs 4D FftPlanNd + round-trip
+    let rshape4 = [2usize, 3, 4, 6];
+    let rtotal4: usize = rshape4.iter().product();
+    let rx4 = rand_real64(rtotal4, 0x4D00_0003);
+    let rplan4 = RfftPlanNd::<f64>::new(&rshape4).unwrap();
+    let rspec4 = rplan4.forward(&rx4).unwrap();
+    let rback4 = rplan4.inverse_normalized(&rspec4).unwrap();
+    assert!(rel_errors_f64(&rback4, &rx4).0 < 1e-13);
+
+    let mut cfull4: Vec<Complex64> = rx4.iter().map(|&v| Complex64::new(v, 0.0)).collect();
+    FftPlanNd::<f64>::new(&rshape4)
+        .unwrap()
+        .forward_in_place(&mut cfull4)
+        .unwrap();
+    let last_r = rshape4[3];
+    let last_spec = last_r / 2 + 1;
+    let outer_r = rtotal4 / last_r;
+
+    for o in 0..outer_r {
+        for k in 0..last_spec {
+            let diff = (rspec4[o * last_spec + k] - cfull4[o * last_r + k]).norm();
+            assert!(
+                diff < 1e-12,
+                "4D RfftPlanNd mismatch at ({o}, {k}): {diff:.3e}"
+            );
+        }
+    }
+
+    // 2. 3D DctPlanNd & DstPlanNd (Types I-IV, Unnormalized vs DD oracle + Ortho round-trip)
+    let dshape = [4usize, 5, 6];
+    let dtotal: usize = dshape.iter().product();
+    let dx = rand_real64(dtotal, 0xDC7D_5700);
+    let dx_energy: f64 = dx.iter().map(|v| v * v).sum();
+
+    for ty in [
+        DctType::Type1,
+        DctType::Type2,
+        DctType::Type3,
+        DctType::Type4,
+    ] {
+        let mut oracle = dx.clone();
+        for axis in 0..dshape.len() {
+            oracle =
+                apply_1d_along_axis_f64(&oracle, &dshape, axis, |line| dd_reference_dct(line, ty));
+        }
+
+        let plan_u = DctPlanNd::<f64>::new(&dshape, ty, DctNorm::Unnormalized).unwrap();
+        let got_u = plan_u.process(&dx).unwrap();
+        assert!(
+            rel_errors_f64(&got_u, &oracle).0 < 1e-12,
+            "DctPlanNd {ty:?} unnormalized mismatch"
+        );
+
+        let plan_o = DctPlanNd::<f64>::new(&dshape, ty, DctNorm::Ortho).unwrap();
+        let y = plan_o.process(&dx).unwrap();
+        let y_energy: f64 = y.iter().map(|v| v * v).sum();
+        assert!((y_energy - dx_energy).abs() / dx_energy < 1e-12);
+
+        let inv_ty = match ty {
+            DctType::Type1 => DctType::Type1,
+            DctType::Type2 => DctType::Type3,
+            DctType::Type3 => DctType::Type2,
+            DctType::Type4 => DctType::Type4,
+        };
+        let rt = DctPlanNd::<f64>::new(&dshape, inv_ty, DctNorm::Ortho)
+            .unwrap()
+            .process(&y)
+            .unwrap();
+        assert!(rel_errors_f64(&rt, &dx).0 < 1e-12);
+    }
+
+    for ty in [
+        DstType::Type1,
+        DstType::Type2,
+        DstType::Type3,
+        DstType::Type4,
+    ] {
+        let mut oracle = dx.clone();
+        for axis in 0..dshape.len() {
+            oracle =
+                apply_1d_along_axis_f64(&oracle, &dshape, axis, |line| dd_reference_dst(line, ty));
+        }
+
+        let plan_u = DstPlanNd::<f64>::new(&dshape, ty, DctNorm::Unnormalized).unwrap();
+        let got_u = plan_u.process(&dx).unwrap();
+        assert!(
+            rel_errors_f64(&got_u, &oracle).0 < 1e-12,
+            "DstPlanNd {ty:?} unnormalized mismatch"
+        );
+
+        let plan_o = DstPlanNd::<f64>::new(&dshape, ty, DctNorm::Ortho).unwrap();
+        let y = plan_o.process(&dx).unwrap();
+        let y_energy: f64 = y.iter().map(|v| v * v).sum();
+        assert!((y_energy - dx_energy).abs() / dx_energy < 1e-12);
+
+        let inv_ty = match ty {
+            DstType::Type1 => DstType::Type1,
+            DstType::Type2 => DstType::Type3,
+            DstType::Type3 => DstType::Type2,
+            DstType::Type4 => DstType::Type4,
+        };
+        let rt = DstPlanNd::<f64>::new(&dshape, inv_ty, DctNorm::Ortho)
+            .unwrap()
+            .process(&y)
+            .unwrap();
+        assert!(rel_errors_f64(&rt, &dx).0 < 1e-12);
+    }
+
+    // Axis-selective DctPlanNd::new_axes & DstPlanNd::new_axes
+    let mut oracle_dct_sel = dx.clone();
+    for &axis in &[0usize, 2] {
+        oracle_dct_sel = apply_1d_along_axis_f64(&oracle_dct_sel, &dshape, axis, |line| {
+            dd_reference_dct(line, DctType::Type2)
+        });
+    }
+    let got_dct_sel =
+        DctPlanNd::<f64>::new_axes(&dshape, &[0, 2], DctType::Type2, DctNorm::Unnormalized)
+            .unwrap()
+            .process(&dx)
+            .unwrap();
+    assert!(rel_errors_f64(&got_dct_sel, &oracle_dct_sel).0 < 1e-12);
+
+    // 3. CZT: unit-circle Ergün verification + off-unit-circle spiral vs 106-bit DD oracle
+    for &n in &[16usize, 49, 127, 256] {
+        let (s, c) = (2.0 / (n as f64)).sin_cos_pi();
+        let w = Complex64::new(c, -s);
+        let czt_plan = CztPlan::<f64>::new(n, n, w, Complex64::ONE).unwrap();
+
+        let report = verify_ergun_1d(n, Direction::Forward, |inp| czt_plan.process(inp).unwrap());
+        assert!(
+            report.max_err() < 2e-12,
+            "Ergün CZT unit-circle failed N={n}: {report:?}"
+        );
+    }
+
+    // General off-unit-circle spiral: X[k] = sum_n x[n] * a^{-n} * w^{n * k}
+    for &(n, m) in &[(23usize, 19usize), (37, 41)] {
+        let x = rand_complex64(n, 0xC275_912A ^ ((n * 100 + m) as u64));
+        let a = Complex64::new(0.98 * 0.3_f64.cos(), 0.98 * 0.3_f64.sin());
+        let w = Complex64::new(0.992 * (-0.17_f64).cos(), 0.992 * (-0.17_f64).sin());
+
+        let got = CztPlan::<f64>::new(n, m, w, a)
+            .unwrap()
+            .process(&x)
+            .unwrap();
+
+        // Direct 106-bit DD evaluation of sum_{j=0}^{n-1} x[j] * a^{-j} * w^{j*k}
+        let a_re = Dd::from_f64(a.re);
+        let a_im = Dd::from_f64(a.im);
+        let a_norm2 = a_re.mul(a_re).add(a_im.mul(a_im));
+        let a_inv_re = a_re.div(a_norm2);
+        let a_inv_im = a_im.neg().div(a_norm2);
+        let w_re = Dd::from_f64(w.re);
+        let w_im = Dd::from_f64(w.im);
+
+        let mut oracle = Vec::with_capacity(m);
+        let mut wk_re = Dd::ONE;
+        let mut wk_im = Dd::ZERO;
+
+        for _k in 0..m {
+            let mut acc_re = Dd::ZERO;
+            let mut acc_im = Dd::ZERO;
+            let mut step_re = a_inv_re.mul(wk_re).sub(a_inv_im.mul(wk_im));
+            let mut step_im = a_inv_re.mul(wk_im).add(a_inv_im.mul(wk_re));
+            let mut pow_re = Dd::ONE;
+            let mut pow_im = Dd::ZERO;
+
+            for xj in &x {
+                let xr = Dd::from_f64(xj.re);
+                let xi = Dd::from_f64(xj.im);
+                acc_re = acc_re.add(xr.mul(pow_re).sub(xi.mul(pow_im)));
+                acc_im = acc_im.add(xr.mul(pow_im).add(xi.mul(pow_re)));
+
+                let nr = pow_re.mul(step_re).sub(pow_im.mul(step_im));
+                let ni = pow_re.mul(step_im).add(pow_im.mul(step_re));
+                pow_re = nr;
+                pow_im = ni;
+            }
+
+            let _ = (&mut step_re, &mut step_im);
+            oracle.push(Complex64::new(acc_re.to_f64(), acc_im.to_f64()));
+
+            let nwk_re = wk_re.mul(w_re).sub(wk_im.mul(w_im));
+            let nwk_im = wk_re.mul(w_im).add(wk_im.mul(w_re));
+            wk_re = nwk_re;
+            wk_im = nwk_im;
+        }
+
+        let (l2, linf) = rel_errors_c64(&got, &oracle);
+        assert!(
+            l2 < 1e-12 && linf < 1e-12,
+            "CZT spiral ({n}->{m}) vs DD oracle: l2={l2:.3e}, linf={linf:.3e}"
+        );
+    }
+
+    // 4. 1D, 2D, and 3D NUFFT Types 1, 2, & 3 vs exact 106-bit DD non-uniform DFT oracles
+    //    across tol in {1e-3, 1e-6, 1e-9, 1e-12} and oversample in {1.25, 2.0}.
+    let n1 = 32usize;
+    let m1 = 47usize;
+    let x1: Vec<f64> = rand_real64(m1, 0x10FF_0001)
+        .into_iter()
+        .map(|v| v * std::f64::consts::TAU)
+        .collect();
+    let c1 = rand_complex64(m1, 0x10FF_0002);
+    let f1_in = rand_complex64(n1, 0x10FF_0003);
+    let modes1 = nufft_mode_indices(n1);
+
+    let oracle_1d_t1: Vec<Complex64> = modes1
+        .iter()
+        .map(|&k| {
+            let mut ar = Dd::ZERO;
+            let mut ai = Dd::ZERO;
+            let k_dd = Dd::from_f64(k as f64);
+
+            for (&xj, cj) in x1.iter().zip(&c1) {
+                let (c, s) = dd_cis(k_dd.mul(Dd::from_f64(xj)).neg());
+                let cr = Dd::from_f64(cj.re);
+                let ci = Dd::from_f64(cj.im);
+                ar = ar.add(cr.mul(c).sub(ci.mul(s)));
+                ai = ai.add(cr.mul(s).add(ci.mul(c)));
+            }
+
+            Complex64::new(ar.to_f64(), ai.to_f64())
+        })
+        .collect();
+
+    let oracle_1d_t2: Vec<Complex64> = x1
+        .iter()
+        .map(|&xj| {
+            let mut ar = Dd::ZERO;
+            let mut ai = Dd::ZERO;
+            let x_dd = Dd::from_f64(xj);
+
+            for (&k, fk) in modes1.iter().zip(&f1_in) {
+                let (c, s) = dd_cis(Dd::from_f64(k as f64).mul(x_dd));
+                let fr = Dd::from_f64(fk.re);
+                let fi = Dd::from_f64(fk.im);
+                ar = ar.add(fr.mul(c).sub(fi.mul(s)));
+                ai = ai.add(fr.mul(s).add(fi.mul(c)));
+            }
+
+            Complex64::new(ar.to_f64(), ai.to_f64())
+        })
+        .collect();
+
+    for &os in &[1.25_f64, 2.0_f64] {
+        for &tol in &[1e-3_f64, 1e-6, 1e-9, 1e-12] {
+            let opts = NufftOptions::new(tol).with_oversample(os);
+            let plan = NufftPlan1D::<f64>::new(n1, opts).unwrap();
+
+            let got_t1 = plan.type1(&x1, &c1, Direction::Forward).unwrap();
+            let (e1, _) = rel_errors_c64(&got_t1, &oracle_1d_t1);
+            assert!(
+                e1 < 10.0 * tol,
+                "1D NUFFT T1 os={os} tol={tol:e}: err={e1:.3e}"
+            );
+
+            let got_t2 = plan.type2(&x1, &f1_in, Direction::Inverse).unwrap();
+            let (e2, _) = rel_errors_c64(&got_t2, &oracle_1d_t2);
+            assert!(
+                e2 < 10.0 * tol,
+                "1D NUFFT T2 os={os} tol={tol:e}: err={e2:.3e}"
+            );
+
+            // Adjointness: <Type1_fwd(c), f> == <c, Type2_inv(f)>
+            let lhs: Complex64 = got_t1
+                .iter()
+                .zip(&f1_in)
+                .map(|(a, b)| *a * b.conj())
+                .fold(Complex64::ZERO, |acc, z| acc + z);
+            let rhs: Complex64 = c1
+                .iter()
+                .zip(&got_t2)
+                .map(|(a, b)| *a * b.conj())
+                .fold(Complex64::ZERO, |acc, z| acc + z);
+            let adj_err = (lhs - rhs).norm() / lhs.norm().max(1e-30);
+            assert!(
+                adj_err < 10.0 * tol,
+                "1D NUFFT adjointness os={os} tol={tol:e}: err={adj_err:.3e}"
+            );
+        }
+    }
+
+    // 1D Type 3 vs 106-bit DD oracle
+    let s1: Vec<f64> = rand_real64(25, 0x10FF_0004)
+        .into_iter()
+        .map(|v| v * 14.0)
+        .collect();
+    let oracle_1d_t3: Vec<Complex64> = s1
+        .iter()
+        .map(|&sk| {
+            let mut ar = Dd::ZERO;
+            let mut ai = Dd::ZERO;
+            let s_dd = Dd::from_f64(sk);
+
+            for (&xj, cj) in x1.iter().zip(&c1) {
+                let (c, s) = dd_cis(s_dd.mul(Dd::from_f64(xj)).neg());
+                let cr = Dd::from_f64(cj.re);
+                let ci = Dd::from_f64(cj.im);
+                ar = ar.add(cr.mul(c).sub(ci.mul(s)));
+                ai = ai.add(cr.mul(s).add(ci.mul(c)));
+            }
+
+            Complex64::new(ar.to_f64(), ai.to_f64())
+        })
+        .collect();
+    let got_1d_t3 = nufft1d3(&x1, &c1, &s1, Direction::Forward, 1e-12).unwrap();
+    assert!(rel_errors_c64(&got_1d_t3, &oracle_1d_t3).0 < 1e-11);
+
+    // 2D NUFFT Types 1, 2, & 3 vs 106-bit DD oracle
+    let (n2_0, n2_1, m2) = (10usize, 8usize, 31usize);
+    let x2: Vec<f64> = rand_real64(m2, 0x20FF_0001)
+        .into_iter()
+        .map(|v| v * std::f64::consts::TAU)
+        .collect();
+    let y2: Vec<f64> = rand_real64(m2, 0x20FF_0002)
+        .into_iter()
+        .map(|v| v * std::f64::consts::TAU)
+        .collect();
+    let c2 = rand_complex64(m2, 0x20FF_0003);
+    let f2_in = rand_complex64(n2_0 * n2_1, 0x20FF_0004);
+    let m2_0 = nufft_mode_indices(n2_0);
+    let m2_1 = nufft_mode_indices(n2_1);
+
+    let mut oracle_2d_t1 = Vec::with_capacity(n2_0 * n2_1);
+    for &k0 in &m2_0 {
+        for &k1 in &m2_1 {
+            let mut ar = Dd::ZERO;
+            let mut ai = Dd::ZERO;
+            let k0d = Dd::from_f64(k0 as f64);
+            let k1d = Dd::from_f64(k1 as f64);
+
+            for j in 0..m2 {
+                let phase = k0d
+                    .mul(Dd::from_f64(x2[j]))
+                    .add(k1d.mul(Dd::from_f64(y2[j])))
+                    .neg();
+                let (c, s) = dd_cis(phase);
+                let cr = Dd::from_f64(c2[j].re);
+                let ci = Dd::from_f64(c2[j].im);
+                ar = ar.add(cr.mul(c).sub(ci.mul(s)));
+                ai = ai.add(cr.mul(s).add(ci.mul(c)));
+            }
+
+            oracle_2d_t1.push(Complex64::new(ar.to_f64(), ai.to_f64()));
+        }
+    }
+
+    let plan2 = NufftPlan2D::<f64>::new(n2_0, n2_1, NufftOptions::new(1e-12)).unwrap();
+    let got_2d_t1 = plan2.type1(&x2, &y2, &c2, Direction::Forward).unwrap();
+    assert!(rel_errors_c64(&got_2d_t1, &oracle_2d_t1).0 < 1e-11);
+
+    let got_2d_t2 = plan2.type2(&x2, &y2, &f2_in, Direction::Inverse).unwrap();
+    let lhs2: Complex64 = got_2d_t1
+        .iter()
+        .zip(&f2_in)
+        .map(|(a, b)| *a * b.conj())
+        .fold(Complex64::ZERO, |acc, z| acc + z);
+    let rhs2: Complex64 = c2
+        .iter()
+        .zip(&got_2d_t2)
+        .map(|(a, b)| *a * b.conj())
+        .fold(Complex64::ZERO, |acc, z| acc + z);
+    assert!((lhs2 - rhs2).norm() / lhs2.norm().max(1e-30) < 1e-11);
+
+    let s2: Vec<f64> = rand_real64(15, 0x20FF_0005)
+        .into_iter()
+        .map(|v| v * 8.0)
+        .collect();
+    let t2: Vec<f64> = rand_real64(15, 0x20FF_0006)
+        .into_iter()
+        .map(|v| v * 8.0)
+        .collect();
+    let oracle_2d_t3: Vec<Complex64> = (0..15)
+        .map(|k| {
+            let mut ar = Dd::ZERO;
+            let mut ai = Dd::ZERO;
+            let sd = Dd::from_f64(s2[k]);
+            let td = Dd::from_f64(t2[k]);
+
+            for j in 0..m2 {
+                let phase = sd
+                    .mul(Dd::from_f64(x2[j]))
+                    .add(td.mul(Dd::from_f64(y2[j])))
+                    .neg();
+                let (c, s) = dd_cis(phase);
+                let cr = Dd::from_f64(c2[j].re);
+                let ci = Dd::from_f64(c2[j].im);
+                ar = ar.add(cr.mul(c).sub(ci.mul(s)));
+                ai = ai.add(cr.mul(s).add(ci.mul(c)));
+            }
+
+            Complex64::new(ar.to_f64(), ai.to_f64())
+        })
+        .collect();
+    let got_2d_t3 = nufft2d3(&x2, &y2, &c2, &s2, &t2, Direction::Forward, 1e-12).unwrap();
+    assert!(rel_errors_c64(&got_2d_t3, &oracle_2d_t3).0 < 1e-11);
+
+    // 3D NUFFT Types 1, 2, & 3 vs 106-bit DD oracle
+    let (n3_0, n3_1, n3_2, m3) = (6usize, 5usize, 4usize, 23usize);
+    let x3: Vec<f64> = rand_real64(m3, 0x30FF_0001)
+        .into_iter()
+        .map(|v| v * std::f64::consts::TAU)
+        .collect();
+    let y3: Vec<f64> = rand_real64(m3, 0x30FF_0002)
+        .into_iter()
+        .map(|v| v * std::f64::consts::TAU)
+        .collect();
+    let z3: Vec<f64> = rand_real64(m3, 0x30FF_0003)
+        .into_iter()
+        .map(|v| v * std::f64::consts::TAU)
+        .collect();
+    let c3 = rand_complex64(m3, 0x30FF_0004);
+    let f3_in = rand_complex64(n3_0 * n3_1 * n3_2, 0x30FF_0005);
+    let m3_0 = nufft_mode_indices(n3_0);
+    let m3_1 = nufft_mode_indices(n3_1);
+    let m3_2 = nufft_mode_indices(n3_2);
+
+    let mut oracle_3d_t1 = Vec::with_capacity(n3_0 * n3_1 * n3_2);
+    for &k0 in &m3_0 {
+        for &k1 in &m3_1 {
+            for &k2 in &m3_2 {
+                let mut ar = Dd::ZERO;
+                let mut ai = Dd::ZERO;
+                let k0d = Dd::from_f64(k0 as f64);
+                let k1d = Dd::from_f64(k1 as f64);
+                let k2d = Dd::from_f64(k2 as f64);
+
+                for j in 0..m3 {
+                    let phase = k0d
+                        .mul(Dd::from_f64(x3[j]))
+                        .add(k1d.mul(Dd::from_f64(y3[j])))
+                        .add(k2d.mul(Dd::from_f64(z3[j])))
+                        .neg();
+                    let (c, s) = dd_cis(phase);
+                    let cr = Dd::from_f64(c3[j].re);
+                    let ci = Dd::from_f64(c3[j].im);
+                    ar = ar.add(cr.mul(c).sub(ci.mul(s)));
+                    ai = ai.add(cr.mul(s).add(ci.mul(c)));
+                }
+
+                oracle_3d_t1.push(Complex64::new(ar.to_f64(), ai.to_f64()));
+            }
+        }
+    }
+
+    let plan3 = NufftPlan3D::<f64>::new(n3_0, n3_1, n3_2, NufftOptions::new(1e-12)).unwrap();
+    let got_3d_t1 = plan3.type1(&x3, &y3, &z3, &c3, Direction::Forward).unwrap();
+    assert!(rel_errors_c64(&got_3d_t1, &oracle_3d_t1).0 < 1e-11);
+
+    let got_3d_t2 = plan3
+        .type2(&x3, &y3, &z3, &f3_in, Direction::Inverse)
+        .unwrap();
+    let lhs3: Complex64 = got_3d_t1
+        .iter()
+        .zip(&f3_in)
+        .map(|(a, b)| *a * b.conj())
+        .fold(Complex64::ZERO, |acc, z| acc + z);
+    let rhs3: Complex64 = c3
+        .iter()
+        .zip(&got_3d_t2)
+        .map(|(a, b)| *a * b.conj())
+        .fold(Complex64::ZERO, |acc, z| acc + z);
+    assert!((lhs3 - rhs3).norm() / lhs3.norm().max(1e-30) < 1e-11);
+
+    let s3: Vec<f64> = rand_real64(11, 0x30FF_0006)
+        .into_iter()
+        .map(|v| v * 5.0)
+        .collect();
+    let t3: Vec<f64> = rand_real64(11, 0x30FF_0007)
+        .into_iter()
+        .map(|v| v * 5.0)
+        .collect();
+    let u3: Vec<f64> = rand_real64(11, 0x30FF_0008)
+        .into_iter()
+        .map(|v| v * 5.0)
+        .collect();
+    let oracle_3d_t3: Vec<Complex64> = (0..11)
+        .map(|k| {
+            let mut ar = Dd::ZERO;
+            let mut ai = Dd::ZERO;
+            let sd = Dd::from_f64(s3[k]);
+            let td = Dd::from_f64(t3[k]);
+            let ud = Dd::from_f64(u3[k]);
+
+            for j in 0..m3 {
+                let phase = sd
+                    .mul(Dd::from_f64(x3[j]))
+                    .add(td.mul(Dd::from_f64(y3[j])))
+                    .add(ud.mul(Dd::from_f64(z3[j])))
+                    .neg();
+                let (c, s) = dd_cis(phase);
+                let cr = Dd::from_f64(c3[j].re);
+                let ci = Dd::from_f64(c3[j].im);
+                ar = ar.add(cr.mul(c).sub(ci.mul(s)));
+                ai = ai.add(cr.mul(s).add(ci.mul(c)));
+            }
+
+            Complex64::new(ar.to_f64(), ai.to_f64())
+        })
+        .collect();
+    let got_3d_t3 = nufft3d3(&x3, &y3, &z3, &c3, &s3, &t3, &u3, Direction::Forward, 1e-12).unwrap();
+    assert!(rel_errors_c64(&got_3d_t3, &oracle_3d_t3).0 < 1e-11);
 }
 
 #[cfg(feature = "metal")]
@@ -1259,9 +2143,12 @@ fn ergun_metal_fp32_and_double_single() {
 
     let mut ws = MetalWorkspace::new().unwrap();
 
-    // 1. Metal FP32 across mixed-radix SRAM (49, 343, 1000), padded pow2 SRAM (64, 512, 1024),
-    //    radix-8 Stockham (4096), GPU 4-step composites (77, 143), and Bluestein prime (127).
-    for &n in &[49usize, 64, 77, 127, 143, 343, 512, 1000, 1024, 4096] {
+    // 1. Metal FP32 across mixed-radix SRAM (49, 343, 1000), XOR-swizzled radix-4/8 SRAM
+    //    (64, 512, 1024, 2048, 4096), multi-stage Stockham (8192), GPU 4-step composites
+    //    (77, 143), and Bluestein prime (127).
+    for &n in &[
+        49usize, 64, 77, 127, 143, 343, 512, 1000, 1024, 2048, 4096, 8192,
+    ] {
         let plan = MetalFftPlan::<f32>::new(n).unwrap();
 
         for dir in [Direction::Forward, Direction::Inverse] {
@@ -1286,8 +2173,9 @@ fn ergun_metal_fp32_and_double_single() {
         }
     }
 
-    // 2. Metal Double-Single (~48-bit precision) — SRAM, radix-7/8, 4-step composites, Bluestein!
-    for &n in &[49usize, 64, 77, 127, 143, 256, 343, 1024, 4096] {
+    // 2. Metal Double-Single (~48-bit precision) — XOR-swizzled SRAM (up to 2048), Stockham
+    //    (4096, 8192), radix-7/8, 4-step composites, and Bluestein!
+    for &n in &[49usize, 64, 77, 127, 143, 256, 343, 1024, 2048, 4096, 8192] {
         let plan = MetalFftPlan::<f64>::new(n).unwrap();
 
         for dir in [Direction::Forward, Direction::Inverse] {
@@ -1357,8 +2245,28 @@ fn ergun_metal_fp32_and_double_single() {
         );
     }
 
-    // 4. Metal Double-Single RFFT (even, odd, composite) vs CPU f64 RFFT + round-trip
-    for &n in &[49usize, 64, 77, 127, 1024] {
+    // 4. Metal FP32 & Double-Single RFFT (including fused SRAM 2048/4096 and Stockham 8192)
+    for &n in &[64usize, 1024, 2048, 4096, 8192] {
+        let gpu32 = MetalRfftPlan::<f32>::new(n).unwrap();
+        let cpu64 = RfftPlan::<f64>::new(n).unwrap();
+        let x64 = rand_real64(n, 0xA991_E32C ^ (n as u64));
+        let x32: Vec<f32> = x64.iter().map(|&v| v as f32).collect();
+
+        let gpu_spec = gpu32.forward(&x32).unwrap();
+        let cpu_spec = cpu64.forward(&x64).unwrap();
+        let (l2, _) = rel_errors_c32_vs_c64(&gpu_spec, &cpu_spec);
+        assert!(l2 < 5e-5, "MetalRfftPlan<f32> fwd N={n}: {l2:.3e}");
+
+        let back = gpu32.inverse_normalized(&gpu_spec).unwrap();
+        let back64: Vec<f64> = back.iter().map(|&v| v as f64).collect();
+        let (rt_l2, _) = rel_errors_f64(&back64, &x64);
+        assert!(
+            rt_l2 < 5e-5,
+            "MetalRfftPlan<f32> round-trip N={n}: {rt_l2:.3e}"
+        );
+    }
+
+    for &n in &[49usize, 64, 77, 127, 1024, 2048, 4096] {
         let gpu = MetalRfftPlan::<f64>::new(n).unwrap();
         let cpu = RfftPlan::<f64>::new(n).unwrap();
         let x = rand_real64(n, 0xA991_E51C ^ (n as u64));
@@ -1375,6 +2283,157 @@ fn ergun_metal_fp32_and_double_single() {
             "MetalRfftPlan<f64> round-trip N={n}: {rt_l2:.3e}"
         );
     }
+
+    // 5. Metal 3D C2C (FP32 & DS Ergün) + 3D RFFT (DS vs CPU)
+    let (d0, d1, d2) = (8usize, 12usize, 16usize);
+    let plan3d_32 = MetalFftPlan3D::<f32>::new(d0, d1, d2).unwrap();
+    let report3d_32 = verify_ergun_3d(d0, d1, d2, Direction::Forward, |inp| {
+        let mut buf: Vec<Complex32> = inp
+            .iter()
+            .map(|z| Complex32::new(z.re as f32, z.im as f32))
+            .collect();
+        plan3d_32
+            .process_batch_with(
+                &mut buf,
+                Direction::Forward,
+                Normalization::Unnormalized,
+                &mut ws,
+            )
+            .unwrap();
+        buf.into_iter()
+            .map(|z| Complex64::new(z.re as f64, z.im as f64))
+            .collect()
+    });
+    assert!(
+        report3d_32.max_err() < 5e-4,
+        "Ergün Metal 3D FP32 failed: {report3d_32:?}"
+    );
+
+    let plan3d_64 = MetalFftPlan3D::<f64>::new(d0, d1, d2).unwrap();
+    let report3d_64 = verify_ergun_3d(d0, d1, d2, Direction::Forward, |inp| {
+        let mut buf = inp.to_vec();
+        plan3d_64
+            .process_batch_with(
+                &mut buf,
+                Direction::Forward,
+                Normalization::Unnormalized,
+                &mut ws,
+            )
+            .unwrap();
+        buf
+    });
+    assert!(
+        report3d_64.max_err() < 1e-10,
+        "Ergün Metal 3D DS failed: {report3d_64:?}"
+    );
+
+    let r3d_gpu = MetalRfftPlan3D::<f64>::new(d0, d1, d2).unwrap();
+    let r3d_cpu = RfftPlan3D::<f64>::new(d0, d1, d2).unwrap();
+    let rx3 = rand_real64(d0 * d1 * d2, 0x3D64_0001);
+    let r3d_spec = r3d_gpu.forward(&rx3).unwrap();
+    let r3d_ref = r3d_cpu.forward(&rx3).unwrap();
+    assert!(rel_errors_c64(&r3d_spec, &r3d_ref).0 < 1e-11);
+
+    let r3d_back = r3d_gpu.inverse_normalized(&r3d_spec).unwrap();
+    assert!(rel_errors_f64(&r3d_back, &rx3).0 < 1e-11);
+
+    // 6. Metal DCT/DST Types I-IV (DS) vs 106-bit DD oracle
+    for &n in &[16usize, 21] {
+        let x = rand_real64(n, 0xDC70_6400 ^ (n as u64));
+
+        for ty in [
+            DctType::Type1,
+            DctType::Type2,
+            DctType::Type3,
+            DctType::Type4,
+        ] {
+            let oracle = dd_reference_dct(&x, ty);
+            let got = MetalDctPlan::<f64>::new(n, ty, DctNorm::Unnormalized)
+                .unwrap()
+                .process(&x)
+                .unwrap();
+            assert!(
+                rel_errors_f64(&got, &oracle).0 < 1e-11,
+                "MetalDctPlan<f64> {ty:?} N={n} mismatch"
+            );
+        }
+
+        for ty in [
+            DstType::Type1,
+            DstType::Type2,
+            DstType::Type3,
+            DstType::Type4,
+        ] {
+            let oracle = dd_reference_dst(&x, ty);
+            let got = MetalDstPlan::<f64>::new(n, ty, DctNorm::Unnormalized)
+                .unwrap()
+                .process(&x)
+                .unwrap();
+            assert!(
+                rel_errors_f64(&got, &oracle).0 < 1e-11,
+                "MetalDstPlan<f64> {ty:?} N={n} mismatch"
+            );
+        }
+    }
+
+    // 7. MetalFftGraph with automatic liveness-interval transient aliasing (FP32 8192 & DS 4096)
+    let ctx = MetalContext::global().unwrap();
+
+    let n_g32 = 8192usize;
+    let plan_g32 = MetalFftPlan::<f32>::new(n_g32).unwrap();
+    let mut buf_a = ctx.alloc_shared::<[f32; 2]>(n_g32).unwrap();
+    let mut buf_b = ctx.alloc_shared::<[f32; 2]>(n_g32).unwrap();
+
+    let report_graph = verify_ergun_1d(n_g32, Direction::Forward, |inp| {
+        {
+            let slice = buf_a.as_mut_slice::<[f32; 2]>(n_g32);
+            for (dst, z) in slice.iter_mut().zip(inp) {
+                *dst = [z.re as f32, z.im as f32];
+            }
+            buf_b.as_mut_slice::<[f32; 2]>(n_g32).fill([0.0, 0.0]);
+        }
+
+        let mut graph_alias = MetalFftGraph::new().unwrap();
+        plan_g32
+            .encode_shared(
+                &buf_a,
+                GraphScratch::Auto,
+                1,
+                Direction::Forward,
+                Normalization::Unnormalized,
+                &mut graph_alias,
+            )
+            .unwrap();
+        plan_g32
+            .encode_shared(
+                &buf_b,
+                GraphScratch::Auto,
+                1,
+                Direction::Forward,
+                Normalization::Unnormalized,
+                &mut graph_alias,
+            )
+            .unwrap();
+
+        let mem_plan = graph_alias.transient_memory_plan();
+        assert!(
+            mem_plan.savings_bytes() > 0,
+            "Expected MetalFftGraph to alias non-overlapping Stockham scratch buffers"
+        );
+
+        // SAFETY: CPU slices are dropped above before executing the GPU graph.
+        unsafe { graph_alias.execute_with_workspace(&mut ws).unwrap() };
+
+        buf_a
+            .as_slice::<[f32; 2]>(n_g32)
+            .iter()
+            .map(|&[r, i]| Complex64::new(r as f64, i as f64))
+            .collect()
+    });
+    assert!(
+        report_graph.max_err() < 5e-4,
+        "Ergün MetalFftGraph FP32 aliased failed: {report_graph:?}"
+    );
 }
 
 // ============================================================================

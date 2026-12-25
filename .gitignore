@@ -2,6 +2,7 @@
 /Cargo.lock
 /benchmarks/target/
 /benchmarks/Cargo.lock
+/scripts/wasm-simd-parity/Cargo.lock
 **/*.rs.bk
 .DS_Store
 __pycache__/

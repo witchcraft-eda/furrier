@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "furrier-wasm-simd-parity"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+furrier-core = { path = "../../crates/furrier-core", default-features = false, features = ["simd"] }
+
+[profile.release]
+opt-level = 3
+lto = true
