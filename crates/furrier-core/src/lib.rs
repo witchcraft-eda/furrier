@@ -27,10 +27,13 @@ pub use broomstick_views::{MatrixView, MatrixViewMut, ShapeError};
 pub use dyn_stack::{MemBuffer, MemStack, StackReq};
 
 pub use czt::{CztPlan, zoom_fft_freqs};
-pub use dct::{DctNorm, DctPlan, DctPlan2D, DctType, DstPlan, DstPlan2D, DstType};
+pub use dct::{
+    DctNorm, DctPlan, DctPlan2D, DctPlanNd, DctType, DstPlan, DstPlan2D, DstPlanNd, DstType,
+};
 pub use nufft::{
-    NufftOptions, NufftPlan1D, nufft_mode_indices, nufft1d1, nufft1d2, nufft1d3,
-    nufft1d3_with_options,
+    NufftOptions, NufftPlan1D, NufftPlan2D, NufftPlan3D, nufft_mode_indices, nufft1d1, nufft1d2,
+    nufft1d3, nufft1d3_with_options, nufft2d1, nufft2d2, nufft2d3, nufft2d3_with_options, nufft3d1,
+    nufft3d2, nufft3d3, nufft3d3_with_options,
 };
 pub use plan_nd::{FftPlanNd, RfftPlanNd};
 pub use plan1d::FftPlan;

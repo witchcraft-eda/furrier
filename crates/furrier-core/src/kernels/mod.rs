@@ -17,7 +17,11 @@ pub(crate) mod simd;
 use core::mem::MaybeUninit;
 
 use broomstick_complex::Complex;
-use broomstick_core::Float;
+use broomstick_core::{Elementary, Float};
+
+/// Maximum padded buffer length for SIMD Exponential-of-Semicircle kernel weight evaluation
+/// (divisible by 2, 4, and 8 and strictly greater than the maximum kernel width 20).
+pub(crate) const MAX_ES_WIDTH: usize = 24;
 
 /// View an initialized `Copy` slice as `&mut [MaybeUninit<T>]`.
 ///
@@ -306,4 +310,96 @@ pub(crate) fn try_vertical_four_step_split_in_place<F: Float>(
         );
         false
     }
+}
+
+/// Evaluate `w <= MAX_ES_WIDTH` Exponential-of-Semicircle kernel weights into `out[..w]`.
+#[inline]
+pub(crate) fn eval_es_weights<F: Float>(
+    s0: f64,
+    inv_half_w: f64,
+    beta: f64,
+    w: usize,
+    out: &mut [F; MAX_ES_WIDTH],
+) {
+    debug_assert!(w <= MAX_ES_WIDTH);
+
+    #[cfg(all(
+        feature = "simd",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        )
+    ))]
+    {
+        if simd::try_eval_es_weights(s0, inv_half_w, beta, w, out) {
+            return;
+        }
+    }
+
+    for (m, slot) in out[..w].iter_mut().enumerate() {
+        let z = (s0 + (m as f64)) * inv_half_w;
+        let one_minus_z2 = 1.0 - z * z;
+        let val = if one_minus_z2 > 0.0 {
+            Elementary::exp(beta * (Elementary::sqrt(one_minus_z2) - 1.0))
+        } else {
+            0.0
+        };
+        *slot = F::from_f64(val);
+    }
+}
+
+/// Accumulate `dst[i] += c * weights[i]` across a contiguous slice using SIMD when available.
+#[inline]
+pub(crate) fn spread_complex_row<F: Float>(dst: &mut [Complex<F>], c: Complex<F>, weights: &[F]) {
+    debug_assert_eq!(dst.len(), weights.len());
+
+    #[cfg(all(
+        feature = "simd",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        )
+    ))]
+    {
+        if simd::try_spread_complex_row(dst, c, weights) {
+            return;
+        }
+    }
+
+    for (slot, &w) in dst.iter_mut().zip(weights.iter()) {
+        slot.re += c.re * w;
+        slot.im += c.im * w;
+    }
+}
+
+/// Compute `sum_i src[i] * weights[i]` across a contiguous slice using SIMD when available.
+#[inline]
+pub(crate) fn interp_complex_row<F: Float>(src: &[Complex<F>], weights: &[F]) -> Complex<F> {
+    debug_assert_eq!(src.len(), weights.len());
+
+    #[cfg(all(
+        feature = "simd",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        )
+    ))]
+    {
+        if let Some(val) = simd::try_interp_complex_row(src, weights) {
+            return val;
+        }
+    }
+
+    let mut acc_re = F::ZERO;
+    let mut acc_im = F::ZERO;
+
+    for (&val, &w) in src.iter().zip(weights.iter()) {
+        acc_re += val.re * w;
+        acc_im += val.im * w;
+    }
+
+    Complex::new(acc_re, acc_im)
 }

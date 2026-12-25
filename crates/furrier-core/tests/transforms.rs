@@ -3,12 +3,12 @@ use broomstick_views::{MatrixView, MatrixViewMut};
 #[cfg(feature = "std")]
 use furrier_core::Planner;
 use furrier_core::{
-    Complex, Complex32, Complex64, DctNorm, DctPlan, DctPlan2D, DctType, Direction, DstPlan,
-    DstPlan2D, DstType, FftError, FftPlan, FftPlan2D, Float, MemBuffer, MemStack, Normalization,
-    RfftPlan, RfftPlan2D, StackReq, dct, dst, fft, fftfreq, fftfreq_hz, fftshift, fftshift_2d,
-    fftshift_2d_view, fftshift_3d, ifft, ifft_normalized, ifftshift, ifftshift_2d,
-    ifftshift_2d_view, ifftshift_3d, irfft, irfft_normalized, rfft, rfftfreq, rfftfreq_hz,
-    transpose_tiled,
+    Complex, Complex32, Complex64, DctNorm, DctPlan, DctPlan2D, DctPlanNd, DctType, Direction,
+    DstPlan, DstPlan2D, DstPlanNd, DstType, FftError, FftPlan, FftPlan2D, Float, MemBuffer,
+    MemStack, Normalization, RfftPlan, RfftPlan2D, StackReq, dct, dst, fft, fftfreq, fftfreq_hz,
+    fftshift, fftshift_2d, fftshift_2d_view, fftshift_3d, ifft, ifft_normalized, ifftshift,
+    ifftshift_2d, ifftshift_2d_view, ifftshift_3d, irfft, irfft_normalized, rfft, rfftfreq,
+    rfftfreq_hz, transpose_tiled,
 };
 
 /// Exact O(N^2) reference DFT in f64 for oracle verification.
@@ -1501,5 +1501,256 @@ fn nd_fft_rfft_and_axis_selective_match_separable_oracles() {
         assert!(planner.estimated_cached_bytes() > 0);
         planner.clear();
         assert_eq!(planner.estimated_cached_bytes(), 0);
+    }
+}
+
+#[test]
+fn dct_nd_and_dst_nd_match_separable_oracles_and_orthogonality() {
+    use furrier_core::FftWorkspace;
+
+    // Separable reference applying a 1D transform along each axis in `axes`.
+    fn apply_separable_nd<P>(
+        data: &[f64],
+        shape: &[usize],
+        axes: &[usize],
+        mut run_1d: P,
+    ) -> Vec<f64>
+    where
+        P: FnMut(&[f64]) -> Vec<f64>,
+    {
+        let mut cur = data.to_vec();
+
+        for &ax in axes {
+            let dim = shape[ax];
+            let inner: usize = shape[ax + 1..].iter().product();
+            let slab = dim * inner;
+            let mut fiber = vec![0.0_f64; dim];
+
+            for slab_slice in cur.chunks_exact_mut(slab) {
+                for j in 0..inner {
+                    for d in 0..dim {
+                        fiber[d] = slab_slice[d * inner + j];
+                    }
+
+                    let out = run_1d(&fiber);
+
+                    for d in 0..dim {
+                        slab_slice[d * inner + j] = out[d];
+                    }
+                }
+            }
+        }
+
+        cur
+    }
+
+    let shapes: &[&[usize]] = &[&[7], &[5, 6], &[2, 3, 4], &[3, 5, 4], &[2, 3, 2, 4]];
+    let mut ws = FftWorkspace::new();
+
+    for &shape in shapes {
+        let total: usize = shape.iter().product();
+        let input: Vec<f64> = (0..total)
+            .map(|i| ((i as f64) * 0.618).sin() - 0.35 * ((i as f64) * 1.27).cos())
+            .collect();
+        let all_axes: Vec<usize> = (0..shape.len()).collect();
+
+        for norm in [DctNorm::Unnormalized, DctNorm::Ortho] {
+            for dct_type in [
+                DctType::Type1,
+                DctType::Type2,
+                DctType::Type3,
+                DctType::Type4,
+            ] {
+                let plan = DctPlanNd::<f64>::new(shape, dct_type, norm).unwrap();
+                assert_eq!(plan.shape(), shape);
+                assert_eq!(plan.rank(), shape.len());
+                assert_eq!(plan.len(), total);
+                assert!(!plan.is_empty());
+                assert_eq!(plan.dct_type(), dct_type);
+                assert_eq!(plan.norm(), norm);
+                assert_eq!(plan.is_ortho(), norm == DctNorm::Ortho);
+                assert!(plan.estimated_bytes() > 0);
+
+                let expected = apply_separable_nd(&input, shape, &all_axes, |fiber| {
+                    DctPlan::<f64>::new(fiber.len(), dct_type, norm)
+                        .unwrap()
+                        .process(fiber)
+                        .unwrap()
+                });
+
+                let mut out_ws = vec![0.0_f64; total];
+                plan.process_with(&input, &mut out_ws, &mut ws).unwrap();
+
+                let mut in_place = input.clone();
+                let mut exact_mem = MemBuffer::new(plan.scratch_req());
+                plan.process_in_place_with_stack(&mut in_place, MemStack::new(&mut exact_mem))
+                    .unwrap();
+
+                let alloc_out = plan.process(&input).unwrap();
+
+                for i in 0..total {
+                    assert!(
+                        (out_ws[i] - expected[i]).abs() < 1e-11,
+                        "DctPlanNd {shape:?} {dct_type:?} {norm:?} idx={i}"
+                    );
+                    assert!((in_place[i] - expected[i]).abs() < 1e-11);
+                    assert!((alloc_out[i] - expected[i]).abs() < 1e-11);
+                }
+
+                // Exact orthogonality / involution for Ortho mode
+                if norm == DctNorm::Ortho {
+                    let inv_type = match dct_type {
+                        DctType::Type1 => DctType::Type1,
+                        DctType::Type2 => DctType::Type3,
+                        DctType::Type3 => DctType::Type2,
+                        DctType::Type4 => DctType::Type4,
+                    };
+                    let inv_plan = DctPlanNd::<f64>::new(shape, inv_type, DctNorm::Ortho).unwrap();
+                    let back = inv_plan.process(&out_ws).unwrap();
+
+                    for (g, w) in back.iter().zip(input.iter()) {
+                        assert!(
+                            (g - w).abs() < 1e-12,
+                            "DctPlanNd ortho roundtrip {shape:?} {dct_type:?}"
+                        );
+                    }
+                }
+            }
+
+            for dst_type in [
+                DstType::Type1,
+                DstType::Type2,
+                DstType::Type3,
+                DstType::Type4,
+            ] {
+                let plan = DstPlanNd::<f64>::new(shape, dst_type, norm).unwrap();
+                assert_eq!(plan.shape(), shape);
+                assert_eq!(plan.dst_type(), dst_type);
+                assert_eq!(plan.norm(), norm);
+                assert_eq!(plan.is_ortho(), norm == DctNorm::Ortho);
+                assert!(plan.estimated_bytes() > 0);
+
+                let expected = apply_separable_nd(&input, shape, &all_axes, |fiber| {
+                    DstPlan::<f64>::new(fiber.len(), dst_type, norm)
+                        .unwrap()
+                        .process(fiber)
+                        .unwrap()
+                });
+
+                let mut out_ws = vec![0.0_f64; total];
+                plan.process_with(&input, &mut out_ws, &mut ws).unwrap();
+
+                let mut in_place = input.clone();
+                plan.process_in_place_with(&mut in_place, &mut ws).unwrap();
+
+                for i in 0..total {
+                    assert!(
+                        (out_ws[i] - expected[i]).abs() < 1e-11,
+                        "DstPlanNd {shape:?} {dst_type:?} {norm:?} idx={i}"
+                    );
+                    assert!((in_place[i] - expected[i]).abs() < 1e-11);
+                }
+
+                if norm == DctNorm::Ortho {
+                    let inv_type = match dst_type {
+                        DstType::Type1 => DstType::Type1,
+                        DstType::Type2 => DstType::Type3,
+                        DstType::Type3 => DstType::Type2,
+                        DstType::Type4 => DstType::Type4,
+                    };
+                    let inv_plan = DstPlanNd::<f64>::new(shape, inv_type, DctNorm::Ortho).unwrap();
+                    let back = inv_plan.process(&out_ws).unwrap();
+
+                    for (g, w) in back.iter().zip(input.iter()) {
+                        assert!(
+                            (g - w).abs() < 1e-12,
+                            "DstPlanNd ortho roundtrip {shape:?} {dst_type:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Axis-selective transforms (including non-innermost axes, empty axes, and dim == 1 scaling!)
+    let shape_sel = [1usize, 3, 4, 2];
+    let input_sel: Vec<f64> = (0..24).map(|i| (i as f64) * 0.3 - 2.1).collect();
+
+    // DCT-I on axes [1, 2] while axis 0 has length 1 (must succeed!)
+    let dct1_sel =
+        DctPlanNd::<f64>::new_axes(&shape_sel, &[1, 2], DctType::Type1, DctNorm::Ortho).unwrap();
+    let mut got_sel = dct1_sel.process(&input_sel).unwrap();
+    dct1_sel.process_in_place(&mut got_sel).unwrap();
+    for (g, w) in got_sel.iter().zip(input_sel.iter()) {
+        assert!((g - w).abs() < 1e-12);
+    }
+
+    // Unnormalized DCT-II on axis 0 of length 1 must scale by 2.0 (not skip dim == 1!)
+    let dct2_dim1 =
+        DctPlanNd::<f64>::new_axes(&shape_sel, &[0], DctType::Type2, DctNorm::Unnormalized)
+            .unwrap();
+    let got_dim1 = dct2_dim1.process(&input_sel).unwrap();
+    for (g, w) in got_dim1.iter().zip(input_sel.iter()) {
+        assert!((g - 2.0 * w).abs() < 1e-12);
+    }
+
+    // Empty axes acts as identity
+    let empty_ax =
+        DstPlanNd::<f64>::new_axes(&shape_sel, &[], DstType::Type2, DctNorm::Ortho).unwrap();
+    assert_eq!(empty_ax.process(&input_sel).unwrap(), input_sel);
+
+    // f32 parity
+    let input32: Vec<f32> = input_sel.iter().map(|&v| v as f32).collect();
+    let fwd32 = DctPlanNd::<f32>::new(&[2, 3, 4], DctType::Type2, DctNorm::Ortho).unwrap();
+    let inv32 = DctPlanNd::<f32>::new(&[2, 3, 4], DctType::Type3, DctNorm::Ortho).unwrap();
+    let freq32 = fwd32.process(&input32).unwrap();
+    let back32 = inv32.process(&freq32).unwrap();
+    for (g, w) in back32.iter().zip(input32.iter()) {
+        assert!((g - w).abs() < 1e-5);
+    }
+
+    // Validation errors
+    assert_eq!(
+        DctPlanNd::<f64>::new(&[], DctType::Type2, DctNorm::Ortho).unwrap_err(),
+        FftError::ZeroLength
+    );
+    assert_eq!(
+        DstPlanNd::<f64>::new(&[2, 0, 3], DstType::Type2, DctNorm::Ortho).unwrap_err(),
+        FftError::ZeroLength
+    );
+    assert!(matches!(
+        DctPlanNd::<f64>::new(&[1, 4], DctType::Type1, DctNorm::Ortho),
+        Err(FftError::LengthTooSmall { min: 2, actual: 1 })
+    ));
+    assert!(matches!(
+        DctPlanNd::<f64>::new_axes(&[2, 3], &[0, 0], DctType::Type2, DctNorm::Ortho),
+        Err(FftError::InvalidParameter { .. })
+    ));
+    assert!(matches!(
+        DstPlanNd::<f64>::new_axes(&[2, 3], &[2], DstType::Type2, DctNorm::Ortho),
+        Err(FftError::InvalidParameter { .. })
+    ));
+
+    #[cfg(feature = "std")]
+    {
+        use furrier_core::Planner;
+        use std::sync::Arc;
+
+        let planner = Planner::<f64>::new();
+        let da = planner
+            .plan_dct_nd(&[2, 3, 4], DctType::Type2, DctNorm::Ortho)
+            .unwrap();
+        let db = planner
+            .plan_dct_nd(&[2, 3, 4], DctType::Type2, DctNorm::Ortho)
+            .unwrap();
+        assert!(Arc::ptr_eq(&da, &db));
+
+        let sa = planner
+            .plan_dst_nd(&[2, 3, 4], DstType::Type4, DctNorm::Ortho)
+            .unwrap();
+        let sb = planner
+            .plan_dst_nd(&[2, 3, 4], DstType::Type4, DctNorm::Ortho)
+            .unwrap();
+        assert!(Arc::ptr_eq(&sa, &sb));
     }
 }

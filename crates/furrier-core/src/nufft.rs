@@ -1,23 +1,29 @@
-//! 1D Non-Uniform Fast Fourier Transforms (Types 1, 2, and 3).
+//! 1D, 2D, and 3D Non-Uniform Fast Fourier Transforms (Types 1, 2, and 3).
 //!
 //! Implements the FINUFFT-style Exponential-of-Semicircle (ES) spreading kernel
 //! (Barnett, Magland, & af Klinteberg, *SIAM J. Sci. Comput.* 41(5), C479–C504, 2019)
-//! with Gauss–Legendre Fourier deconvolution in 100% safe, `no_std`-compatible Rust.
+//! with SIMD-vectorized kernel evaluation/spreading, cache-friendly fine-grid bin
+//! bucketing, and Gauss–Legendre Fourier deconvolution in `no_std + alloc` Rust.
 //!
 //! # Sign & Mode Conventions
 //!
 //! Let `σ = -1` for [`Direction::Forward`] and `σ = +1` for [`Direction::Inverse`].
-//! For `N = num_modes >= 1`, integer Fourier modes are ordered in centered (`fftshift`)
-//! order from `k_min = -(N / 2)` to `k_max = (N - 1) / 2` (so array index `idx` maps
-//! to mode `k = idx as isize - (N / 2) as isize`; see [`nufft_mode_indices`] and
-//! [`NufftPlan1D::modes`]):
+//! For `N = num_modes >= 1`, integer Fourier modes along each axis are ordered in
+//! centered (`fftshift`) order from `k_min = -(N / 2)` to `k_max = (N - 1) / 2`
+//! (so array index `idx` maps to mode `k = idx as isize - (N / 2) as isize`; see
+//! [`nufft_mode_indices`]):
 //!
-//! - **Type 1 (non-uniform points to uniform modes):**
+//! - **1D Type 1 (non-uniform points to uniform modes):**
 //!   `f[k] = sum_{j=0}^{M-1} c[j] * exp(i * σ * k * x[j])`, where `x[j]` is `2π`-periodic.
-//! - **Type 2 (uniform modes to non-uniform points):**
+//! - **1D Type 2 (uniform modes to non-uniform points):**
 //!   `c[j] = sum_{k=k_min}^{k_max} f[k] * exp(i * σ * k * x[j])`, where `x[j]` is `2π`-periodic.
-//! - **Type 3 (non-uniform points to non-uniform frequencies):**
+//! - **1D Type 3 (non-uniform points to non-uniform frequencies):**
 //!   `f[k] = sum_{j=0}^{M-1} c[j] * exp(i * σ * s[k] * x[j])` for arbitrary `x[j], s[k] ∈ R`.
+//! - **2D (row-major `shape = (n0, n1)`):** mode `(k0, k1)` lives at `idx0 * n1 + idx1`
+//!   with phase `exp(i * σ * (k0 * x[j] + k1 * y[j]))` (Type 3: `s[k] * x[j] + t[k] * y[j]`).
+//! - **3D (row-major `shape = (n0, n1, n2)`):** mode `(k0, k1, k2)` lives at
+//!   `(idx0 * n1 + idx1) * n2 + idx2` with phase `exp(i * σ * (k0 * x[j] + k1 * y[j] + k2 * z[j]))`
+//!   (Type 3: `s[k] * x[j] + t[k] * y[j] + u[k] * z[j]`).
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -27,9 +33,10 @@ use broomstick_complex::Complex;
 use broomstick_core::{Elementary, Float};
 use dyn_stack::{MemBuffer, MemStack, StackReq};
 
+use crate::kernels::{MAX_ES_WIDTH, eval_es_weights, interp_complex_row, spread_complex_row};
 use crate::plan1d::check_stack;
 use crate::planner::next_fast_len;
-use crate::{Direction, FftError, FftPlan, FftWorkspace};
+use crate::{Direction, FftError, FftPlan, FftPlan2D, FftPlan3D, FftWorkspace};
 
 /// Default relative error tolerance for [`NufftOptions::default`].
 const DEFAULT_TOL: f64 = 1e-9;
@@ -55,7 +62,19 @@ const ES_BETA_SAFETY: f64 = 0.976;
 /// Number of Gauss–Legendre nodes on `[0, π/2]` used to evaluate `ψ̂(ξ)` to machine precision.
 const GL_POINTS: usize = 48;
 
-/// Configuration options for 1D NUFFT plans and transforms.
+/// Minimum number of non-uniform points before activating cache-friendly fine-grid bin bucketing.
+const BUCKET_THRESHOLD: usize = 4096;
+
+/// Fine-grid bin width for 1D cache-friendly point bucketing.
+const BIN_WIDTH_1D: usize = 16;
+
+/// Fine-grid tile width per axis for 2D cache-friendly point bucketing.
+const BIN_WIDTH_2D: usize = 16;
+
+/// Fine-grid tile width per axis for 3D cache-friendly point bucketing.
+const BIN_WIDTH_3D: usize = 8;
+
+/// Configuration options for 1D, 2D, and 3D NUFFT plans and transforms.
 ///
 /// ```rust
 /// use furrier_core::NufftOptions;
@@ -149,6 +168,20 @@ fn validate_options(options: NufftOptions) -> Result<(), FftError> {
     Ok(())
 }
 
+/// Validate that every coordinate in `coords` is finite.
+#[inline]
+fn validate_finite<F: Float>(coords: &[F], msg: &'static str) -> Result<(), FftError> {
+    for &v in coords {
+        if !v.is_finite() {
+            return Err(FftError::InvalidParameter {
+                message: msg.into(),
+            });
+        }
+    }
+
+    Ok(())
+}
+
 /// Choose ES kernel support width `w` and shape parameter `β` for `(tol, oversample)`.
 fn choose_es_params(tol: f64, oversample: f64) -> (usize, f64) {
     let beta_per_w = ES_BETA_SAFETY * PI * (1.0 - 0.5 / oversample);
@@ -167,19 +200,6 @@ fn choose_es_params(tol: f64, oversample: f64) -> (usize, f64) {
     let beta = beta_per_w * (w as f64);
 
     (w, beta)
-}
-
-/// Evaluate the normalized Exponential-of-Semicircle kernel
-/// `ψ(z) = exp(β * (sqrt(1 - z^2) - 1))` for `|z| < 1` and `0` otherwise.
-#[inline]
-fn es_kernel(z: f64, beta: f64) -> f64 {
-    let one_minus_z2 = 1.0 - z * z;
-
-    if one_minus_z2 > 0.0 {
-        Elementary::exp(beta * (Elementary::sqrt(one_minus_z2) - 1.0))
-    } else {
-        0.0
-    }
 }
 
 /// Precomputed Gauss–Legendre quadrature for the Fourier transform of the ES kernel:
@@ -261,6 +281,34 @@ impl EsFourierQuad {
     }
 }
 
+/// Precompute 1D exact deconvolution weights `d(k) = 1 / ((w / 2) * ψ̂(π * w * |k| / n_f))`
+/// in centered mode order, exploiting even symmetry `ψ̂(-ξ) = ψ̂(ξ)`.
+fn build_deconv_1d<F: Float>(
+    num_modes: usize,
+    grid_len: usize,
+    kernel_width: usize,
+    quad: &EsFourierQuad,
+) -> Vec<F> {
+    let half = num_modes / 2;
+    let max_abs_k = half.max(num_modes - half - 1);
+    let half_w = 0.5 * (kernel_width as f64);
+    let xi_step = PI * (kernel_width as f64) / (grid_len as f64);
+
+    let mut deconv_abs = Vec::with_capacity(max_abs_k + 1);
+    for m in 0..=max_abs_k {
+        let phi_hat = half_w * quad.eval(xi_step * (m as f64));
+        deconv_abs.push(F::from_f64(1.0 / phi_hat));
+    }
+
+    let mut deconv = Vec::with_capacity(num_modes);
+    for idx in 0..num_modes {
+        let k_abs = (idx as isize - half as isize).unsigned_abs();
+        deconv.push(deconv_abs[k_abs]);
+    }
+
+    deconv
+}
+
 /// Reduce an arbitrary finite angle `x` into `[0, 2π)` with high precision.
 #[inline]
 fn wrap_to_tau(x: f64) -> f64 {
@@ -299,19 +347,73 @@ fn wrap_to_tau(x: f64) -> f64 {
     if (0.0..TAU).contains(&r) { r } else { 0.0 }
 }
 
-/// Map a periodic coordinate `x` into fine-grid units `u ∈ [0, grid_len)`.
+/// Map a validated finite periodic coordinate `x` into fine-grid units `u ∈ [0, grid_len)`.
 #[inline]
-fn fold_to_grid(x: f64, grid_len: usize, inv_h: f64) -> Result<f64, FftError> {
-    if !x.is_finite() {
-        return Err(FftError::InvalidParameter {
-            message: "NUFFT coordinates must be finite".into(),
-        });
-    }
-
+fn fold_to_grid_finite(x: f64, grid_len: usize, inv_h: f64) -> f64 {
     let nf_f64 = grid_len as f64;
     let u = wrap_to_tau(x) * inv_h;
 
-    Ok(if u < nf_f64 { u } else { 0.0 })
+    if u < nf_f64 { u } else { 0.0 }
+}
+
+/// Evaluate `w` ES weights for coordinate `u ∈ [0, nf)` and return the wrapped start cell `0..nf`.
+#[inline]
+fn eval_axis_support<F: Float>(
+    u: f64,
+    nf: usize,
+    w: usize,
+    half_w: f64,
+    inv_half_w: f64,
+    beta: f64,
+    weights_buf: &mut [F; MAX_ES_WIDTH],
+) -> usize {
+    let i0 = Float::ceil(u - half_w) as isize;
+    let s0 = (i0 as f64) - u;
+
+    eval_es_weights(s0, inv_half_w, beta, w, weights_buf);
+
+    if i0 < 0 {
+        (i0 + (nf as isize)) as usize
+    } else {
+        i0 as usize
+    }
+}
+
+/// Accumulate `row[(start + m) % row.len()] += c * weights[m]` using SIMD contiguous row spreads.
+#[inline]
+fn spread_row_periodic<F: Float>(
+    row: &mut [Complex<F>],
+    start: usize,
+    c: Complex<F>,
+    weights: &[F],
+) {
+    let nf = row.len();
+    let w = weights.len();
+
+    if start + w <= nf {
+        spread_complex_row(&mut row[start..start + w], c, weights);
+    } else {
+        let first = nf - start;
+        spread_complex_row(&mut row[start..nf], c, &weights[..first]);
+        spread_complex_row(&mut row[..w - first], c, &weights[first..w]);
+    }
+}
+
+/// Compute `sum_m row[(start + m) % row.len()] * weights[m]` using SIMD contiguous row gathers.
+#[inline]
+fn interp_row_periodic<F: Float>(row: &[Complex<F>], start: usize, weights: &[F]) -> Complex<F> {
+    let nf = row.len();
+    let w = weights.len();
+
+    if start + w <= nf {
+        interp_complex_row(&row[start..start + w], weights)
+    } else {
+        let first = nf - start;
+        let a = interp_complex_row(&row[start..nf], &weights[..first]);
+        let b = interp_complex_row(&row[..w - first], &weights[first..w]);
+
+        Complex::new(a.re + b.re, a.im + b.im)
+    }
 }
 
 /// Compute `exp(i * σ * angle)` in `f64`, where `σ = -1` for Forward and `+1` for Inverse.
@@ -350,6 +452,57 @@ fn choose_grid_len(
 
     half_fast.checked_mul(2).ok_or(FftError::SizeOverflow)
 }
+
+/// Scratch requirement for counting-sort bin bucketing over `num_bins` bins and `num_points` points.
+#[inline]
+fn bucket_scratch_req(num_bins: usize, num_points: usize) -> StackReq {
+    if num_points < BUCKET_THRESHOLD || num_bins <= 1 {
+        return StackReq::EMPTY;
+    }
+
+    StackReq::new::<usize>(num_bins + 1).and(StackReq::new::<usize>(num_points))
+}
+
+/// Execute `f(order)` with `order[0..num_points]` sorted by fine-grid bin index via counting sort.
+fn with_bucketed_order<B, R>(
+    num_points: usize,
+    num_bins: usize,
+    stack: &mut MemStack,
+    bin_of: B,
+    run: R,
+) where
+    B: Fn(usize) -> usize,
+    R: FnOnce(&[usize]),
+{
+    let (mut offsets, rest) = stack.make_with(num_bins + 1, |_| 0usize);
+
+    for j in 0..num_points {
+        offsets[bin_of(j)] += 1;
+    }
+
+    let mut acc = 0usize;
+    for slot in offsets.iter_mut().take(num_bins) {
+        let c = *slot;
+        *slot = acc;
+        acc += c;
+    }
+    offsets[num_bins] = acc;
+
+    let (mut order, _) = rest.make_with(num_points, |_| 0usize);
+
+    for j in 0..num_points {
+        let b = bin_of(j);
+        let pos = offsets[b];
+        offsets[b] = pos + 1;
+        order[pos] = j;
+    }
+
+    run(&order);
+}
+
+// ============================================================================
+// 1D NUFFT Plan & Convenience Functions
+// ============================================================================
 
 /// Reusable 1D Non-Uniform FFT plan supporting both Type 1 and Type 2 transforms.
 ///
@@ -415,25 +568,8 @@ impl<F: Float> NufftPlan1D<F> {
         let grid_len = choose_grid_len(num_modes, kernel_width, options.oversample)?;
         let fft = FftPlan::<F>::new(grid_len)?;
 
-        // Precompute exact deconvolution weights d(k) = 1 / ((w / 2) * ψ̂(π * w * |k| / n_f))
-        // exploiting even symmetry ψ̂(-ξ) = ψ̂(ξ).
         let quad = EsFourierQuad::new(beta);
-        let half = num_modes / 2;
-        let max_abs_k = half.max(num_modes - half - 1);
-        let half_w = 0.5 * (kernel_width as f64);
-        let xi_step = PI * (kernel_width as f64) / (grid_len as f64);
-
-        let mut deconv_abs = Vec::with_capacity(max_abs_k + 1);
-        for m in 0..=max_abs_k {
-            let phi_hat = half_w * quad.eval(xi_step * (m as f64));
-            deconv_abs.push(F::from_f64(1.0 / phi_hat));
-        }
-
-        let mut deconv = Vec::with_capacity(num_modes);
-        for idx in 0..num_modes {
-            let k_abs = (idx as isize - half as isize).unsigned_abs();
-            deconv.push(deconv_abs[k_abs]);
-        }
+        let deconv = build_deconv_1d(num_modes, grid_len, kernel_width, &quad);
 
         Ok(Self {
             num_modes,
@@ -503,10 +639,146 @@ impl<F: Float> NufftPlan1D<F> {
         size_of::<Self>() + self.deconv.len() * size_of::<F>() + self.fft.estimated_bytes()
     }
 
-    /// Scratch memory requirement for [`Self::type1_with_stack`] and [`Self::type2_with_stack`].
+    /// Minimum scratch memory requirement for [`Self::type1_with_stack`] and [`Self::type2_with_stack`].
     #[must_use]
     pub fn scratch_req(&self) -> StackReq {
         StackReq::new::<Complex<F>>(self.grid_len).and(self.fft.scratch_req())
+    }
+
+    /// Scratch memory requirement enabling cache-friendly fine-grid bin bucketing for `num_points >= 4096`.
+    ///
+    /// Used automatically by [`Self::type1_with`], [`Self::type2_with`], [`Self::type1`], and [`Self::type2`].
+    #[must_use]
+    pub fn bucketed_scratch_req(&self, num_points: usize) -> StackReq {
+        let num_bins = self.grid_len.div_ceil(BIN_WIDTH_1D);
+        let inner = self
+            .fft
+            .scratch_req()
+            .or(bucket_scratch_req(num_bins, num_points));
+
+        StackReq::new::<Complex<F>>(self.grid_len).and(inner)
+    }
+
+    /// Internal fine-grid 1D FFT plan accessor for `furrier-parallel`.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn fft_plan(&self) -> &FftPlan<F> {
+        &self.fft
+    }
+
+    /// Internal ES shape parameter `β` for `furrier-parallel`.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn beta(&self) -> f64 {
+        self.beta
+    }
+
+    /// Internal deconvolution weights for `furrier-parallel`.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn deconv_weights(&self) -> &[F] {
+        &self.deconv
+    }
+
+    /// Internal wrapped start cell `0..grid_len` for finite coordinate `x` (for `furrier-parallel`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn fold_start_cell(&self, x: F) -> usize {
+        let inv_h = (self.grid_len as f64) / TAU;
+        let half_w = 0.5 * (self.kernel_width as f64);
+        let u = fold_to_grid_finite(x.to_f64(), self.grid_len, inv_h);
+        let i0 = Float::ceil(u - half_w) as isize;
+
+        if i0 < 0 {
+            (i0 + (self.grid_len as isize)) as usize
+        } else {
+            i0 as usize
+        }
+    }
+
+    /// Internal single-point SIMD spread onto `grid` (for `furrier-parallel`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn spread_point_finite(&self, grid: &mut [Complex<F>], x: F, c: Complex<F>) {
+        let nf = self.grid_len;
+        let w = self.kernel_width;
+        let half_w = 0.5 * (w as f64);
+        let inv_half_w = 2.0 / (w as f64);
+        let inv_h = (nf as f64) / TAU;
+
+        let mut weights = [F::ZERO; MAX_ES_WIDTH];
+        let u = fold_to_grid_finite(x.to_f64(), nf, inv_h);
+        let start = eval_axis_support(u, nf, w, half_w, inv_half_w, self.beta, &mut weights);
+
+        spread_row_periodic(grid, start, c, &weights[..w]);
+    }
+
+    /// Internal single-point SIMD interpolation from `grid` (for `furrier-parallel`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn interp_point_finite(&self, grid: &[Complex<F>], x: F) -> Complex<F> {
+        let nf = self.grid_len;
+        let w = self.kernel_width;
+        let half_w = 0.5 * (w as f64);
+        let inv_half_w = 2.0 / (w as f64);
+        let inv_h = (nf as f64) / TAU;
+
+        let mut weights = [F::ZERO; MAX_ES_WIDTH];
+        let u = fold_to_grid_finite(x.to_f64(), nf, inv_h);
+        let start = eval_axis_support(u, nf, w, half_w, inv_half_w, self.beta, &mut weights);
+
+        interp_row_periodic(grid, start, &weights[..w])
+    }
+
+    /// Internal centered mode extraction + deconvolution (for `furrier-parallel`).
+    #[doc(hidden)]
+    pub fn extract_deconv_modes(&self, grid: &[Complex<F>], output: &mut [Complex<F>]) {
+        let nf = self.grid_len;
+        let half = self.num_modes / 2;
+        let pos_len = self.num_modes - half;
+
+        for ((dst, &val), &d) in output[..half]
+            .iter_mut()
+            .zip(grid[nf - half..nf].iter())
+            .zip(self.deconv[..half].iter())
+        {
+            *dst = Complex::new(val.re * d, val.im * d);
+        }
+
+        for ((dst, &val), &d) in output[half..]
+            .iter_mut()
+            .zip(grid[..pos_len].iter())
+            .zip(self.deconv[half..].iter())
+        {
+            *dst = Complex::new(val.re * d, val.im * d);
+        }
+    }
+
+    /// Internal centered mode deconvolution + zero-padded embedding (for `furrier-parallel`).
+    #[doc(hidden)]
+    pub fn embed_deconv_modes(&self, modes: &[Complex<F>], grid: &mut [Complex<F>]) {
+        let nf = self.grid_len;
+        let half = self.num_modes / 2;
+        let pos_len = self.num_modes - half;
+
+        for ((dst, &val), &d) in grid[nf - half..nf]
+            .iter_mut()
+            .zip(modes[..half].iter())
+            .zip(self.deconv[..half].iter())
+        {
+            *dst = Complex::new(val.re * d, val.im * d);
+        }
+
+        for ((dst, &val), &d) in grid[..pos_len]
+            .iter_mut()
+            .zip(modes[half..].iter())
+            .zip(self.deconv[half..].iter())
+        {
+            *dst = Complex::new(val.re * d, val.im * d);
+        }
     }
 
     /// Execute a 1D Type-1 NUFFT (non-uniform points to uniform modes) using caller scratch.
@@ -548,6 +820,7 @@ impl<F: Float> NufftPlan1D<F> {
             return Ok(());
         }
 
+        validate_finite(x, "NUFFT coordinates must be finite")?;
         check_stack(stack, self.scratch_req())?;
 
         let (mut grid, rest) = stack.make_with(self.grid_len, |_| Complex::new(F::ZERO, F::ZERO));
@@ -559,38 +832,36 @@ impl<F: Float> NufftPlan1D<F> {
         let inv_h = (nf as f64) / TAU;
         let beta = self.beta;
 
-        // Step 1: Spread each non-uniform source onto w fine-grid cells.
-        for (&xj, &cj) in x.iter().zip(strengths.iter()) {
-            let u = fold_to_grid(xj.to_f64(), nf, inv_h)?;
-            let i0 = Float::ceil(u - half_w) as isize;
-            let s0 = (i0 as f64) - u;
+        // Step 1: Spread each non-uniform source onto w fine-grid cells (bucketed for large M).
+        let num_bins = nf.div_ceil(BIN_WIDTH_1D);
+        let b_req = bucket_scratch_req(num_bins, x.len());
+        let mut weights = [F::ZERO; MAX_ES_WIDTH];
 
-            if i0 >= 0 && (i0 as usize) + w <= nf {
-                let start = i0 as usize;
+        if x.len() >= BUCKET_THRESHOLD && num_bins > 1 && rest.can_hold(b_req) {
+            with_bucketed_order(
+                x.len(),
+                num_bins,
+                rest,
+                |j| {
+                    let u = fold_to_grid_finite(x[j].to_f64(), nf, inv_h);
+                    ((u as usize) / BIN_WIDTH_1D).min(num_bins - 1)
+                },
+                |order| {
+                    for &j in order {
+                        let u = fold_to_grid_finite(x[j].to_f64(), nf, inv_h);
+                        let start =
+                            eval_axis_support(u, nf, w, half_w, inv_half_w, beta, &mut weights);
 
-                for (m, slot) in grid[start..start + w].iter_mut().enumerate() {
-                    let z = (s0 + (m as f64)) * inv_half_w;
-                    let weight = F::from_f64(es_kernel(z, beta));
-                    *slot += Complex::new(cj.re * weight, cj.im * weight);
-                }
-            } else {
-                let mut idx = if i0 < 0 {
-                    (i0 + (nf as isize)) as usize
-                } else {
-                    i0 as usize
-                };
-
-                for m in 0..w {
-                    let z = (s0 + (m as f64)) * inv_half_w;
-                    let weight = F::from_f64(es_kernel(z, beta));
-                    let slot = &mut grid[idx];
-                    *slot += Complex::new(cj.re * weight, cj.im * weight);
-
-                    idx += 1;
-                    if idx == nf {
-                        idx = 0;
+                        spread_row_periodic(&mut grid, start, strengths[j], &weights[..w]);
                     }
-                }
+                },
+            );
+        } else {
+            for (&xj, &cj) in x.iter().zip(strengths.iter()) {
+                let u = fold_to_grid_finite(xj.to_f64(), nf, inv_h);
+                let start = eval_axis_support(u, nf, w, half_w, inv_half_w, beta, &mut weights);
+
+                spread_row_periodic(&mut grid, start, cj, &weights[..w]);
             }
         }
 
@@ -598,24 +869,7 @@ impl<F: Float> NufftPlan1D<F> {
         self.fft.process_with_stack(&mut grid, direction, rest)?;
 
         // Step 3: Extract centered modes and multiply by ES deconvolution weights.
-        let half = self.num_modes / 2;
-        let pos_len = self.num_modes - half;
-
-        for ((dst, &val), &d) in output[..half]
-            .iter_mut()
-            .zip(grid[nf - half..nf].iter())
-            .zip(self.deconv[..half].iter())
-        {
-            *dst = Complex::new(val.re * d, val.im * d);
-        }
-
-        for ((dst, &val), &d) in output[half..]
-            .iter_mut()
-            .zip(grid[..pos_len].iter())
-            .zip(self.deconv[half..].iter())
-        {
-            *dst = Complex::new(val.re * d, val.im * d);
-        }
+        self.extract_deconv_modes(&grid, output);
 
         Ok(())
     }
@@ -630,7 +884,7 @@ impl<F: Float> NufftPlan1D<F> {
         direction: Direction,
         workspace: &mut FftWorkspace,
     ) -> Result<(), FftError> {
-        let stack = workspace.stack_for(self.scratch_req());
+        let stack = workspace.stack_for(self.bucketed_scratch_req(x.len()));
         self.type1_with_stack(x, strengths, output, direction, stack)
     }
 
@@ -642,7 +896,7 @@ impl<F: Float> NufftPlan1D<F> {
         direction: Direction,
     ) -> Result<Vec<Complex<F>>, FftError> {
         let mut output = vec![Complex::new(F::ZERO, F::ZERO); self.num_modes];
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = MemBuffer::new(self.bucketed_scratch_req(x.len()));
 
         self.type1_with_stack(
             x,
@@ -693,88 +947,55 @@ impl<F: Float> NufftPlan1D<F> {
             return Ok(());
         }
 
-        for &xj in x {
-            if !xj.is_finite() {
-                return Err(FftError::InvalidParameter {
-                    message: "NUFFT coordinates must be finite".into(),
-                });
-            }
-        }
-
+        validate_finite(x, "NUFFT coordinates must be finite")?;
         check_stack(stack, self.scratch_req())?;
 
         let (mut grid, rest) = stack.make_with(self.grid_len, |_| Complex::new(F::ZERO, F::ZERO));
 
-        let nf = self.grid_len;
-        let half = self.num_modes / 2;
-        let pos_len = self.num_modes - half;
-
         // Step 1: Deconvolve centered modes and embed into the zero-padded fine grid.
-        for ((dst, &val), &d) in grid[nf - half..nf]
-            .iter_mut()
-            .zip(modes[..half].iter())
-            .zip(self.deconv[..half].iter())
-        {
-            *dst = Complex::new(val.re * d, val.im * d);
-        }
-
-        for ((dst, &val), &d) in grid[..pos_len]
-            .iter_mut()
-            .zip(modes[half..].iter())
-            .zip(self.deconv[half..].iter())
-        {
-            *dst = Complex::new(val.re * d, val.im * d);
-        }
+        self.embed_deconv_modes(modes, &mut grid);
 
         // Step 2: Unnormalized fine-grid FFT in the requested direction.
         self.fft.process_with_stack(&mut grid, direction, rest)?;
 
         // Step 3: Interpolate from w fine-grid cells at each target coordinate.
+        let nf = self.grid_len;
         let w = self.kernel_width;
         let half_w = 0.5 * (w as f64);
         let inv_half_w = 2.0 / (w as f64);
         let inv_h = (nf as f64) / TAU;
         let beta = self.beta;
 
-        for (&xj, out) in x.iter().zip(output.iter_mut()) {
-            let u = fold_to_grid(xj.to_f64(), nf, inv_h)?;
-            let i0 = Float::ceil(u - half_w) as isize;
-            let s0 = (i0 as f64) - u;
+        let num_bins = nf.div_ceil(BIN_WIDTH_1D);
+        let b_req = bucket_scratch_req(num_bins, x.len());
+        let mut weights = [F::ZERO; MAX_ES_WIDTH];
 
-            let mut acc_re = F::ZERO;
-            let mut acc_im = F::ZERO;
+        if x.len() >= BUCKET_THRESHOLD && num_bins > 1 && rest.can_hold(b_req) {
+            with_bucketed_order(
+                x.len(),
+                num_bins,
+                rest,
+                |j| {
+                    let u = fold_to_grid_finite(x[j].to_f64(), nf, inv_h);
+                    ((u as usize) / BIN_WIDTH_1D).min(num_bins - 1)
+                },
+                |order| {
+                    for &j in order {
+                        let u = fold_to_grid_finite(x[j].to_f64(), nf, inv_h);
+                        let start =
+                            eval_axis_support(u, nf, w, half_w, inv_half_w, beta, &mut weights);
 
-            if i0 >= 0 && (i0 as usize) + w <= nf {
-                let start = i0 as usize;
-
-                for (m, &val) in grid[start..start + w].iter().enumerate() {
-                    let z = (s0 + (m as f64)) * inv_half_w;
-                    let weight = F::from_f64(es_kernel(z, beta));
-                    acc_re += val.re * weight;
-                    acc_im += val.im * weight;
-                }
-            } else {
-                let mut idx = if i0 < 0 {
-                    (i0 + (nf as isize)) as usize
-                } else {
-                    i0 as usize
-                };
-
-                for m in 0..w {
-                    let z = (s0 + (m as f64)) * inv_half_w;
-                    let weight = F::from_f64(es_kernel(z, beta));
-                    let val = grid[idx];
-                    acc_re += val.re * weight;
-                    acc_im += val.im * weight;
-
-                    idx += 1;
-                    if idx == nf {
-                        idx = 0;
+                        output[j] = interp_row_periodic(&grid, start, &weights[..w]);
                     }
-                }
-            }
+                },
+            );
+        } else {
+            for (&xj, out) in x.iter().zip(output.iter_mut()) {
+                let u = fold_to_grid_finite(xj.to_f64(), nf, inv_h);
+                let start = eval_axis_support(u, nf, w, half_w, inv_half_w, beta, &mut weights);
 
-            *out = Complex::new(acc_re, acc_im);
+                *out = interp_row_periodic(&grid, start, &weights[..w]);
+            }
         }
 
         Ok(())
@@ -790,7 +1011,7 @@ impl<F: Float> NufftPlan1D<F> {
         direction: Direction,
         workspace: &mut FftWorkspace,
     ) -> Result<(), FftError> {
-        let stack = workspace.stack_for(self.scratch_req());
+        let stack = workspace.stack_for(self.bucketed_scratch_req(x.len()));
         self.type2_with_stack(x, modes, output, direction, stack)
     }
 
@@ -802,7 +1023,7 @@ impl<F: Float> NufftPlan1D<F> {
         direction: Direction,
     ) -> Result<Vec<Complex<F>>, FftError> {
         let mut output = vec![Complex::new(F::ZERO, F::ZERO); x.len()];
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = MemBuffer::new(self.bucketed_scratch_req(x.len()));
 
         self.type2_with_stack(x, modes, &mut output, direction, MemStack::new(&mut mem))?;
 
@@ -845,6 +1066,1696 @@ pub fn nufft1d2<F: Float>(
 ) -> Result<Vec<Complex<F>>, FftError> {
     let plan = NufftPlan1D::<F>::new(modes.len(), NufftOptions::new(tol))?;
     plan.type2(x, modes, direction)
+}
+
+// ============================================================================
+// 2D NUFFT Plan & Convenience Functions
+// ============================================================================
+
+/// Reusable 2D Non-Uniform FFT plan supporting both Type 1 and Type 2 transforms.
+///
+/// Modes are stored in row-major order of shape `(n0, n1)` (`modes[idx0 * n1 + idx1]`
+/// corresponds to centered integer mode `(k0, k1)` where
+/// `k0 = idx0 as isize - (n0 / 2) as isize` and `k1 = idx1 as isize - (n1 / 2) as isize`),
+/// with axis 0 paired with `x` and axis 1 paired with `y`.
+///
+/// ```rust
+/// use furrier_core::{Complex64, Direction, FftWorkspace, NufftOptions, NufftPlan2D};
+///
+/// let plan = NufftPlan2D::<f64>::new(8, 10, NufftOptions::new(1e-10)).unwrap();
+/// let mut ws = FftWorkspace::new();
+///
+/// let x = [0.2_f64, -1.3, 2.7];
+/// let y = [-0.8_f64, 1.5, 0.4];
+/// let c = [
+///     Complex64::new(1.0, 0.2),
+///     Complex64::new(-0.4, 0.7),
+///     Complex64::new(0.5, -0.3),
+/// ];
+///
+/// let mut modes = vec![Complex64::new(0.0, 0.0); plan.num_modes()];
+/// plan.type1_with(&x, &y, &c, &mut modes, Direction::Forward, &mut ws)
+///     .unwrap();
+///
+/// let mut evals = vec![Complex64::new(0.0, 0.0); x.len()];
+/// plan.type2_with(&x, &y, &modes, &mut evals, Direction::Inverse, &mut ws)
+///     .unwrap();
+/// assert_eq!(evals.len(), x.len());
+/// ```
+#[derive(Clone, Debug)]
+pub struct NufftPlan2D<F: Float> {
+    n0: usize,
+    n1: usize,
+    nf0: usize,
+    nf1: usize,
+    kernel_width: usize,
+    beta: f64,
+    tol: f64,
+    oversample: f64,
+    deconv0: Vec<F>,
+    deconv1: Vec<F>,
+    fft: FftPlan2D<F>,
+}
+
+impl<F: Float> NufftPlan2D<F> {
+    /// Construct a reusable 2D NUFFT plan for `(n0, n1)` centered modes (`n0 >= 1`, `n1 >= 1`).
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::ZeroLength`] if `n0 == 0` or `n1 == 0`.
+    /// - [`FftError::InvalidParameter`] if `options` is invalid.
+    /// - [`FftError::SizeOverflow`] if mode or fine-grid dimensions overflow `usize`.
+    pub fn new(n0: usize, n1: usize, options: NufftOptions) -> Result<Self, FftError> {
+        if n0 == 0 || n1 == 0 {
+            return Err(FftError::ZeroLength);
+        }
+
+        validate_options(options)?;
+        n0.checked_mul(n1).ok_or(FftError::SizeOverflow)?;
+
+        // Scale per-axis tolerance so separable 2D aliasing stays strictly within `options.tol`.
+        let axis_tol = (options.tol * 0.5).max(f64::MIN_POSITIVE);
+        let (kernel_width, beta) = choose_es_params(axis_tol, options.oversample);
+
+        let nf0 = choose_grid_len(n0, kernel_width, options.oversample)?;
+        let nf1 = choose_grid_len(n1, kernel_width, options.oversample)?;
+        nf0.checked_mul(nf1).ok_or(FftError::SizeOverflow)?;
+
+        let fft = FftPlan2D::<F>::new(nf0, nf1)?;
+        let quad = EsFourierQuad::new(beta);
+        let deconv0 = build_deconv_1d(n0, nf0, kernel_width, &quad);
+        let deconv1 = build_deconv_1d(n1, nf1, kernel_width, &quad);
+
+        Ok(Self {
+            n0,
+            n1,
+            nf0,
+            nf1,
+            kernel_width,
+            beta,
+            tol: options.tol,
+            oversample: options.oversample,
+            deconv0,
+            deconv1,
+            fft,
+        })
+    }
+
+    /// Mode grid shape `(n0, n1)` in row-major order.
+    #[must_use]
+    #[inline]
+    pub fn shape(&self) -> (usize, usize) {
+        (self.n0, self.n1)
+    }
+
+    /// Total number of centered modes `n0 * n1`.
+    #[must_use]
+    #[inline]
+    pub fn num_modes(&self) -> usize {
+        self.n0 * self.n1
+    }
+
+    /// Oversampled 7-smooth fine FFT grid shape `(nf0, nf1)`.
+    #[must_use]
+    #[inline]
+    pub fn grid_shape(&self) -> (usize, usize) {
+        (self.nf0, self.nf1)
+    }
+
+    /// Spreading kernel support width `w` per axis (in fine-grid cells).
+    #[must_use]
+    #[inline]
+    pub fn kernel_width(&self) -> usize {
+        self.kernel_width
+    }
+
+    /// Target relative error tolerance `tol`.
+    #[must_use]
+    #[inline]
+    pub fn tol(&self) -> f64 {
+        self.tol
+    }
+
+    /// Configured oversampling ratio `σ_os`.
+    #[must_use]
+    #[inline]
+    pub fn oversample(&self) -> f64 {
+        self.oversample
+    }
+
+    /// Centered integer mode index `k0` along axis 0 for `idx0 ∈ 0..n0`.
+    #[must_use]
+    #[inline]
+    pub fn mode_index_axis0(&self, idx0: usize) -> isize {
+        (idx0 as isize) - ((self.n0 / 2) as isize)
+    }
+
+    /// Centered integer mode index `k1` along axis 1 for `idx1 ∈ 0..n1`.
+    #[must_use]
+    #[inline]
+    pub fn mode_index_axis1(&self, idx1: usize) -> isize {
+        (idx1 as isize) - ((self.n1 / 2) as isize)
+    }
+
+    /// Centered integer mode indices along axis 0.
+    #[must_use]
+    pub fn modes_axis0(&self) -> Vec<isize> {
+        nufft_mode_indices(self.n0)
+    }
+
+    /// Centered integer mode indices along axis 1.
+    #[must_use]
+    pub fn modes_axis1(&self) -> Vec<isize> {
+        nufft_mode_indices(self.n1)
+    }
+
+    /// Estimated heap memory footprint of this plan in bytes.
+    #[must_use]
+    pub fn estimated_bytes(&self) -> usize {
+        size_of::<Self>()
+            + (self.deconv0.len() + self.deconv1.len()) * size_of::<F>()
+            + self.fft.estimated_bytes()
+    }
+
+    /// Minimum scratch memory requirement for [`Self::type1_with_stack`] and [`Self::type2_with_stack`].
+    #[must_use]
+    pub fn scratch_req(&self) -> StackReq {
+        StackReq::new::<Complex<F>>(self.nf0 * self.nf1).and(self.fft.scratch_req())
+    }
+
+    /// Scratch memory requirement enabling 2D tile bucketing for `num_points >= 4096`.
+    #[must_use]
+    pub fn bucketed_scratch_req(&self, num_points: usize) -> StackReq {
+        let num_bins = self.nf0.div_ceil(BIN_WIDTH_2D) * self.nf1.div_ceil(BIN_WIDTH_2D);
+        let inner = self
+            .fft
+            .scratch_req()
+            .or(bucket_scratch_req(num_bins, num_points));
+
+        StackReq::new::<Complex<F>>(self.nf0 * self.nf1).and(inner)
+    }
+
+    /// Internal fine-grid 2D FFT plan accessor for `furrier-parallel`.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn fft_plan(&self) -> &FftPlan2D<F> {
+        &self.fft
+    }
+
+    /// Internal wrapped start row `0..nf0` along axis 0 for finite coordinate `x` (for `furrier-parallel`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn fold_axis0_start_cell(&self, x: F) -> usize {
+        let inv_h0 = (self.nf0 as f64) / TAU;
+        let half_w = 0.5 * (self.kernel_width as f64);
+        let u0 = fold_to_grid_finite(x.to_f64(), self.nf0, inv_h0);
+        let i0 = Float::ceil(u0 - half_w) as isize;
+
+        if i0 < 0 {
+            (i0 + (self.nf0 as isize)) as usize
+        } else {
+            i0 as usize
+        }
+    }
+
+    /// Internal single-point 2D SIMD spread onto `grid` (for `furrier-parallel`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn spread_point_finite(&self, grid: &mut [Complex<F>], x: F, y: F, c: Complex<F>) {
+        let w = self.kernel_width;
+        let half_w = 0.5 * (w as f64);
+        let inv_half_w = 2.0 / (w as f64);
+        let inv_h0 = (self.nf0 as f64) / TAU;
+        let inv_h1 = (self.nf1 as f64) / TAU;
+
+        let mut w0 = [F::ZERO; MAX_ES_WIDTH];
+        let mut w1 = [F::ZERO; MAX_ES_WIDTH];
+
+        let u0 = fold_to_grid_finite(x.to_f64(), self.nf0, inv_h0);
+        let u1 = fold_to_grid_finite(y.to_f64(), self.nf1, inv_h1);
+
+        let mut r = eval_axis_support(u0, self.nf0, w, half_w, inv_half_w, self.beta, &mut w0);
+        let start1 = eval_axis_support(u1, self.nf1, w, half_w, inv_half_w, self.beta, &mut w1);
+
+        for &wt0 in &w0[..w] {
+            let c_row = Complex::new(c.re * wt0, c.im * wt0);
+            let row_base = r * self.nf1;
+
+            spread_row_periodic(
+                &mut grid[row_base..row_base + self.nf1],
+                start1,
+                c_row,
+                &w1[..w],
+            );
+
+            r += 1;
+            if r == self.nf0 {
+                r = 0;
+            }
+        }
+    }
+
+    /// Internal single-point 2D SIMD interpolation from `grid` (for `furrier-parallel`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn interp_point_finite(&self, grid: &[Complex<F>], x: F, y: F) -> Complex<F> {
+        let w = self.kernel_width;
+        let half_w = 0.5 * (w as f64);
+        let inv_half_w = 2.0 / (w as f64);
+        let inv_h0 = (self.nf0 as f64) / TAU;
+        let inv_h1 = (self.nf1 as f64) / TAU;
+
+        let mut w0 = [F::ZERO; MAX_ES_WIDTH];
+        let mut w1 = [F::ZERO; MAX_ES_WIDTH];
+
+        let u0 = fold_to_grid_finite(x.to_f64(), self.nf0, inv_h0);
+        let u1 = fold_to_grid_finite(y.to_f64(), self.nf1, inv_h1);
+
+        let mut r = eval_axis_support(u0, self.nf0, w, half_w, inv_half_w, self.beta, &mut w0);
+        let start1 = eval_axis_support(u1, self.nf1, w, half_w, inv_half_w, self.beta, &mut w1);
+
+        let mut acc_re = F::ZERO;
+        let mut acc_im = F::ZERO;
+
+        for &wt0 in &w0[..w] {
+            let row_base = r * self.nf1;
+            let row_val =
+                interp_row_periodic(&grid[row_base..row_base + self.nf1], start1, &w1[..w]);
+
+            acc_re += row_val.re * wt0;
+            acc_im += row_val.im * wt0;
+
+            r += 1;
+            if r == self.nf0 {
+                r = 0;
+            }
+        }
+
+        Complex::new(acc_re, acc_im)
+    }
+
+    /// Internal per-row centered mode extraction + separable deconvolution (for `furrier-parallel`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn extract_deconv_row(&self, idx0: usize, grid: &[Complex<F>], out_row: &mut [Complex<F>]) {
+        let half0 = self.n0 / 2;
+        let half1 = self.n1 / 2;
+        let pos1 = self.n1 - half1;
+        let fine_r = if idx0 < half0 {
+            self.nf0 - half0 + idx0
+        } else {
+            idx0 - half0
+        };
+
+        let d0 = self.deconv0[idx0];
+        let grid_row = &grid[fine_r * self.nf1..(fine_r + 1) * self.nf1];
+
+        for ((dst, &val), &d1) in out_row[..half1]
+            .iter_mut()
+            .zip(grid_row[self.nf1 - half1..self.nf1].iter())
+            .zip(self.deconv1[..half1].iter())
+        {
+            let d = d0 * d1;
+            *dst = Complex::new(val.re * d, val.im * d);
+        }
+
+        for ((dst, &val), &d1) in out_row[half1..]
+            .iter_mut()
+            .zip(grid_row[..pos1].iter())
+            .zip(self.deconv1[half1..].iter())
+        {
+            let d = d0 * d1;
+            *dst = Complex::new(val.re * d, val.im * d);
+        }
+    }
+
+    /// Internal centered mode separable deconvolution + fine-grid embedding (for `furrier-parallel`).
+    #[doc(hidden)]
+    pub fn embed_deconv_modes(&self, modes: &[Complex<F>], grid: &mut [Complex<F>]) {
+        let half0 = self.n0 / 2;
+        let half1 = self.n1 / 2;
+        let pos1 = self.n1 - half1;
+
+        for idx0 in 0..self.n0 {
+            let fine_r = if idx0 < half0 {
+                self.nf0 - half0 + idx0
+            } else {
+                idx0 - half0
+            };
+
+            let d0 = self.deconv0[idx0];
+            let mode_row = &modes[idx0 * self.n1..(idx0 + 1) * self.n1];
+            let grid_row = &mut grid[fine_r * self.nf1..(fine_r + 1) * self.nf1];
+
+            for ((dst, &val), &d1) in grid_row[self.nf1 - half1..self.nf1]
+                .iter_mut()
+                .zip(mode_row[..half1].iter())
+                .zip(self.deconv1[..half1].iter())
+            {
+                let d = d0 * d1;
+                *dst = Complex::new(val.re * d, val.im * d);
+            }
+
+            for ((dst, &val), &d1) in grid_row[..pos1]
+                .iter_mut()
+                .zip(mode_row[half1..].iter())
+                .zip(self.deconv1[half1..].iter())
+            {
+                let d = d0 * d1;
+                *dst = Complex::new(val.re * d, val.im * d);
+            }
+        }
+    }
+
+    /// Execute a 2D Type-1 NUFFT (non-uniform `(x, y)` to row-major `(n0, n1)` modes) using caller scratch.
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::LengthMismatch`] if `x.len() != y.len()`, `x.len() != strengths.len()`,
+    ///   or `output.len() != self.num_modes()`.
+    /// - [`FftError::InvalidParameter`] if any coordinate in `x` or `y` is non-finite.
+    /// - [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::scratch_req`].
+    pub fn type1_with_stack(
+        &self,
+        x: &[F],
+        y: &[F],
+        strengths: &[Complex<F>],
+        output: &mut [Complex<F>],
+        direction: Direction,
+        stack: &mut MemStack,
+    ) -> Result<(), FftError> {
+        if x.len() != y.len() {
+            return Err(FftError::LengthMismatch {
+                expected: x.len(),
+                actual: y.len(),
+            });
+        }
+
+        if x.len() != strengths.len() {
+            return Err(FftError::LengthMismatch {
+                expected: x.len(),
+                actual: strengths.len(),
+            });
+        }
+
+        if output.len() != self.num_modes() {
+            return Err(FftError::LengthMismatch {
+                expected: self.num_modes(),
+                actual: output.len(),
+            });
+        }
+
+        if x.is_empty() {
+            output.fill(Complex::new(F::ZERO, F::ZERO));
+            return Ok(());
+        }
+
+        validate_finite(x, "NUFFT coordinates must be finite")?;
+        validate_finite(y, "NUFFT coordinates must be finite")?;
+        check_stack(stack, self.scratch_req())?;
+
+        let (mut grid, rest) =
+            stack.make_with(self.nf0 * self.nf1, |_| Complex::new(F::ZERO, F::ZERO));
+
+        let inv_h0 = (self.nf0 as f64) / TAU;
+        let inv_h1 = (self.nf1 as f64) / TAU;
+        let nb0 = self.nf0.div_ceil(BIN_WIDTH_2D);
+        let nb1 = self.nf1.div_ceil(BIN_WIDTH_2D);
+        let num_bins = nb0 * nb1;
+        let b_req = bucket_scratch_req(num_bins, x.len());
+
+        // Step 1: Separable 2D SIMD spreading (tile-bucketed for large M).
+        if x.len() >= BUCKET_THRESHOLD && num_bins > 1 && rest.can_hold(b_req) {
+            with_bucketed_order(
+                x.len(),
+                num_bins,
+                rest,
+                |j| {
+                    let b0 = ((fold_to_grid_finite(x[j].to_f64(), self.nf0, inv_h0) as usize)
+                        / BIN_WIDTH_2D)
+                        .min(nb0 - 1);
+                    let b1 = ((fold_to_grid_finite(y[j].to_f64(), self.nf1, inv_h1) as usize)
+                        / BIN_WIDTH_2D)
+                        .min(nb1 - 1);
+                    b0 * nb1 + b1
+                },
+                |order| {
+                    for &j in order {
+                        self.spread_point_finite(&mut grid, x[j], y[j], strengths[j]);
+                    }
+                },
+            );
+        } else {
+            for j in 0..x.len() {
+                self.spread_point_finite(&mut grid, x[j], y[j], strengths[j]);
+            }
+        }
+
+        // Step 2: Unnormalized 2D fine-grid FFT.
+        self.fft.process_with_stack(&mut grid, direction, rest)?;
+
+        // Step 3: Extract centered 2D modes and apply separable ES deconvolution.
+        for (idx0, out_row) in output.chunks_exact_mut(self.n1).enumerate() {
+            self.extract_deconv_row(idx0, &grid, out_row);
+        }
+
+        Ok(())
+    }
+
+    /// Execute a 2D Type-1 NUFFT reusing a growable [`FftWorkspace`].
+    #[inline]
+    pub fn type1_with(
+        &self,
+        x: &[F],
+        y: &[F],
+        strengths: &[Complex<F>],
+        output: &mut [Complex<F>],
+        direction: Direction,
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), FftError> {
+        let stack = workspace.stack_for(self.bucketed_scratch_req(x.len()));
+        self.type1_with_stack(x, y, strengths, output, direction, stack)
+    }
+
+    /// Execute a 2D Type-1 NUFFT, returning a row-major `Vec` of length `n0 * n1`.
+    pub fn type1(
+        &self,
+        x: &[F],
+        y: &[F],
+        strengths: &[Complex<F>],
+        direction: Direction,
+    ) -> Result<Vec<Complex<F>>, FftError> {
+        let mut output = vec![Complex::new(F::ZERO, F::ZERO); self.num_modes()];
+        let mut mem = MemBuffer::new(self.bucketed_scratch_req(x.len()));
+
+        self.type1_with_stack(
+            x,
+            y,
+            strengths,
+            &mut output,
+            direction,
+            MemStack::new(&mut mem),
+        )?;
+
+        Ok(output)
+    }
+
+    /// Execute a 2D Type-2 NUFFT (row-major `(n0, n1)` modes evaluated at `(x, y)`) using caller scratch.
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::LengthMismatch`] if `x.len() != y.len()`, `modes.len() != self.num_modes()`,
+    ///   or `output.len() != x.len()`.
+    /// - [`FftError::InvalidParameter`] if any coordinate in `x` or `y` is non-finite.
+    /// - [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::scratch_req`].
+    pub fn type2_with_stack(
+        &self,
+        x: &[F],
+        y: &[F],
+        modes: &[Complex<F>],
+        output: &mut [Complex<F>],
+        direction: Direction,
+        stack: &mut MemStack,
+    ) -> Result<(), FftError> {
+        if x.len() != y.len() {
+            return Err(FftError::LengthMismatch {
+                expected: x.len(),
+                actual: y.len(),
+            });
+        }
+
+        if modes.len() != self.num_modes() {
+            return Err(FftError::LengthMismatch {
+                expected: self.num_modes(),
+                actual: modes.len(),
+            });
+        }
+
+        if output.len() != x.len() {
+            return Err(FftError::LengthMismatch {
+                expected: x.len(),
+                actual: output.len(),
+            });
+        }
+
+        if x.is_empty() {
+            return Ok(());
+        }
+
+        validate_finite(x, "NUFFT coordinates must be finite")?;
+        validate_finite(y, "NUFFT coordinates must be finite")?;
+        check_stack(stack, self.scratch_req())?;
+
+        let (mut grid, rest) =
+            stack.make_with(self.nf0 * self.nf1, |_| Complex::new(F::ZERO, F::ZERO));
+
+        // Step 1: Deconvolve centered 2D modes and embed into fine grid.
+        self.embed_deconv_modes(modes, &mut grid);
+
+        // Step 2: Unnormalized 2D fine-grid FFT.
+        self.fft.process_with_stack(&mut grid, direction, rest)?;
+
+        // Step 3: Separable 2D SIMD interpolation (tile-bucketed for large M).
+        let inv_h0 = (self.nf0 as f64) / TAU;
+        let inv_h1 = (self.nf1 as f64) / TAU;
+        let nb0 = self.nf0.div_ceil(BIN_WIDTH_2D);
+        let nb1 = self.nf1.div_ceil(BIN_WIDTH_2D);
+        let num_bins = nb0 * nb1;
+        let b_req = bucket_scratch_req(num_bins, x.len());
+
+        if x.len() >= BUCKET_THRESHOLD && num_bins > 1 && rest.can_hold(b_req) {
+            with_bucketed_order(
+                x.len(),
+                num_bins,
+                rest,
+                |j| {
+                    let b0 = ((fold_to_grid_finite(x[j].to_f64(), self.nf0, inv_h0) as usize)
+                        / BIN_WIDTH_2D)
+                        .min(nb0 - 1);
+                    let b1 = ((fold_to_grid_finite(y[j].to_f64(), self.nf1, inv_h1) as usize)
+                        / BIN_WIDTH_2D)
+                        .min(nb1 - 1);
+                    b0 * nb1 + b1
+                },
+                |order| {
+                    for &j in order {
+                        output[j] = self.interp_point_finite(&grid, x[j], y[j]);
+                    }
+                },
+            );
+        } else {
+            for j in 0..x.len() {
+                output[j] = self.interp_point_finite(&grid, x[j], y[j]);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Execute a 2D Type-2 NUFFT reusing a growable [`FftWorkspace`].
+    #[inline]
+    pub fn type2_with(
+        &self,
+        x: &[F],
+        y: &[F],
+        modes: &[Complex<F>],
+        output: &mut [Complex<F>],
+        direction: Direction,
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), FftError> {
+        let stack = workspace.stack_for(self.bucketed_scratch_req(x.len()));
+        self.type2_with_stack(x, y, modes, output, direction, stack)
+    }
+
+    /// Execute a 2D Type-2 NUFFT, returning a `Vec` of `x.len()` evaluations.
+    pub fn type2(
+        &self,
+        x: &[F],
+        y: &[F],
+        modes: &[Complex<F>],
+        direction: Direction,
+    ) -> Result<Vec<Complex<F>>, FftError> {
+        let mut output = vec![Complex::new(F::ZERO, F::ZERO); x.len()];
+        let mut mem = MemBuffer::new(self.bucketed_scratch_req(x.len()));
+
+        self.type2_with_stack(x, y, modes, &mut output, direction, MemStack::new(&mut mem))?;
+
+        Ok(output)
+    }
+}
+
+/// One-shot 2D Type-1 NUFFT (non-uniform `(x, y)` to row-major `(n0, n1)` centered modes).
+///
+/// # Errors
+///
+/// Propagates validation errors from [`NufftPlan2D::new`] and [`NufftPlan2D::type1`].
+#[allow(clippy::too_many_arguments)]
+pub fn nufft2d1<F: Float>(
+    x: &[F],
+    y: &[F],
+    strengths: &[Complex<F>],
+    n0: usize,
+    n1: usize,
+    direction: Direction,
+    tol: f64,
+) -> Result<Vec<Complex<F>>, FftError> {
+    let plan = NufftPlan2D::<F>::new(n0, n1, NufftOptions::new(tol))?;
+    plan.type1(x, y, strengths, direction)
+}
+
+/// One-shot 2D Type-2 NUFFT (row-major `(n0, n1)` centered modes evaluated at `(x, y)`).
+///
+/// # Errors
+///
+/// Propagates validation errors from [`NufftPlan2D::new`] and [`NufftPlan2D::type2`].
+#[allow(clippy::too_many_arguments)]
+pub fn nufft2d2<F: Float>(
+    x: &[F],
+    y: &[F],
+    modes: &[Complex<F>],
+    n0: usize,
+    n1: usize,
+    direction: Direction,
+    tol: f64,
+) -> Result<Vec<Complex<F>>, FftError> {
+    let plan = NufftPlan2D::<F>::new(n0, n1, NufftOptions::new(tol))?;
+    plan.type2(x, y, modes, direction)
+}
+
+// ============================================================================
+// 3D NUFFT Plan & Convenience Functions
+// ============================================================================
+
+/// Reusable 3D Non-Uniform FFT plan supporting both Type 1 and Type 2 transforms.
+///
+/// Modes are stored in row-major order of shape `(n0, n1, n2)`
+/// (`modes[(idx0 * n1 + idx1) * n2 + idx2]` corresponds to centered integer mode `(k0, k1, k2)`),
+/// with axis 0 paired with `x`, axis 1 with `y`, and axis 2 with `z`.
+///
+/// ```rust
+/// use furrier_core::{Complex64, Direction, FftWorkspace, NufftOptions, NufftPlan3D};
+///
+/// let plan = NufftPlan3D::<f64>::new(4, 5, 6, NufftOptions::new(1e-9)).unwrap();
+/// let mut ws = FftWorkspace::new();
+///
+/// let x = [0.2_f64, -1.1];
+/// let y = [-0.5_f64, 1.4];
+/// let z = [1.2_f64, -0.7];
+/// let c = [Complex64::new(1.0, 0.2), Complex64::new(-0.3, 0.6)];
+///
+/// let mut modes = vec![Complex64::new(0.0, 0.0); plan.num_modes()];
+/// plan.type1_with(&x, &y, &z, &c, &mut modes, Direction::Forward, &mut ws)
+///     .unwrap();
+///
+/// let mut evals = vec![Complex64::new(0.0, 0.0); x.len()];
+/// plan.type2_with(&x, &y, &z, &modes, &mut evals, Direction::Inverse, &mut ws)
+///     .unwrap();
+/// assert_eq!(evals.len(), x.len());
+/// ```
+#[derive(Clone, Debug)]
+pub struct NufftPlan3D<F: Float> {
+    n0: usize,
+    n1: usize,
+    n2: usize,
+    nf0: usize,
+    nf1: usize,
+    nf2: usize,
+    kernel_width: usize,
+    beta: f64,
+    tol: f64,
+    oversample: f64,
+    deconv0: Vec<F>,
+    deconv1: Vec<F>,
+    deconv2: Vec<F>,
+    fft: FftPlan3D<F>,
+}
+
+impl<F: Float> NufftPlan3D<F> {
+    /// Construct a reusable 3D NUFFT plan for `(n0, n1, n2)` centered modes (`>= 1` each).
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::ZeroLength`] if any dimension is `0`.
+    /// - [`FftError::InvalidParameter`] if `options` is invalid.
+    /// - [`FftError::SizeOverflow`] if mode or fine-grid dimensions overflow `usize`.
+    pub fn new(n0: usize, n1: usize, n2: usize, options: NufftOptions) -> Result<Self, FftError> {
+        if n0 == 0 || n1 == 0 || n2 == 0 {
+            return Err(FftError::ZeroLength);
+        }
+
+        validate_options(options)?;
+        n0.checked_mul(n1)
+            .and_then(|v| v.checked_mul(n2))
+            .ok_or(FftError::SizeOverflow)?;
+
+        // Scale per-axis tolerance so separable 3D aliasing stays strictly within `options.tol`.
+        let axis_tol = (options.tol / 3.0).max(f64::MIN_POSITIVE);
+        let (kernel_width, beta) = choose_es_params(axis_tol, options.oversample);
+
+        let nf0 = choose_grid_len(n0, kernel_width, options.oversample)?;
+        let nf1 = choose_grid_len(n1, kernel_width, options.oversample)?;
+        let nf2 = choose_grid_len(n2, kernel_width, options.oversample)?;
+        nf0.checked_mul(nf1)
+            .and_then(|v| v.checked_mul(nf2))
+            .ok_or(FftError::SizeOverflow)?;
+
+        let fft = FftPlan3D::<F>::new(nf0, nf1, nf2)?;
+        let quad = EsFourierQuad::new(beta);
+        let deconv0 = build_deconv_1d(n0, nf0, kernel_width, &quad);
+        let deconv1 = build_deconv_1d(n1, nf1, kernel_width, &quad);
+        let deconv2 = build_deconv_1d(n2, nf2, kernel_width, &quad);
+
+        Ok(Self {
+            n0,
+            n1,
+            n2,
+            nf0,
+            nf1,
+            nf2,
+            kernel_width,
+            beta,
+            tol: options.tol,
+            oversample: options.oversample,
+            deconv0,
+            deconv1,
+            deconv2,
+            fft,
+        })
+    }
+
+    /// Mode grid shape `(n0, n1, n2)` in row-major order.
+    #[must_use]
+    #[inline]
+    pub fn shape(&self) -> (usize, usize, usize) {
+        (self.n0, self.n1, self.n2)
+    }
+
+    /// Total number of centered modes `n0 * n1 * n2`.
+    #[must_use]
+    #[inline]
+    pub fn num_modes(&self) -> usize {
+        self.n0 * self.n1 * self.n2
+    }
+
+    /// Oversampled 7-smooth fine FFT grid shape `(nf0, nf1, nf2)`.
+    #[must_use]
+    #[inline]
+    pub fn grid_shape(&self) -> (usize, usize, usize) {
+        (self.nf0, self.nf1, self.nf2)
+    }
+
+    /// Spreading kernel support width `w` per axis (in fine-grid cells).
+    #[must_use]
+    #[inline]
+    pub fn kernel_width(&self) -> usize {
+        self.kernel_width
+    }
+
+    /// Target relative error tolerance `tol`.
+    #[must_use]
+    #[inline]
+    pub fn tol(&self) -> f64 {
+        self.tol
+    }
+
+    /// Configured oversampling ratio `σ_os`.
+    #[must_use]
+    #[inline]
+    pub fn oversample(&self) -> f64 {
+        self.oversample
+    }
+
+    /// Centered integer mode index `k0` along axis 0 for `idx0 ∈ 0..n0`.
+    #[must_use]
+    #[inline]
+    pub fn mode_index_axis0(&self, idx0: usize) -> isize {
+        (idx0 as isize) - ((self.n0 / 2) as isize)
+    }
+
+    /// Centered integer mode index `k1` along axis 1 for `idx1 ∈ 0..n1`.
+    #[must_use]
+    #[inline]
+    pub fn mode_index_axis1(&self, idx1: usize) -> isize {
+        (idx1 as isize) - ((self.n1 / 2) as isize)
+    }
+
+    /// Centered integer mode index `k2` along axis 2 for `idx2 ∈ 0..n2`.
+    #[must_use]
+    #[inline]
+    pub fn mode_index_axis2(&self, idx2: usize) -> isize {
+        (idx2 as isize) - ((self.n2 / 2) as isize)
+    }
+
+    /// Centered integer mode indices along axis 0.
+    #[must_use]
+    pub fn modes_axis0(&self) -> Vec<isize> {
+        nufft_mode_indices(self.n0)
+    }
+
+    /// Centered integer mode indices along axis 1.
+    #[must_use]
+    pub fn modes_axis1(&self) -> Vec<isize> {
+        nufft_mode_indices(self.n1)
+    }
+
+    /// Centered integer mode indices along axis 2.
+    #[must_use]
+    pub fn modes_axis2(&self) -> Vec<isize> {
+        nufft_mode_indices(self.n2)
+    }
+
+    /// Estimated heap memory footprint of this plan in bytes.
+    #[must_use]
+    pub fn estimated_bytes(&self) -> usize {
+        size_of::<Self>()
+            + (self.deconv0.len() + self.deconv1.len() + self.deconv2.len()) * size_of::<F>()
+            + self.fft.estimated_bytes()
+    }
+
+    /// Minimum scratch memory requirement for [`Self::type1_with_stack`] and [`Self::type2_with_stack`].
+    #[must_use]
+    pub fn scratch_req(&self) -> StackReq {
+        StackReq::new::<Complex<F>>(self.nf0 * self.nf1 * self.nf2).and(self.fft.scratch_req())
+    }
+
+    /// Scratch memory requirement enabling 3D tile bucketing for `num_points >= 4096`.
+    #[must_use]
+    pub fn bucketed_scratch_req(&self, num_points: usize) -> StackReq {
+        let num_bins = self.nf0.div_ceil(BIN_WIDTH_3D)
+            * self.nf1.div_ceil(BIN_WIDTH_3D)
+            * self.nf2.div_ceil(BIN_WIDTH_3D);
+        let inner = self
+            .fft
+            .scratch_req()
+            .or(bucket_scratch_req(num_bins, num_points));
+
+        StackReq::new::<Complex<F>>(self.nf0 * self.nf1 * self.nf2).and(inner)
+    }
+
+    /// Internal fine-grid 3D FFT plan accessor for `furrier-parallel`.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn fft_plan(&self) -> &FftPlan3D<F> {
+        &self.fft
+    }
+
+    /// Internal wrapped start plane `0..nf0` along axis 0 for finite coordinate `x` (for `furrier-parallel`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn fold_axis0_start_cell(&self, x: F) -> usize {
+        let inv_h0 = (self.nf0 as f64) / TAU;
+        let half_w = 0.5 * (self.kernel_width as f64);
+        let u0 = fold_to_grid_finite(x.to_f64(), self.nf0, inv_h0);
+        let i0 = Float::ceil(u0 - half_w) as isize;
+
+        if i0 < 0 {
+            (i0 + (self.nf0 as isize)) as usize
+        } else {
+            i0 as usize
+        }
+    }
+
+    /// Internal single-point 3D SIMD spread onto `grid` (for `furrier-parallel`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn spread_point_finite(&self, grid: &mut [Complex<F>], x: F, y: F, z: F, c: Complex<F>) {
+        let w = self.kernel_width;
+        let half_w = 0.5 * (w as f64);
+        let inv_half_w = 2.0 / (w as f64);
+        let inv_h0 = (self.nf0 as f64) / TAU;
+        let inv_h1 = (self.nf1 as f64) / TAU;
+        let inv_h2 = (self.nf2 as f64) / TAU;
+        let plane_stride = self.nf1 * self.nf2;
+
+        let mut w0 = [F::ZERO; MAX_ES_WIDTH];
+        let mut w1 = [F::ZERO; MAX_ES_WIDTH];
+        let mut w2 = [F::ZERO; MAX_ES_WIDTH];
+
+        let u0 = fold_to_grid_finite(x.to_f64(), self.nf0, inv_h0);
+        let u1 = fold_to_grid_finite(y.to_f64(), self.nf1, inv_h1);
+        let u2 = fold_to_grid_finite(z.to_f64(), self.nf2, inv_h2);
+
+        let mut d = eval_axis_support(u0, self.nf0, w, half_w, inv_half_w, self.beta, &mut w0);
+        let start1 = eval_axis_support(u1, self.nf1, w, half_w, inv_half_w, self.beta, &mut w1);
+        let start2 = eval_axis_support(u2, self.nf2, w, half_w, inv_half_w, self.beta, &mut w2);
+
+        for &wt0 in &w0[..w] {
+            let c0 = Complex::new(c.re * wt0, c.im * wt0);
+            let plane_base = d * plane_stride;
+            let mut r = start1;
+
+            for &wt1 in &w1[..w] {
+                let c01 = Complex::new(c0.re * wt1, c0.im * wt1);
+                let row_base = plane_base + r * self.nf2;
+
+                spread_row_periodic(
+                    &mut grid[row_base..row_base + self.nf2],
+                    start2,
+                    c01,
+                    &w2[..w],
+                );
+
+                r += 1;
+                if r == self.nf1 {
+                    r = 0;
+                }
+            }
+
+            d += 1;
+            if d == self.nf0 {
+                d = 0;
+            }
+        }
+    }
+
+    /// Internal single-point 3D SIMD interpolation from `grid` (for `furrier-parallel`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn interp_point_finite(&self, grid: &[Complex<F>], x: F, y: F, z: F) -> Complex<F> {
+        let w = self.kernel_width;
+        let half_w = 0.5 * (w as f64);
+        let inv_half_w = 2.0 / (w as f64);
+        let inv_h0 = (self.nf0 as f64) / TAU;
+        let inv_h1 = (self.nf1 as f64) / TAU;
+        let inv_h2 = (self.nf2 as f64) / TAU;
+        let plane_stride = self.nf1 * self.nf2;
+
+        let mut w0 = [F::ZERO; MAX_ES_WIDTH];
+        let mut w1 = [F::ZERO; MAX_ES_WIDTH];
+        let mut w2 = [F::ZERO; MAX_ES_WIDTH];
+
+        let u0 = fold_to_grid_finite(x.to_f64(), self.nf0, inv_h0);
+        let u1 = fold_to_grid_finite(y.to_f64(), self.nf1, inv_h1);
+        let u2 = fold_to_grid_finite(z.to_f64(), self.nf2, inv_h2);
+
+        let mut d = eval_axis_support(u0, self.nf0, w, half_w, inv_half_w, self.beta, &mut w0);
+        let start1 = eval_axis_support(u1, self.nf1, w, half_w, inv_half_w, self.beta, &mut w1);
+        let start2 = eval_axis_support(u2, self.nf2, w, half_w, inv_half_w, self.beta, &mut w2);
+
+        let mut acc_re = F::ZERO;
+        let mut acc_im = F::ZERO;
+
+        for &wt0 in &w0[..w] {
+            let plane_base = d * plane_stride;
+            let mut plane_re = F::ZERO;
+            let mut plane_im = F::ZERO;
+            let mut r = start1;
+
+            for &wt1 in &w1[..w] {
+                let row_base = plane_base + r * self.nf2;
+                let row_val =
+                    interp_row_periodic(&grid[row_base..row_base + self.nf2], start2, &w2[..w]);
+
+                plane_re += row_val.re * wt1;
+                plane_im += row_val.im * wt1;
+
+                r += 1;
+                if r == self.nf1 {
+                    r = 0;
+                }
+            }
+
+            acc_re += plane_re * wt0;
+            acc_im += plane_im * wt0;
+
+            d += 1;
+            if d == self.nf0 {
+                d = 0;
+            }
+        }
+
+        Complex::new(acc_re, acc_im)
+    }
+
+    /// Internal per-plane centered mode extraction + separable deconvolution (for `furrier-parallel`).
+    #[doc(hidden)]
+    pub fn extract_deconv_plane(
+        &self,
+        idx0: usize,
+        grid: &[Complex<F>],
+        out_plane: &mut [Complex<F>],
+    ) {
+        let half0 = self.n0 / 2;
+        let half1 = self.n1 / 2;
+        let half2 = self.n2 / 2;
+        let pos2 = self.n2 - half2;
+        let fine_d = if idx0 < half0 {
+            self.nf0 - half0 + idx0
+        } else {
+            idx0 - half0
+        };
+
+        let d0 = self.deconv0[idx0];
+        let plane_base = fine_d * self.nf1 * self.nf2;
+
+        for (idx1, out_row) in out_plane.chunks_exact_mut(self.n2).enumerate() {
+            let fine_r = if idx1 < half1 {
+                self.nf1 - half1 + idx1
+            } else {
+                idx1 - half1
+            };
+
+            let d01 = d0 * self.deconv1[idx1];
+            let row_base = plane_base + fine_r * self.nf2;
+            let grid_row = &grid[row_base..row_base + self.nf2];
+
+            for ((dst, &val), &d2) in out_row[..half2]
+                .iter_mut()
+                .zip(grid_row[self.nf2 - half2..self.nf2].iter())
+                .zip(self.deconv2[..half2].iter())
+            {
+                let d = d01 * d2;
+                *dst = Complex::new(val.re * d, val.im * d);
+            }
+
+            for ((dst, &val), &d2) in out_row[half2..]
+                .iter_mut()
+                .zip(grid_row[..pos2].iter())
+                .zip(self.deconv2[half2..].iter())
+            {
+                let d = d01 * d2;
+                *dst = Complex::new(val.re * d, val.im * d);
+            }
+        }
+    }
+
+    /// Internal centered mode separable deconvolution + fine-grid embedding (for `furrier-parallel`).
+    #[doc(hidden)]
+    pub fn embed_deconv_modes(&self, modes: &[Complex<F>], grid: &mut [Complex<F>]) {
+        let half0 = self.n0 / 2;
+        let half1 = self.n1 / 2;
+        let half2 = self.n2 / 2;
+        let pos2 = self.n2 - half2;
+        let mode_plane_stride = self.n1 * self.n2;
+        let fine_plane_stride = self.nf1 * self.nf2;
+
+        for idx0 in 0..self.n0 {
+            let fine_d = if idx0 < half0 {
+                self.nf0 - half0 + idx0
+            } else {
+                idx0 - half0
+            };
+
+            let d0 = self.deconv0[idx0];
+            let mode_plane = &modes[idx0 * mode_plane_stride..(idx0 + 1) * mode_plane_stride];
+            let grid_plane =
+                &mut grid[fine_d * fine_plane_stride..(fine_d + 1) * fine_plane_stride];
+
+            for idx1 in 0..self.n1 {
+                let fine_r = if idx1 < half1 {
+                    self.nf1 - half1 + idx1
+                } else {
+                    idx1 - half1
+                };
+
+                let d01 = d0 * self.deconv1[idx1];
+                let mode_row = &mode_plane[idx1 * self.n2..(idx1 + 1) * self.n2];
+                let grid_row = &mut grid_plane[fine_r * self.nf2..(fine_r + 1) * self.nf2];
+
+                for ((dst, &val), &d2) in grid_row[self.nf2 - half2..self.nf2]
+                    .iter_mut()
+                    .zip(mode_row[..half2].iter())
+                    .zip(self.deconv2[..half2].iter())
+                {
+                    let d = d01 * d2;
+                    *dst = Complex::new(val.re * d, val.im * d);
+                }
+
+                for ((dst, &val), &d2) in grid_row[..pos2]
+                    .iter_mut()
+                    .zip(mode_row[half2..].iter())
+                    .zip(self.deconv2[half2..].iter())
+                {
+                    let d = d01 * d2;
+                    *dst = Complex::new(val.re * d, val.im * d);
+                }
+            }
+        }
+    }
+
+    /// Execute a 3D Type-1 NUFFT (non-uniform `(x, y, z)` to row-major `(n0, n1, n2)` modes) using caller scratch.
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::LengthMismatch`] if `x`, `y`, `z`, and `strengths` differ in length,
+    ///   or `output.len() != self.num_modes()`.
+    /// - [`FftError::InvalidParameter`] if any coordinate is non-finite.
+    /// - [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::scratch_req`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn type1_with_stack(
+        &self,
+        x: &[F],
+        y: &[F],
+        z: &[F],
+        strengths: &[Complex<F>],
+        output: &mut [Complex<F>],
+        direction: Direction,
+        stack: &mut MemStack,
+    ) -> Result<(), FftError> {
+        if x.len() != y.len() {
+            return Err(FftError::LengthMismatch {
+                expected: x.len(),
+                actual: y.len(),
+            });
+        }
+
+        if x.len() != z.len() {
+            return Err(FftError::LengthMismatch {
+                expected: x.len(),
+                actual: z.len(),
+            });
+        }
+
+        if x.len() != strengths.len() {
+            return Err(FftError::LengthMismatch {
+                expected: x.len(),
+                actual: strengths.len(),
+            });
+        }
+
+        if output.len() != self.num_modes() {
+            return Err(FftError::LengthMismatch {
+                expected: self.num_modes(),
+                actual: output.len(),
+            });
+        }
+
+        if x.is_empty() {
+            output.fill(Complex::new(F::ZERO, F::ZERO));
+            return Ok(());
+        }
+
+        validate_finite(x, "NUFFT coordinates must be finite")?;
+        validate_finite(y, "NUFFT coordinates must be finite")?;
+        validate_finite(z, "NUFFT coordinates must be finite")?;
+        check_stack(stack, self.scratch_req())?;
+
+        let (mut grid, rest) = stack.make_with(self.nf0 * self.nf1 * self.nf2, |_| {
+            Complex::new(F::ZERO, F::ZERO)
+        });
+
+        let inv_h0 = (self.nf0 as f64) / TAU;
+        let inv_h1 = (self.nf1 as f64) / TAU;
+        let inv_h2 = (self.nf2 as f64) / TAU;
+        let nb0 = self.nf0.div_ceil(BIN_WIDTH_3D);
+        let nb1 = self.nf1.div_ceil(BIN_WIDTH_3D);
+        let nb2 = self.nf2.div_ceil(BIN_WIDTH_3D);
+        let num_bins = nb0 * nb1 * nb2;
+        let b_req = bucket_scratch_req(num_bins, x.len());
+
+        // Step 1: Separable 3D SIMD spreading (tile-bucketed for large M).
+        if x.len() >= BUCKET_THRESHOLD && num_bins > 1 && rest.can_hold(b_req) {
+            with_bucketed_order(
+                x.len(),
+                num_bins,
+                rest,
+                |j| {
+                    let b0 = ((fold_to_grid_finite(x[j].to_f64(), self.nf0, inv_h0) as usize)
+                        / BIN_WIDTH_3D)
+                        .min(nb0 - 1);
+                    let b1 = ((fold_to_grid_finite(y[j].to_f64(), self.nf1, inv_h1) as usize)
+                        / BIN_WIDTH_3D)
+                        .min(nb1 - 1);
+                    let b2 = ((fold_to_grid_finite(z[j].to_f64(), self.nf2, inv_h2) as usize)
+                        / BIN_WIDTH_3D)
+                        .min(nb2 - 1);
+                    (b0 * nb1 + b1) * nb2 + b2
+                },
+                |order| {
+                    for &j in order {
+                        self.spread_point_finite(&mut grid, x[j], y[j], z[j], strengths[j]);
+                    }
+                },
+            );
+        } else {
+            for j in 0..x.len() {
+                self.spread_point_finite(&mut grid, x[j], y[j], z[j], strengths[j]);
+            }
+        }
+
+        // Step 2: Unnormalized 3D fine-grid FFT.
+        self.fft.process_with_stack(&mut grid, direction, rest)?;
+
+        // Step 3: Extract centered 3D modes and apply separable ES deconvolution.
+        let plane_len = self.n1 * self.n2;
+        for (idx0, out_plane) in output.chunks_exact_mut(plane_len).enumerate() {
+            self.extract_deconv_plane(idx0, &grid, out_plane);
+        }
+
+        Ok(())
+    }
+
+    /// Execute a 3D Type-1 NUFFT reusing a growable [`FftWorkspace`].
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn type1_with(
+        &self,
+        x: &[F],
+        y: &[F],
+        z: &[F],
+        strengths: &[Complex<F>],
+        output: &mut [Complex<F>],
+        direction: Direction,
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), FftError> {
+        let stack = workspace.stack_for(self.bucketed_scratch_req(x.len()));
+        self.type1_with_stack(x, y, z, strengths, output, direction, stack)
+    }
+
+    /// Execute a 3D Type-1 NUFFT, returning a row-major `Vec` of length `n0 * n1 * n2`.
+    pub fn type1(
+        &self,
+        x: &[F],
+        y: &[F],
+        z: &[F],
+        strengths: &[Complex<F>],
+        direction: Direction,
+    ) -> Result<Vec<Complex<F>>, FftError> {
+        let mut output = vec![Complex::new(F::ZERO, F::ZERO); self.num_modes()];
+        let mut mem = MemBuffer::new(self.bucketed_scratch_req(x.len()));
+
+        self.type1_with_stack(
+            x,
+            y,
+            z,
+            strengths,
+            &mut output,
+            direction,
+            MemStack::new(&mut mem),
+        )?;
+
+        Ok(output)
+    }
+
+    /// Execute a 3D Type-2 NUFFT (row-major `(n0, n1, n2)` modes evaluated at `(x, y, z)`) using caller scratch.
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::LengthMismatch`] if `x`, `y`, `z`, and `output` differ in length,
+    ///   or `modes.len() != self.num_modes()`.
+    /// - [`FftError::InvalidParameter`] if any coordinate is non-finite.
+    /// - [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::scratch_req`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn type2_with_stack(
+        &self,
+        x: &[F],
+        y: &[F],
+        z: &[F],
+        modes: &[Complex<F>],
+        output: &mut [Complex<F>],
+        direction: Direction,
+        stack: &mut MemStack,
+    ) -> Result<(), FftError> {
+        if x.len() != y.len() {
+            return Err(FftError::LengthMismatch {
+                expected: x.len(),
+                actual: y.len(),
+            });
+        }
+
+        if x.len() != z.len() {
+            return Err(FftError::LengthMismatch {
+                expected: x.len(),
+                actual: z.len(),
+            });
+        }
+
+        if modes.len() != self.num_modes() {
+            return Err(FftError::LengthMismatch {
+                expected: self.num_modes(),
+                actual: modes.len(),
+            });
+        }
+
+        if output.len() != x.len() {
+            return Err(FftError::LengthMismatch {
+                expected: x.len(),
+                actual: output.len(),
+            });
+        }
+
+        if x.is_empty() {
+            return Ok(());
+        }
+
+        validate_finite(x, "NUFFT coordinates must be finite")?;
+        validate_finite(y, "NUFFT coordinates must be finite")?;
+        validate_finite(z, "NUFFT coordinates must be finite")?;
+        check_stack(stack, self.scratch_req())?;
+
+        let (mut grid, rest) = stack.make_with(self.nf0 * self.nf1 * self.nf2, |_| {
+            Complex::new(F::ZERO, F::ZERO)
+        });
+
+        // Step 1: Deconvolve centered 3D modes and embed into fine grid.
+        self.embed_deconv_modes(modes, &mut grid);
+
+        // Step 2: Unnormalized 3D fine-grid FFT.
+        self.fft.process_with_stack(&mut grid, direction, rest)?;
+
+        // Step 3: Separable 3D SIMD interpolation (tile-bucketed for large M).
+        let inv_h0 = (self.nf0 as f64) / TAU;
+        let inv_h1 = (self.nf1 as f64) / TAU;
+        let inv_h2 = (self.nf2 as f64) / TAU;
+        let nb0 = self.nf0.div_ceil(BIN_WIDTH_3D);
+        let nb1 = self.nf1.div_ceil(BIN_WIDTH_3D);
+        let nb2 = self.nf2.div_ceil(BIN_WIDTH_3D);
+        let num_bins = nb0 * nb1 * nb2;
+        let b_req = bucket_scratch_req(num_bins, x.len());
+
+        if x.len() >= BUCKET_THRESHOLD && num_bins > 1 && rest.can_hold(b_req) {
+            with_bucketed_order(
+                x.len(),
+                num_bins,
+                rest,
+                |j| {
+                    let b0 = ((fold_to_grid_finite(x[j].to_f64(), self.nf0, inv_h0) as usize)
+                        / BIN_WIDTH_3D)
+                        .min(nb0 - 1);
+                    let b1 = ((fold_to_grid_finite(y[j].to_f64(), self.nf1, inv_h1) as usize)
+                        / BIN_WIDTH_3D)
+                        .min(nb1 - 1);
+                    let b2 = ((fold_to_grid_finite(z[j].to_f64(), self.nf2, inv_h2) as usize)
+                        / BIN_WIDTH_3D)
+                        .min(nb2 - 1);
+                    (b0 * nb1 + b1) * nb2 + b2
+                },
+                |order| {
+                    for &j in order {
+                        output[j] = self.interp_point_finite(&grid, x[j], y[j], z[j]);
+                    }
+                },
+            );
+        } else {
+            for j in 0..x.len() {
+                output[j] = self.interp_point_finite(&grid, x[j], y[j], z[j]);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Execute a 3D Type-2 NUFFT reusing a growable [`FftWorkspace`].
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn type2_with(
+        &self,
+        x: &[F],
+        y: &[F],
+        z: &[F],
+        modes: &[Complex<F>],
+        output: &mut [Complex<F>],
+        direction: Direction,
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), FftError> {
+        let stack = workspace.stack_for(self.bucketed_scratch_req(x.len()));
+        self.type2_with_stack(x, y, z, modes, output, direction, stack)
+    }
+
+    /// Execute a 3D Type-2 NUFFT, returning a `Vec` of `x.len()` evaluations.
+    pub fn type2(
+        &self,
+        x: &[F],
+        y: &[F],
+        z: &[F],
+        modes: &[Complex<F>],
+        direction: Direction,
+    ) -> Result<Vec<Complex<F>>, FftError> {
+        let mut output = vec![Complex::new(F::ZERO, F::ZERO); x.len()];
+        let mut mem = MemBuffer::new(self.bucketed_scratch_req(x.len()));
+
+        self.type2_with_stack(
+            x,
+            y,
+            z,
+            modes,
+            &mut output,
+            direction,
+            MemStack::new(&mut mem),
+        )?;
+
+        Ok(output)
+    }
+}
+
+/// One-shot 3D Type-1 NUFFT (non-uniform `(x, y, z)` to row-major `(n0, n1, n2)` centered modes).
+///
+/// # Errors
+///
+/// Propagates validation errors from [`NufftPlan3D::new`] and [`NufftPlan3D::type1`].
+#[allow(clippy::too_many_arguments)]
+pub fn nufft3d1<F: Float>(
+    x: &[F],
+    y: &[F],
+    z: &[F],
+    strengths: &[Complex<F>],
+    n0: usize,
+    n1: usize,
+    n2: usize,
+    direction: Direction,
+    tol: f64,
+) -> Result<Vec<Complex<F>>, FftError> {
+    let plan = NufftPlan3D::<F>::new(n0, n1, n2, NufftOptions::new(tol))?;
+    plan.type1(x, y, z, strengths, direction)
+}
+
+/// One-shot 3D Type-2 NUFFT (row-major `(n0, n1, n2)` centered modes evaluated at `(x, y, z)`).
+///
+/// # Errors
+///
+/// Propagates validation errors from [`NufftPlan3D::new`] and [`NufftPlan3D::type2`].
+#[allow(clippy::too_many_arguments)]
+pub fn nufft3d2<F: Float>(
+    x: &[F],
+    y: &[F],
+    z: &[F],
+    modes: &[Complex<F>],
+    n0: usize,
+    n1: usize,
+    n2: usize,
+    direction: Direction,
+    tol: f64,
+) -> Result<Vec<Complex<F>>, FftError> {
+    let plan = NufftPlan3D::<F>::new(n0, n1, n2, NufftOptions::new(tol))?;
+    plan.type2(x, y, z, modes, direction)
+}
+
+// ============================================================================
+// Type-3 NUFFT Helpers & 1D / 2D / 3D Entrypoints
+// ============================================================================
+
+/// Bounding-box metadata for one coordinate/frequency axis of a Type-3 transform.
+struct AxisSpan {
+    x0: f64,
+    half_x: f64,
+    s0: f64,
+    half_s: f64,
+}
+
+impl AxisSpan {
+    fn from_slices<F: Float>(x: &[F], s: &[F]) -> Result<Self, FftError> {
+        let mut x_min = x[0].to_f64();
+        let mut x_max = x_min;
+        for &xj in &x[1..] {
+            let v = xj.to_f64();
+            x_min = x_min.min(v);
+            x_max = x_max.max(v);
+        }
+
+        let mut s_min = s[0].to_f64();
+        let mut s_max = s_min;
+        for &sk in &s[1..] {
+            let v = sk.to_f64();
+            s_min = s_min.min(v);
+            s_max = s_max.max(v);
+        }
+
+        let x0 = 0.5 * x_min + 0.5 * x_max;
+        let half_x = 0.5 * (x_max - x_min);
+        let s0 = 0.5 * s_min + 0.5 * s_max;
+        let half_s = 0.5 * (s_max - s_min);
+
+        if !x0.is_finite() || !half_x.is_finite() || !s0.is_finite() || !half_s.is_finite() {
+            return Err(FftError::InvalidParameter {
+                message: "NUFFT Type-3 coordinate spans overflow finite f64 range".into(),
+            });
+        }
+
+        Ok(Self {
+            x0,
+            half_x,
+            s0,
+            half_s,
+        })
+    }
+
+    #[inline]
+    fn is_active(&self) -> bool {
+        self.half_x > 0.0 && self.half_s > 0.0
+    }
+}
+
+/// Rescaling geometry for an active Type-3 axis (`half_x > 0` and `half_s > 0`).
+struct Type3AxisScaling {
+    n_mid: usize,
+    center: f64,
+    x_to_grid: f64,
+    s_to_target: f64,
+}
+
+impl Type3AxisScaling {
+    fn build(span: &AxisSpan, w: usize, oversample: f64) -> Result<Self, FftError> {
+        let half_w = 0.5 * (w as f64);
+        let space_bandwidth = span.half_x * span.half_s;
+        let min_half = (oversample / PI) * space_bandwidth + half_w + 2.0;
+
+        if !min_half.is_finite() || min_half > ((usize::MAX / 8) as f64) {
+            return Err(FftError::SizeOverflow);
+        }
+
+        let half_n_mid = (Float::ceil(min_half) as usize).max(w + 2);
+        let n_mid = half_n_mid.checked_mul(2).ok_or(FftError::SizeOverflow)?;
+
+        let half_grid = (half_n_mid as f64) - half_w - 2.0;
+        let gamma = ((n_mid as f64) / (2.0 * Elementary::sqrt(PI * oversample * half_grid)))
+            * (Elementary::sqrt(span.half_x) / Elementary::sqrt(span.half_s));
+
+        if !gamma.is_finite() || gamma <= 0.0 {
+            return Err(FftError::InvalidParameter {
+                message: "NUFFT Type-3 rescaling parameter underflowed or overflowed".into(),
+            });
+        }
+
+        Ok(Self {
+            n_mid,
+            center: half_n_mid as f64,
+            x_to_grid: (n_mid as f64) / (TAU * gamma),
+            s_to_target: (TAU * gamma) / (n_mid as f64),
+        })
+    }
+}
+
+/// Evaluate `sum_j c_shifted[j] * exp(i * σ * (s[k] - s0) * (x[j] - x0))` on a single active axis.
+#[allow(clippy::too_many_arguments)]
+fn type3_1d_centered<F: Float>(
+    x: &[F],
+    span: &AxisSpan,
+    c_shifted: &[Complex<F>],
+    s: &[F],
+    direction: Direction,
+    options: NufftOptions,
+    stage_tol_divisor: f64,
+) -> Result<Vec<Complex<F>>, FftError> {
+    let stage_tol = (options.tol / stage_tol_divisor).max(f64::MIN_POSITIVE);
+    let stage_opts = NufftOptions {
+        tol: stage_tol,
+        oversample: options.oversample,
+    };
+
+    let (w, beta) = choose_es_params(stage_tol, options.oversample);
+    let half_w = 0.5 * (w as f64);
+    let inv_half_w = 2.0 / (w as f64);
+    let sc = Type3AxisScaling::build(span, w, options.oversample)?;
+
+    let mut g = vec![Complex::new(F::ZERO, F::ZERO); sc.n_mid];
+    let mut weights = [F::ZERO; MAX_ES_WIDTH];
+
+    for (&xj, &cj) in x.iter().zip(c_shifted.iter()) {
+        let u_idx = (xj.to_f64() - span.x0) * sc.x_to_grid + sc.center;
+        let i0_signed = Float::ceil(u_idx - half_w) as isize;
+        let start = i0_signed.clamp(0, (sc.n_mid - w) as isize) as usize;
+        let s0_off = (start as f64) - u_idx;
+
+        eval_es_weights(s0_off, inv_half_w, beta, w, &mut weights);
+        spread_complex_row(&mut g[start..start + w], cj, &weights[..w]);
+    }
+
+    let plan2 = NufftPlan1D::<F>::new(sc.n_mid, stage_opts)?;
+    let mut y_targets = Vec::with_capacity(s.len());
+
+    for &sk in s {
+        y_targets.push(F::from_f64((sk.to_f64() - span.s0) * sc.s_to_target));
+    }
+
+    let mut out = plan2.type2(&y_targets, &g, direction)?;
+    let quad = EsFourierQuad::new(beta);
+
+    for (dst, &sk) in out.iter_mut().zip(s.iter()) {
+        let y_k = (sk.to_f64() - span.s0) * sc.s_to_target;
+        let deconv = 1.0 / (half_w * quad.eval(half_w * y_k));
+        *dst = Complex::new(
+            F::from_f64(dst.re.to_f64() * deconv),
+            F::from_f64(dst.im.to_f64() * deconv),
+        );
+    }
+
+    Ok(out)
+}
+
+/// Evaluate `sum_j c_shifted[j] * exp(i * σ * (s'[k]*x'[j] + t'[k]*y'[j]))` on two active axes.
+#[allow(clippy::too_many_arguments)]
+fn type3_2d_centered<F: Float>(
+    x: &[F],
+    span0: &AxisSpan,
+    y: &[F],
+    span1: &AxisSpan,
+    c_shifted: &[Complex<F>],
+    s: &[F],
+    t: &[F],
+    direction: Direction,
+    options: NufftOptions,
+    stage_tol_divisor: f64,
+) -> Result<Vec<Complex<F>>, FftError> {
+    let spread_tol = (options.tol / stage_tol_divisor).max(f64::MIN_POSITIVE);
+    let plan_tol = (options.tol * 0.5).max(f64::MIN_POSITIVE);
+    let plan_opts = NufftOptions {
+        tol: plan_tol,
+        oversample: options.oversample,
+    };
+
+    let (w, beta) = choose_es_params(spread_tol, options.oversample);
+    let half_w = 0.5 * (w as f64);
+    let inv_half_w = 2.0 / (w as f64);
+
+    let sc0 = Type3AxisScaling::build(span0, w, options.oversample)?;
+    let sc1 = Type3AxisScaling::build(span1, w, options.oversample)?;
+    let total_mid = sc0
+        .n_mid
+        .checked_mul(sc1.n_mid)
+        .ok_or(FftError::SizeOverflow)?;
+
+    let mut g = vec![Complex::new(F::ZERO, F::ZERO); total_mid];
+    let mut w0 = [F::ZERO; MAX_ES_WIDTH];
+    let mut w1 = [F::ZERO; MAX_ES_WIDTH];
+
+    for j in 0..x.len() {
+        let u0 = (x[j].to_f64() - span0.x0) * sc0.x_to_grid + sc0.center;
+        let u1 = (y[j].to_f64() - span1.x0) * sc1.x_to_grid + sc1.center;
+
+        let start0 =
+            (Float::ceil(u0 - half_w) as isize).clamp(0, (sc0.n_mid - w) as isize) as usize;
+        let start1 =
+            (Float::ceil(u1 - half_w) as isize).clamp(0, (sc1.n_mid - w) as isize) as usize;
+
+        eval_es_weights((start0 as f64) - u0, inv_half_w, beta, w, &mut w0);
+        eval_es_weights((start1 as f64) - u1, inv_half_w, beta, w, &mut w1);
+
+        let cj = c_shifted[j];
+
+        for (m0, &wt0) in w0[..w].iter().enumerate() {
+            let c_row = Complex::new(cj.re * wt0, cj.im * wt0);
+            let row_base = (start0 + m0) * sc1.n_mid + start1;
+            spread_complex_row(&mut g[row_base..row_base + w], c_row, &w1[..w]);
+        }
+    }
+
+    let plan2 = NufftPlan2D::<F>::new(sc0.n_mid, sc1.n_mid, plan_opts)?;
+    let mut y0_targets = Vec::with_capacity(s.len());
+    let mut y1_targets = Vec::with_capacity(t.len());
+
+    for k in 0..s.len() {
+        y0_targets.push(F::from_f64((s[k].to_f64() - span0.s0) * sc0.s_to_target));
+        y1_targets.push(F::from_f64((t[k].to_f64() - span1.s0) * sc1.s_to_target));
+    }
+
+    let mut out = plan2.type2(&y0_targets, &y1_targets, &g, direction)?;
+    let quad = EsFourierQuad::new(beta);
+
+    for k in 0..s.len() {
+        let y0_k = (s[k].to_f64() - span0.s0) * sc0.s_to_target;
+        let y1_k = (t[k].to_f64() - span1.s0) * sc1.s_to_target;
+        let deconv =
+            1.0 / ((half_w * quad.eval(half_w * y0_k)) * (half_w * quad.eval(half_w * y1_k)));
+
+        out[k] = Complex::new(
+            F::from_f64(out[k].re.to_f64() * deconv),
+            F::from_f64(out[k].im.to_f64() * deconv),
+        );
+    }
+
+    Ok(out)
 }
 
 /// One-shot 1D Type-3 NUFFT (non-uniform source points `x` to arbitrary target frequencies `targets`).
@@ -909,21 +2820,8 @@ pub fn nufft1d3_with_options<F: Float>(
         });
     }
 
-    for &xj in x {
-        if !xj.is_finite() {
-            return Err(FftError::InvalidParameter {
-                message: "NUFFT source coordinates must be finite".into(),
-            });
-        }
-    }
-
-    for &sk in targets {
-        if !sk.is_finite() {
-            return Err(FftError::InvalidParameter {
-                message: "NUFFT target frequencies must be finite".into(),
-            });
-        }
-    }
+    validate_finite(x, "NUFFT source coordinates must be finite")?;
+    validate_finite(targets, "NUFFT target frequencies must be finite")?;
 
     if targets.is_empty() {
         return Ok(Vec::new());
@@ -933,157 +2831,408 @@ pub fn nufft1d3_with_options<F: Float>(
         return Ok(vec![Complex::new(F::ZERO, F::ZERO); targets.len()]);
     }
 
-    // Compute bounding intervals [x_min, x_max] and [s_min, s_max] in f64.
-    let mut x_min = x[0].to_f64();
-    let mut x_max = x_min;
-    for &xj in &x[1..] {
-        let v = xj.to_f64();
-        x_min = x_min.min(v);
-        x_max = x_max.max(v);
-    }
+    let span = AxisSpan::from_slices(x, targets)?;
 
-    let mut s_min = targets[0].to_f64();
-    let mut s_max = s_min;
-    for &sk in &targets[1..] {
-        let v = sk.to_f64();
-        s_min = s_min.min(v);
-        s_max = s_max.max(v);
-    }
-
-    let x0 = 0.5 * x_min + 0.5 * x_max;
-    let half_x = 0.5 * (x_max - x_min);
-    let s0 = 0.5 * s_min + 0.5 * s_max;
-    let half_s = 0.5 * (s_max - s_min);
-
-    if !x0.is_finite() || !half_x.is_finite() || !s0.is_finite() || !half_s.is_finite() {
-        return Err(FftError::InvalidParameter {
-            message: "NUFFT Type-3 coordinate spans overflow finite f64 range".into(),
-        });
-    }
-
-    // Degenerate case 1: all source points coincide (X == 0).
-    if half_x == 0.0 {
+    // Degenerate case: zero source span or zero target span factors in O(M + K).
+    if !span.is_active() {
         let mut sum_re = 0.0_f64;
         let mut sum_im = 0.0_f64;
 
-        for &cj in strengths {
-            sum_re += cj.re.to_f64();
-            sum_im += cj.im.to_f64();
+        for (&xj, &cj) in x.iter().zip(strengths.iter()) {
+            let phase = cis_f64(span.s0 * (xj.to_f64() - span.x0), direction);
+            let prod = Complex::new(cj.re.to_f64(), cj.im.to_f64()) * phase;
+            sum_re += prod.re;
+            sum_im += prod.im;
         }
 
         let total = Complex::new(sum_re, sum_im);
         let mut out = Vec::with_capacity(targets.len());
 
         for &sk in targets {
-            let phase = cis_f64(sk.to_f64() * x0, direction);
-            let z = total * phase;
+            let z = total * cis_f64(sk.to_f64() * span.x0, direction);
             out.push(Complex::new(F::from_f64(z.re), F::from_f64(z.im)));
         }
 
         return Ok(out);
     }
 
-    // Degenerate case 2: all target frequencies coincide (S == 0).
-    if half_s == 0.0 {
-        let mut sum_re = 0.0_f64;
-        let mut sum_im = 0.0_f64;
-
-        for (&xj, &cj) in x.iter().zip(strengths.iter()) {
-            let phase = cis_f64(s0 * xj.to_f64(), direction);
-            let c64 = Complex::new(cj.re.to_f64(), cj.im.to_f64());
-            let prod = c64 * phase;
-            sum_re += prod.re;
-            sum_im += prod.im;
-        }
-
-        let val = Complex::new(F::from_f64(sum_re), F::from_f64(sum_im));
-
-        return Ok(vec![val; targets.len()]);
+    let mut c_shifted = Vec::with_capacity(x.len());
+    for (&xj, &cj) in x.iter().zip(strengths.iter()) {
+        let phase = cis_f64(span.s0 * (xj.to_f64() - span.x0), direction);
+        let z = Complex::new(cj.re.to_f64(), cj.im.to_f64()) * phase;
+        c_shifted.push(Complex::new(F::from_f64(z.re), F::from_f64(z.im)));
     }
 
-    // Two-stage composition (spread + Type-2 NUFFT): halve per-stage tolerance so combined
-    // error meets the requested tolerance comfortably.
-    let stage_tol = (options.tol * 0.5).max(f64::MIN_POSITIVE);
-    let stage_opts = NufftOptions {
-        tol: stage_tol,
-        oversample: options.oversample,
-    };
+    let mut out = type3_1d_centered(x, &span, &c_shifted, targets, direction, options, 2.0)?;
 
-    let (w, beta) = choose_es_params(stage_tol, options.oversample);
-    let half_w = 0.5 * (w as f64);
-    let inv_half_w = 2.0 / (w as f64);
-
-    // Choose even intermediate mode grid N_mid satisfying both spatial non-wrap
-    // and frequency oversampling: N_mid / 2 >= (σ_os / π) * X * S + w / 2 + 2.
-    let space_bandwidth = half_x * half_s;
-    let min_half = (options.oversample / PI) * space_bandwidth + half_w + 2.0;
-
-    if !min_half.is_finite() || min_half > ((usize::MAX / 8) as f64) {
-        return Err(FftError::SizeOverflow);
+    for (dst, &sk) in out.iter_mut().zip(targets.iter()) {
+        let post = cis_f64(sk.to_f64() * span.x0, direction);
+        let z = Complex::new(dst.re.to_f64(), dst.im.to_f64()) * post;
+        *dst = Complex::new(F::from_f64(z.re), F::from_f64(z.im));
     }
 
-    let half_n_mid = (Float::ceil(min_half) as usize).max(w + 2);
-    let n_mid = half_n_mid.checked_mul(2).ok_or(FftError::SizeOverflow)?;
+    Ok(out)
+}
 
-    // Balanced rescaling factor γ = sqrt(γ_min * γ_max) without intermediate X / S overflow.
-    let half_grid = (half_n_mid as f64) - half_w - 2.0;
-    let gamma = ((n_mid as f64) / (2.0 * Elementary::sqrt(PI * options.oversample * half_grid)))
-        * (Elementary::sqrt(half_x) / Elementary::sqrt(half_s));
+/// One-shot 2D Type-3 NUFFT (non-uniform `(x, y)` to arbitrary target frequencies `(s, t)`).
+///
+/// Computes:
+///
+/// ```text
+/// f[k] = sum_{j=0}^{M-1} strengths[j] * exp(i * σ * (s[k] * x[j] + t[k] * y[j]))
+/// ```
+///
+/// # Errors
+///
+/// - [`FftError::LengthMismatch`] if `x`, `y`, and `strengths` differ in length, or `s.len() != t.len()`.
+/// - [`FftError::InvalidParameter`] if `tol` is outside `(0, 1)` or any coordinate/frequency is non-finite.
+/// - [`FftError::SizeOverflow`] if the intermediate grid overflows `usize`.
+#[allow(clippy::too_many_arguments)]
+pub fn nufft2d3<F: Float>(
+    x: &[F],
+    y: &[F],
+    strengths: &[Complex<F>],
+    s: &[F],
+    t: &[F],
+    direction: Direction,
+    tol: f64,
+) -> Result<Vec<Complex<F>>, FftError> {
+    nufft2d3_with_options(x, y, strengths, s, t, direction, NufftOptions::new(tol))
+}
 
-    if !gamma.is_finite() || gamma <= 0.0 {
-        return Err(FftError::InvalidParameter {
-            message: "NUFFT Type-3 rescaling parameter underflowed or overflowed".into(),
+/// One-shot 2D Type-3 NUFFT with explicit [`NufftOptions`].
+///
+/// See [`nufft2d3`] for the mathematical definition and error conditions.
+#[allow(clippy::too_many_arguments)]
+pub fn nufft2d3_with_options<F: Float>(
+    x: &[F],
+    y: &[F],
+    strengths: &[Complex<F>],
+    s: &[F],
+    t: &[F],
+    direction: Direction,
+    options: NufftOptions,
+) -> Result<Vec<Complex<F>>, FftError> {
+    validate_options(options)?;
+
+    if x.len() != y.len() {
+        return Err(FftError::LengthMismatch {
+            expected: x.len(),
+            actual: y.len(),
         });
     }
 
-    let x_to_grid = (n_mid as f64) / (TAU * gamma);
-    let s_to_target = (TAU * gamma) / (n_mid as f64);
+    if x.len() != strengths.len() {
+        return Err(FftError::LengthMismatch {
+            expected: x.len(),
+            actual: strengths.len(),
+        });
+    }
 
-    // Step 1: Pre-phase-shift by exp(i * σ * s_0 * x'_j) and spread onto centered grid g[0..n_mid]
-    // where index `idx` represents mode l = idx - n_mid / 2 (no wrap-around by construction).
-    let mut g = vec![Complex::new(F::ZERO, F::ZERO); n_mid];
-    let center = half_n_mid as f64;
+    if s.len() != t.len() {
+        return Err(FftError::LengthMismatch {
+            expected: s.len(),
+            actual: t.len(),
+        });
+    }
 
-    for (&xj, &cj) in x.iter().zip(strengths.iter()) {
-        let xp = xj.to_f64() - x0;
-        let phase = cis_f64(s0 * xp, direction);
-        let c64 = Complex::new(cj.re.to_f64(), cj.im.to_f64()) * phase;
-        let c_shifted = Complex::new(F::from_f64(c64.re), F::from_f64(c64.im));
+    validate_finite(x, "NUFFT source coordinates must be finite")?;
+    validate_finite(y, "NUFFT source coordinates must be finite")?;
+    validate_finite(s, "NUFFT target frequencies must be finite")?;
+    validate_finite(t, "NUFFT target frequencies must be finite")?;
 
-        let u_idx = xp * x_to_grid + center;
-        let i0_signed = Float::ceil(u_idx - half_w) as isize;
-        let start = i0_signed.clamp(0, (n_mid - w) as isize) as usize;
-        let s0_off = (start as f64) - u_idx;
+    if s.is_empty() {
+        return Ok(Vec::new());
+    }
 
-        for (m, slot) in g[start..start + w].iter_mut().enumerate() {
-            let z = (s0_off + (m as f64)) * inv_half_w;
-            let weight = F::from_f64(es_kernel(z, beta));
-            *slot += Complex::new(c_shifted.re * weight, c_shifted.im * weight);
+    if x.is_empty() {
+        return Ok(vec![Complex::new(F::ZERO, F::ZERO); s.len()]);
+    }
+
+    let span0 = AxisSpan::from_slices(x, s)?;
+    let span1 = AxisSpan::from_slices(y, t)?;
+
+    // Pre-phase-shift sources by exp(i * σ * (s0 * x' + t0 * y')).
+    let mut c_shifted = Vec::with_capacity(x.len());
+    for j in 0..x.len() {
+        let angle = span0.s0 * (x[j].to_f64() - span0.x0) + span1.s0 * (y[j].to_f64() - span1.x0);
+        let z = Complex::new(strengths[j].re.to_f64(), strengths[j].im.to_f64())
+            * cis_f64(angle, direction);
+        c_shifted.push(Complex::new(F::from_f64(z.re), F::from_f64(z.im)));
+    }
+
+    let mut out = match (span0.is_active(), span1.is_active()) {
+        (false, false) => {
+            let mut sum_re = 0.0_f64;
+            let mut sum_im = 0.0_f64;
+            for &z in &c_shifted {
+                sum_re += z.re.to_f64();
+                sum_im += z.im.to_f64();
+            }
+            vec![Complex::new(F::from_f64(sum_re), F::from_f64(sum_im)); s.len()]
         }
+        (true, false) => type3_1d_centered(x, &span0, &c_shifted, s, direction, options, 2.0)?,
+        (false, true) => type3_1d_centered(y, &span1, &c_shifted, t, direction, options, 2.0)?,
+        (true, true) => type3_2d_centered(
+            x, &span0, y, &span1, &c_shifted, s, t, direction, options, 4.0,
+        )?,
+    };
+
+    // Post-phase-shift by exp(i * σ * (s[k] * x0 + t[k] * y0)).
+    for k in 0..s.len() {
+        let angle = s[k].to_f64() * span0.x0 + t[k].to_f64() * span1.x0;
+        let z = Complex::new(out[k].re.to_f64(), out[k].im.to_f64()) * cis_f64(angle, direction);
+        out[k] = Complex::new(F::from_f64(z.re), F::from_f64(z.im));
     }
 
-    // Step 2: Evaluate g[l] at rescaled frequencies y_k = (2π * γ / N_mid) * (s_k - s_0) via Type 2.
-    let plan2 = NufftPlan1D::<F>::new(n_mid, stage_opts)?;
-    let mut y_targets = Vec::with_capacity(targets.len());
+    Ok(out)
+}
 
-    for &sk in targets {
-        let sp = sk.to_f64() - s0;
-        y_targets.push(F::from_f64(sp * s_to_target));
+/// One-shot 3D Type-3 NUFFT (non-uniform `(x, y, z)` to arbitrary target frequencies `(s, t, u)`).
+///
+/// Computes:
+///
+/// ```text
+/// f[k] = sum_{j=0}^{M-1} strengths[j] * exp(i * σ * (s[k] * x[j] + t[k] * y[j] + u[k] * z[j]))
+/// ```
+///
+/// # Errors
+///
+/// - [`FftError::LengthMismatch`] if source slices or target slices have mismatched lengths.
+/// - [`FftError::InvalidParameter`] if `tol` is outside `(0, 1)` or any coordinate/frequency is non-finite.
+/// - [`FftError::SizeOverflow`] if the intermediate grid overflows `usize`.
+#[allow(clippy::too_many_arguments)]
+pub fn nufft3d3<F: Float>(
+    x: &[F],
+    y: &[F],
+    z: &[F],
+    strengths: &[Complex<F>],
+    s: &[F],
+    t: &[F],
+    u: &[F],
+    direction: Direction,
+    tol: f64,
+) -> Result<Vec<Complex<F>>, FftError> {
+    nufft3d3_with_options(
+        x,
+        y,
+        z,
+        strengths,
+        s,
+        t,
+        u,
+        direction,
+        NufftOptions::new(tol),
+    )
+}
+
+/// One-shot 3D Type-3 NUFFT with explicit [`NufftOptions`].
+///
+/// See [`nufft3d3`] for the mathematical definition and error conditions.
+#[allow(clippy::too_many_arguments)]
+pub fn nufft3d3_with_options<F: Float>(
+    x: &[F],
+    y: &[F],
+    z: &[F],
+    strengths: &[Complex<F>],
+    s: &[F],
+    t: &[F],
+    u: &[F],
+    direction: Direction,
+    options: NufftOptions,
+) -> Result<Vec<Complex<F>>, FftError> {
+    validate_options(options)?;
+
+    if x.len() != y.len() {
+        return Err(FftError::LengthMismatch {
+            expected: x.len(),
+            actual: y.len(),
+        });
     }
 
-    let mut out = plan2.type2(&y_targets, &g, direction)?;
+    if x.len() != z.len() {
+        return Err(FftError::LengthMismatch {
+            expected: x.len(),
+            actual: z.len(),
+        });
+    }
 
-    // Step 3: Post-deconvolve by 1 / ((w / 2) * ψ̂((w / 2) * y_k)) and apply post-phase exp(i * σ * s_k * x_0).
-    let quad = EsFourierQuad::new(beta);
+    if x.len() != strengths.len() {
+        return Err(FftError::LengthMismatch {
+            expected: x.len(),
+            actual: strengths.len(),
+        });
+    }
 
-    for (dst, &sk) in out.iter_mut().zip(targets.iter()) {
-        let s64 = sk.to_f64();
-        let y_k = (s64 - s0) * s_to_target;
-        let deconv = 1.0 / (half_w * quad.eval(half_w * y_k));
-        let post = cis_f64(s64 * x0, direction);
+    if s.len() != t.len() {
+        return Err(FftError::LengthMismatch {
+            expected: s.len(),
+            actual: t.len(),
+        });
+    }
 
-        let cur = Complex::new(dst.re.to_f64() * deconv, dst.im.to_f64() * deconv) * post;
-        *dst = Complex::new(F::from_f64(cur.re), F::from_f64(cur.im));
+    if s.len() != u.len() {
+        return Err(FftError::LengthMismatch {
+            expected: s.len(),
+            actual: u.len(),
+        });
+    }
+
+    validate_finite(x, "NUFFT source coordinates must be finite")?;
+    validate_finite(y, "NUFFT source coordinates must be finite")?;
+    validate_finite(z, "NUFFT source coordinates must be finite")?;
+    validate_finite(s, "NUFFT target frequencies must be finite")?;
+    validate_finite(t, "NUFFT target frequencies must be finite")?;
+    validate_finite(u, "NUFFT target frequencies must be finite")?;
+
+    if s.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if x.is_empty() {
+        return Ok(vec![Complex::new(F::ZERO, F::ZERO); s.len()]);
+    }
+
+    let span0 = AxisSpan::from_slices(x, s)?;
+    let span1 = AxisSpan::from_slices(y, t)?;
+    let span2 = AxisSpan::from_slices(z, u)?;
+
+    // Pre-phase-shift sources by exp(i * σ * (s0 * x' + t0 * y' + u0 * z')).
+    let mut c_shifted = Vec::with_capacity(x.len());
+    for j in 0..x.len() {
+        let angle = span0.s0 * (x[j].to_f64() - span0.x0)
+            + span1.s0 * (y[j].to_f64() - span1.x0)
+            + span2.s0 * (z[j].to_f64() - span2.x0);
+        let val = Complex::new(strengths[j].re.to_f64(), strengths[j].im.to_f64())
+            * cis_f64(angle, direction);
+        c_shifted.push(Complex::new(F::from_f64(val.re), F::from_f64(val.im)));
+    }
+
+    let mut out = match (span0.is_active(), span1.is_active(), span2.is_active()) {
+        (false, false, false) => {
+            let mut sum_re = 0.0_f64;
+            let mut sum_im = 0.0_f64;
+            for &val in &c_shifted {
+                sum_re += val.re.to_f64();
+                sum_im += val.im.to_f64();
+            }
+            vec![Complex::new(F::from_f64(sum_re), F::from_f64(sum_im)); s.len()]
+        }
+        (true, false, false) => {
+            type3_1d_centered(x, &span0, &c_shifted, s, direction, options, 2.0)?
+        }
+        (false, true, false) => {
+            type3_1d_centered(y, &span1, &c_shifted, t, direction, options, 2.0)?
+        }
+        (false, false, true) => {
+            type3_1d_centered(z, &span2, &c_shifted, u, direction, options, 2.0)?
+        }
+        (true, true, false) => type3_2d_centered(
+            x, &span0, y, &span1, &c_shifted, s, t, direction, options, 4.0,
+        )?,
+        (true, false, true) => type3_2d_centered(
+            x, &span0, z, &span2, &c_shifted, s, u, direction, options, 4.0,
+        )?,
+        (false, true, true) => type3_2d_centered(
+            y, &span1, z, &span2, &c_shifted, t, u, direction, options, 4.0,
+        )?,
+        (true, true, true) => {
+            let spread_tol = (options.tol / 6.0).max(f64::MIN_POSITIVE);
+            let plan_tol = (options.tol * 0.5).max(f64::MIN_POSITIVE);
+            let plan_opts = NufftOptions {
+                tol: plan_tol,
+                oversample: options.oversample,
+            };
+
+            let (w, beta) = choose_es_params(spread_tol, options.oversample);
+            let half_w = 0.5 * (w as f64);
+            let inv_half_w = 2.0 / (w as f64);
+
+            let sc0 = Type3AxisScaling::build(&span0, w, options.oversample)?;
+            let sc1 = Type3AxisScaling::build(&span1, w, options.oversample)?;
+            let sc2 = Type3AxisScaling::build(&span2, w, options.oversample)?;
+            let plane_stride = sc1
+                .n_mid
+                .checked_mul(sc2.n_mid)
+                .ok_or(FftError::SizeOverflow)?;
+            let total_mid = sc0
+                .n_mid
+                .checked_mul(plane_stride)
+                .ok_or(FftError::SizeOverflow)?;
+
+            let mut g = vec![Complex::new(F::ZERO, F::ZERO); total_mid];
+            let mut w0 = [F::ZERO; MAX_ES_WIDTH];
+            let mut w1 = [F::ZERO; MAX_ES_WIDTH];
+            let mut w2 = [F::ZERO; MAX_ES_WIDTH];
+
+            for j in 0..x.len() {
+                let u0 = (x[j].to_f64() - span0.x0) * sc0.x_to_grid + sc0.center;
+                let u1 = (y[j].to_f64() - span1.x0) * sc1.x_to_grid + sc1.center;
+                let u2 = (z[j].to_f64() - span2.x0) * sc2.x_to_grid + sc2.center;
+
+                let start0 =
+                    (Float::ceil(u0 - half_w) as isize).clamp(0, (sc0.n_mid - w) as isize) as usize;
+                let start1 =
+                    (Float::ceil(u1 - half_w) as isize).clamp(0, (sc1.n_mid - w) as isize) as usize;
+                let start2 =
+                    (Float::ceil(u2 - half_w) as isize).clamp(0, (sc2.n_mid - w) as isize) as usize;
+
+                eval_es_weights((start0 as f64) - u0, inv_half_w, beta, w, &mut w0);
+                eval_es_weights((start1 as f64) - u1, inv_half_w, beta, w, &mut w1);
+                eval_es_weights((start2 as f64) - u2, inv_half_w, beta, w, &mut w2);
+
+                let cj = c_shifted[j];
+
+                for (m0, &wt0) in w0[..w].iter().enumerate() {
+                    let c0 = Complex::new(cj.re * wt0, cj.im * wt0);
+                    let plane_base = (start0 + m0) * plane_stride;
+
+                    for (m1, &wt1) in w1[..w].iter().enumerate() {
+                        let c01 = Complex::new(c0.re * wt1, c0.im * wt1);
+                        let row_base = plane_base + (start1 + m1) * sc2.n_mid + start2;
+                        spread_complex_row(&mut g[row_base..row_base + w], c01, &w2[..w]);
+                    }
+                }
+            }
+
+            let plan2 = NufftPlan3D::<F>::new(sc0.n_mid, sc1.n_mid, sc2.n_mid, plan_opts)?;
+            let mut y0_targets = Vec::with_capacity(s.len());
+            let mut y1_targets = Vec::with_capacity(t.len());
+            let mut y2_targets = Vec::with_capacity(u.len());
+
+            for k in 0..s.len() {
+                y0_targets.push(F::from_f64((s[k].to_f64() - span0.s0) * sc0.s_to_target));
+                y1_targets.push(F::from_f64((t[k].to_f64() - span1.s0) * sc1.s_to_target));
+                y2_targets.push(F::from_f64((u[k].to_f64() - span2.s0) * sc2.s_to_target));
+            }
+
+            let mut res = plan2.type2(&y0_targets, &y1_targets, &y2_targets, &g, direction)?;
+            let quad = EsFourierQuad::new(beta);
+
+            for k in 0..s.len() {
+                let y0_k = (s[k].to_f64() - span0.s0) * sc0.s_to_target;
+                let y1_k = (t[k].to_f64() - span1.s0) * sc1.s_to_target;
+                let y2_k = (u[k].to_f64() - span2.s0) * sc2.s_to_target;
+                let deconv = 1.0
+                    / ((half_w * quad.eval(half_w * y0_k))
+                        * (half_w * quad.eval(half_w * y1_k))
+                        * (half_w * quad.eval(half_w * y2_k)));
+
+                res[k] = Complex::new(
+                    F::from_f64(res[k].re.to_f64() * deconv),
+                    F::from_f64(res[k].im.to_f64() * deconv),
+                );
+            }
+
+            res
+        }
+    };
+
+    // Post-phase-shift by exp(i * σ * (s[k] * x0 + t[k] * y0 + u[k] * z0)).
+    for k in 0..s.len() {
+        let angle = s[k].to_f64() * span0.x0 + t[k].to_f64() * span1.x0 + u[k].to_f64() * span2.x0;
+        let val = Complex::new(out[k].re.to_f64(), out[k].im.to_f64()) * cis_f64(angle, direction);
+        out[k] = Complex::new(F::from_f64(val.re), F::from_f64(val.im));
     }
 
     Ok(out)
@@ -1113,7 +3262,6 @@ mod tests {
             let quad = EsFourierQuad::new(beta);
             let got = quad.eval(xi);
 
-            // Kahan-compensated composite Simpson's rule in θ ∈ [0, π/2] to eliminate summation drift.
             let steps = 2000usize;
             let dtheta = FRAC_PI_2 / (steps as f64);
             let integrand = |theta: f64| {
@@ -1156,16 +3304,12 @@ mod tests {
         // Spread a single unit impulse at x0 = 0.37 and verify that after FFT + deconv
         // every mode k matches exp(-i * k * x0) to < 1e-13.
         let x0 = 0.37_f64;
-        let u = fold_to_grid(x0, nf, inv_h).unwrap();
-        let i0 = Float::ceil(u - half_w) as isize;
-        let s0 = (i0 as f64) - u;
+        let u = fold_to_grid_finite(x0, nf, inv_h);
+        let mut weights = [0.0_f64; MAX_ES_WIDTH];
+        let start = eval_axis_support(u, nf, w, half_w, inv_half_w, plan.beta, &mut weights);
 
         let mut grid = vec![Complex64::new(0.0, 0.0); nf];
-        for m in 0..w {
-            let idx = (i0 + (m as isize)).rem_euclid(nf as isize) as usize;
-            let z = (s0 + (m as f64)) * inv_half_w;
-            grid[idx].re += es_kernel(z, plan.beta);
-        }
+        spread_row_periodic(&mut grid, start, Complex64::new(1.0, 0.0), &weights[..w]);
 
         plan.fft.forward_in_place(&mut grid).unwrap();
 

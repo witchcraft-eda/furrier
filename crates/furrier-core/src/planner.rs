@@ -16,7 +16,9 @@ use broomstick_core::Float;
 
 use crate::{CztPlan, DctNorm, DctPlan, DctType, DstPlan, DstType, FftError, FftPlan, RfftPlan};
 #[cfg(feature = "std")]
-use crate::{DctPlan2D, DstPlan2D, FftPlan2D, FftPlan3D, RfftPlan2D, RfftPlan3D};
+use crate::{
+    DctPlan2D, DctPlanNd, DstPlan2D, DstPlanNd, FftPlan2D, FftPlan3D, RfftPlan2D, RfftPlan3D,
+};
 
 #[cfg(feature = "std")]
 const DEFAULT_MAX_CACHED_PLANS: usize = 256;
@@ -329,6 +331,12 @@ pub fn rfftfreq_hz<F: Float>(n: usize, sample_rate_hz: F) -> Result<Vec<F>, FftE
     Ok((0..=n / 2).map(|k| F::from_f64((k as f64) * df)).collect())
 }
 
+#[cfg(feature = "std")]
+type DctNdCacheKey = (Vec<usize>, Vec<usize>, DctType, DctNorm);
+
+#[cfg(feature = "std")]
+type DstNdCacheKey = (Vec<usize>, Vec<usize>, DstType, DctNorm);
+
 /// Unified, thread-safe, byte-budgeted LRU cache for 1D/2D/3D/ND complex FFT, real FFT,
 /// DCT, and DST plans.
 ///
@@ -350,6 +358,8 @@ pub struct Planner<F: Float> {
     dst_1d: LruPlanCache<(usize, DstType, DctNorm), DstPlan<F>>,
     dct_2d: LruPlanCache<(usize, usize, DctType, DctNorm), DctPlan2D<F>>,
     dst_2d: LruPlanCache<(usize, usize, DstType, DctNorm), DstPlan2D<F>>,
+    dct_nd: LruPlanCache<DctNdCacheKey, DctPlanNd<F>>,
+    dst_nd: LruPlanCache<DstNdCacheKey, DstPlanNd<F>>,
 }
 
 #[cfg(feature = "std")]
@@ -390,6 +400,8 @@ impl<F: Float> Planner<F> {
             dst_1d: LruPlanCache::new(max_entries, max_bytes),
             dct_2d: LruPlanCache::new(max_entries, max_bytes),
             dst_2d: LruPlanCache::new(max_entries, max_bytes),
+            dct_nd: LruPlanCache::new(max_entries, max_bytes),
+            dst_nd: LruPlanCache::new(max_entries, max_bytes),
         }
     }
 
@@ -580,6 +592,58 @@ impl<F: Float> Planner<F> {
         )
     }
 
+    /// Retrieve or build a cached arbitrary-rank N-dimensional DCT plan over all axes.
+    pub fn plan_dct_nd(
+        &self,
+        shape: &[usize],
+        dct_type: DctType,
+        norm: DctNorm,
+    ) -> Result<Arc<DctPlanNd<F>>, FftError> {
+        let axes: Vec<usize> = (0..shape.len()).collect();
+        self.plan_dct_nd_axes(shape, &axes, dct_type, norm)
+    }
+
+    /// Retrieve or build a cached axis-selective N-dimensional DCT plan.
+    pub fn plan_dct_nd_axes(
+        &self,
+        shape: &[usize],
+        axes: &[usize],
+        dct_type: DctType,
+        norm: DctNorm,
+    ) -> Result<Arc<DctPlanNd<F>>, FftError> {
+        self.dct_nd.get_or_try_insert(
+            (shape.to_vec(), axes.to_vec(), dct_type, norm),
+            || DctPlanNd::new_axes(shape, axes, dct_type, norm),
+            DctPlanNd::estimated_bytes,
+        )
+    }
+
+    /// Retrieve or build a cached arbitrary-rank N-dimensional DST plan over all axes.
+    pub fn plan_dst_nd(
+        &self,
+        shape: &[usize],
+        dst_type: DstType,
+        norm: DctNorm,
+    ) -> Result<Arc<DstPlanNd<F>>, FftError> {
+        let axes: Vec<usize> = (0..shape.len()).collect();
+        self.plan_dst_nd_axes(shape, &axes, dst_type, norm)
+    }
+
+    /// Retrieve or build a cached axis-selective N-dimensional DST plan.
+    pub fn plan_dst_nd_axes(
+        &self,
+        shape: &[usize],
+        axes: &[usize],
+        dst_type: DstType,
+        norm: DctNorm,
+    ) -> Result<Arc<DstPlanNd<F>>, FftError> {
+        self.dst_nd.get_or_try_insert(
+            (shape.to_vec(), axes.to_vec(), dst_type, norm),
+            || DstPlanNd::new_axes(shape, axes, dst_type, norm),
+            DstPlanNd::estimated_bytes,
+        )
+    }
+
     /// Number of currently cached 1D complex FFT plans.
     #[must_use]
     pub fn cached_fft_1d(&self) -> usize {
@@ -607,6 +671,8 @@ impl<F: Float> Planner<F> {
             + self.dst_1d.total_bytes()
             + self.dct_2d.total_bytes()
             + self.dst_2d.total_bytes()
+            + self.dct_nd.total_bytes()
+            + self.dst_nd.total_bytes()
     }
 
     /// Evict all cached plans across every transform family.
@@ -623,6 +689,8 @@ impl<F: Float> Planner<F> {
         self.dst_1d.clear();
         self.dct_2d.clear();
         self.dst_2d.clear();
+        self.dct_nd.clear();
+        self.dst_nd.clear();
     }
 }
 

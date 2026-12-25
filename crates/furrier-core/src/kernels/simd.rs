@@ -82,6 +82,13 @@ pub(crate) trait SimdVec: Copy {
     unsafe fn gather_complex<const STRIDE: usize>(
         ptr: *const Complex<Self::Scalar>,
     ) -> (Self, Self);
+
+    /// Evaluate the Exponential-of-Semicircle kernel `exp(beta * (sqrt(1 - z^2) - 1))`
+    /// where `1 - z^2 > 0`, returning `0` outside the support `|z| >= 1`.
+    unsafe fn es_kernel_vec(z: Self, beta: Self) -> Self;
+
+    /// Horizontal sum of all `LANES` scalar lanes.
+    unsafe fn hsum(self) -> Self::Scalar;
 }
 
 // ============================================================================
@@ -91,12 +98,16 @@ pub(crate) trait SimdVec: Copy {
 #[cfg(target_arch = "aarch64")]
 mod arch_neon {
     use core::arch::aarch64::{
-        float32x4_t, float32x4x2_t, float64x2_t, float64x2x2_t, vaddq_f32, vaddq_f64, vcombine_f32,
-        vdupq_n_f32, vdupq_n_f64, vextq_f32, vextq_f64, vfmaq_f32, vfmaq_f64, vld1_f32, vld1q_f32,
-        vld1q_f64, vld2q_f32, vld2q_f64, vld3q_f32, vld3q_f64, vmulq_f32, vmulq_f64, vnegq_f32,
-        vnegq_f64, vreinterpretq_f32_f64, vreinterpretq_f64_f32, vrev64q_f32, vst1q_f32, vst1q_f64,
-        vst2q_f32, vst2q_f64, vsubq_f32, vsubq_f64, vtrn1q_f32, vtrn1q_f64, vtrn2q_f32, vtrn2q_f64,
-        vuzp1q_f32, vuzp2q_f32, vzip1q_f64, vzip2q_f64,
+        float32x4_t, float32x4x2_t, float64x2_t, float64x2x2_t, vaddq_f32, vaddq_f64, vaddq_u32,
+        vaddq_u64, vaddvq_f32, vaddvq_f64, vandq_u32, vandq_u64, vbslq_f32, vbslq_f64, vcgtq_f32,
+        vcgtq_f64, vcombine_f32, vdupq_n_f32, vdupq_n_f64, vdupq_n_u32, vdupq_n_u64, vextq_f32,
+        vextq_f64, vfmaq_f32, vfmaq_f64, vld1_f32, vld1q_f32, vld1q_f64, vld2q_f32, vld2q_f64,
+        vld3q_f32, vld3q_f64, vmaxq_f32, vmaxq_f64, vmulq_f32, vmulq_f64, vnegq_f32, vnegq_f64,
+        vreinterpretq_f32_f64, vreinterpretq_f32_u32, vreinterpretq_f64_f32, vreinterpretq_f64_u64,
+        vreinterpretq_u32_f32, vreinterpretq_u64_f64, vrev64q_f32, vshlq_n_u32, vshlq_n_u64,
+        vsqrtq_f32, vsqrtq_f64, vst1q_f32, vst1q_f64, vst2q_f32, vst2q_f64, vsubq_f32, vsubq_f64,
+        vtrn1q_f32, vtrn1q_f64, vtrn2q_f32, vtrn2q_f64, vuzp1q_f32, vuzp2q_f32, vzip1q_f64,
+        vzip2q_f64,
     };
     use core::mem::MaybeUninit;
 
@@ -359,6 +370,61 @@ mod arch_neon {
                 (Self(vtrn1q_f64(a, b)), Self(vtrn2q_f64(a, b)))
             }
         }
+
+        #[inline(always)]
+        unsafe fn es_kernel_vec(z: Self, beta: Self) -> Self {
+            const INV_LN2: f64 = core::f64::consts::LOG2_E;
+            const LN2_HI: f64 = 2_977_044_471.0 / 4_294_967_296.0;
+            const LN2_LO: f64 = 1.908_214_929_270_587_8e-10;
+            const SHIFT: f64 = 6_755_399_441_055_744.0;
+
+            unsafe {
+                let zero = vdupq_n_f64(0.0);
+                let one = vdupq_n_f64(1.0);
+                let omz2 = vsubq_f64(one, vmulq_f64(z.0, z.0));
+                let in_support = vcgtq_f64(omz2, zero);
+                let safe_omz2 = vbslq_f64(in_support, omz2, zero);
+
+                let x_raw = vmulq_f64(beta.0, vsubq_f64(vsqrtq_f64(safe_omz2), one));
+                let min_x = vdupq_n_f64(-708.0);
+                let non_underflow = vcgtq_f64(x_raw, min_x);
+                let mask = vandq_u64(in_support, non_underflow);
+                let x = vmaxq_f64(x_raw, min_x);
+
+                let shift = vdupq_n_f64(SHIFT);
+                let z_rnd = vfmaq_f64(shift, x, vdupq_n_f64(INV_LN2));
+                let kf = vsubq_f64(z_rnd, shift);
+                let neg_kf = vnegq_f64(kf);
+                let r = vfmaq_f64(x, neg_kf, vdupq_n_f64(LN2_HI));
+                let r = vfmaq_f64(r, neg_kf, vdupq_n_f64(LN2_LO));
+
+                let mut p = vdupq_n_f64(1.0 / 6_227_020_800.0);
+                p = vfmaq_f64(vdupq_n_f64(1.0 / 479_001_600.0), r, p);
+                p = vfmaq_f64(vdupq_n_f64(1.0 / 39_916_800.0), r, p);
+                p = vfmaq_f64(vdupq_n_f64(1.0 / 3_628_800.0), r, p);
+                p = vfmaq_f64(vdupq_n_f64(1.0 / 362_880.0), r, p);
+                p = vfmaq_f64(vdupq_n_f64(1.0 / 40_320.0), r, p);
+                p = vfmaq_f64(vdupq_n_f64(1.0 / 5_040.0), r, p);
+                p = vfmaq_f64(vdupq_n_f64(1.0 / 720.0), r, p);
+                p = vfmaq_f64(vdupq_n_f64(1.0 / 120.0), r, p);
+                p = vfmaq_f64(vdupq_n_f64(1.0 / 24.0), r, p);
+                p = vfmaq_f64(vdupq_n_f64(1.0 / 6.0), r, p);
+                p = vfmaq_f64(vdupq_n_f64(0.5), r, p);
+                p = vfmaq_f64(one, r, p);
+                p = vfmaq_f64(one, r, p);
+
+                let exp_bits =
+                    vshlq_n_u64::<52>(vaddq_u64(vreinterpretq_u64_f64(z_rnd), vdupq_n_u64(1023)));
+                let pow2 = vreinterpretq_f64_u64(exp_bits);
+
+                Self(vbslq_f64(mask, vmulq_f64(p, pow2), zero))
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn hsum(self) -> f64 {
+            unsafe { vaddvq_f64(self.0) }
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -619,19 +685,75 @@ mod arch_neon {
                 (Self(vuzp1q_f32(lo, hi)), Self(vuzp2q_f32(lo, hi)))
             }
         }
+
+        #[inline(always)]
+        unsafe fn es_kernel_vec(z: Self, beta: Self) -> Self {
+            const INV_LN2: f32 = core::f32::consts::LOG2_E;
+            const LN2_HI: f32 = 45_426.0 / 65_536.0;
+            const LN2_LO: f32 = 1.428_606_8e-6;
+            const SHIFT: f32 = 12_582_912.0;
+
+            unsafe {
+                let zero = vdupq_n_f32(0.0);
+                let one = vdupq_n_f32(1.0);
+                let omz2 = vsubq_f32(one, vmulq_f32(z.0, z.0));
+                let in_support = vcgtq_f32(omz2, zero);
+                let safe_omz2 = vbslq_f32(in_support, omz2, zero);
+
+                let x_raw = vmulq_f32(beta.0, vsubq_f32(vsqrtq_f32(safe_omz2), one));
+                let min_x = vdupq_n_f32(-87.0);
+                let non_underflow = vcgtq_f32(x_raw, min_x);
+                let mask = vandq_u32(in_support, non_underflow);
+                let x = vmaxq_f32(x_raw, min_x);
+
+                let shift = vdupq_n_f32(SHIFT);
+                let z_rnd = vfmaq_f32(shift, x, vdupq_n_f32(INV_LN2));
+                let kf = vsubq_f32(z_rnd, shift);
+                let neg_kf = vnegq_f32(kf);
+                let r = vfmaq_f32(x, neg_kf, vdupq_n_f32(LN2_HI));
+                let r = vfmaq_f32(r, neg_kf, vdupq_n_f32(LN2_LO));
+
+                let mut p = vdupq_n_f32(1.0 / 5_040.0);
+                p = vfmaq_f32(vdupq_n_f32(1.0 / 720.0), r, p);
+                p = vfmaq_f32(vdupq_n_f32(1.0 / 120.0), r, p);
+                p = vfmaq_f32(vdupq_n_f32(1.0 / 24.0), r, p);
+                p = vfmaq_f32(vdupq_n_f32(1.0 / 6.0), r, p);
+                p = vfmaq_f32(vdupq_n_f32(0.5), r, p);
+                p = vfmaq_f32(one, r, p);
+                p = vfmaq_f32(one, r, p);
+
+                let exp_bits =
+                    vshlq_n_u32::<23>(vaddq_u32(vreinterpretq_u32_f32(z_rnd), vdupq_n_u32(127)));
+                let pow2 = vreinterpretq_f32_u32(exp_bits);
+
+                Self(vbslq_f32(mask, vmulq_f32(p, pow2), zero))
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn hsum(self) -> f32 {
+            unsafe { vaddvq_f32(self.0) }
+        }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 mod arch_avx2 {
     use core::arch::x86_64::{
-        __m256, __m256d, _mm256_add_pd, _mm256_add_ps, _mm256_castpd_ps, _mm256_castps_pd,
-        _mm256_fmadd_pd, _mm256_fmadd_ps, _mm256_loadu_pd, _mm256_loadu_ps, _mm256_mul_pd,
-        _mm256_mul_ps, _mm256_permute2f128_pd, _mm256_permute2f128_ps, _mm256_permute4x64_pd,
-        _mm256_permutevar8x32_ps, _mm256_set1_pd, _mm256_set1_ps, _mm256_setr_epi32,
-        _mm256_shuffle_ps, _mm256_storeu_pd, _mm256_storeu_ps, _mm256_sub_pd, _mm256_sub_ps,
-        _mm256_unpackhi_pd, _mm256_unpackhi_ps, _mm256_unpacklo_pd, _mm256_unpacklo_ps,
-        _mm256_xor_pd, _mm256_xor_ps,
+        __m256, __m256d, _CMP_GT_OQ, _mm_add_pd, _mm_add_ps, _mm_add_sd, _mm_add_ss, _mm_cvtsd_f64,
+        _mm_cvtss_f32, _mm_movehdup_ps, _mm_movehl_ps, _mm_unpackhi_pd, _mm256_add_epi32,
+        _mm256_add_epi64, _mm256_add_pd, _mm256_add_ps, _mm256_and_pd, _mm256_and_ps,
+        _mm256_castpd_ps, _mm256_castpd_si256, _mm256_castpd256_pd128, _mm256_castps_pd,
+        _mm256_castps_si256, _mm256_castps256_ps128, _mm256_castsi256_pd, _mm256_castsi256_ps,
+        _mm256_cmp_pd, _mm256_cmp_ps, _mm256_extractf128_pd, _mm256_extractf128_ps,
+        _mm256_fmadd_pd, _mm256_fmadd_ps, _mm256_fnmadd_pd, _mm256_fnmadd_ps, _mm256_loadu_pd,
+        _mm256_loadu_ps, _mm256_max_pd, _mm256_max_ps, _mm256_mul_pd, _mm256_mul_ps,
+        _mm256_permute2f128_pd, _mm256_permute2f128_ps, _mm256_permute4x64_pd,
+        _mm256_permutevar8x32_ps, _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_set1_pd,
+        _mm256_set1_ps, _mm256_setr_epi32, _mm256_shuffle_ps, _mm256_slli_epi32, _mm256_slli_epi64,
+        _mm256_sqrt_pd, _mm256_sqrt_ps, _mm256_storeu_pd, _mm256_storeu_ps, _mm256_sub_pd,
+        _mm256_sub_ps, _mm256_unpackhi_pd, _mm256_unpackhi_ps, _mm256_unpacklo_pd,
+        _mm256_unpacklo_ps, _mm256_xor_pd, _mm256_xor_ps,
     };
     use core::mem::MaybeUninit;
 
@@ -999,6 +1121,67 @@ mod arch_avx2 {
                 )
             }
         }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn es_kernel_vec(z: Self, beta: Self) -> Self {
+            const INV_LN2: f64 = core::f64::consts::LOG2_E;
+            const LN2_HI: f64 = 2_977_044_471.0 / 4_294_967_296.0;
+            const LN2_LO: f64 = 1.908_214_929_270_587_8e-10;
+            const SHIFT: f64 = 6_755_399_441_055_744.0;
+
+            let zero = _mm256_set1_pd(0.0);
+            let one = _mm256_set1_pd(1.0);
+            let omz2 = _mm256_sub_pd(one, _mm256_mul_pd(z.0, z.0));
+            let in_support = _mm256_cmp_pd::<_CMP_GT_OQ>(omz2, zero);
+            let safe_omz2 = _mm256_and_pd(in_support, omz2);
+
+            let x_raw = _mm256_mul_pd(beta.0, _mm256_sub_pd(_mm256_sqrt_pd(safe_omz2), one));
+            let min_x = _mm256_set1_pd(-708.0);
+            let non_underflow = _mm256_cmp_pd::<_CMP_GT_OQ>(x_raw, min_x);
+            let mask = _mm256_and_pd(in_support, non_underflow);
+            let x = _mm256_max_pd(x_raw, min_x);
+
+            let shift = _mm256_set1_pd(SHIFT);
+            let z_rnd = _mm256_fmadd_pd(x, _mm256_set1_pd(INV_LN2), shift);
+            let kf = _mm256_sub_pd(z_rnd, shift);
+            let r = _mm256_fnmadd_pd(kf, _mm256_set1_pd(LN2_HI), x);
+            let r = _mm256_fnmadd_pd(kf, _mm256_set1_pd(LN2_LO), r);
+
+            let mut p = _mm256_set1_pd(1.0 / 6_227_020_800.0);
+            p = _mm256_fmadd_pd(r, p, _mm256_set1_pd(1.0 / 479_001_600.0));
+            p = _mm256_fmadd_pd(r, p, _mm256_set1_pd(1.0 / 39_916_800.0));
+            p = _mm256_fmadd_pd(r, p, _mm256_set1_pd(1.0 / 3_628_800.0));
+            p = _mm256_fmadd_pd(r, p, _mm256_set1_pd(1.0 / 362_880.0));
+            p = _mm256_fmadd_pd(r, p, _mm256_set1_pd(1.0 / 40_320.0));
+            p = _mm256_fmadd_pd(r, p, _mm256_set1_pd(1.0 / 5_040.0));
+            p = _mm256_fmadd_pd(r, p, _mm256_set1_pd(1.0 / 720.0));
+            p = _mm256_fmadd_pd(r, p, _mm256_set1_pd(1.0 / 120.0));
+            p = _mm256_fmadd_pd(r, p, _mm256_set1_pd(1.0 / 24.0));
+            p = _mm256_fmadd_pd(r, p, _mm256_set1_pd(1.0 / 6.0));
+            p = _mm256_fmadd_pd(r, p, _mm256_set1_pd(0.5));
+            p = _mm256_fmadd_pd(r, p, one);
+            p = _mm256_fmadd_pd(r, p, one);
+
+            let exp_bits = _mm256_slli_epi64::<52>(_mm256_add_epi64(
+                _mm256_castpd_si256(z_rnd),
+                _mm256_set1_epi64x(1023),
+            ));
+            let pow2 = _mm256_castsi256_pd(exp_bits);
+
+            Self(_mm256_and_pd(mask, _mm256_mul_pd(p, pow2)))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn hsum(self) -> f64 {
+            let lo = _mm256_castpd256_pd128(self.0);
+            let hi = _mm256_extractf128_pd::<1>(self.0);
+            let sum2 = _mm_add_pd(lo, hi);
+            let hi1 = _mm_unpackhi_pd(sum2, sum2);
+
+            _mm_cvtsd_f64(_mm_add_sd(sum2, hi1))
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -1326,14 +1509,74 @@ mod arch_avx2 {
                 )
             }
         }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn es_kernel_vec(z: Self, beta: Self) -> Self {
+            const INV_LN2: f32 = core::f32::consts::LOG2_E;
+            const LN2_HI: f32 = 45_426.0 / 65_536.0;
+            const LN2_LO: f32 = 1.428_606_8e-6;
+            const SHIFT: f32 = 12_582_912.0;
+
+            let zero = _mm256_set1_ps(0.0);
+            let one = _mm256_set1_ps(1.0);
+            let omz2 = _mm256_sub_ps(one, _mm256_mul_ps(z.0, z.0));
+            let in_support = _mm256_cmp_ps::<_CMP_GT_OQ>(omz2, zero);
+            let safe_omz2 = _mm256_and_ps(in_support, omz2);
+
+            let x_raw = _mm256_mul_ps(beta.0, _mm256_sub_ps(_mm256_sqrt_ps(safe_omz2), one));
+            let min_x = _mm256_set1_ps(-87.0);
+            let non_underflow = _mm256_cmp_ps::<_CMP_GT_OQ>(x_raw, min_x);
+            let mask = _mm256_and_ps(in_support, non_underflow);
+            let x = _mm256_max_ps(x_raw, min_x);
+
+            let shift = _mm256_set1_ps(SHIFT);
+            let z_rnd = _mm256_fmadd_ps(x, _mm256_set1_ps(INV_LN2), shift);
+            let kf = _mm256_sub_ps(z_rnd, shift);
+            let r = _mm256_fnmadd_ps(kf, _mm256_set1_ps(LN2_HI), x);
+            let r = _mm256_fnmadd_ps(kf, _mm256_set1_ps(LN2_LO), r);
+
+            let mut p = _mm256_set1_ps(1.0 / 5_040.0);
+            p = _mm256_fmadd_ps(r, p, _mm256_set1_ps(1.0 / 720.0));
+            p = _mm256_fmadd_ps(r, p, _mm256_set1_ps(1.0 / 120.0));
+            p = _mm256_fmadd_ps(r, p, _mm256_set1_ps(1.0 / 24.0));
+            p = _mm256_fmadd_ps(r, p, _mm256_set1_ps(1.0 / 6.0));
+            p = _mm256_fmadd_ps(r, p, _mm256_set1_ps(0.5));
+            p = _mm256_fmadd_ps(r, p, one);
+            p = _mm256_fmadd_ps(r, p, one);
+
+            let exp_bits = _mm256_slli_epi32::<23>(_mm256_add_epi32(
+                _mm256_castps_si256(z_rnd),
+                _mm256_set1_epi32(127),
+            ));
+            let pow2 = _mm256_castsi256_ps(exp_bits);
+
+            Self(_mm256_and_ps(mask, _mm256_mul_ps(p, pow2)))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn hsum(self) -> f32 {
+            let lo = _mm256_castps256_ps128(self.0);
+            let hi = _mm256_extractf128_ps::<1>(self.0);
+            let sum4 = _mm_add_ps(lo, hi);
+            let shuf = _mm_movehdup_ps(sum4);
+            let sum2 = _mm_add_ps(sum4, shuf);
+            let hi1 = _mm_movehl_ps(sum2, sum2);
+
+            _mm_cvtss_f32(_mm_add_ss(sum2, hi1))
+        }
     }
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod arch_wasm {
     use core::arch::wasm32::{
-        f32x4_add, f32x4_mul, f32x4_neg, f32x4_splat, f32x4_sub, f64x2_add, f64x2_mul, f64x2_neg,
-        f64x2_splat, f64x2_sub, u32x4_shuffle, u64x2_shuffle, v128, v128_load, v128_store,
+        f32x4_add, f32x4_extract_lane, f32x4_gt, f32x4_max, f32x4_mul, f32x4_neg, f32x4_splat,
+        f32x4_sqrt, f32x4_sub, f64x2_add, f64x2_extract_lane, f64x2_gt, f64x2_max, f64x2_mul,
+        f64x2_neg, f64x2_splat, f64x2_sqrt, f64x2_sub, i32x4_add, i32x4_shl, i32x4_splat,
+        i64x2_add, i64x2_shl, i64x2_splat, u32x4_shuffle, u64x2_shuffle, v128, v128_and, v128_load,
+        v128_store,
     };
     use core::mem::MaybeUninit;
 
@@ -1635,6 +1878,56 @@ mod arch_wasm {
                 )
             }
         }
+
+        #[inline(always)]
+        unsafe fn es_kernel_vec(z: Self, beta: Self) -> Self {
+            const INV_LN2: f64 = core::f64::consts::LOG2_E;
+            const LN2_HI: f64 = 2_977_044_471.0 / 4_294_967_296.0;
+            const LN2_LO: f64 = 1.908_214_929_270_587_8e-10;
+            const SHIFT: f64 = 6_755_399_441_055_744.0;
+
+            let zero = f64x2_splat(0.0);
+            let one = f64x2_splat(1.0);
+            let omz2 = f64x2_sub(one, f64x2_mul(z.0, z.0));
+            let in_support = f64x2_gt(omz2, zero);
+            let safe_omz2 = v128_and(in_support, omz2);
+
+            let x_raw = f64x2_mul(beta.0, f64x2_sub(f64x2_sqrt(safe_omz2), one));
+            let min_x = f64x2_splat(-708.0);
+            let non_underflow = f64x2_gt(x_raw, min_x);
+            let mask = v128_and(in_support, non_underflow);
+            let x = f64x2_max(x_raw, min_x);
+
+            let shift = f64x2_splat(SHIFT);
+            let z_rnd = f64x2_add(f64x2_mul(x, f64x2_splat(INV_LN2)), shift);
+            let kf = f64x2_sub(z_rnd, shift);
+            let r = f64x2_sub(x, f64x2_mul(kf, f64x2_splat(LN2_HI)));
+            let r = f64x2_sub(r, f64x2_mul(kf, f64x2_splat(LN2_LO)));
+
+            let mut p = f64x2_splat(1.0 / 6_227_020_800.0);
+            p = f64x2_add(f64x2_mul(r, p), f64x2_splat(1.0 / 479_001_600.0));
+            p = f64x2_add(f64x2_mul(r, p), f64x2_splat(1.0 / 39_916_800.0));
+            p = f64x2_add(f64x2_mul(r, p), f64x2_splat(1.0 / 3_628_800.0));
+            p = f64x2_add(f64x2_mul(r, p), f64x2_splat(1.0 / 362_880.0));
+            p = f64x2_add(f64x2_mul(r, p), f64x2_splat(1.0 / 40_320.0));
+            p = f64x2_add(f64x2_mul(r, p), f64x2_splat(1.0 / 5_040.0));
+            p = f64x2_add(f64x2_mul(r, p), f64x2_splat(1.0 / 720.0));
+            p = f64x2_add(f64x2_mul(r, p), f64x2_splat(1.0 / 120.0));
+            p = f64x2_add(f64x2_mul(r, p), f64x2_splat(1.0 / 24.0));
+            p = f64x2_add(f64x2_mul(r, p), f64x2_splat(1.0 / 6.0));
+            p = f64x2_add(f64x2_mul(r, p), f64x2_splat(0.5));
+            p = f64x2_add(f64x2_mul(r, p), one);
+            p = f64x2_add(f64x2_mul(r, p), one);
+
+            let pow2 = i64x2_shl(i64x2_add(z_rnd, i64x2_splat(1023)), 52);
+
+            Self(v128_and(mask, f64x2_mul(p, pow2)))
+        }
+
+        #[inline(always)]
+        unsafe fn hsum(self) -> f64 {
+            f64x2_extract_lane::<0>(self.0) + f64x2_extract_lane::<1>(self.0)
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -1919,6 +2212,51 @@ mod arch_wasm {
                     Self(v128_load(im.as_ptr().cast::<v128>())),
                 )
             }
+        }
+
+        #[inline(always)]
+        unsafe fn es_kernel_vec(z: Self, beta: Self) -> Self {
+            const INV_LN2: f32 = core::f32::consts::LOG2_E;
+            const LN2_HI: f32 = 45_426.0 / 65_536.0;
+            const LN2_LO: f32 = 1.428_606_8e-6;
+            const SHIFT: f32 = 12_582_912.0;
+
+            let zero = f32x4_splat(0.0);
+            let one = f32x4_splat(1.0);
+            let omz2 = f32x4_sub(one, f32x4_mul(z.0, z.0));
+            let in_support = f32x4_gt(omz2, zero);
+            let safe_omz2 = v128_and(in_support, omz2);
+
+            let x_raw = f32x4_mul(beta.0, f32x4_sub(f32x4_sqrt(safe_omz2), one));
+            let min_x = f32x4_splat(-87.0);
+            let non_underflow = f32x4_gt(x_raw, min_x);
+            let mask = v128_and(in_support, non_underflow);
+            let x = f32x4_max(x_raw, min_x);
+
+            let shift = f32x4_splat(SHIFT);
+            let z_rnd = f32x4_add(f32x4_mul(x, f32x4_splat(INV_LN2)), shift);
+            let kf = f32x4_sub(z_rnd, shift);
+            let r = f32x4_sub(x, f32x4_mul(kf, f32x4_splat(LN2_HI)));
+            let r = f32x4_sub(r, f32x4_mul(kf, f32x4_splat(LN2_LO)));
+
+            let mut p = f32x4_splat(1.0 / 5_040.0);
+            p = f32x4_add(f32x4_mul(r, p), f32x4_splat(1.0 / 720.0));
+            p = f32x4_add(f32x4_mul(r, p), f32x4_splat(1.0 / 120.0));
+            p = f32x4_add(f32x4_mul(r, p), f32x4_splat(1.0 / 24.0));
+            p = f32x4_add(f32x4_mul(r, p), f32x4_splat(1.0 / 6.0));
+            p = f32x4_add(f32x4_mul(r, p), f32x4_splat(0.5));
+            p = f32x4_add(f32x4_mul(r, p), one);
+            p = f32x4_add(f32x4_mul(r, p), one);
+
+            let pow2 = i32x4_shl(i32x4_add(z_rnd, i32x4_splat(127)), 23);
+
+            Self(v128_and(mask, f32x4_mul(p, pow2)))
+        }
+
+        #[inline(always)]
+        unsafe fn hsum(self) -> f32 {
+            (f32x4_extract_lane::<0>(self.0) + f32x4_extract_lane::<1>(self.0))
+                + (f32x4_extract_lane::<2>(self.0) + f32x4_extract_lane::<3>(self.0))
         }
     }
 }
@@ -4283,6 +4621,124 @@ macro_rules! define_simd_backend {
                     }
                 }
             }
+
+            $(#[target_feature(enable = $feat)])?
+            pub(super) unsafe fn eval_es_weights(
+                s0: S,
+                inv_half_w: S,
+                beta: S,
+                w: usize,
+                out: &mut [S; 24],
+            ) {
+                debug_assert!(w <= 24);
+
+                let lanes = V::LANES;
+                let offsets: [S; 8] = [
+                    0.0 as S, 1.0 as S, 2.0 as S, 3.0 as S,
+                    4.0 as S, 5.0 as S, 6.0 as S, 7.0 as S,
+                ];
+
+                unsafe {
+                    let s0_v = V::splat(s0);
+                    let inv_hw_v = V::splat(inv_half_w);
+                    let beta_v = V::splat(beta);
+                    let mut m_v = V::load_real(offsets.as_ptr());
+                    let step_v = V::splat(lanes as S);
+
+                    let out_ptr = out.as_mut_ptr().cast::<MaybeUninit<S>>();
+                    let mut m = 0usize;
+
+                    while m < w {
+                        let z = s0_v.add(m_v).mul(inv_hw_v);
+                        let wv = V::es_kernel_vec(z, beta_v);
+                        V::store_real(out_ptr.add(m), wv);
+
+                        m += lanes;
+                        m_v = m_v.add(step_v);
+                    }
+                }
+            }
+
+            $(#[target_feature(enable = $feat)])?
+            pub(super) unsafe fn spread_complex_row(
+                dst: &mut [Complex<S>],
+                c: Complex<S>,
+                weights: &[S],
+            ) {
+                let n = weights.len();
+                debug_assert_eq!(dst.len(), n);
+
+                let lanes = V::LANES;
+                let dst_ptr = dst.as_mut_ptr();
+                let w_ptr = weights.as_ptr();
+
+                unsafe {
+                    let cre = V::splat(c.re);
+                    let cim = V::splat(c.im);
+
+                    let mut i = 0usize;
+                    while i + lanes <= n {
+                        let wv = V::load_real(w_ptr.add(i));
+                        let (gre, gim) = V::load_complex(dst_ptr.add(i));
+                        let nre = wv.fmadd(cre, gre);
+                        let nim = wv.fmadd(cim, gim);
+                        V::store_complex(
+                            dst_ptr.add(i).cast::<MaybeUninit<Complex<S>>>(),
+                            nre,
+                            nim,
+                        );
+                        i += lanes;
+                    }
+
+                    while i < n {
+                        let w = *w_ptr.add(i);
+                        let slot = &mut *dst_ptr.add(i);
+                        slot.re += c.re * w;
+                        slot.im += c.im * w;
+                        i += 1;
+                    }
+                }
+            }
+
+            $(#[target_feature(enable = $feat)])?
+            pub(super) unsafe fn interp_complex_row(
+                src: &[Complex<S>],
+                weights: &[S],
+            ) -> Complex<S> {
+                let n = weights.len();
+                debug_assert_eq!(src.len(), n);
+
+                let lanes = V::LANES;
+                let src_ptr = src.as_ptr();
+                let w_ptr = weights.as_ptr();
+
+                unsafe {
+                    let mut acc_re = V::splat(0.0 as S);
+                    let mut acc_im = V::splat(0.0 as S);
+
+                    let mut i = 0usize;
+                    while i + lanes <= n {
+                        let wv = V::load_real(w_ptr.add(i));
+                        let (sre, sim) = V::load_complex(src_ptr.add(i));
+                        acc_re = wv.fmadd(sre, acc_re);
+                        acc_im = wv.fmadd(sim, acc_im);
+                        i += lanes;
+                    }
+
+                    let mut re = acc_re.hsum();
+                    let mut im = acc_im.hsum();
+
+                    while i < n {
+                        let w = *w_ptr.add(i);
+                        let val = *src_ptr.add(i);
+                        re += val.re * w;
+                        im += val.im * w;
+                        i += 1;
+                    }
+
+                    Complex::new(re, im)
+                }
+            }
         }
     };
 }
@@ -4879,6 +5335,117 @@ pub(crate) fn try_vertical_four_step_split_in_place<F: Float>(
     false
 }
 
+#[inline]
+pub(crate) fn try_eval_es_weights<F: Float>(
+    s0: f64,
+    inv_half_w: f64,
+    beta: f64,
+    w: usize,
+    out: &mut [F; 24],
+) -> bool {
+    if !simd_available() {
+        return false;
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f64>() {
+        // SAFETY: `TypeId` proves `F == f64` and `simd_available()` verified ISA support.
+        unsafe {
+            let out_f64 = &mut *out.as_mut_ptr().cast::<[f64; 24]>();
+            backend_f64::eval_es_weights(s0, inv_half_w, beta, w, out_f64);
+        }
+        return true;
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f32>() {
+        // SAFETY: `TypeId` proves `F == f32` and `simd_available()` verified ISA support.
+        unsafe {
+            let out_f32 = &mut *out.as_mut_ptr().cast::<[f32; 24]>();
+            backend_f32::eval_es_weights(s0 as f32, inv_half_w as f32, beta as f32, w, out_f32);
+        }
+        return true;
+    }
+
+    false
+}
+
+#[inline]
+pub(crate) fn try_spread_complex_row<F: Float>(
+    dst: &mut [Complex<F>],
+    c: Complex<F>,
+    weights: &[F],
+) -> bool {
+    if !simd_available() {
+        return false;
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f64>() {
+        // SAFETY: `TypeId` proves `F == f64` and `simd_available()` verified ISA support.
+        unsafe {
+            let d =
+                core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<Complex<f64>>(), dst.len());
+            let w = core::slice::from_raw_parts(weights.as_ptr().cast::<f64>(), weights.len());
+            let c64 = Complex::new(c.re.to_f64(), c.im.to_f64());
+
+            backend_f64::spread_complex_row(d, c64, w);
+        }
+        return true;
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f32>() {
+        // SAFETY: `TypeId` proves `F == f32` and `simd_available()` verified ISA support.
+        unsafe {
+            let d =
+                core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<Complex<f32>>(), dst.len());
+            let w = core::slice::from_raw_parts(weights.as_ptr().cast::<f32>(), weights.len());
+            let c32 = Complex::new(c.re.to_f64() as f32, c.im.to_f64() as f32);
+
+            backend_f32::spread_complex_row(d, c32, w);
+        }
+        return true;
+    }
+
+    false
+}
+
+#[inline]
+pub(crate) fn try_interp_complex_row<F: Float>(
+    src: &[Complex<F>],
+    weights: &[F],
+) -> Option<Complex<F>> {
+    if !simd_available() {
+        return None;
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f64>() {
+        // SAFETY: `TypeId` proves `F == f64` and `simd_available()` verified ISA support.
+        let z = unsafe {
+            let s = core::slice::from_raw_parts(src.as_ptr().cast::<Complex<f64>>(), src.len());
+            let w = core::slice::from_raw_parts(weights.as_ptr().cast::<f64>(), weights.len());
+
+            backend_f64::interp_complex_row(s, w)
+        };
+
+        return Some(Complex::new(F::from_f64(z.re), F::from_f64(z.im)));
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f32>() {
+        // SAFETY: `TypeId` proves `F == f32` and `simd_available()` verified ISA support.
+        let z = unsafe {
+            let s = core::slice::from_raw_parts(src.as_ptr().cast::<Complex<f32>>(), src.len());
+            let w = core::slice::from_raw_parts(weights.as_ptr().cast::<f32>(), weights.len());
+
+            backend_f32::interp_complex_row(s, w)
+        };
+
+        return Some(Complex::new(
+            F::from_f64(f64::from(z.re)),
+            F::from_f64(f64::from(z.im)),
+        ));
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5101,6 +5668,109 @@ mod tests {
                         (a.re.to_bits(), a.im.to_bits()),
                         (b.re.to_bits(), b.im.to_bits())
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simd_es_weights_spread_and_interp_match_scalar() {
+        if !simd_available() {
+            return;
+        }
+
+        let scalar_es = |z: f64, beta: f64| -> f64 {
+            let omz2 = 1.0 - z * z;
+            if omz2 > 0.0 {
+                (beta * (omz2.sqrt() - 1.0)).exp()
+            } else {
+                0.0
+            }
+        };
+
+        for &w in &[3usize, 5, 7, 13, 16, 20] {
+            let inv_hw = 2.0 / (w as f64);
+
+            for &beta in &[0.0, 5.2, 18.4, 36.8] {
+                for &frac in &[0.0, 0.27, 0.5, 0.89] {
+                    let s0 = -0.5 * (w as f64) + frac;
+
+                    let mut out64 = [0.0_f64; 24];
+                    assert!(try_eval_es_weights(s0, inv_hw, beta, w, &mut out64));
+
+                    let mut out32 = [0.0_f32; 24];
+                    assert!(try_eval_es_weights(s0, inv_hw, beta, w, &mut out32));
+
+                    for m in 0..w {
+                        let z = (s0 + (m as f64)) * inv_hw;
+                        let want = scalar_es(z, beta);
+
+                        let err64 = (out64[m] - want).abs();
+                        assert!(
+                            err64 < 1e-14,
+                            "f64 ES mismatch w={w} beta={beta} m={m} z={z}: got={} want={want} err={err64:e}",
+                            out64[m]
+                        );
+
+                        let err32 = (f64::from(out32[m]) - want).abs();
+                        assert!(
+                            err32 < 3e-6,
+                            "f32 ES mismatch w={w} beta={beta} m={m} z={z}: got={} want={want} err={err32:e}",
+                            out32[m]
+                        );
+                    }
+
+                    // Spread & interp parity (f64)
+                    let mut dst_simd64 = make_input::<f64>(w);
+                    let mut dst_ref64 = dst_simd64.clone();
+                    let c64 = Complex::new(1.37, -0.83);
+
+                    assert!(try_spread_complex_row(&mut dst_simd64, c64, &out64[..w]));
+                    for (slot, &wt) in dst_ref64.iter_mut().zip(out64[..w].iter()) {
+                        slot.re += c64.re * wt;
+                        slot.im += c64.im * wt;
+                    }
+
+                    for i in 0..w {
+                        assert!((dst_simd64[i].re - dst_ref64[i].re).abs() < 1e-14);
+                        assert!((dst_simd64[i].im - dst_ref64[i].im).abs() < 1e-14);
+                    }
+
+                    let interp_simd64 = try_interp_complex_row(&dst_ref64, &out64[..w]).unwrap();
+                    let mut interp_ref64 = Complex::new(0.0_f64, 0.0_f64);
+                    for (&val, &wt) in dst_ref64.iter().zip(out64[..w].iter()) {
+                        interp_ref64.re += val.re * wt;
+                        interp_ref64.im += val.im * wt;
+                    }
+
+                    assert!((interp_simd64.re - interp_ref64.re).abs() < 1e-13);
+                    assert!((interp_simd64.im - interp_ref64.im).abs() < 1e-13);
+
+                    // Spread & interp parity (f32)
+                    let mut dst_simd32 = make_input::<f32>(w);
+                    let mut dst_ref32 = dst_simd32.clone();
+                    let c32 = Complex::new(1.37_f32, -0.83_f32);
+
+                    assert!(try_spread_complex_row(&mut dst_simd32, c32, &out32[..w]));
+                    for (slot, &wt) in dst_ref32.iter_mut().zip(out32[..w].iter()) {
+                        slot.re += c32.re * wt;
+                        slot.im += c32.im * wt;
+                    }
+
+                    for i in 0..w {
+                        assert!((dst_simd32[i].re - dst_ref32[i].re).abs() < 1e-5);
+                        assert!((dst_simd32[i].im - dst_ref32[i].im).abs() < 1e-5);
+                    }
+
+                    let interp_simd32 = try_interp_complex_row(&dst_ref32, &out32[..w]).unwrap();
+                    let mut interp_ref32 = Complex::new(0.0_f32, 0.0_f32);
+                    for (&val, &wt) in dst_ref32.iter().zip(out32[..w].iter()) {
+                        interp_ref32.re += val.re * wt;
+                        interp_ref32.im += val.im * wt;
+                    }
+
+                    assert!((interp_simd32.re - interp_ref32.re).abs() < 1e-5);
+                    assert!((interp_simd32.im - interp_ref32.im).abs() < 1e-5);
                 }
             }
         }

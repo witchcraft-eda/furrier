@@ -488,6 +488,7 @@ impl<'b> PassRecorder<'b> {
                 dispatch_by_threadgroups: pass.dispatch_by_tg,
                 grid: pass.grid,
                 threadgroup: pass.threadgroup,
+                memory_barrier: false,
             })
             .collect();
 
