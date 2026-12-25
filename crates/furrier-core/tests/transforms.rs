@@ -1484,4 +1484,22 @@ fn nd_fft_rfft_and_axis_selective_match_separable_oracles() {
         FftPlanNd::<f64>::new_axes(&[4, 5], &[2]),
         Err(FftError::InvalidParameter { .. })
     ));
+
+    #[cfg(feature = "std")]
+    {
+        use furrier_core::Planner;
+        use std::sync::Arc;
+
+        let planner = Planner::<f64>::new();
+        let a = planner.plan_fft_nd(&[2, 3, 4]).unwrap();
+        let b = planner.plan_fft_nd(&[2, 3, 4]).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+
+        let ra = planner.plan_rfft_nd(&[2, 3, 4]).unwrap();
+        let rb = planner.plan_rfft_nd(&[2, 3, 4]).unwrap();
+        assert!(Arc::ptr_eq(&ra, &rb));
+        assert!(planner.estimated_cached_bytes() > 0);
+        planner.clear();
+        assert_eq!(planner.estimated_cached_bytes(), 0);
+    }
 }

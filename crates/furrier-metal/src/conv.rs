@@ -11,7 +11,7 @@ use gemmstone_metal::{MetalBufferBinding, MetalContext, MetalError, SharedMetalB
 
 use crate::MetalFftError;
 use crate::msl::{CmulBroadcastParams, MetalFftKernels};
-use crate::plan1d::{ParamBox, PassRecorder, to_u32};
+use crate::plan1d::{ParamBox, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up, to_u32};
 use crate::rfft::MetalRfftPlan;
 use crate::scalar::{MetalKernelsExt, MetalScalar};
 use crate::workspace::MetalWorkspace;
@@ -146,6 +146,127 @@ impl<S: MetalScalar> MetalConvolver<S> {
     #[inline]
     pub fn context(&self) -> &'static MetalContext {
         self.ctx
+    }
+
+    fn checked_shared_scratch_bytes(&self, batch: usize) -> Result<usize, MetalFftError> {
+        if batch == 0 {
+            return Ok(0);
+        }
+
+        let spec_raw = batch
+            .checked_mul(self.rfft.spectrum_len())
+            .and_then(|v| v.checked_mul(S::COMPLEX_BYTES))
+            .ok_or(FftError::SizeOverflow)?;
+        let spec_bytes =
+            checked_align_up(spec_raw, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
+        let inner = self.rfft.checked_scratch_bytes(batch)?;
+
+        spec_bytes
+            .checked_add(inner)
+            .ok_or(FftError::SizeOverflow.into())
+    }
+
+    /// Required scratch buffer size in bytes for [`Self::convolve_shared`] and [`Self::correlate_shared`].
+    #[must_use]
+    pub fn scratch_bytes(&self, batch: usize) -> usize {
+        self.checked_shared_scratch_bytes(batch)
+            .unwrap_or(usize::MAX)
+    }
+
+    fn execute_shared(
+        &self,
+        padded_io: &mut SharedMetalBuffer,
+        scratch: &mut SharedMetalBuffer,
+        spec_buf_kernel: &SharedMetalBuffer,
+        batch: usize,
+    ) -> Result<(), MetalFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+
+        let spec_len = self.rfft.spectrum_len();
+        let total_real = batch.checked_mul(self.nfft).ok_or(FftError::SizeOverflow)?;
+        let total_spec = batch.checked_mul(spec_len).ok_or(FftError::SizeOverflow)?;
+        let total_spec_u32 = to_u32(total_spec)?;
+        let spec_u32 = to_u32(spec_len)?;
+
+        let real_bytes = total_real
+            .checked_mul(S::REAL_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let spec_raw = total_spec
+            .checked_mul(S::COMPLEX_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let spec_bytes =
+            checked_align_up(spec_raw, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
+        let need_scratch = self.checked_shared_scratch_bytes(batch)?;
+
+        if padded_io.logical_bytes() < real_bytes {
+            return Err(MetalError::InvalidArgument {
+                message: "SharedMetalBuffer too small for MetalConvolver padded IO".into(),
+            }
+            .into());
+        }
+
+        if scratch.logical_bytes() < need_scratch {
+            return Err(MetalError::InvalidArgument {
+                message: "SharedMetalBuffer too small for MetalConvolver scratch".into(),
+            }
+            .into());
+        }
+
+        let inner_buf = (need_scratch > spec_bytes).then_some(&*scratch);
+        let inv_scale = S::scale_from_f64(1.0 / (self.nfft as f64));
+        let mut rec = PassRecorder::new();
+
+        self.rfft.encode_forward_at(
+            padded_io, 0, scratch, 0, inner_buf, spec_bytes, batch, &mut rec,
+        )?;
+
+        rec.push_1d(
+            S::pipe_cmul_broadcast(self.kernels),
+            &[
+                MetalBufferBinding::with_offset(0, scratch, 0),
+                MetalBufferBinding::new(1, spec_buf_kernel),
+            ],
+            2,
+            ParamBox::CmulBroadcast(CmulBroadcastParams {
+                total: total_spec_u32,
+                spec_len: spec_u32,
+                conjugate: 0,
+                _pad: 0,
+            }),
+            total_spec,
+        );
+
+        self.rfft.encode_inverse_at(
+            scratch, 0, padded_io, 0, inner_buf, spec_bytes, batch, inv_scale, &mut rec,
+        )?;
+
+        // SAFETY: Buffers are exclusively borrowed and bounds-checked above.
+        unsafe { rec.execute(self.ctx)? };
+        Ok(())
+    }
+
+    /// Execute batched GPU linear convolution in place on zero-padded Unified-Memory buffers
+    /// (`padded_io` holds `batch * nfft` real samples with `[signal_len..nfft]` zero-padded per lane;
+    /// upon return each lane's `[0..output_len]` contains the linear convolution result).
+    pub fn convolve_shared(
+        &self,
+        padded_io: &mut SharedMetalBuffer,
+        scratch: &mut SharedMetalBuffer,
+        batch: usize,
+    ) -> Result<(), MetalFftError> {
+        self.execute_shared(padded_io, scratch, &self.kernel_spec, batch)
+    }
+
+    /// Execute batched GPU linear cross-correlation in place on zero-padded Unified-Memory buffers.
+    pub fn correlate_shared(
+        &self,
+        padded_io: &mut SharedMetalBuffer,
+        scratch: &mut SharedMetalBuffer,
+        batch: usize,
+    ) -> Result<(), MetalFftError> {
+        self.execute_shared(padded_io, scratch, &self.corr_spec, batch)
     }
 
     fn execute_batch_with(

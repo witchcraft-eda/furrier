@@ -366,9 +366,14 @@ impl<F: Float> StreamingStft<F> {
         Ok(emitted)
     }
 
-    /// Ingest `samples` and invoke `on_frame` for each newly completed STFT frame.
-    /// Returns the number of frames emitted during this call.
-    pub fn push_with<G>(&mut self, samples: &[F], mut on_frame: G) -> Result<usize, SpectralError>
+    /// Ingest `samples` and invoke `on_frame` for each newly completed STFT frame, reusing
+    /// caller-owned `workspace` with zero per-call heap scratch allocations.
+    pub fn push_with_workspace<G>(
+        &mut self,
+        samples: &[F],
+        workspace: &mut FftWorkspace,
+        mut on_frame: G,
+    ) -> Result<usize, SpectralError>
     where
         G: FnMut(&[Complex<F>]),
     {
@@ -378,9 +383,17 @@ impl<F: Float> StreamingStft<F> {
 
         self.total_samples += samples.len();
         self.pending.extend_from_slice(samples);
+        self.emit_ready_frames(workspace, &mut on_frame)
+    }
 
+    /// Ingest `samples` and invoke `on_frame` for each newly completed STFT frame.
+    /// Returns the number of frames emitted during this call.
+    pub fn push_with<G>(&mut self, samples: &[F], on_frame: G) -> Result<usize, SpectralError>
+    where
+        G: FnMut(&[Complex<F>]),
+    {
         let mut ws = FftWorkspace::with_req(self.plan.rfft().forward_scratch_req());
-        self.emit_ready_frames(&mut ws, &mut on_frame)
+        self.push_with_workspace(samples, &mut ws, on_frame)
     }
 
     /// Ingest `samples` and return all newly completed frames as owned vectors.
@@ -390,8 +403,13 @@ impl<F: Float> StreamingStft<F> {
         Ok(out)
     }
 
-    /// Flush end-of-stream boundary frames so total emitted frames match [`StftPlan::frame_count`].
-    pub fn flush_with<G>(&mut self, mut on_frame: G) -> Result<usize, SpectralError>
+    /// Flush end-of-stream boundary frames using a reusable `workspace` so total emitted
+    /// frames match [`StftPlan::frame_count`].
+    pub fn flush_with_workspace<G>(
+        &mut self,
+        workspace: &mut FftWorkspace,
+        mut on_frame: G,
+    ) -> Result<usize, SpectralError>
     where
         G: FnMut(&[Complex<F>]),
     {
@@ -414,11 +432,10 @@ impl<F: Float> StreamingStft<F> {
             }
         }
 
-        let mut ws = FftWorkspace::with_req(self.plan.rfft().forward_scratch_req());
         let mut emitted = 0usize;
 
         while self.frames_emitted < target_frames {
-            let n = self.emit_ready_frames(&mut ws, &mut on_frame)?;
+            let n = self.emit_ready_frames(workspace, &mut on_frame)?;
             if n == 0 {
                 break;
             }
@@ -427,6 +444,15 @@ impl<F: Float> StreamingStft<F> {
 
         self.reset();
         Ok(emitted)
+    }
+
+    /// Flush end-of-stream boundary frames so total emitted frames match [`StftPlan::frame_count`].
+    pub fn flush_with<G>(&mut self, on_frame: G) -> Result<usize, SpectralError>
+    where
+        G: FnMut(&[Complex<F>]),
+    {
+        let mut ws = FftWorkspace::with_req(self.plan.rfft().forward_scratch_req());
+        self.flush_with_workspace(&mut ws, on_frame)
     }
 
     /// Flush end-of-stream frames and return them as owned vectors.

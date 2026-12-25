@@ -180,6 +180,31 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
         batch: usize,
         rec: &mut PassRecorder<'b>,
     ) -> Result<(), MetalFftError> {
+        self.encode_forward_at(
+            real_work_buf,
+            0,
+            spec_buf,
+            0,
+            scratch_buf,
+            scratch_offset,
+            batch,
+            rec,
+        )
+    }
+
+    /// Encode forward RFFT passes with explicit byte offsets on `real_work_buf` and `spec_buf`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_forward_at<'b>(
+        &'b self,
+        real_work_buf: &'b SharedMetalBuffer,
+        real_offset: usize,
+        spec_buf: &'b SharedMetalBuffer,
+        spec_offset: usize,
+        scratch_buf: Option<&'b SharedMetalBuffer>,
+        scratch_offset: usize,
+        batch: usize,
+        rec: &mut PassRecorder<'b>,
+    ) -> Result<(), MetalFftError> {
         let n_u32 = to_u32(self.len)?;
         let spec_len = self.spectrum_len();
         let spec_u32 = to_u32(spec_len)?;
@@ -194,8 +219,8 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                 rec.push_1d(
                     S::pipe_real_to_complex(self.kernels),
                     &[
-                        MetalBufferBinding::new(0, real_work_buf),
-                        MetalBufferBinding::new(1, spec_buf),
+                        MetalBufferBinding::with_offset(0, real_work_buf, real_offset),
+                        MetalBufferBinding::with_offset(1, spec_buf, spec_offset),
                     ],
                     2,
                     ParamBox::Rfft(RfftParams {
@@ -220,7 +245,7 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                 // `real_work_buf` holds `batch * 2 * half` real elements == `batch * half` GPU complex elements in place.
                 half_plan.encode_passes(
                     real_work_buf,
-                    0,
+                    real_offset,
                     scratch_buf,
                     scratch_offset,
                     batch,
@@ -233,8 +258,8 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                 rec.push_1d(
                     S::pipe_rfft_unpack_even(self.kernels),
                     &[
-                        MetalBufferBinding::new(0, real_work_buf),
-                        MetalBufferBinding::new(1, spec_buf),
+                        MetalBufferBinding::with_offset(0, real_work_buf, real_offset),
+                        MetalBufferBinding::with_offset(1, spec_buf, spec_offset),
                         MetalBufferBinding::new(2, half_twiddles),
                     ],
                     3,
@@ -281,7 +306,7 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                 rec.push_1d(
                     S::pipe_real_to_complex(self.kernels),
                     &[
-                        MetalBufferBinding::new(0, real_work_buf),
+                        MetalBufferBinding::with_offset(0, real_work_buf, real_offset),
                         MetalBufferBinding::with_offset(1, scratch, scratch_offset),
                     ],
                     2,
@@ -304,7 +329,7 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                     S::pipe_slice_spectrum(self.kernels),
                     &[
                         MetalBufferBinding::with_offset(0, scratch, scratch_offset),
-                        MetalBufferBinding::new(1, spec_buf),
+                        MetalBufferBinding::with_offset(1, spec_buf, spec_offset),
                     ],
                     2,
                     ParamBox::Rfft(params),
@@ -329,6 +354,33 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
         scale: [f32; 2],
         rec: &mut PassRecorder<'b>,
     ) -> Result<(), MetalFftError> {
+        self.encode_inverse_at(
+            spec_buf,
+            0,
+            real_out_buf,
+            0,
+            scratch_buf,
+            scratch_offset,
+            batch,
+            scale,
+            rec,
+        )
+    }
+
+    /// Encode inverse RFFT passes with explicit byte offsets on `spec_buf` and `real_out_buf`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_inverse_at<'b>(
+        &'b self,
+        spec_buf: &'b SharedMetalBuffer,
+        spec_offset: usize,
+        real_out_buf: &'b SharedMetalBuffer,
+        real_offset: usize,
+        scratch_buf: Option<&'b SharedMetalBuffer>,
+        scratch_offset: usize,
+        batch: usize,
+        scale: [f32; 2],
+        rec: &mut PassRecorder<'b>,
+    ) -> Result<(), MetalFftError> {
         let n_u32 = to_u32(self.len)?;
         let spec_len = self.spectrum_len();
         let spec_u32 = to_u32(spec_len)?;
@@ -343,8 +395,8 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                 rec.push_1d(
                     S::pipe_complex_to_real(self.kernels),
                     &[
-                        MetalBufferBinding::new(0, spec_buf),
-                        MetalBufferBinding::new(1, real_out_buf),
+                        MetalBufferBinding::with_offset(0, spec_buf, spec_offset),
+                        MetalBufferBinding::with_offset(1, real_out_buf, real_offset),
                     ],
                     2,
                     ParamBox::Rfft(RfftParams {
@@ -370,8 +422,8 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                 rec.push_1d(
                     S::pipe_irfft_pack_even(self.kernels),
                     &[
-                        MetalBufferBinding::new(0, spec_buf),
-                        MetalBufferBinding::new(1, real_out_buf),
+                        MetalBufferBinding::with_offset(0, spec_buf, spec_offset),
+                        MetalBufferBinding::with_offset(1, real_out_buf, real_offset),
                         MetalBufferBinding::new(2, half_twiddles),
                     ],
                     3,
@@ -390,7 +442,7 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
 
                 half_plan.encode_passes(
                     real_out_buf,
-                    0,
+                    real_offset,
                     scratch_buf,
                     scratch_offset,
                     batch,
@@ -429,7 +481,7 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                 rec.push_1d(
                     S::pipe_expand_hermitian(self.kernels),
                     &[
-                        MetalBufferBinding::new(0, spec_buf),
+                        MetalBufferBinding::with_offset(0, spec_buf, spec_offset),
                         MetalBufferBinding::with_offset(1, scratch, scratch_offset),
                     ],
                     2,
@@ -452,7 +504,7 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                     S::pipe_complex_to_real(self.kernels),
                     &[
                         MetalBufferBinding::with_offset(0, scratch, scratch_offset),
-                        MetalBufferBinding::new(1, real_out_buf),
+                        MetalBufferBinding::with_offset(1, real_out_buf, real_offset),
                     ],
                     2,
                     ParamBox::Rfft(params),

@@ -150,6 +150,153 @@ impl<S: MetalScalar> MetalTrigCore<S> {
         })
     }
 
+    fn checked_shared_scratch_bytes(&self, batch: usize) -> Result<usize, MetalFftError> {
+        if batch == 0 {
+            return Ok(0);
+        }
+
+        let real_raw = batch
+            .checked_mul(self.len)
+            .and_then(|v| v.checked_mul(S::REAL_BYTES))
+            .ok_or(FftError::SizeOverflow)?;
+        let real_bytes =
+            checked_align_up(real_raw, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
+        let spec_plus_inner = self.checked_scratch_bytes(batch)?;
+
+        real_bytes
+            .checked_add(spec_plus_inner)
+            .ok_or(FftError::SizeOverflow.into())
+    }
+
+    fn process_shared(
+        &self,
+        input: &SharedMetalBuffer,
+        output: &mut SharedMetalBuffer,
+        scratch: &mut SharedMetalBuffer,
+        batch: usize,
+    ) -> Result<(), MetalFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+
+        let total_real = batch.checked_mul(self.len).ok_or(FftError::SizeOverflow)?;
+        let total_spec = batch
+            .checked_mul(self.rfft.spectrum_len())
+            .ok_or(FftError::SizeOverflow)?;
+        let _ = to_u32(total_real)?;
+        let _ = to_u32(total_spec)?;
+
+        let real_bytes_raw = total_real
+            .checked_mul(S::REAL_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let real_bytes =
+            checked_align_up(real_bytes_raw, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
+        let spec_raw = total_spec
+            .checked_mul(S::COMPLEX_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let spec_bytes =
+            checked_align_up(spec_raw, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
+        let need_scratch = self.checked_shared_scratch_bytes(batch)?;
+
+        if input.logical_bytes() < real_bytes_raw || output.logical_bytes() < real_bytes_raw {
+            return Err(MetalError::InvalidArgument {
+                message: "SharedMetalBuffer too small for MetalDctPlan/MetalDstPlan IO".into(),
+            }
+            .into());
+        }
+
+        if scratch.logical_bytes() < need_scratch {
+            return Err(MetalError::InvalidArgument {
+                message: "SharedMetalBuffer too small for MetalDctPlan/MetalDstPlan scratch".into(),
+            }
+            .into());
+        }
+
+        // Layout inside `scratch`:
+        // `[0..real_bytes)` = `work_buf` (reordered reals),
+        // `[real_bytes..real_bytes+spec_bytes)` = `spec_buf`,
+        // `[real_bytes+spec_bytes..)` = `rfft` inner scratch.
+        let spec_off = real_bytes;
+        let inner_off = real_bytes
+            .checked_add(spec_bytes)
+            .ok_or(FftError::SizeOverflow)?;
+        let inner_buf = (need_scratch > inner_off).then_some(&*scratch);
+        let params = self.build_params(batch)?;
+        let mut rec = PassRecorder::new();
+
+        match self.kind {
+            GpuTrigKind::Type2 => {
+                rec.push_1d(
+                    S::pipe_dct2_reorder(self.kernels),
+                    &[
+                        MetalBufferBinding::new(0, input),
+                        MetalBufferBinding::with_offset(1, scratch, 0),
+                    ],
+                    2,
+                    ParamBox::Dct(params),
+                    total_real,
+                );
+
+                self.rfft.encode_forward_at(
+                    scratch, 0, scratch, spec_off, inner_buf, inner_off, batch, &mut rec,
+                )?;
+
+                rec.push_1d(
+                    S::pipe_dct2_post(self.kernels),
+                    &[
+                        MetalBufferBinding::with_offset(0, scratch, spec_off),
+                        MetalBufferBinding::new(1, output),
+                        MetalBufferBinding::new(2, &self.twiddles),
+                    ],
+                    3,
+                    ParamBox::Dct(params),
+                    total_spec,
+                );
+            }
+
+            GpuTrigKind::Type3 => {
+                rec.push_1d(
+                    S::pipe_dct3_pre(self.kernels),
+                    &[
+                        MetalBufferBinding::new(0, input),
+                        MetalBufferBinding::with_offset(1, scratch, spec_off),
+                        MetalBufferBinding::new(2, &self.twiddles),
+                    ],
+                    3,
+                    ParamBox::Dct(params),
+                    total_spec,
+                );
+
+                self.rfft.encode_inverse_at(
+                    scratch,
+                    spec_off,
+                    scratch,
+                    0,
+                    inner_buf,
+                    inner_off,
+                    batch,
+                    S::ONE_SCALE,
+                    &mut rec,
+                )?;
+
+                rec.push_1d(
+                    S::pipe_dct3_unreorder(self.kernels),
+                    &[
+                        MetalBufferBinding::with_offset(0, scratch, 0),
+                        MetalBufferBinding::new(1, output),
+                    ],
+                    2,
+                    ParamBox::Dct(params),
+                    total_real,
+                );
+            }
+        }
+
+        // SAFETY: All buffers are verified large enough and exclusively borrowed for `output`/`scratch`.
+        unsafe { rec.execute(self.ctx)? };
+        Ok(())
+    }
+
     fn process_batch_with(
         &self,
         input: &[S],
@@ -373,6 +520,25 @@ impl<S: MetalScalar> MetalDctPlan<S> {
         self.core.ctx
     }
 
+    /// Required scratch buffer size in bytes for [`Self::process_shared`] on `batch` vectors.
+    #[must_use]
+    pub fn scratch_bytes(&self, batch: usize) -> usize {
+        self.core
+            .checked_shared_scratch_bytes(batch)
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Execute a batched GPU DCT directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s.
+    pub fn process_shared(
+        &self,
+        input: &SharedMetalBuffer,
+        output: &mut SharedMetalBuffer,
+        scratch: &mut SharedMetalBuffer,
+        batch: usize,
+    ) -> Result<(), MetalFftError> {
+        self.core.process_shared(input, output, scratch, batch)
+    }
+
     /// Execute a batched GPU DCT reusing pooled buffers in `workspace`.
     pub fn process_batch_with(
         &self,
@@ -482,6 +648,25 @@ impl<S: MetalScalar> MetalDstPlan<S> {
     #[inline]
     pub fn context(&self) -> &'static MetalContext {
         self.core.ctx
+    }
+
+    /// Required scratch buffer size in bytes for [`Self::process_shared`] on `batch` vectors.
+    #[must_use]
+    pub fn scratch_bytes(&self, batch: usize) -> usize {
+        self.core
+            .checked_shared_scratch_bytes(batch)
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Execute a batched GPU DST directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s.
+    pub fn process_shared(
+        &self,
+        input: &SharedMetalBuffer,
+        output: &mut SharedMetalBuffer,
+        scratch: &mut SharedMetalBuffer,
+        batch: usize,
+    ) -> Result<(), MetalFftError> {
+        self.core.process_shared(input, output, scratch, batch)
     }
 
     /// Execute a batched GPU DST reusing pooled buffers in `workspace`.

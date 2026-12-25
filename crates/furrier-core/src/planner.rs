@@ -41,7 +41,7 @@ struct LruPlanCache<K, V> {
 }
 
 #[cfg(feature = "std")]
-impl<K: Eq + Hash + Copy, V> LruPlanCache<K, V> {
+impl<K: Eq + Hash + Clone, V> LruPlanCache<K, V> {
     fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             max_entries: max_entries.max(1),
@@ -99,7 +99,7 @@ impl<K: Eq + Hash + Copy, V> LruPlanCache<K, V> {
                 .map
                 .iter()
                 .min_by_key(|(_, (_, _, s))| s.load(Ordering::Relaxed))
-                .map(|(&k, _)| k)
+                .map(|(k, _)| k.clone())
                 && let Some((_, v_bytes, _)) = guard.map.remove(&victim_key)
             {
                 guard.total_bytes = guard.total_bytes.saturating_sub(v_bytes);
@@ -329,7 +329,7 @@ pub fn rfftfreq_hz<F: Float>(n: usize, sample_rate_hz: F) -> Result<Vec<F>, FftE
     Ok((0..=n / 2).map(|k| F::from_f64((k as f64) * df)).collect())
 }
 
-/// Unified, thread-safe, byte-budgeted LRU cache for 1D/2D/3D complex FFT, real FFT,
+/// Unified, thread-safe, byte-budgeted LRU cache for 1D/2D/3D/ND complex FFT, real FFT,
 /// DCT, and DST plans.
 ///
 /// Automatically shares cached 1D `Arc` subplans across 2D, 3D, and RFFT plans to avoid
@@ -341,9 +341,11 @@ pub struct Planner<F: Float> {
     fft_1d: LruPlanCache<usize, FftPlan<F>>,
     fft_2d: LruPlanCache<(usize, usize), FftPlan2D<F>>,
     fft_3d: LruPlanCache<(usize, usize, usize), FftPlan3D<F>>,
+    fft_nd: LruPlanCache<(Vec<usize>, Vec<usize>), crate::FftPlanNd<F>>,
     rfft_1d: LruPlanCache<usize, RfftPlan<F>>,
     rfft_2d: LruPlanCache<(usize, usize), RfftPlan2D<F>>,
     rfft_3d: LruPlanCache<(usize, usize, usize), RfftPlan3D<F>>,
+    rfft_nd: LruPlanCache<Vec<usize>, crate::RfftPlanNd<F>>,
     dct_1d: LruPlanCache<(usize, DctType, DctNorm), DctPlan<F>>,
     dst_1d: LruPlanCache<(usize, DstType, DctNorm), DstPlan<F>>,
     dct_2d: LruPlanCache<(usize, usize, DctType, DctNorm), DctPlan2D<F>>,
@@ -379,9 +381,11 @@ impl<F: Float> Planner<F> {
             fft_1d: LruPlanCache::new(max_entries, max_bytes),
             fft_2d: LruPlanCache::new(max_entries, max_bytes),
             fft_3d: LruPlanCache::new(max_entries, max_bytes),
+            fft_nd: LruPlanCache::new(max_entries, max_bytes),
             rfft_1d: LruPlanCache::new(max_entries, max_bytes),
             rfft_2d: LruPlanCache::new(max_entries, max_bytes),
             rfft_3d: LruPlanCache::new(max_entries, max_bytes),
+            rfft_nd: LruPlanCache::new(max_entries, max_bytes),
             dct_1d: LruPlanCache::new(max_entries, max_bytes),
             dst_1d: LruPlanCache::new(max_entries, max_bytes),
             dct_2d: LruPlanCache::new(max_entries, max_bytes),
@@ -423,6 +427,34 @@ impl<F: Float> Planner<F> {
                 FftPlan3D::from_plans(axis0, plane)
             },
             FftPlan3D::estimated_bytes,
+        )
+    }
+
+    /// Retrieve or build a cached arbitrary-rank N-dimensional complex FFT plan over all axes.
+    pub fn plan_fft_nd(&self, shape: &[usize]) -> Result<Arc<crate::FftPlanNd<F>>, FftError> {
+        let axes: Vec<usize> = (0..shape.len()).collect();
+        self.plan_fft_nd_axes(shape, &axes)
+    }
+
+    /// Retrieve or build a cached axis-selective N-dimensional complex FFT plan.
+    pub fn plan_fft_nd_axes(
+        &self,
+        shape: &[usize],
+        axes: &[usize],
+    ) -> Result<Arc<crate::FftPlanNd<F>>, FftError> {
+        self.fft_nd.get_or_try_insert(
+            (shape.to_vec(), axes.to_vec()),
+            || crate::FftPlanNd::new_axes(shape, axes),
+            crate::FftPlanNd::estimated_bytes,
+        )
+    }
+
+    /// Retrieve or build a cached arbitrary-rank N-dimensional real-to-complex FFT plan.
+    pub fn plan_rfft_nd(&self, shape: &[usize]) -> Result<Arc<crate::RfftPlanNd<F>>, FftError> {
+        self.rfft_nd.get_or_try_insert(
+            shape.to_vec(),
+            || crate::RfftPlanNd::new(shape),
+            crate::RfftPlanNd::estimated_bytes,
         )
     }
 
@@ -566,9 +598,11 @@ impl<F: Float> Planner<F> {
         self.fft_1d.total_bytes()
             + self.fft_2d.total_bytes()
             + self.fft_3d.total_bytes()
+            + self.fft_nd.total_bytes()
             + self.rfft_1d.total_bytes()
             + self.rfft_2d.total_bytes()
             + self.rfft_3d.total_bytes()
+            + self.rfft_nd.total_bytes()
             + self.dct_1d.total_bytes()
             + self.dst_1d.total_bytes()
             + self.dct_2d.total_bytes()
@@ -580,9 +614,11 @@ impl<F: Float> Planner<F> {
         self.fft_1d.clear();
         self.fft_2d.clear();
         self.fft_3d.clear();
+        self.fft_nd.clear();
         self.rfft_1d.clear();
         self.rfft_2d.clear();
         self.rfft_3d.clear();
+        self.rfft_nd.clear();
         self.dct_1d.clear();
         self.dst_1d.clear();
         self.dct_2d.clear();

@@ -752,4 +752,52 @@ fn metal_3d_dct_dst_and_convolver_match_cpu_in_f32_and_ds() {
             assert!(((f32_conv[b * out_len + n] as f64) - exact_conv).abs() < 1e-4);
         }
     }
+
+    // 4. Zero-copy `SharedMetalBuffer` paths on `MetalDctPlan` (Type2/Type3) and `MetalConvolver`
+    let ctx = conv_f32.context();
+    let dct_s = MetalDctPlan::<f32>::new(32, DctType::Type2, DctNorm::Ortho).unwrap();
+    let idct_s = MetalDctPlan::<f32>::new(32, DctType::Type3, DctNorm::Ortho).unwrap();
+    let dct_in: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.31).sin()).collect();
+
+    let mut d_in = ctx.alloc_shared::<f32>(64).unwrap();
+    d_in.as_mut_slice::<f32>(64).copy_from_slice(&dct_in);
+    let mut d_mid = ctx.alloc_shared::<f32>(64).unwrap();
+    let mut d_out = ctx.alloc_shared::<f32>(64).unwrap();
+    let mut d_scr = ctx
+        .alloc_shared_bytes(dct_s.scratch_bytes(2).max(idct_s.scratch_bytes(2)))
+        .unwrap();
+
+    dct_s
+        .process_shared(&d_in, &mut d_mid, &mut d_scr, 2)
+        .unwrap();
+    idct_s
+        .process_shared(&d_mid, &mut d_out, &mut d_scr, 2)
+        .unwrap();
+
+    for (&g, &w) in d_out.as_slice::<f32>(64).iter().zip(dct_in.iter()) {
+        assert!((g - w).abs() < 1e-4, "MetalDctPlan shared rt: {g} vs {w}");
+    }
+
+    let nfft = conv_f32.nfft();
+    let mut c_io = ctx.alloc_shared::<f32>(batch * nfft).unwrap();
+    {
+        let dst = c_io.as_mut_slice::<f32>(batch * nfft);
+        dst.fill(0.0);
+        for b in 0..batch {
+            dst[b * nfft..b * nfft + sig_len]
+                .copy_from_slice(&sigs_f32[b * sig_len..(b + 1) * sig_len]);
+        }
+    }
+    let mut c_scr = ctx
+        .alloc_shared_bytes(conv_f32.scratch_bytes(batch))
+        .unwrap();
+    conv_f32
+        .convolve_shared(&mut c_io, &mut c_scr, batch)
+        .unwrap();
+    let c_got = c_io.as_slice::<f32>(batch * nfft);
+    for b in 0..batch {
+        for n in 0..out_len {
+            assert!((c_got[b * nfft + n] - f32_conv[b * out_len + n]).abs() < 1e-5);
+        }
+    }
 }

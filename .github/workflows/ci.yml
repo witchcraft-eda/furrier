@@ -62,6 +62,11 @@ jobs:
           for features in std simd spectral parallel metal serde simd,spectral parallel,spectral parallel,serde spectral,serde full full,serde; do
             cargo test -p furrier --no-default-features --features "$features"
           done
+      - name: Verify wasm32 no_std + simd128 compilation
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo check --target wasm32-unknown-unknown -p furrier --no-default-features --features spectral
+          RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown -p furrier --no-default-features --features "simd,spectral"
       - name: Verify zero-warning rustdoc
         env:
           RUSTDOCFLAGS: "-D warnings -D missing-docs"
