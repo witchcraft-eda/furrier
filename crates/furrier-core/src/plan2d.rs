@@ -6,7 +6,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
 
-#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
 use core::any::TypeId;
 
 use broomstick_complex::Complex;
@@ -257,8 +257,9 @@ mod neon_transpose {
     #![deny(unsafe_op_in_unsafe_fn)]
 
     use core::arch::aarch64::{
-        vld1q_f32, vld1q_f64, vreinterpretq_f32_u64, vreinterpretq_u64_f32, vst1q_f32, vst1q_f64,
-        vtrn1q_u64, vtrn2q_u64,
+        float32x4_t, vld1q_f32, vld1q_f64, vreinterpretq_f32_f64, vreinterpretq_f32_u64,
+        vreinterpretq_f64_f32, vreinterpretq_u64_f32, vst1q_f32, vst1q_f64, vtrn1q_f32, vtrn1q_f64,
+        vtrn1q_u64, vtrn2q_f32, vtrn2q_f64, vtrn2q_u64, vzip1q_f64, vzip2q_f64,
     };
 
     use broomstick_complex::Complex;
@@ -952,6 +953,807 @@ mod neon_transpose {
             }
         }
     }
+
+    #[inline(always)]
+    unsafe fn transpose_4x4_real_f32_regs(
+        r0: float32x4_t,
+        r1: float32x4_t,
+        r2: float32x4_t,
+        r3: float32x4_t,
+    ) -> [float32x4_t; 4] {
+        unsafe {
+            let t0 = vreinterpretq_f64_f32(vtrn1q_f32(r0, r1));
+            let t1 = vreinterpretq_f64_f32(vtrn2q_f32(r0, r1));
+            let t2 = vreinterpretq_f64_f32(vtrn1q_f32(r2, r3));
+            let t3 = vreinterpretq_f64_f32(vtrn2q_f32(r2, r3));
+
+            [
+                vreinterpretq_f32_f64(vzip1q_f64(t0, t2)),
+                vreinterpretq_f32_f64(vzip1q_f64(t1, t3)),
+                vreinterpretq_f32_f64(vzip2q_f64(t0, t2)),
+                vreinterpretq_f32_f64(vzip2q_f64(t1, t3)),
+            ]
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn transpose_4x4_real_f64_tile(
+        src: *const f64,
+        src_stride: usize,
+        dst: *mut f64,
+        dst_stride: usize,
+    ) {
+        unsafe {
+            let r00 = vld1q_f64(src);
+            let r01 = vld1q_f64(src.add(2));
+            let r10 = vld1q_f64(src.add(src_stride));
+            let r11 = vld1q_f64(src.add(src_stride + 2));
+            let r20 = vld1q_f64(src.add(2 * src_stride));
+            let r21 = vld1q_f64(src.add(2 * src_stride + 2));
+            let r30 = vld1q_f64(src.add(3 * src_stride));
+            let r31 = vld1q_f64(src.add(3 * src_stride + 2));
+
+            vst1q_f64(dst, vtrn1q_f64(r00, r10));
+            vst1q_f64(dst.add(2), vtrn1q_f64(r20, r30));
+            vst1q_f64(dst.add(dst_stride), vtrn2q_f64(r00, r10));
+            vst1q_f64(dst.add(dst_stride + 2), vtrn2q_f64(r20, r30));
+            vst1q_f64(dst.add(2 * dst_stride), vtrn1q_f64(r01, r11));
+            vst1q_f64(dst.add(2 * dst_stride + 2), vtrn1q_f64(r21, r31));
+            vst1q_f64(dst.add(3 * dst_stride), vtrn2q_f64(r01, r11));
+            vst1q_f64(dst.add(3 * dst_stride + 2), vtrn2q_f64(r21, r31));
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn swap_transpose_4x4_real_f64_tiles(pa: *mut f64, pb: *mut f64, stride: usize) {
+        unsafe {
+            let a00 = vld1q_f64(pa);
+            let a01 = vld1q_f64(pa.add(2));
+            let a10 = vld1q_f64(pa.add(stride));
+            let a11 = vld1q_f64(pa.add(stride + 2));
+            let a20 = vld1q_f64(pa.add(2 * stride));
+            let a21 = vld1q_f64(pa.add(2 * stride + 2));
+            let a30 = vld1q_f64(pa.add(3 * stride));
+            let a31 = vld1q_f64(pa.add(3 * stride + 2));
+
+            let b00 = vld1q_f64(pb);
+            let b01 = vld1q_f64(pb.add(2));
+            let b10 = vld1q_f64(pb.add(stride));
+            let b11 = vld1q_f64(pb.add(stride + 2));
+            let b20 = vld1q_f64(pb.add(2 * stride));
+            let b21 = vld1q_f64(pb.add(2 * stride + 2));
+            let b30 = vld1q_f64(pb.add(3 * stride));
+            let b31 = vld1q_f64(pb.add(3 * stride + 2));
+
+            vst1q_f64(pb, vtrn1q_f64(a00, a10));
+            vst1q_f64(pb.add(2), vtrn1q_f64(a20, a30));
+            vst1q_f64(pb.add(stride), vtrn2q_f64(a00, a10));
+            vst1q_f64(pb.add(stride + 2), vtrn2q_f64(a20, a30));
+            vst1q_f64(pb.add(2 * stride), vtrn1q_f64(a01, a11));
+            vst1q_f64(pb.add(2 * stride + 2), vtrn1q_f64(a21, a31));
+            vst1q_f64(pb.add(3 * stride), vtrn2q_f64(a01, a11));
+            vst1q_f64(pb.add(3 * stride + 2), vtrn2q_f64(a21, a31));
+
+            vst1q_f64(pa, vtrn1q_f64(b00, b10));
+            vst1q_f64(pa.add(2), vtrn1q_f64(b20, b30));
+            vst1q_f64(pa.add(stride), vtrn2q_f64(b00, b10));
+            vst1q_f64(pa.add(stride + 2), vtrn2q_f64(b20, b30));
+            vst1q_f64(pa.add(2 * stride), vtrn1q_f64(b01, b11));
+            vst1q_f64(pa.add(2 * stride + 2), vtrn1q_f64(b21, b31));
+            vst1q_f64(pa.add(3 * stride), vtrn2q_f64(b01, b11));
+            vst1q_f64(pa.add(3 * stride + 2), vtrn2q_f64(b21, b31));
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn transpose_4x4_real_f32_tile(
+        src: *const f32,
+        src_stride: usize,
+        dst: *mut f32,
+        dst_stride: usize,
+    ) {
+        unsafe {
+            let t = transpose_4x4_real_f32_regs(
+                vld1q_f32(src),
+                vld1q_f32(src.add(src_stride)),
+                vld1q_f32(src.add(2 * src_stride)),
+                vld1q_f32(src.add(3 * src_stride)),
+            );
+
+            vst1q_f32(dst, t[0]);
+            vst1q_f32(dst.add(dst_stride), t[1]);
+            vst1q_f32(dst.add(2 * dst_stride), t[2]);
+            vst1q_f32(dst.add(3 * dst_stride), t[3]);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn swap_transpose_4x4_real_f32_tiles(pa: *mut f32, pb: *mut f32, stride: usize) {
+        unsafe {
+            let ta = transpose_4x4_real_f32_regs(
+                vld1q_f32(pa),
+                vld1q_f32(pa.add(stride)),
+                vld1q_f32(pa.add(2 * stride)),
+                vld1q_f32(pa.add(3 * stride)),
+            );
+            let tb = transpose_4x4_real_f32_regs(
+                vld1q_f32(pb),
+                vld1q_f32(pb.add(stride)),
+                vld1q_f32(pb.add(2 * stride)),
+                vld1q_f32(pb.add(3 * stride)),
+            );
+
+            vst1q_f32(pb, ta[0]);
+            vst1q_f32(pb.add(stride), ta[1]);
+            vst1q_f32(pb.add(2 * stride), ta[2]);
+            vst1q_f32(pb.add(3 * stride), ta[3]);
+
+            vst1q_f32(pa, tb[0]);
+            vst1q_f32(pa.add(stride), tb[1]);
+            vst1q_f32(pa.add(2 * stride), tb[2]);
+            vst1q_f32(pa.add(3 * stride), tb[3]);
+        }
+    }
+
+    pub(super) unsafe fn transpose_strided_real_f64(
+        src: *const f64,
+        src_stride: usize,
+        dst: *mut f64,
+        dst_stride: usize,
+        rows: usize,
+        cols: usize,
+    ) {
+        let mut r0 = 0usize;
+        while r0 + 8 <= rows {
+            let mut c0 = 0usize;
+            while c0 + 8 <= cols {
+                unsafe {
+                    transpose_4x4_real_f64_tile(
+                        src.add(r0 * src_stride + c0),
+                        src_stride,
+                        dst.add(c0 * dst_stride + r0),
+                        dst_stride,
+                    );
+                    transpose_4x4_real_f64_tile(
+                        src.add(r0 * src_stride + c0 + 4),
+                        src_stride,
+                        dst.add((c0 + 4) * dst_stride + r0),
+                        dst_stride,
+                    );
+                    transpose_4x4_real_f64_tile(
+                        src.add((r0 + 4) * src_stride + c0),
+                        src_stride,
+                        dst.add(c0 * dst_stride + r0 + 4),
+                        dst_stride,
+                    );
+                    transpose_4x4_real_f64_tile(
+                        src.add((r0 + 4) * src_stride + c0 + 4),
+                        src_stride,
+                        dst.add((c0 + 4) * dst_stride + r0 + 4),
+                        dst_stride,
+                    );
+                }
+                c0 += 8;
+            }
+
+            if c0 + 4 <= cols {
+                unsafe {
+                    transpose_4x4_real_f64_tile(
+                        src.add(r0 * src_stride + c0),
+                        src_stride,
+                        dst.add(c0 * dst_stride + r0),
+                        dst_stride,
+                    );
+                    transpose_4x4_real_f64_tile(
+                        src.add((r0 + 4) * src_stride + c0),
+                        src_stride,
+                        dst.add(c0 * dst_stride + r0 + 4),
+                        dst_stride,
+                    );
+                }
+                c0 += 4;
+            }
+
+            if c0 < cols {
+                for r in r0..r0 + 8 {
+                    for c in c0..cols {
+                        unsafe {
+                            dst.add(c * dst_stride + r)
+                                .write(*src.add(r * src_stride + c))
+                        };
+                    }
+                }
+            }
+
+            r0 += 8;
+        }
+
+        if r0 + 4 <= rows {
+            let mut c0 = 0usize;
+            while c0 + 4 <= cols {
+                unsafe {
+                    transpose_4x4_real_f64_tile(
+                        src.add(r0 * src_stride + c0),
+                        src_stride,
+                        dst.add(c0 * dst_stride + r0),
+                        dst_stride,
+                    );
+                }
+                c0 += 4;
+            }
+
+            if c0 < cols {
+                for r in r0..r0 + 4 {
+                    for c in c0..cols {
+                        unsafe {
+                            dst.add(c * dst_stride + r)
+                                .write(*src.add(r * src_stride + c))
+                        };
+                    }
+                }
+            }
+
+            r0 += 4;
+        }
+
+        for r in r0..rows {
+            for c in 0..cols {
+                unsafe {
+                    dst.add(c * dst_stride + r)
+                        .write(*src.add(r * src_stride + c))
+                };
+            }
+        }
+    }
+
+    pub(super) unsafe fn transpose_strided_real_f32(
+        src: *const f32,
+        src_stride: usize,
+        dst: *mut f32,
+        dst_stride: usize,
+        rows: usize,
+        cols: usize,
+    ) {
+        let mut r0 = 0usize;
+        while r0 + 8 <= rows {
+            let mut c0 = 0usize;
+            while c0 + 8 <= cols {
+                unsafe {
+                    transpose_4x4_real_f32_tile(
+                        src.add(r0 * src_stride + c0),
+                        src_stride,
+                        dst.add(c0 * dst_stride + r0),
+                        dst_stride,
+                    );
+                    transpose_4x4_real_f32_tile(
+                        src.add(r0 * src_stride + c0 + 4),
+                        src_stride,
+                        dst.add((c0 + 4) * dst_stride + r0),
+                        dst_stride,
+                    );
+                    transpose_4x4_real_f32_tile(
+                        src.add((r0 + 4) * src_stride + c0),
+                        src_stride,
+                        dst.add(c0 * dst_stride + r0 + 4),
+                        dst_stride,
+                    );
+                    transpose_4x4_real_f32_tile(
+                        src.add((r0 + 4) * src_stride + c0 + 4),
+                        src_stride,
+                        dst.add((c0 + 4) * dst_stride + r0 + 4),
+                        dst_stride,
+                    );
+                }
+                c0 += 8;
+            }
+
+            if c0 + 4 <= cols {
+                unsafe {
+                    transpose_4x4_real_f32_tile(
+                        src.add(r0 * src_stride + c0),
+                        src_stride,
+                        dst.add(c0 * dst_stride + r0),
+                        dst_stride,
+                    );
+                    transpose_4x4_real_f32_tile(
+                        src.add((r0 + 4) * src_stride + c0),
+                        src_stride,
+                        dst.add(c0 * dst_stride + r0 + 4),
+                        dst_stride,
+                    );
+                }
+                c0 += 4;
+            }
+
+            if c0 < cols {
+                for r in r0..r0 + 8 {
+                    for c in c0..cols {
+                        unsafe {
+                            dst.add(c * dst_stride + r)
+                                .write(*src.add(r * src_stride + c))
+                        };
+                    }
+                }
+            }
+
+            r0 += 8;
+        }
+
+        if r0 + 4 <= rows {
+            let mut c0 = 0usize;
+            while c0 + 4 <= cols {
+                unsafe {
+                    transpose_4x4_real_f32_tile(
+                        src.add(r0 * src_stride + c0),
+                        src_stride,
+                        dst.add(c0 * dst_stride + r0),
+                        dst_stride,
+                    );
+                }
+                c0 += 4;
+            }
+
+            if c0 < cols {
+                for r in r0..r0 + 4 {
+                    for c in c0..cols {
+                        unsafe {
+                            dst.add(c * dst_stride + r)
+                                .write(*src.add(r * src_stride + c))
+                        };
+                    }
+                }
+            }
+
+            r0 += 4;
+        }
+
+        for r in r0..rows {
+            for c in 0..cols {
+                unsafe {
+                    dst.add(c * dst_stride + r)
+                        .write(*src.add(r * src_stride + c))
+                };
+            }
+        }
+    }
+
+    pub(super) fn transpose_square_in_place_real_f64(data: &mut [f64], n: usize) {
+        assert_eq!(data.len(), n * n);
+        let ptr = data.as_mut_ptr();
+
+        unsafe {
+            let mut r0 = 0usize;
+            while r0 + 4 <= n {
+                transpose_4x4_real_f64_tile(ptr.add(r0 * n + r0), n, ptr.add(r0 * n + r0), n);
+
+                let mut c0 = r0 + 4;
+                while c0 + 4 <= n {
+                    swap_transpose_4x4_real_f64_tiles(
+                        ptr.add(r0 * n + c0),
+                        ptr.add(c0 * n + r0),
+                        n,
+                    );
+                    c0 += 4;
+                }
+
+                for r in r0..r0 + 4 {
+                    for c in c0..n {
+                        core::ptr::swap(ptr.add(r * n + c), ptr.add(c * n + r));
+                    }
+                }
+
+                r0 += 4;
+            }
+
+            for r in r0..n {
+                for c in (r + 1)..n {
+                    core::ptr::swap(ptr.add(r * n + c), ptr.add(c * n + r));
+                }
+            }
+        }
+    }
+
+    pub(super) fn transpose_square_in_place_real_f32(data: &mut [f32], n: usize) {
+        assert_eq!(data.len(), n * n);
+        let ptr = data.as_mut_ptr();
+
+        unsafe {
+            let mut r0 = 0usize;
+            while r0 + 4 <= n {
+                transpose_4x4_real_f32_tile(ptr.add(r0 * n + r0), n, ptr.add(r0 * n + r0), n);
+
+                let mut c0 = r0 + 4;
+                while c0 + 4 <= n {
+                    swap_transpose_4x4_real_f32_tiles(
+                        ptr.add(r0 * n + c0),
+                        ptr.add(c0 * n + r0),
+                        n,
+                    );
+                    c0 += 4;
+                }
+
+                for r in r0..r0 + 4 {
+                    for c in c0..n {
+                        core::ptr::swap(ptr.add(r * n + c), ptr.add(c * n + r));
+                    }
+                }
+
+                r0 += 4;
+            }
+
+            for r in r0..n {
+                for c in (r + 1)..n {
+                    core::ptr::swap(ptr.add(r * n + c), ptr.add(c * n + r));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+mod avx2_transpose {
+    #![deny(unsafe_op_in_unsafe_fn)]
+
+    use core::arch::x86_64::{
+        __m256, __m256d, _mm256_castpd_ps, _mm256_castps_pd, _mm256_loadu_pd, _mm256_loadu_ps,
+        _mm256_permute2f128_pd, _mm256_permute2f128_ps, _mm256_shuffle_ps, _mm256_storeu_pd,
+        _mm256_storeu_ps, _mm256_unpackhi_pd, _mm256_unpackhi_ps, _mm256_unpacklo_pd,
+        _mm256_unpacklo_ps,
+    };
+
+    use broomstick_complex::Complex;
+
+    #[inline(always)]
+    pub(super) fn has_avx2() -> bool {
+        #[cfg(feature = "std")]
+        {
+            std::arch::is_x86_feature_detected!("avx2")
+        }
+
+        #[cfg(not(feature = "std"))]
+        {
+            cfg!(target_feature = "avx2")
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn transpose_4x4_f64_regs(
+        r0: __m256d,
+        r1: __m256d,
+        r2: __m256d,
+        r3: __m256d,
+    ) -> [__m256d; 4] {
+        let t0 = _mm256_unpacklo_pd(r0, r1);
+        let t1 = _mm256_unpackhi_pd(r0, r1);
+        let t2 = _mm256_unpacklo_pd(r2, r3);
+        let t3 = _mm256_unpackhi_pd(r2, r3);
+
+        [
+            _mm256_permute2f128_pd::<0x20>(t0, t2),
+            _mm256_permute2f128_pd::<0x20>(t1, t3),
+            _mm256_permute2f128_pd::<0x31>(t0, t2),
+            _mm256_permute2f128_pd::<0x31>(t1, t3),
+        ]
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn transpose_8x8_f32_regs(r: [__m256; 8]) -> [__m256; 8] {
+        let t0 = _mm256_unpacklo_ps(r[0], r[1]);
+        let t1 = _mm256_unpackhi_ps(r[0], r[1]);
+        let t2 = _mm256_unpacklo_ps(r[2], r[3]);
+        let t3 = _mm256_unpackhi_ps(r[2], r[3]);
+        let t4 = _mm256_unpacklo_ps(r[4], r[5]);
+        let t5 = _mm256_unpackhi_ps(r[4], r[5]);
+        let t6 = _mm256_unpacklo_ps(r[6], r[7]);
+        let t7 = _mm256_unpackhi_ps(r[6], r[7]);
+
+        let s0 = _mm256_shuffle_ps::<0x44>(t0, t2);
+        let s1 = _mm256_shuffle_ps::<0xEE>(t0, t2);
+        let s2 = _mm256_shuffle_ps::<0x44>(t1, t3);
+        let s3 = _mm256_shuffle_ps::<0xEE>(t1, t3);
+        let s4 = _mm256_shuffle_ps::<0x44>(t4, t6);
+        let s5 = _mm256_shuffle_ps::<0xEE>(t4, t6);
+        let s6 = _mm256_shuffle_ps::<0x44>(t5, t7);
+        let s7 = _mm256_shuffle_ps::<0xEE>(t5, t7);
+
+        [
+            _mm256_permute2f128_ps::<0x20>(s0, s4),
+            _mm256_permute2f128_ps::<0x20>(s1, s5),
+            _mm256_permute2f128_ps::<0x20>(s2, s6),
+            _mm256_permute2f128_ps::<0x20>(s3, s7),
+            _mm256_permute2f128_ps::<0x31>(s0, s4),
+            _mm256_permute2f128_ps::<0x31>(s1, s5),
+            _mm256_permute2f128_ps::<0x31>(s2, s6),
+            _mm256_permute2f128_ps::<0x31>(s3, s7),
+        ]
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn transpose_4x4_complex_f64_tile(
+        src: *const f64,
+        src_stride: usize,
+        dst: *mut f64,
+        dst_stride: usize,
+    ) {
+        unsafe {
+            let r00 = _mm256_loadu_pd(src);
+            let r01 = _mm256_loadu_pd(src.add(4));
+            let r10 = _mm256_loadu_pd(src.add(src_stride));
+            let r11 = _mm256_loadu_pd(src.add(src_stride + 4));
+            let r20 = _mm256_loadu_pd(src.add(2 * src_stride));
+            let r21 = _mm256_loadu_pd(src.add(2 * src_stride + 4));
+            let r30 = _mm256_loadu_pd(src.add(3 * src_stride));
+            let r31 = _mm256_loadu_pd(src.add(3 * src_stride + 4));
+
+            _mm256_storeu_pd(dst, _mm256_permute2f128_pd::<0x20>(r00, r10));
+            _mm256_storeu_pd(dst.add(4), _mm256_permute2f128_pd::<0x20>(r20, r30));
+            _mm256_storeu_pd(
+                dst.add(dst_stride),
+                _mm256_permute2f128_pd::<0x31>(r00, r10),
+            );
+            _mm256_storeu_pd(
+                dst.add(dst_stride + 4),
+                _mm256_permute2f128_pd::<0x31>(r20, r30),
+            );
+            _mm256_storeu_pd(
+                dst.add(2 * dst_stride),
+                _mm256_permute2f128_pd::<0x20>(r01, r11),
+            );
+            _mm256_storeu_pd(
+                dst.add(2 * dst_stride + 4),
+                _mm256_permute2f128_pd::<0x20>(r21, r31),
+            );
+            _mm256_storeu_pd(
+                dst.add(3 * dst_stride),
+                _mm256_permute2f128_pd::<0x31>(r01, r11),
+            );
+            _mm256_storeu_pd(
+                dst.add(3 * dst_stride + 4),
+                _mm256_permute2f128_pd::<0x31>(r21, r31),
+            );
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn transpose_4x4_complex_f32_tile(
+        src: *const f32,
+        src_stride: usize,
+        dst: *mut f32,
+        dst_stride: usize,
+    ) {
+        unsafe {
+            let t = transpose_4x4_f64_regs(
+                _mm256_castps_pd(_mm256_loadu_ps(src)),
+                _mm256_castps_pd(_mm256_loadu_ps(src.add(src_stride))),
+                _mm256_castps_pd(_mm256_loadu_ps(src.add(2 * src_stride))),
+                _mm256_castps_pd(_mm256_loadu_ps(src.add(3 * src_stride))),
+            );
+
+            _mm256_storeu_ps(dst, _mm256_castpd_ps(t[0]));
+            _mm256_storeu_ps(dst.add(dst_stride), _mm256_castpd_ps(t[1]));
+            _mm256_storeu_ps(dst.add(2 * dst_stride), _mm256_castpd_ps(t[2]));
+            _mm256_storeu_ps(dst.add(3 * dst_stride), _mm256_castpd_ps(t[3]));
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn transpose_strided_complex_f64(
+        src: *const Complex<f64>,
+        src_stride: usize,
+        dst: *mut Complex<f64>,
+        dst_stride: usize,
+        rows: usize,
+        cols: usize,
+    ) {
+        let sp = src.cast::<f64>();
+        let dp = dst.cast::<f64>();
+        let s_stride = 2 * src_stride;
+        let d_stride = 2 * dst_stride;
+
+        let mut r0 = 0usize;
+        while r0 + 4 <= rows {
+            let mut c0 = 0usize;
+            while c0 + 4 <= cols {
+                unsafe {
+                    transpose_4x4_complex_f64_tile(
+                        sp.add(r0 * s_stride + 2 * c0),
+                        s_stride,
+                        dp.add(c0 * d_stride + 2 * r0),
+                        d_stride,
+                    );
+                }
+                c0 += 4;
+            }
+
+            if c0 < cols {
+                for r in r0..r0 + 4 {
+                    for c in c0..cols {
+                        unsafe {
+                            dst.add(c * dst_stride + r)
+                                .write(*src.add(r * src_stride + c))
+                        };
+                    }
+                }
+            }
+
+            r0 += 4;
+        }
+
+        for r in r0..rows {
+            for c in 0..cols {
+                unsafe {
+                    dst.add(c * dst_stride + r)
+                        .write(*src.add(r * src_stride + c))
+                };
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn transpose_strided_complex_f32(
+        src: *const Complex<f32>,
+        src_stride: usize,
+        dst: *mut Complex<f32>,
+        dst_stride: usize,
+        rows: usize,
+        cols: usize,
+    ) {
+        let sp = src.cast::<f32>();
+        let dp = dst.cast::<f32>();
+        let s_stride = 2 * src_stride;
+        let d_stride = 2 * dst_stride;
+
+        let mut r0 = 0usize;
+        while r0 + 4 <= rows {
+            let mut c0 = 0usize;
+            while c0 + 4 <= cols {
+                unsafe {
+                    transpose_4x4_complex_f32_tile(
+                        sp.add(r0 * s_stride + 2 * c0),
+                        s_stride,
+                        dp.add(c0 * d_stride + 2 * r0),
+                        d_stride,
+                    );
+                }
+                c0 += 4;
+            }
+
+            if c0 < cols {
+                for r in r0..r0 + 4 {
+                    for c in c0..cols {
+                        unsafe {
+                            dst.add(c * dst_stride + r)
+                                .write(*src.add(r * src_stride + c))
+                        };
+                    }
+                }
+            }
+
+            r0 += 4;
+        }
+
+        for r in r0..rows {
+            for c in 0..cols {
+                unsafe {
+                    dst.add(c * dst_stride + r)
+                        .write(*src.add(r * src_stride + c))
+                };
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn transpose_strided_real_f64(
+        src: *const f64,
+        src_stride: usize,
+        dst: *mut f64,
+        dst_stride: usize,
+        rows: usize,
+        cols: usize,
+    ) {
+        let mut r0 = 0usize;
+        while r0 + 4 <= rows {
+            let mut c0 = 0usize;
+            while c0 + 4 <= cols {
+                unsafe {
+                    let t = transpose_4x4_f64_regs(
+                        _mm256_loadu_pd(src.add(r0 * src_stride + c0)),
+                        _mm256_loadu_pd(src.add((r0 + 1) * src_stride + c0)),
+                        _mm256_loadu_pd(src.add((r0 + 2) * src_stride + c0)),
+                        _mm256_loadu_pd(src.add((r0 + 3) * src_stride + c0)),
+                    );
+
+                    _mm256_storeu_pd(dst.add(c0 * dst_stride + r0), t[0]);
+                    _mm256_storeu_pd(dst.add((c0 + 1) * dst_stride + r0), t[1]);
+                    _mm256_storeu_pd(dst.add((c0 + 2) * dst_stride + r0), t[2]);
+                    _mm256_storeu_pd(dst.add((c0 + 3) * dst_stride + r0), t[3]);
+                }
+                c0 += 4;
+            }
+
+            if c0 < cols {
+                for r in r0..r0 + 4 {
+                    for c in c0..cols {
+                        unsafe {
+                            dst.add(c * dst_stride + r)
+                                .write(*src.add(r * src_stride + c))
+                        };
+                    }
+                }
+            }
+
+            r0 += 4;
+        }
+
+        for r in r0..rows {
+            for c in 0..cols {
+                unsafe {
+                    dst.add(c * dst_stride + r)
+                        .write(*src.add(r * src_stride + c))
+                };
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn transpose_strided_real_f32(
+        src: *const f32,
+        src_stride: usize,
+        dst: *mut f32,
+        dst_stride: usize,
+        rows: usize,
+        cols: usize,
+    ) {
+        let mut r0 = 0usize;
+        while r0 + 8 <= rows {
+            let mut c0 = 0usize;
+            while c0 + 8 <= cols {
+                unsafe {
+                    let t = transpose_8x8_f32_regs([
+                        _mm256_loadu_ps(src.add(r0 * src_stride + c0)),
+                        _mm256_loadu_ps(src.add((r0 + 1) * src_stride + c0)),
+                        _mm256_loadu_ps(src.add((r0 + 2) * src_stride + c0)),
+                        _mm256_loadu_ps(src.add((r0 + 3) * src_stride + c0)),
+                        _mm256_loadu_ps(src.add((r0 + 4) * src_stride + c0)),
+                        _mm256_loadu_ps(src.add((r0 + 5) * src_stride + c0)),
+                        _mm256_loadu_ps(src.add((r0 + 6) * src_stride + c0)),
+                        _mm256_loadu_ps(src.add((r0 + 7) * src_stride + c0)),
+                    ]);
+
+                    for (k, &row) in t.iter().enumerate() {
+                        _mm256_storeu_ps(dst.add((c0 + k) * dst_stride + r0), row);
+                    }
+                }
+                c0 += 8;
+            }
+
+            if c0 < cols {
+                for r in r0..r0 + 8 {
+                    for c in c0..cols {
+                        unsafe {
+                            dst.add(c * dst_stride + r)
+                                .write(*src.add(r * src_stride + c))
+                        };
+                    }
+                }
+            }
+
+            r0 += 8;
+        }
+
+        for r in r0..rows {
+            for c in 0..cols {
+                unsafe {
+                    dst.add(c * dst_stride + r)
+                        .write(*src.add(r * src_stride + c))
+                };
+            }
+        }
+    }
 }
 
 /// Core cache-blocked transpose kernel specialized for `Complex<F>` (SIMD-accelerated on AArch64).
@@ -1001,8 +1803,219 @@ unsafe fn transpose_complex_strided_raw<F: Float>(
         }
     }
 
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if avx2_transpose::has_avx2() {
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            // SAFETY: `TypeId` proves `F == f64` and `has_avx2()` verified AVX2 support.
+            unsafe {
+                avx2_transpose::transpose_strided_complex_f64(
+                    src.cast::<Complex<f64>>(),
+                    src_stride,
+                    dst.cast::<Complex<f64>>(),
+                    dst_stride,
+                    rows,
+                    cols,
+                );
+            }
+            return;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            // SAFETY: `TypeId` proves `F == f32` and `has_avx2()` verified AVX2 support.
+            unsafe {
+                avx2_transpose::transpose_strided_complex_f32(
+                    src.cast::<Complex<f32>>(),
+                    src_stride,
+                    dst.cast::<Complex<f32>>(),
+                    dst_stride,
+                    rows,
+                    cols,
+                );
+            }
+            return;
+        }
+    }
+
     // SAFETY: caller upholds all raw transpose preconditions.
     unsafe { transpose_strided_raw(src, src_stride, dst, dst_stride, rows, cols) };
+}
+
+/// Core cache-blocked transpose kernel specialized for real scalars `F` (SIMD on AArch64 & x86_64).
+///
+/// # Safety
+/// - `src` must be valid to read for all `r * src_stride + c` (`r < rows`, `c < cols`).
+/// - `dst` must be valid to write for all `c * dst_stride + r` (`c < cols`, `r < rows`).
+/// - `src` and `dst` must not overlap.
+unsafe fn transpose_real_strided_raw<F: Float>(
+    src: *const F,
+    src_stride: usize,
+    dst: *mut F,
+    dst_stride: usize,
+    rows: usize,
+    cols: usize,
+) {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            // SAFETY: `TypeId` proves `F == f64`; caller upholds pointer bounds and non-overlap.
+            unsafe {
+                neon_transpose::transpose_strided_real_f64(
+                    src.cast::<f64>(),
+                    src_stride,
+                    dst.cast::<f64>(),
+                    dst_stride,
+                    rows,
+                    cols,
+                );
+            }
+            return;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            // SAFETY: `TypeId` proves `F == f32`; caller upholds pointer bounds and non-overlap.
+            unsafe {
+                neon_transpose::transpose_strided_real_f32(
+                    src.cast::<f32>(),
+                    src_stride,
+                    dst.cast::<f32>(),
+                    dst_stride,
+                    rows,
+                    cols,
+                );
+            }
+            return;
+        }
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if avx2_transpose::has_avx2() {
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            // SAFETY: `TypeId` proves `F == f64` and `has_avx2()` verified AVX2 support.
+            unsafe {
+                avx2_transpose::transpose_strided_real_f64(
+                    src.cast::<f64>(),
+                    src_stride,
+                    dst.cast::<f64>(),
+                    dst_stride,
+                    rows,
+                    cols,
+                );
+            }
+            return;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            // SAFETY: `TypeId` proves `F == f32` and `has_avx2()` verified AVX2 support.
+            unsafe {
+                avx2_transpose::transpose_strided_real_f32(
+                    src.cast::<f32>(),
+                    src_stride,
+                    dst.cast::<f32>(),
+                    dst_stride,
+                    rows,
+                    cols,
+                );
+            }
+            return;
+        }
+    }
+
+    // SAFETY: caller upholds all raw transpose preconditions.
+    unsafe { transpose_strided_raw(src, src_stride, dst, dst_stride, rows, cols) };
+}
+
+/// Cache-blocked in-place transpose of a contiguous square `n x n` real matrix `F`.
+pub(crate) fn transpose_real_square_in_place<F: Float>(data: &mut [F], n: usize) {
+    debug_assert_eq!(data.len(), n * n);
+
+    if n <= 1 {
+        return;
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            // SAFETY: `TypeId` proves `F == f64`.
+            let s = unsafe {
+                core::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<f64>(), data.len())
+            };
+            neon_transpose::transpose_square_in_place_real_f64(s, n);
+            return;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            // SAFETY: `TypeId` proves `F == f32`.
+            let s = unsafe {
+                core::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<f32>(), data.len())
+            };
+            neon_transpose::transpose_square_in_place_real_f32(s, n);
+            return;
+        }
+    }
+
+    transpose_square_in_place(data, n);
+}
+
+/// Cache-blocked SIMD transpose of real scalars `F` from `rows x cols` into uninitialized `cols x rows`.
+pub(crate) fn transpose_real_strided_uninit<F: Float>(
+    src: &[F],
+    src_stride: usize,
+    dst: &mut [MaybeUninit<F>],
+    dst_stride: usize,
+    rows: usize,
+    cols: usize,
+) {
+    if rows == 0 || cols == 0 {
+        return;
+    }
+
+    assert!(src.len() >= (rows - 1) * src_stride + cols);
+    assert!(dst.len() >= (cols - 1) * dst_stride + rows);
+
+    // SAFETY: bounds checked above and Rust aliasing guarantees non-overlapping `src` / `dst`.
+    unsafe {
+        transpose_real_strided_raw(
+            src.as_ptr(),
+            src_stride,
+            dst.as_mut_ptr().cast::<F>(),
+            dst_stride,
+            rows,
+            cols,
+        );
+    }
+}
+
+/// Cache-blocked SIMD transpose of initialized prefix `rows x cols` inside `&[MaybeUninit<F>]`
+/// into initialized `dst`.
+///
+/// # Safety
+/// Every element `src[r * src_stride + c]` for `r in 0..rows`, `c in 0..cols` must be initialized.
+pub(crate) unsafe fn transpose_real_strided_from_uninit<F: Float>(
+    src: &[MaybeUninit<F>],
+    src_stride: usize,
+    dst: &mut [F],
+    dst_stride: usize,
+    rows: usize,
+    cols: usize,
+) {
+    if rows == 0 || cols == 0 {
+        return;
+    }
+
+    assert!(src.len() >= (rows - 1) * src_stride + cols);
+    assert!(dst.len() >= (cols - 1) * dst_stride + rows);
+
+    // SAFETY: caller guarantees `src[..rows, ..cols]` is initialized; bounds checked above.
+    unsafe {
+        transpose_real_strided_raw(
+            src.as_ptr().cast::<F>(),
+            src_stride,
+            dst.as_mut_ptr(),
+            dst_stride,
+            rows,
+            cols,
+        );
+    }
 }
 
 /// Cache-blocked in-place transpose of a contiguous square `n x n` `Complex<F>` matrix
@@ -2324,6 +3337,73 @@ mod tests {
                     (b.re.to_bits(), b.im.to_bits()),
                     "f32 square n={n} i={i}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn real_plane_transposes_match_scalar_bit_for_bit() {
+        for &(rows, cols, src_pad, dst_pad) in &[
+            (1usize, 1usize, 0usize, 0usize),
+            (4, 4, 0, 0),
+            (7, 9, 3, 2),
+            (16, 16, 0, 8),
+            (31, 19, 5, 4),
+            (64, 64, 0, 8),
+        ] {
+            let src_stride = cols + src_pad;
+            let dst_stride = rows + dst_pad;
+
+            let src64: Vec<f64> = (0..rows * src_stride)
+                .map(|i| ((i as f64) * 0.37).sin())
+                .collect();
+            let mut ref64 = vec![MaybeUninit::uninit(); cols * dst_stride];
+            let mut got64 = vec![MaybeUninit::uninit(); cols * dst_stride];
+
+            transpose_strided_uninit(&src64, src_stride, &mut ref64, dst_stride, rows, cols);
+            transpose_real_strided_uninit(&src64, src_stride, &mut got64, dst_stride, rows, cols);
+
+            for c in 0..cols {
+                for r in 0..rows {
+                    let a = unsafe { ref64[c * dst_stride + r].assume_init() };
+                    let b = unsafe { got64[c * dst_stride + r].assume_init() };
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+
+            let src32: Vec<f32> = src64.iter().map(|&v| v as f32).collect();
+            let mut ref32 = vec![MaybeUninit::uninit(); cols * dst_stride];
+            let mut got32 = vec![MaybeUninit::uninit(); cols * dst_stride];
+
+            transpose_strided_uninit(&src32, src_stride, &mut ref32, dst_stride, rows, cols);
+            transpose_real_strided_uninit(&src32, src_stride, &mut got32, dst_stride, rows, cols);
+
+            for c in 0..cols {
+                for r in 0..rows {
+                    let a = unsafe { ref32[c * dst_stride + r].assume_init() };
+                    let b = unsafe { got32[c * dst_stride + r].assume_init() };
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+        }
+
+        for &n in &[1usize, 3, 4, 7, 8, 12, 17, 32, 64] {
+            let orig64: Vec<f64> = (0..n * n).map(|i| ((i as f64) * 0.23).cos()).collect();
+            let mut ref64 = orig64.clone();
+            let mut got64 = orig64;
+            transpose_square_in_place(&mut ref64, n);
+            transpose_real_square_in_place(&mut got64, n);
+            for (a, b) in ref64.iter().zip(got64.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+
+            let orig32: Vec<f32> = ref64.iter().map(|&v| v as f32).collect();
+            let mut ref32 = orig32.clone();
+            let mut got32 = orig32;
+            transpose_square_in_place(&mut ref32, n);
+            transpose_real_square_in_place(&mut got32, n);
+            for (a, b) in ref32.iter().zip(got32.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits());
             }
         }
     }

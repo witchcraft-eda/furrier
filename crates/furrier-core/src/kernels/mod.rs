@@ -77,6 +77,7 @@ forward_stage_dispatch!(stage_radix4, try_stage_radix4);
 forward_stage_dispatch!(stage_radix5, try_stage_radix5);
 forward_stage_dispatch!(stage_radix7, try_stage_radix7);
 forward_stage_dispatch!(stage_radix8, try_stage_radix8);
+forward_stage_dispatch!(stage_radix16, try_stage_radix16);
 forward_stage_dispatch!(dif_split_radix4, try_dif_split_radix4);
 forward_stage_dispatch!(dif_split_radix8, try_dif_split_radix8);
 
@@ -168,4 +169,141 @@ pub fn scale_slice<F: Float>(data: &mut [Complex<F>], scale: F) {
     }
 
     portable::scale_slice(data, scale);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn try_vertical_four_step_aos_in_place<F: Float>(
+    buf: &mut [Complex<F>],
+    scr_re: &mut [MaybeUninit<F>],
+    scr_im: &mut [MaybeUninit<F>],
+    n1: usize,
+    n2: usize,
+    s_stride: usize,
+    tw1: &[Complex<F>],
+    tw2: &[Complex<F>],
+    tw_inter: &[Complex<F>],
+    inverse: bool,
+    scale: Option<F>,
+) -> bool {
+    #[cfg(all(
+        feature = "simd",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        )
+    ))]
+    {
+        simd::try_vertical_four_step_aos_in_place(
+            buf, scr_re, scr_im, n1, n2, s_stride, tw1, tw2, tw_inter, inverse, scale,
+        )
+    }
+
+    #[cfg(not(all(
+        feature = "simd",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        )
+    )))]
+    {
+        let _ = (
+            buf, scr_re, scr_im, n1, n2, s_stride, tw1, tw2, tw_inter, inverse, scale,
+        );
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn try_vertical_four_step_aos_out_of_place<F: Float>(
+    input: &[Complex<F>],
+    output: &mut [Complex<F>],
+    scr_re: &mut [MaybeUninit<F>],
+    scr_im: &mut [MaybeUninit<F>],
+    n1: usize,
+    n2: usize,
+    s_stride: usize,
+    tw1: &[Complex<F>],
+    tw2: &[Complex<F>],
+    tw_inter: &[Complex<F>],
+    inverse: bool,
+    scale: Option<F>,
+) -> bool {
+    #[cfg(all(
+        feature = "simd",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        )
+    ))]
+    {
+        simd::try_vertical_four_step_aos_out_of_place(
+            input, output, scr_re, scr_im, n1, n2, s_stride, tw1, tw2, tw_inter, inverse, scale,
+        )
+    }
+
+    #[cfg(not(all(
+        feature = "simd",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        )
+    )))]
+    {
+        let _ = (
+            input, output, scr_re, scr_im, n1, n2, s_stride, tw1, tw2, tw_inter, inverse, scale,
+        );
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn try_vertical_four_step_split_in_place<F: Float>(
+    re: &mut [F],
+    im: &mut [F],
+    scr_re: &mut [MaybeUninit<F>],
+    scr_im: &mut [MaybeUninit<F>],
+    n1: usize,
+    n2: usize,
+    s_stride: usize,
+    tw1: &[Complex<F>],
+    tw2: &[Complex<F>],
+    tw_inter: &[Complex<F>],
+    inverse: bool,
+    scale: Option<F>,
+) -> bool {
+    #[cfg(all(
+        feature = "simd",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        )
+    ))]
+    {
+        simd::try_vertical_four_step_split_in_place(
+            re, im, scr_re, scr_im, n1, n2, s_stride, tw1, tw2, tw_inter, inverse, scale,
+        )
+    }
+
+    #[cfg(not(all(
+        feature = "simd",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        )
+    )))]
+    {
+        let _ = (
+            re, im, scr_re, scr_im, n1, n2, s_stride, tw1, tw2, tw_inter, inverse, scale,
+        );
+        false
+    }
 }

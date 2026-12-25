@@ -1,5 +1,5 @@
-//! Unified SIMD Stockham mixed-radix `(2, 3, 4, 5, 7, 8)` and RFFT kernels
-//! backed by a zero-cost [`SimdVec`] abstraction.
+//! Unified SIMD Stockham mixed-radix `(2, 3, 4, 5, 7, 8, 16)`, split-complex SoA,
+//! and RFFT kernels backed by a zero-cost [`SimdVec`] abstraction.
 //!
 //! - `aarch64`: mandatory NEON (`f64x2`, `f32x4`), bit-identical to [`super::portable`].
 //! - `x86_64`: runtime-dispatched AVX2 + FMA (`f64x4`, `f32x8`), bit-identical to [`super::portable`].
@@ -13,9 +13,9 @@ use core::mem::MaybeUninit;
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 
-use super::portable::{self, cmul_dir, radix7_butterfly, radix8_butterfly};
+use super::portable::{self, cmul_dir, radix7_butterfly, radix8_butterfly, radix16_butterfly};
 
-/// Low-level SIMD real vector supporting deinterleaved complex arithmetic.
+/// Low-level SIMD real vector supporting both interleaved AoS and split-complex SoA arithmetic.
 pub(crate) trait SimdVec: Copy {
     type Scalar: Float;
     const LANES: usize;
@@ -28,6 +28,43 @@ pub(crate) trait SimdVec: Copy {
 
     /// Fused multiply-add: `self * b + c`.
     unsafe fn fmadd(self, b: Self, c: Self) -> Self;
+
+    /// Load `LANES` contiguous real scalars.
+    unsafe fn load_real(ptr: *const Self::Scalar) -> Self;
+
+    /// Store `LANES` contiguous real scalars into `MaybeUninit`.
+    unsafe fn store_real(ptr: *mut MaybeUninit<Self::Scalar>, v: Self);
+
+    /// Deinterleave `2 * LANES` contiguous real scalars (`[a0,b0,a1,b1,...]`) into 2 vectors.
+    unsafe fn load_strided2(ptr: *const Self::Scalar) -> [Self; 2];
+
+    /// Deinterleave `3 * LANES` contiguous real scalars into 3 vectors.
+    unsafe fn load_strided3(ptr: *const Self::Scalar) -> [Self; 3];
+
+    /// Deinterleave `4 * LANES` contiguous real scalars into 4 vectors.
+    unsafe fn load_strided4(ptr: *const Self::Scalar) -> [Self; 4];
+
+    /// Deinterleave `8 * LANES` contiguous real scalars into 8 vectors.
+    unsafe fn load_strided8(ptr: *const Self::Scalar) -> [Self; 8];
+
+    /// Deinterleave `16 * LANES` contiguous real scalars into 16 vectors.
+    unsafe fn load_strided16(ptr: *const Self::Scalar) -> [Self; 16];
+
+    /// Gather `LANES` real scalars spaced by `STRIDE` elements.
+    unsafe fn gather_real<const STRIDE: usize>(ptr: *const Self::Scalar) -> Self;
+
+    /// Interleave 4 real vectors (`LANES` elements each) into `4 * LANES` contiguous scalars.
+    unsafe fn store_interleaved4(dst: *mut Self::Scalar, v: [Self; 4]);
+
+    /// Interleave 8 real vectors (`LANES` elements each) into `8 * LANES` contiguous scalars.
+    unsafe fn store_interleaved8(dst: *mut Self::Scalar, v: [Self; 8]);
+
+    /// Load a `LANES x LANES` real tile from `base` (row stride `row_stride`) transposed into `out[..LANES]`.
+    unsafe fn load_transposed_real_block(
+        base: *const Self::Scalar,
+        row_stride: usize,
+        out: &mut [Self],
+    );
 
     /// Load `LANES` contiguous `Complex<Scalar>` into `(re, im)`.
     unsafe fn load_complex(ptr: *const Complex<Self::Scalar>) -> (Self, Self);
@@ -55,9 +92,11 @@ pub(crate) trait SimdVec: Copy {
 mod arch_neon {
     use core::arch::aarch64::{
         float32x4_t, float32x4x2_t, float64x2_t, float64x2x2_t, vaddq_f32, vaddq_f64, vcombine_f32,
-        vdupq_n_f32, vdupq_n_f64, vextq_f32, vextq_f64, vfmaq_f32, vfmaq_f64, vld1_f32, vld1q_f64,
-        vld2q_f32, vld2q_f64, vmulq_f32, vmulq_f64, vnegq_f32, vnegq_f64, vrev64q_f32, vst2q_f32,
-        vst2q_f64, vsubq_f32, vsubq_f64, vtrn1q_f64, vtrn2q_f64, vuzp1q_f32, vuzp2q_f32,
+        vdupq_n_f32, vdupq_n_f64, vextq_f32, vextq_f64, vfmaq_f32, vfmaq_f64, vld1_f32, vld1q_f32,
+        vld1q_f64, vld2q_f32, vld2q_f64, vld3q_f32, vld3q_f64, vmulq_f32, vmulq_f64, vnegq_f32,
+        vnegq_f64, vreinterpretq_f32_f64, vreinterpretq_f64_f32, vrev64q_f32, vst1q_f32, vst1q_f64,
+        vst2q_f32, vst2q_f64, vsubq_f32, vsubq_f64, vtrn1q_f32, vtrn1q_f64, vtrn2q_f32, vtrn2q_f64,
+        vuzp1q_f32, vuzp2q_f32, vzip1q_f64, vzip2q_f64,
     };
     use core::mem::MaybeUninit;
 
@@ -65,8 +104,30 @@ mod arch_neon {
 
     use super::SimdVec;
 
+    #[inline(always)]
+    unsafe fn transpose_4x4_f32(
+        r0: float32x4_t,
+        r1: float32x4_t,
+        r2: float32x4_t,
+        r3: float32x4_t,
+    ) -> [float32x4_t; 4] {
+        unsafe {
+            let t0 = vreinterpretq_f64_f32(vtrn1q_f32(r0, r1));
+            let t1 = vreinterpretq_f64_f32(vtrn2q_f32(r0, r1));
+            let t2 = vreinterpretq_f64_f32(vtrn1q_f32(r2, r3));
+            let t3 = vreinterpretq_f64_f32(vtrn2q_f32(r2, r3));
+
+            [
+                vreinterpretq_f32_f64(vzip1q_f64(t0, t2)),
+                vreinterpretq_f32_f64(vzip1q_f64(t1, t3)),
+                vreinterpretq_f32_f64(vzip2q_f64(t0, t2)),
+                vreinterpretq_f32_f64(vzip2q_f64(t1, t3)),
+            ]
+        }
+    }
+
     #[derive(Clone, Copy)]
-    pub(crate) struct NeonF64x2(float64x2_t);
+    pub(crate) struct NeonF64x2(pub(crate) float64x2_t);
 
     impl SimdVec for NeonF64x2 {
         type Scalar = f64;
@@ -100,6 +161,161 @@ mod arch_neon {
         #[inline(always)]
         unsafe fn fmadd(self, b: Self, c: Self) -> Self {
             Self(unsafe { vfmaq_f64(c.0, self.0, b.0) })
+        }
+
+        #[inline(always)]
+        unsafe fn load_real(ptr: *const f64) -> Self {
+            Self(unsafe { vld1q_f64(ptr) })
+        }
+
+        #[inline(always)]
+        unsafe fn store_real(ptr: *mut MaybeUninit<f64>, v: Self) {
+            unsafe { vst1q_f64(ptr.cast::<f64>(), v.0) };
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided2(ptr: *const f64) -> [Self; 2] {
+            unsafe {
+                let a = vld1q_f64(ptr);
+                let b = vld1q_f64(ptr.add(2));
+                [Self(vtrn1q_f64(a, b)), Self(vtrn2q_f64(a, b))]
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided3(ptr: *const f64) -> [Self; 3] {
+            let v = unsafe { vld3q_f64(ptr) };
+            [Self(v.0), Self(v.1), Self(v.2)]
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided4(ptr: *const f64) -> [Self; 4] {
+            unsafe {
+                let a0 = vld1q_f64(ptr);
+                let a1 = vld1q_f64(ptr.add(2));
+                let b0 = vld1q_f64(ptr.add(4));
+                let b1 = vld1q_f64(ptr.add(6));
+
+                [
+                    Self(vtrn1q_f64(a0, b0)),
+                    Self(vtrn2q_f64(a0, b0)),
+                    Self(vtrn1q_f64(a1, b1)),
+                    Self(vtrn2q_f64(a1, b1)),
+                ]
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided8(ptr: *const f64) -> [Self; 8] {
+            unsafe {
+                let a0 = vld1q_f64(ptr);
+                let a1 = vld1q_f64(ptr.add(2));
+                let a2 = vld1q_f64(ptr.add(4));
+                let a3 = vld1q_f64(ptr.add(6));
+                let b0 = vld1q_f64(ptr.add(8));
+                let b1 = vld1q_f64(ptr.add(10));
+                let b2 = vld1q_f64(ptr.add(12));
+                let b3 = vld1q_f64(ptr.add(14));
+
+                [
+                    Self(vtrn1q_f64(a0, b0)),
+                    Self(vtrn2q_f64(a0, b0)),
+                    Self(vtrn1q_f64(a1, b1)),
+                    Self(vtrn2q_f64(a1, b1)),
+                    Self(vtrn1q_f64(a2, b2)),
+                    Self(vtrn2q_f64(a2, b2)),
+                    Self(vtrn1q_f64(a3, b3)),
+                    Self(vtrn2q_f64(a3, b3)),
+                ]
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided16(ptr: *const f64) -> [Self; 16] {
+            unsafe {
+                let a0 = vld1q_f64(ptr);
+                let a1 = vld1q_f64(ptr.add(2));
+                let a2 = vld1q_f64(ptr.add(4));
+                let a3 = vld1q_f64(ptr.add(6));
+                let a4 = vld1q_f64(ptr.add(8));
+                let a5 = vld1q_f64(ptr.add(10));
+                let a6 = vld1q_f64(ptr.add(12));
+                let a7 = vld1q_f64(ptr.add(14));
+                let b0 = vld1q_f64(ptr.add(16));
+                let b1 = vld1q_f64(ptr.add(18));
+                let b2 = vld1q_f64(ptr.add(20));
+                let b3 = vld1q_f64(ptr.add(22));
+                let b4 = vld1q_f64(ptr.add(24));
+                let b5 = vld1q_f64(ptr.add(26));
+                let b6 = vld1q_f64(ptr.add(28));
+                let b7 = vld1q_f64(ptr.add(30));
+
+                [
+                    Self(vtrn1q_f64(a0, b0)),
+                    Self(vtrn2q_f64(a0, b0)),
+                    Self(vtrn1q_f64(a1, b1)),
+                    Self(vtrn2q_f64(a1, b1)),
+                    Self(vtrn1q_f64(a2, b2)),
+                    Self(vtrn2q_f64(a2, b2)),
+                    Self(vtrn1q_f64(a3, b3)),
+                    Self(vtrn2q_f64(a3, b3)),
+                    Self(vtrn1q_f64(a4, b4)),
+                    Self(vtrn2q_f64(a4, b4)),
+                    Self(vtrn1q_f64(a5, b5)),
+                    Self(vtrn2q_f64(a5, b5)),
+                    Self(vtrn1q_f64(a6, b6)),
+                    Self(vtrn2q_f64(a6, b6)),
+                    Self(vtrn1q_f64(a7, b7)),
+                    Self(vtrn2q_f64(a7, b7)),
+                ]
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn gather_real<const STRIDE: usize>(ptr: *const f64) -> Self {
+            unsafe {
+                let arr = [*ptr, *ptr.add(STRIDE)];
+                Self(vld1q_f64(arr.as_ptr()))
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn store_interleaved4(dst: *mut f64, v: [Self; 4]) {
+            unsafe {
+                vst1q_f64(dst, vtrn1q_f64(v[0].0, v[1].0));
+                vst1q_f64(dst.add(2), vtrn1q_f64(v[2].0, v[3].0));
+                vst1q_f64(dst.add(4), vtrn2q_f64(v[0].0, v[1].0));
+                vst1q_f64(dst.add(6), vtrn2q_f64(v[2].0, v[3].0));
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn store_interleaved8(dst: *mut f64, v: [Self; 8]) {
+            unsafe {
+                vst1q_f64(dst, vtrn1q_f64(v[0].0, v[1].0));
+                vst1q_f64(dst.add(2), vtrn1q_f64(v[2].0, v[3].0));
+                vst1q_f64(dst.add(4), vtrn1q_f64(v[4].0, v[5].0));
+                vst1q_f64(dst.add(6), vtrn1q_f64(v[6].0, v[7].0));
+
+                vst1q_f64(dst.add(8), vtrn2q_f64(v[0].0, v[1].0));
+                vst1q_f64(dst.add(10), vtrn2q_f64(v[2].0, v[3].0));
+                vst1q_f64(dst.add(12), vtrn2q_f64(v[4].0, v[5].0));
+                vst1q_f64(dst.add(14), vtrn2q_f64(v[6].0, v[7].0));
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_transposed_real_block(
+            base: *const f64,
+            row_stride: usize,
+            out: &mut [Self],
+        ) {
+            unsafe {
+                let r0 = vld1q_f64(base);
+                let r1 = vld1q_f64(base.add(row_stride));
+                out[0] = Self(vtrn1q_f64(r0, r1));
+                out[1] = Self(vtrn2q_f64(r0, r1));
+            }
         }
 
         #[inline(always)]
@@ -146,7 +362,7 @@ mod arch_neon {
     }
 
     #[derive(Clone, Copy)]
-    pub(crate) struct NeonF32x4(float32x4_t);
+    pub(crate) struct NeonF32x4(pub(crate) float32x4_t);
 
     impl SimdVec for NeonF32x4 {
         type Scalar = f32;
@@ -180,6 +396,178 @@ mod arch_neon {
         #[inline(always)]
         unsafe fn fmadd(self, b: Self, c: Self) -> Self {
             Self(unsafe { vfmaq_f32(c.0, self.0, b.0) })
+        }
+
+        #[inline(always)]
+        unsafe fn load_real(ptr: *const f32) -> Self {
+            Self(unsafe { vld1q_f32(ptr) })
+        }
+
+        #[inline(always)]
+        unsafe fn store_real(ptr: *mut MaybeUninit<f32>, v: Self) {
+            unsafe { vst1q_f32(ptr.cast::<f32>(), v.0) };
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided2(ptr: *const f32) -> [Self; 2] {
+            unsafe {
+                let a = vld1q_f32(ptr);
+                let b = vld1q_f32(ptr.add(4));
+                [Self(vuzp1q_f32(a, b)), Self(vuzp2q_f32(a, b))]
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided3(ptr: *const f32) -> [Self; 3] {
+            let v = unsafe { vld3q_f32(ptr) };
+            [Self(v.0), Self(v.1), Self(v.2)]
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided4(ptr: *const f32) -> [Self; 4] {
+            unsafe {
+                let t = transpose_4x4_f32(
+                    vld1q_f32(ptr),
+                    vld1q_f32(ptr.add(4)),
+                    vld1q_f32(ptr.add(8)),
+                    vld1q_f32(ptr.add(12)),
+                );
+                [Self(t[0]), Self(t[1]), Self(t[2]), Self(t[3])]
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided8(ptr: *const f32) -> [Self; 8] {
+            unsafe {
+                let lo = transpose_4x4_f32(
+                    vld1q_f32(ptr),
+                    vld1q_f32(ptr.add(8)),
+                    vld1q_f32(ptr.add(16)),
+                    vld1q_f32(ptr.add(24)),
+                );
+                let hi = transpose_4x4_f32(
+                    vld1q_f32(ptr.add(4)),
+                    vld1q_f32(ptr.add(12)),
+                    vld1q_f32(ptr.add(20)),
+                    vld1q_f32(ptr.add(28)),
+                );
+                [
+                    Self(lo[0]),
+                    Self(lo[1]),
+                    Self(lo[2]),
+                    Self(lo[3]),
+                    Self(hi[0]),
+                    Self(hi[1]),
+                    Self(hi[2]),
+                    Self(hi[3]),
+                ]
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided16(ptr: *const f32) -> [Self; 16] {
+            unsafe {
+                let q0 = transpose_4x4_f32(
+                    vld1q_f32(ptr),
+                    vld1q_f32(ptr.add(16)),
+                    vld1q_f32(ptr.add(32)),
+                    vld1q_f32(ptr.add(48)),
+                );
+                let q1 = transpose_4x4_f32(
+                    vld1q_f32(ptr.add(4)),
+                    vld1q_f32(ptr.add(20)),
+                    vld1q_f32(ptr.add(36)),
+                    vld1q_f32(ptr.add(52)),
+                );
+                let q2 = transpose_4x4_f32(
+                    vld1q_f32(ptr.add(8)),
+                    vld1q_f32(ptr.add(24)),
+                    vld1q_f32(ptr.add(40)),
+                    vld1q_f32(ptr.add(56)),
+                );
+                let q3 = transpose_4x4_f32(
+                    vld1q_f32(ptr.add(12)),
+                    vld1q_f32(ptr.add(28)),
+                    vld1q_f32(ptr.add(44)),
+                    vld1q_f32(ptr.add(60)),
+                );
+
+                [
+                    Self(q0[0]),
+                    Self(q0[1]),
+                    Self(q0[2]),
+                    Self(q0[3]),
+                    Self(q1[0]),
+                    Self(q1[1]),
+                    Self(q1[2]),
+                    Self(q1[3]),
+                    Self(q2[0]),
+                    Self(q2[1]),
+                    Self(q2[2]),
+                    Self(q2[3]),
+                    Self(q3[0]),
+                    Self(q3[1]),
+                    Self(q3[2]),
+                    Self(q3[3]),
+                ]
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn gather_real<const STRIDE: usize>(ptr: *const f32) -> Self {
+            unsafe {
+                let arr = [
+                    *ptr,
+                    *ptr.add(STRIDE),
+                    *ptr.add(2 * STRIDE),
+                    *ptr.add(3 * STRIDE),
+                ];
+                Self(vld1q_f32(arr.as_ptr()))
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn store_interleaved4(dst: *mut f32, v: [Self; 4]) {
+            unsafe {
+                let t = transpose_4x4_f32(v[0].0, v[1].0, v[2].0, v[3].0);
+                vst1q_f32(dst, t[0]);
+                vst1q_f32(dst.add(4), t[1]);
+                vst1q_f32(dst.add(8), t[2]);
+                vst1q_f32(dst.add(12), t[3]);
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn store_interleaved8(dst: *mut f32, v: [Self; 8]) {
+            unsafe {
+                let lo = transpose_4x4_f32(v[0].0, v[1].0, v[2].0, v[3].0);
+                let hi = transpose_4x4_f32(v[4].0, v[5].0, v[6].0, v[7].0);
+
+                for k in 0..4usize {
+                    vst1q_f32(dst.add(8 * k), lo[k]);
+                    vst1q_f32(dst.add(8 * k + 4), hi[k]);
+                }
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_transposed_real_block(
+            base: *const f32,
+            row_stride: usize,
+            out: &mut [Self],
+        ) {
+            unsafe {
+                let t = transpose_4x4_f32(
+                    vld1q_f32(base),
+                    vld1q_f32(base.add(row_stride)),
+                    vld1q_f32(base.add(2 * row_stride)),
+                    vld1q_f32(base.add(3 * row_stride)),
+                );
+                out[0] = Self(t[0]);
+                out[1] = Self(t[1]);
+                out[2] = Self(t[2]);
+                out[3] = Self(t[3]);
+            }
         }
 
         #[inline(always)]
@@ -239,16 +627,71 @@ mod arch_avx2 {
     use core::arch::x86_64::{
         __m256, __m256d, _mm256_add_pd, _mm256_add_ps, _mm256_castpd_ps, _mm256_castps_pd,
         _mm256_fmadd_pd, _mm256_fmadd_ps, _mm256_loadu_pd, _mm256_loadu_ps, _mm256_mul_pd,
-        _mm256_mul_ps, _mm256_permute4x64_pd, _mm256_permutevar8x32_ps, _mm256_set1_pd,
-        _mm256_set1_ps, _mm256_setr_epi32, _mm256_shuffle_ps, _mm256_storeu_pd, _mm256_storeu_ps,
-        _mm256_sub_pd, _mm256_sub_ps, _mm256_unpackhi_pd, _mm256_unpackhi_ps, _mm256_unpacklo_pd,
-        _mm256_unpacklo_ps, _mm256_xor_pd, _mm256_xor_ps,
+        _mm256_mul_ps, _mm256_permute2f128_pd, _mm256_permute2f128_ps, _mm256_permute4x64_pd,
+        _mm256_permutevar8x32_ps, _mm256_set1_pd, _mm256_set1_ps, _mm256_setr_epi32,
+        _mm256_shuffle_ps, _mm256_storeu_pd, _mm256_storeu_ps, _mm256_sub_pd, _mm256_sub_ps,
+        _mm256_unpackhi_pd, _mm256_unpackhi_ps, _mm256_unpacklo_pd, _mm256_unpacklo_ps,
+        _mm256_xor_pd, _mm256_xor_ps,
     };
     use core::mem::MaybeUninit;
 
     use broomstick_complex::Complex;
 
     use super::SimdVec;
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn transpose_4x4_f64(
+        r0: __m256d,
+        r1: __m256d,
+        r2: __m256d,
+        r3: __m256d,
+    ) -> [__m256d; 4] {
+        let t0 = _mm256_unpacklo_pd(r0, r1);
+        let t1 = _mm256_unpackhi_pd(r0, r1);
+        let t2 = _mm256_unpacklo_pd(r2, r3);
+        let t3 = _mm256_unpackhi_pd(r2, r3);
+
+        [
+            _mm256_permute2f128_pd::<0x20>(t0, t2),
+            _mm256_permute2f128_pd::<0x20>(t1, t3),
+            _mm256_permute2f128_pd::<0x31>(t0, t2),
+            _mm256_permute2f128_pd::<0x31>(t1, t3),
+        ]
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn transpose_8x8_f32(r: [__m256; 8]) -> [__m256; 8] {
+        let t0 = _mm256_unpacklo_ps(r[0], r[1]);
+        let t1 = _mm256_unpackhi_ps(r[0], r[1]);
+        let t2 = _mm256_unpacklo_ps(r[2], r[3]);
+        let t3 = _mm256_unpackhi_ps(r[2], r[3]);
+        let t4 = _mm256_unpacklo_ps(r[4], r[5]);
+        let t5 = _mm256_unpackhi_ps(r[4], r[5]);
+        let t6 = _mm256_unpacklo_ps(r[6], r[7]);
+        let t7 = _mm256_unpackhi_ps(r[6], r[7]);
+
+        let s0 = _mm256_shuffle_ps::<0x44>(t0, t2);
+        let s1 = _mm256_shuffle_ps::<0xEE>(t0, t2);
+        let s2 = _mm256_shuffle_ps::<0x44>(t1, t3);
+        let s3 = _mm256_shuffle_ps::<0xEE>(t1, t3);
+        let s4 = _mm256_shuffle_ps::<0x44>(t4, t6);
+        let s5 = _mm256_shuffle_ps::<0xEE>(t4, t6);
+        let s6 = _mm256_shuffle_ps::<0x44>(t5, t7);
+        let s7 = _mm256_shuffle_ps::<0xEE>(t5, t7);
+
+        [
+            _mm256_permute2f128_ps::<0x20>(s0, s4),
+            _mm256_permute2f128_ps::<0x20>(s1, s5),
+            _mm256_permute2f128_ps::<0x20>(s2, s6),
+            _mm256_permute2f128_ps::<0x20>(s3, s7),
+            _mm256_permute2f128_ps::<0x31>(s0, s4),
+            _mm256_permute2f128_ps::<0x31>(s1, s5),
+            _mm256_permute2f128_ps::<0x31>(s2, s6),
+            _mm256_permute2f128_ps::<0x31>(s3, s7),
+        ]
+    }
 
     #[derive(Clone, Copy)]
     pub(crate) struct Avx2F64x4(__m256d);
@@ -291,6 +734,205 @@ mod arch_avx2 {
         #[target_feature(enable = "avx2,fma")]
         unsafe fn fmadd(self, b: Self, c: Self) -> Self {
             Self(_mm256_fmadd_pd(self.0, b.0, c.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn load_real(ptr: *const f64) -> Self {
+            Self(unsafe { _mm256_loadu_pd(ptr) })
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn store_real(ptr: *mut MaybeUninit<f64>, v: Self) {
+            unsafe { _mm256_storeu_pd(ptr.cast::<f64>(), v.0) };
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn load_strided2(ptr: *const f64) -> [Self; 2] {
+            let a = unsafe { _mm256_loadu_pd(ptr) };
+            let b = unsafe { _mm256_loadu_pd(ptr.add(4)) };
+            let c0 = _mm256_permute4x64_pd::<0xD8>(_mm256_unpacklo_pd(a, b));
+            let c1 = _mm256_permute4x64_pd::<0xD8>(_mm256_unpackhi_pd(a, b));
+
+            [Self(c0), Self(c1)]
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn load_strided3(ptr: *const f64) -> [Self; 3] {
+            unsafe {
+                [
+                    Self::gather_real::<3>(ptr),
+                    Self::gather_real::<3>(ptr.add(1)),
+                    Self::gather_real::<3>(ptr.add(2)),
+                ]
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn load_strided4(ptr: *const f64) -> [Self; 4] {
+            let t = unsafe {
+                transpose_4x4_f64(
+                    _mm256_loadu_pd(ptr),
+                    _mm256_loadu_pd(ptr.add(4)),
+                    _mm256_loadu_pd(ptr.add(8)),
+                    _mm256_loadu_pd(ptr.add(12)),
+                )
+            };
+
+            [Self(t[0]), Self(t[1]), Self(t[2]), Self(t[3])]
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn load_strided8(ptr: *const f64) -> [Self; 8] {
+            let lo = unsafe {
+                transpose_4x4_f64(
+                    _mm256_loadu_pd(ptr),
+                    _mm256_loadu_pd(ptr.add(8)),
+                    _mm256_loadu_pd(ptr.add(16)),
+                    _mm256_loadu_pd(ptr.add(24)),
+                )
+            };
+            let hi = unsafe {
+                transpose_4x4_f64(
+                    _mm256_loadu_pd(ptr.add(4)),
+                    _mm256_loadu_pd(ptr.add(12)),
+                    _mm256_loadu_pd(ptr.add(20)),
+                    _mm256_loadu_pd(ptr.add(28)),
+                )
+            };
+
+            [
+                Self(lo[0]),
+                Self(lo[1]),
+                Self(lo[2]),
+                Self(lo[3]),
+                Self(hi[0]),
+                Self(hi[1]),
+                Self(hi[2]),
+                Self(hi[3]),
+            ]
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn load_strided16(ptr: *const f64) -> [Self; 16] {
+            let q0 = unsafe {
+                transpose_4x4_f64(
+                    _mm256_loadu_pd(ptr),
+                    _mm256_loadu_pd(ptr.add(16)),
+                    _mm256_loadu_pd(ptr.add(32)),
+                    _mm256_loadu_pd(ptr.add(48)),
+                )
+            };
+            let q1 = unsafe {
+                transpose_4x4_f64(
+                    _mm256_loadu_pd(ptr.add(4)),
+                    _mm256_loadu_pd(ptr.add(20)),
+                    _mm256_loadu_pd(ptr.add(36)),
+                    _mm256_loadu_pd(ptr.add(52)),
+                )
+            };
+            let q2 = unsafe {
+                transpose_4x4_f64(
+                    _mm256_loadu_pd(ptr.add(8)),
+                    _mm256_loadu_pd(ptr.add(24)),
+                    _mm256_loadu_pd(ptr.add(40)),
+                    _mm256_loadu_pd(ptr.add(56)),
+                )
+            };
+            let q3 = unsafe {
+                transpose_4x4_f64(
+                    _mm256_loadu_pd(ptr.add(12)),
+                    _mm256_loadu_pd(ptr.add(28)),
+                    _mm256_loadu_pd(ptr.add(44)),
+                    _mm256_loadu_pd(ptr.add(60)),
+                )
+            };
+
+            [
+                Self(q0[0]),
+                Self(q0[1]),
+                Self(q0[2]),
+                Self(q0[3]),
+                Self(q1[0]),
+                Self(q1[1]),
+                Self(q1[2]),
+                Self(q1[3]),
+                Self(q2[0]),
+                Self(q2[1]),
+                Self(q2[2]),
+                Self(q2[3]),
+                Self(q3[0]),
+                Self(q3[1]),
+                Self(q3[2]),
+                Self(q3[3]),
+            ]
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn gather_real<const STRIDE: usize>(ptr: *const f64) -> Self {
+            unsafe {
+                let arr = [
+                    *ptr,
+                    *ptr.add(STRIDE),
+                    *ptr.add(2 * STRIDE),
+                    *ptr.add(3 * STRIDE),
+                ];
+                Self(_mm256_loadu_pd(arr.as_ptr()))
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn store_interleaved4(dst: *mut f64, v: [Self; 4]) {
+            unsafe {
+                let t = transpose_4x4_f64(v[0].0, v[1].0, v[2].0, v[3].0);
+                _mm256_storeu_pd(dst, t[0]);
+                _mm256_storeu_pd(dst.add(4), t[1]);
+                _mm256_storeu_pd(dst.add(8), t[2]);
+                _mm256_storeu_pd(dst.add(12), t[3]);
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn store_interleaved8(dst: *mut f64, v: [Self; 8]) {
+            unsafe {
+                let lo = transpose_4x4_f64(v[0].0, v[1].0, v[2].0, v[3].0);
+                let hi = transpose_4x4_f64(v[4].0, v[5].0, v[6].0, v[7].0);
+
+                for k in 0..4usize {
+                    _mm256_storeu_pd(dst.add(8 * k), lo[k]);
+                    _mm256_storeu_pd(dst.add(8 * k + 4), hi[k]);
+                }
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn load_transposed_real_block(
+            base: *const f64,
+            row_stride: usize,
+            out: &mut [Self],
+        ) {
+            let t = unsafe {
+                transpose_4x4_f64(
+                    _mm256_loadu_pd(base),
+                    _mm256_loadu_pd(base.add(row_stride)),
+                    _mm256_loadu_pd(base.add(2 * row_stride)),
+                    _mm256_loadu_pd(base.add(3 * row_stride)),
+                )
+            };
+            out[0] = Self(t[0]);
+            out[1] = Self(t[1]);
+            out[2] = Self(t[2]);
+            out[3] = Self(t[3]);
         }
 
         #[inline]
@@ -404,6 +1046,219 @@ mod arch_avx2 {
 
         #[inline]
         #[target_feature(enable = "avx2,fma")]
+        unsafe fn load_real(ptr: *const f32) -> Self {
+            Self(unsafe { _mm256_loadu_ps(ptr) })
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn store_real(ptr: *mut MaybeUninit<f32>, v: Self) {
+            unsafe { _mm256_storeu_ps(ptr.cast::<f32>(), v.0) };
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn load_strided2(ptr: *const f32) -> [Self; 2] {
+            let a = unsafe { _mm256_loadu_ps(ptr) };
+            let b = unsafe { _mm256_loadu_ps(ptr.add(8)) };
+            let c0 = _mm256_castpd_ps(_mm256_permute4x64_pd::<0xD8>(_mm256_castps_pd(
+                _mm256_shuffle_ps::<0x88>(a, b),
+            )));
+            let c1 = _mm256_castpd_ps(_mm256_permute4x64_pd::<0xD8>(_mm256_castps_pd(
+                _mm256_shuffle_ps::<0xDD>(a, b),
+            )));
+
+            [Self(c0), Self(c1)]
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn load_strided3(ptr: *const f32) -> [Self; 3] {
+            unsafe {
+                [
+                    Self::gather_real::<3>(ptr),
+                    Self::gather_real::<3>(ptr.add(1)),
+                    Self::gather_real::<3>(ptr.add(2)),
+                ]
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn load_strided4(ptr: *const f32) -> [Self; 4] {
+            let r0 = unsafe { _mm256_loadu_ps(ptr) };
+            let r1 = unsafe { _mm256_loadu_ps(ptr.add(8)) };
+            let r2 = unsafe { _mm256_loadu_ps(ptr.add(16)) };
+            let r3 = unsafe { _mm256_loadu_ps(ptr.add(24)) };
+
+            let a0 = _mm256_permute2f128_ps::<0x20>(r0, r2);
+            let a1 = _mm256_permute2f128_ps::<0x31>(r0, r2);
+            let a2 = _mm256_permute2f128_ps::<0x20>(r1, r3);
+            let a3 = _mm256_permute2f128_ps::<0x31>(r1, r3);
+
+            let t0 = _mm256_unpacklo_ps(a0, a1);
+            let t1 = _mm256_unpackhi_ps(a0, a1);
+            let t2 = _mm256_unpacklo_ps(a2, a3);
+            let t3 = _mm256_unpackhi_ps(a2, a3);
+
+            [
+                Self(_mm256_shuffle_ps::<0x44>(t0, t2)),
+                Self(_mm256_shuffle_ps::<0xEE>(t0, t2)),
+                Self(_mm256_shuffle_ps::<0x44>(t1, t3)),
+                Self(_mm256_shuffle_ps::<0xEE>(t1, t3)),
+            ]
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn load_strided8(ptr: *const f32) -> [Self; 8] {
+            let t = unsafe {
+                transpose_8x8_f32([
+                    _mm256_loadu_ps(ptr),
+                    _mm256_loadu_ps(ptr.add(8)),
+                    _mm256_loadu_ps(ptr.add(16)),
+                    _mm256_loadu_ps(ptr.add(24)),
+                    _mm256_loadu_ps(ptr.add(32)),
+                    _mm256_loadu_ps(ptr.add(40)),
+                    _mm256_loadu_ps(ptr.add(48)),
+                    _mm256_loadu_ps(ptr.add(56)),
+                ])
+            };
+
+            [
+                Self(t[0]),
+                Self(t[1]),
+                Self(t[2]),
+                Self(t[3]),
+                Self(t[4]),
+                Self(t[5]),
+                Self(t[6]),
+                Self(t[7]),
+            ]
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn load_strided16(ptr: *const f32) -> [Self; 16] {
+            let lo = unsafe {
+                transpose_8x8_f32([
+                    _mm256_loadu_ps(ptr),
+                    _mm256_loadu_ps(ptr.add(16)),
+                    _mm256_loadu_ps(ptr.add(32)),
+                    _mm256_loadu_ps(ptr.add(48)),
+                    _mm256_loadu_ps(ptr.add(64)),
+                    _mm256_loadu_ps(ptr.add(80)),
+                    _mm256_loadu_ps(ptr.add(96)),
+                    _mm256_loadu_ps(ptr.add(112)),
+                ])
+            };
+            let hi = unsafe {
+                transpose_8x8_f32([
+                    _mm256_loadu_ps(ptr.add(8)),
+                    _mm256_loadu_ps(ptr.add(24)),
+                    _mm256_loadu_ps(ptr.add(40)),
+                    _mm256_loadu_ps(ptr.add(56)),
+                    _mm256_loadu_ps(ptr.add(72)),
+                    _mm256_loadu_ps(ptr.add(88)),
+                    _mm256_loadu_ps(ptr.add(104)),
+                    _mm256_loadu_ps(ptr.add(120)),
+                ])
+            };
+
+            [
+                Self(lo[0]),
+                Self(lo[1]),
+                Self(lo[2]),
+                Self(lo[3]),
+                Self(lo[4]),
+                Self(lo[5]),
+                Self(lo[6]),
+                Self(lo[7]),
+                Self(hi[0]),
+                Self(hi[1]),
+                Self(hi[2]),
+                Self(hi[3]),
+                Self(hi[4]),
+                Self(hi[5]),
+                Self(hi[6]),
+                Self(hi[7]),
+            ]
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn gather_real<const STRIDE: usize>(ptr: *const f32) -> Self {
+            let mut arr = [0.0_f32; 8];
+            for (k, slot) in arr.iter_mut().enumerate() {
+                *slot = unsafe { *ptr.add(k * STRIDE) };
+            }
+
+            Self(unsafe { _mm256_loadu_ps(arr.as_ptr()) })
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn store_interleaved4(dst: *mut f32, v: [Self; 4]) {
+            let t0 = _mm256_unpacklo_ps(v[0].0, v[1].0);
+            let t1 = _mm256_unpackhi_ps(v[0].0, v[1].0);
+            let t2 = _mm256_unpacklo_ps(v[2].0, v[3].0);
+            let t3 = _mm256_unpackhi_ps(v[2].0, v[3].0);
+
+            let s0 = _mm256_shuffle_ps::<0x44>(t0, t2);
+            let s1 = _mm256_shuffle_ps::<0xEE>(t0, t2);
+            let s2 = _mm256_shuffle_ps::<0x44>(t1, t3);
+            let s3 = _mm256_shuffle_ps::<0xEE>(t1, t3);
+
+            unsafe {
+                _mm256_storeu_ps(dst, _mm256_permute2f128_ps::<0x20>(s0, s1));
+                _mm256_storeu_ps(dst.add(8), _mm256_permute2f128_ps::<0x20>(s2, s3));
+                _mm256_storeu_ps(dst.add(16), _mm256_permute2f128_ps::<0x31>(s0, s1));
+                _mm256_storeu_ps(dst.add(24), _mm256_permute2f128_ps::<0x31>(s2, s3));
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn store_interleaved8(dst: *mut f32, v: [Self; 8]) {
+            let t = unsafe {
+                transpose_8x8_f32([
+                    v[0].0, v[1].0, v[2].0, v[3].0, v[4].0, v[5].0, v[6].0, v[7].0,
+                ])
+            };
+
+            unsafe {
+                for (k, &row) in t.iter().enumerate() {
+                    _mm256_storeu_ps(dst.add(8 * k), row);
+                }
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn load_transposed_real_block(
+            base: *const f32,
+            row_stride: usize,
+            out: &mut [Self],
+        ) {
+            let t = unsafe {
+                transpose_8x8_f32([
+                    _mm256_loadu_ps(base),
+                    _mm256_loadu_ps(base.add(row_stride)),
+                    _mm256_loadu_ps(base.add(2 * row_stride)),
+                    _mm256_loadu_ps(base.add(3 * row_stride)),
+                    _mm256_loadu_ps(base.add(4 * row_stride)),
+                    _mm256_loadu_ps(base.add(5 * row_stride)),
+                    _mm256_loadu_ps(base.add(6 * row_stride)),
+                    _mm256_loadu_ps(base.add(7 * row_stride)),
+                ])
+            };
+            for (slot, &col) in out.iter_mut().take(8).zip(t.iter()) {
+                *slot = Self(col);
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
         unsafe fn load_complex(ptr: *const Complex<f32>) -> (Self, Self) {
             let p = ptr.cast::<f32>();
             let a = unsafe { _mm256_loadu_ps(p) };
@@ -486,6 +1341,21 @@ mod arch_wasm {
 
     use super::SimdVec;
 
+    #[inline(always)]
+    fn transpose_4x4_f32(r0: v128, r1: v128, r2: v128, r3: v128) -> [v128; 4] {
+        let t0 = u32x4_shuffle::<0, 4, 1, 5>(r0, r1);
+        let t1 = u32x4_shuffle::<2, 6, 3, 7>(r0, r1);
+        let t2 = u32x4_shuffle::<0, 4, 1, 5>(r2, r3);
+        let t3 = u32x4_shuffle::<2, 6, 3, 7>(r2, r3);
+
+        [
+            u64x2_shuffle::<0, 2>(t0, t2),
+            u64x2_shuffle::<1, 3>(t0, t2),
+            u64x2_shuffle::<0, 2>(t1, t3),
+            u64x2_shuffle::<1, 3>(t1, t3),
+        ]
+    }
+
     #[derive(Clone, Copy)]
     pub(crate) struct WasmF64x2(v128);
 
@@ -521,6 +1391,199 @@ mod arch_wasm {
         #[inline(always)]
         unsafe fn fmadd(self, b: Self, c: Self) -> Self {
             Self(f64x2_add(f64x2_mul(self.0, b.0), c.0))
+        }
+
+        #[inline(always)]
+        unsafe fn load_real(ptr: *const f64) -> Self {
+            Self(unsafe { v128_load(ptr.cast::<v128>()) })
+        }
+
+        #[inline(always)]
+        unsafe fn store_real(ptr: *mut MaybeUninit<f64>, v: Self) {
+            unsafe { v128_store(ptr.cast::<v128>(), v.0) };
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided2(ptr: *const f64) -> [Self; 2] {
+            unsafe {
+                let a = v128_load(ptr.cast::<v128>());
+                let b = v128_load(ptr.add(2).cast::<v128>());
+                [
+                    Self(u64x2_shuffle::<0, 2>(a, b)),
+                    Self(u64x2_shuffle::<1, 3>(a, b)),
+                ]
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided3(ptr: *const f64) -> [Self; 3] {
+            unsafe {
+                [
+                    Self::gather_real::<3>(ptr),
+                    Self::gather_real::<3>(ptr.add(1)),
+                    Self::gather_real::<3>(ptr.add(2)),
+                ]
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided4(ptr: *const f64) -> [Self; 4] {
+            unsafe {
+                let a0 = v128_load(ptr.cast::<v128>());
+                let a1 = v128_load(ptr.add(2).cast::<v128>());
+                let b0 = v128_load(ptr.add(4).cast::<v128>());
+                let b1 = v128_load(ptr.add(6).cast::<v128>());
+
+                [
+                    Self(u64x2_shuffle::<0, 2>(a0, b0)),
+                    Self(u64x2_shuffle::<1, 3>(a0, b0)),
+                    Self(u64x2_shuffle::<0, 2>(a1, b1)),
+                    Self(u64x2_shuffle::<1, 3>(a1, b1)),
+                ]
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided8(ptr: *const f64) -> [Self; 8] {
+            unsafe {
+                let a0 = v128_load(ptr.cast::<v128>());
+                let a1 = v128_load(ptr.add(2).cast::<v128>());
+                let a2 = v128_load(ptr.add(4).cast::<v128>());
+                let a3 = v128_load(ptr.add(6).cast::<v128>());
+                let b0 = v128_load(ptr.add(8).cast::<v128>());
+                let b1 = v128_load(ptr.add(10).cast::<v128>());
+                let b2 = v128_load(ptr.add(12).cast::<v128>());
+                let b3 = v128_load(ptr.add(14).cast::<v128>());
+
+                [
+                    Self(u64x2_shuffle::<0, 2>(a0, b0)),
+                    Self(u64x2_shuffle::<1, 3>(a0, b0)),
+                    Self(u64x2_shuffle::<0, 2>(a1, b1)),
+                    Self(u64x2_shuffle::<1, 3>(a1, b1)),
+                    Self(u64x2_shuffle::<0, 2>(a2, b2)),
+                    Self(u64x2_shuffle::<1, 3>(a2, b2)),
+                    Self(u64x2_shuffle::<0, 2>(a3, b3)),
+                    Self(u64x2_shuffle::<1, 3>(a3, b3)),
+                ]
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided16(ptr: *const f64) -> [Self; 16] {
+            unsafe {
+                let a0 = v128_load(ptr.cast::<v128>());
+                let a1 = v128_load(ptr.add(2).cast::<v128>());
+                let a2 = v128_load(ptr.add(4).cast::<v128>());
+                let a3 = v128_load(ptr.add(6).cast::<v128>());
+                let a4 = v128_load(ptr.add(8).cast::<v128>());
+                let a5 = v128_load(ptr.add(10).cast::<v128>());
+                let a6 = v128_load(ptr.add(12).cast::<v128>());
+                let a7 = v128_load(ptr.add(14).cast::<v128>());
+                let b0 = v128_load(ptr.add(16).cast::<v128>());
+                let b1 = v128_load(ptr.add(18).cast::<v128>());
+                let b2 = v128_load(ptr.add(20).cast::<v128>());
+                let b3 = v128_load(ptr.add(22).cast::<v128>());
+                let b4 = v128_load(ptr.add(24).cast::<v128>());
+                let b5 = v128_load(ptr.add(26).cast::<v128>());
+                let b6 = v128_load(ptr.add(28).cast::<v128>());
+                let b7 = v128_load(ptr.add(30).cast::<v128>());
+
+                [
+                    Self(u64x2_shuffle::<0, 2>(a0, b0)),
+                    Self(u64x2_shuffle::<1, 3>(a0, b0)),
+                    Self(u64x2_shuffle::<0, 2>(a1, b1)),
+                    Self(u64x2_shuffle::<1, 3>(a1, b1)),
+                    Self(u64x2_shuffle::<0, 2>(a2, b2)),
+                    Self(u64x2_shuffle::<1, 3>(a2, b2)),
+                    Self(u64x2_shuffle::<0, 2>(a3, b3)),
+                    Self(u64x2_shuffle::<1, 3>(a3, b3)),
+                    Self(u64x2_shuffle::<0, 2>(a4, b4)),
+                    Self(u64x2_shuffle::<1, 3>(a4, b4)),
+                    Self(u64x2_shuffle::<0, 2>(a5, b5)),
+                    Self(u64x2_shuffle::<1, 3>(a5, b5)),
+                    Self(u64x2_shuffle::<0, 2>(a6, b6)),
+                    Self(u64x2_shuffle::<1, 3>(a6, b6)),
+                    Self(u64x2_shuffle::<0, 2>(a7, b7)),
+                    Self(u64x2_shuffle::<1, 3>(a7, b7)),
+                ]
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn gather_real<const STRIDE: usize>(ptr: *const f64) -> Self {
+            unsafe {
+                let arr = [*ptr, *ptr.add(STRIDE)];
+                Self(v128_load(arr.as_ptr().cast::<v128>()))
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn store_interleaved4(dst: *mut f64, v: [Self; 4]) {
+            unsafe {
+                v128_store(dst.cast::<v128>(), u64x2_shuffle::<0, 2>(v[0].0, v[1].0));
+                v128_store(
+                    dst.add(2).cast::<v128>(),
+                    u64x2_shuffle::<0, 2>(v[2].0, v[3].0),
+                );
+                v128_store(
+                    dst.add(4).cast::<v128>(),
+                    u64x2_shuffle::<1, 3>(v[0].0, v[1].0),
+                );
+                v128_store(
+                    dst.add(6).cast::<v128>(),
+                    u64x2_shuffle::<1, 3>(v[2].0, v[3].0),
+                );
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn store_interleaved8(dst: *mut f64, v: [Self; 8]) {
+            unsafe {
+                v128_store(dst.cast::<v128>(), u64x2_shuffle::<0, 2>(v[0].0, v[1].0));
+                v128_store(
+                    dst.add(2).cast::<v128>(),
+                    u64x2_shuffle::<0, 2>(v[2].0, v[3].0),
+                );
+                v128_store(
+                    dst.add(4).cast::<v128>(),
+                    u64x2_shuffle::<0, 2>(v[4].0, v[5].0),
+                );
+                v128_store(
+                    dst.add(6).cast::<v128>(),
+                    u64x2_shuffle::<0, 2>(v[6].0, v[7].0),
+                );
+
+                v128_store(
+                    dst.add(8).cast::<v128>(),
+                    u64x2_shuffle::<1, 3>(v[0].0, v[1].0),
+                );
+                v128_store(
+                    dst.add(10).cast::<v128>(),
+                    u64x2_shuffle::<1, 3>(v[2].0, v[3].0),
+                );
+                v128_store(
+                    dst.add(12).cast::<v128>(),
+                    u64x2_shuffle::<1, 3>(v[4].0, v[5].0),
+                );
+                v128_store(
+                    dst.add(14).cast::<v128>(),
+                    u64x2_shuffle::<1, 3>(v[6].0, v[7].0),
+                );
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_transposed_real_block(
+            base: *const f64,
+            row_stride: usize,
+            out: &mut [Self],
+        ) {
+            unsafe {
+                let r0 = v128_load(base.cast::<v128>());
+                let r1 = v128_load(base.add(row_stride).cast::<v128>());
+                out[0] = Self(u64x2_shuffle::<0, 2>(r0, r1));
+                out[1] = Self(u64x2_shuffle::<1, 3>(r0, r1));
+            }
         }
 
         #[inline(always)]
@@ -612,6 +1675,196 @@ mod arch_wasm {
         }
 
         #[inline(always)]
+        unsafe fn load_real(ptr: *const f32) -> Self {
+            Self(unsafe { v128_load(ptr.cast::<v128>()) })
+        }
+
+        #[inline(always)]
+        unsafe fn store_real(ptr: *mut MaybeUninit<f32>, v: Self) {
+            unsafe { v128_store(ptr.cast::<v128>(), v.0) };
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided2(ptr: *const f32) -> [Self; 2] {
+            unsafe {
+                let a = v128_load(ptr.cast::<v128>());
+                let b = v128_load(ptr.add(4).cast::<v128>());
+                [
+                    Self(u32x4_shuffle::<0, 2, 4, 6>(a, b)),
+                    Self(u32x4_shuffle::<1, 3, 5, 7>(a, b)),
+                ]
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided3(ptr: *const f32) -> [Self; 3] {
+            unsafe {
+                [
+                    Self::gather_real::<3>(ptr),
+                    Self::gather_real::<3>(ptr.add(1)),
+                    Self::gather_real::<3>(ptr.add(2)),
+                ]
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided4(ptr: *const f32) -> [Self; 4] {
+            let t = unsafe {
+                transpose_4x4_f32(
+                    v128_load(ptr.cast::<v128>()),
+                    v128_load(ptr.add(4).cast::<v128>()),
+                    v128_load(ptr.add(8).cast::<v128>()),
+                    v128_load(ptr.add(12).cast::<v128>()),
+                )
+            };
+
+            [Self(t[0]), Self(t[1]), Self(t[2]), Self(t[3])]
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided8(ptr: *const f32) -> [Self; 8] {
+            let lo = unsafe {
+                transpose_4x4_f32(
+                    v128_load(ptr.cast::<v128>()),
+                    v128_load(ptr.add(8).cast::<v128>()),
+                    v128_load(ptr.add(16).cast::<v128>()),
+                    v128_load(ptr.add(24).cast::<v128>()),
+                )
+            };
+            let hi = unsafe {
+                transpose_4x4_f32(
+                    v128_load(ptr.add(4).cast::<v128>()),
+                    v128_load(ptr.add(12).cast::<v128>()),
+                    v128_load(ptr.add(20).cast::<v128>()),
+                    v128_load(ptr.add(28).cast::<v128>()),
+                )
+            };
+
+            [
+                Self(lo[0]),
+                Self(lo[1]),
+                Self(lo[2]),
+                Self(lo[3]),
+                Self(hi[0]),
+                Self(hi[1]),
+                Self(hi[2]),
+                Self(hi[3]),
+            ]
+        }
+
+        #[inline(always)]
+        unsafe fn load_strided16(ptr: *const f32) -> [Self; 16] {
+            let q0 = unsafe {
+                transpose_4x4_f32(
+                    v128_load(ptr.cast::<v128>()),
+                    v128_load(ptr.add(16).cast::<v128>()),
+                    v128_load(ptr.add(32).cast::<v128>()),
+                    v128_load(ptr.add(48).cast::<v128>()),
+                )
+            };
+            let q1 = unsafe {
+                transpose_4x4_f32(
+                    v128_load(ptr.add(4).cast::<v128>()),
+                    v128_load(ptr.add(20).cast::<v128>()),
+                    v128_load(ptr.add(36).cast::<v128>()),
+                    v128_load(ptr.add(52).cast::<v128>()),
+                )
+            };
+            let q2 = unsafe {
+                transpose_4x4_f32(
+                    v128_load(ptr.add(8).cast::<v128>()),
+                    v128_load(ptr.add(24).cast::<v128>()),
+                    v128_load(ptr.add(40).cast::<v128>()),
+                    v128_load(ptr.add(56).cast::<v128>()),
+                )
+            };
+            let q3 = unsafe {
+                transpose_4x4_f32(
+                    v128_load(ptr.add(12).cast::<v128>()),
+                    v128_load(ptr.add(28).cast::<v128>()),
+                    v128_load(ptr.add(44).cast::<v128>()),
+                    v128_load(ptr.add(60).cast::<v128>()),
+                )
+            };
+
+            [
+                Self(q0[0]),
+                Self(q0[1]),
+                Self(q0[2]),
+                Self(q0[3]),
+                Self(q1[0]),
+                Self(q1[1]),
+                Self(q1[2]),
+                Self(q1[3]),
+                Self(q2[0]),
+                Self(q2[1]),
+                Self(q2[2]),
+                Self(q2[3]),
+                Self(q3[0]),
+                Self(q3[1]),
+                Self(q3[2]),
+                Self(q3[3]),
+            ]
+        }
+
+        #[inline(always)]
+        unsafe fn gather_real<const STRIDE: usize>(ptr: *const f32) -> Self {
+            unsafe {
+                let arr = [
+                    *ptr,
+                    *ptr.add(STRIDE),
+                    *ptr.add(2 * STRIDE),
+                    *ptr.add(3 * STRIDE),
+                ];
+                Self(v128_load(arr.as_ptr().cast::<v128>()))
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn store_interleaved4(dst: *mut f32, v: [Self; 4]) {
+            let t = transpose_4x4_f32(v[0].0, v[1].0, v[2].0, v[3].0);
+            unsafe {
+                v128_store(dst.cast::<v128>(), t[0]);
+                v128_store(dst.add(4).cast::<v128>(), t[1]);
+                v128_store(dst.add(8).cast::<v128>(), t[2]);
+                v128_store(dst.add(12).cast::<v128>(), t[3]);
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn store_interleaved8(dst: *mut f32, v: [Self; 8]) {
+            let lo = transpose_4x4_f32(v[0].0, v[1].0, v[2].0, v[3].0);
+            let hi = transpose_4x4_f32(v[4].0, v[5].0, v[6].0, v[7].0);
+
+            unsafe {
+                for k in 0..4usize {
+                    v128_store(dst.add(8 * k).cast::<v128>(), lo[k]);
+                    v128_store(dst.add(8 * k + 4).cast::<v128>(), hi[k]);
+                }
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_transposed_real_block(
+            base: *const f32,
+            row_stride: usize,
+            out: &mut [Self],
+        ) {
+            let t = unsafe {
+                transpose_4x4_f32(
+                    v128_load(base.cast::<v128>()),
+                    v128_load(base.add(row_stride).cast::<v128>()),
+                    v128_load(base.add(2 * row_stride).cast::<v128>()),
+                    v128_load(base.add(3 * row_stride).cast::<v128>()),
+                )
+            };
+            out[0] = Self(t[0]);
+            out[1] = Self(t[1]);
+            out[2] = Self(t[2]);
+            out[3] = Self(t[3]);
+        }
+
+        #[inline(always)]
         unsafe fn load_complex(ptr: *const Complex<f32>) -> (Self, Self) {
             unsafe {
                 let a = v128_load(ptr.cast::<v128>());
@@ -684,7 +1937,9 @@ macro_rules! define_simd_backend {
             use broomstick_complex::Complex;
             use broomstick_core::{Float, One, Zero};
 
-            use super::{SimdVec, cmul_dir, portable, radix7_butterfly, radix8_butterfly};
+            use super::{
+                SimdVec, cmul_dir, portable, radix7_butterfly, radix8_butterfly, radix16_butterfly,
+            };
             use super::$vec as V;
 
             type S = $scalar;
@@ -897,6 +2152,72 @@ macro_rules! define_simd_backend {
                 }
             }
 
+            #[inline]
+            $(#[target_feature(enable = $feat)])?
+            unsafe fn bfly16_v(v: [(V, V); 16], inverse: bool) -> [(V, V); 16] {
+                unsafe {
+                    let c8 = V::splat(S::from_f64(0.923_879_532_511_286_7));
+                    let s8 = V::splat(S::from_f64(0.382_683_432_365_089_8));
+                    let sq = V::splat(S::from_f64(core::f64::consts::FRAC_1_SQRT_2));
+
+                    let c0 = bfly4_v(
+                        v[0].0, v[0].1, v[4].0, v[4].1, v[8].0, v[8].1, v[12].0, v[12].1, inverse,
+                    );
+                    let c1 = bfly4_v(
+                        v[1].0, v[1].1, v[5].0, v[5].1, v[9].0, v[9].1, v[13].0, v[13].1, inverse,
+                    );
+                    let c2 = bfly4_v(
+                        v[2].0, v[2].1, v[6].0, v[6].1, v[10].0, v[10].1, v[14].0, v[14].1, inverse,
+                    );
+                    let c3 = bfly4_v(
+                        v[3].0, v[3].1, v[7].0, v[7].1, v[11].0, v[11].1, v[15].0, v[15].1, inverse,
+                    );
+
+                    let (w1i, w2i, w3i, w6i, w9i) = if inverse {
+                        (s8, sq, c8, sq, s8.neg())
+                    } else {
+                        (s8.neg(), sq.neg(), c8.neg(), sq.neg(), s8)
+                    };
+                    let neg_sq = sq.neg();
+                    let neg_c8 = c8.neg();
+
+                    let m11 = cmul_v(c1[1].0, c1[1].1, c8, w1i, false);
+                    let m21 = cmul_v(c2[1].0, c2[1].1, sq, w2i, false);
+                    let m31 = cmul_v(c3[1].0, c3[1].1, s8, w3i, false);
+
+                    let m12 = cmul_v(c1[2].0, c1[2].1, sq, w2i, false);
+                    let m22 = if inverse {
+                        (c2[2].1.neg(), c2[2].0)
+                    } else {
+                        (c2[2].1, c2[2].0.neg())
+                    };
+                    let m32 = cmul_v(c3[2].0, c3[2].1, neg_sq, w6i, false);
+
+                    let m13 = cmul_v(c1[3].0, c1[3].1, s8, w3i, false);
+                    let m23 = cmul_v(c2[3].0, c2[3].1, neg_sq, w6i, false);
+                    let m33 = cmul_v(c3[3].0, c3[3].1, neg_c8, w9i, false);
+
+                    let r0 = bfly4_v(
+                        c0[0].0, c0[0].1, c1[0].0, c1[0].1, c2[0].0, c2[0].1, c3[0].0, c3[0].1,
+                        inverse,
+                    );
+                    let r1 = bfly4_v(
+                        c0[1].0, c0[1].1, m11.0, m11.1, m21.0, m21.1, m31.0, m31.1, inverse,
+                    );
+                    let r2 = bfly4_v(
+                        c0[2].0, c0[2].1, m12.0, m12.1, m22.0, m22.1, m32.0, m32.1, inverse,
+                    );
+                    let r3 = bfly4_v(
+                        c0[3].0, c0[3].1, m13.0, m13.1, m23.0, m23.1, m33.0, m33.1, inverse,
+                    );
+
+                    [
+                        r0[0], r1[0], r2[0], r3[0], r0[1], r1[1], r2[1], r3[1], r0[2], r1[2],
+                        r2[2], r3[2], r0[3], r1[3], r2[3], r3[3],
+                    ]
+                }
+            }
+
             $(#[target_feature(enable = $feat)])?
             pub(super) unsafe fn stage_radix2(
                 src: &[Complex<S>],
@@ -1064,8 +2385,8 @@ macro_rules! define_simd_backend {
                             let (v0r, v0i) = V::gather_complex::<3>(sp.add(3 * j));
                             let (x1r, x1i) = V::gather_complex::<3>(sp.add(3 * j + 1));
                             let (x2r, x2i) = V::gather_complex::<3>(sp.add(3 * j + 2));
-                            let (w1r, w1i) = V::gather_complex::<2>(tp.add(2 * j));
-                            let (w2r, w2i) = V::gather_complex::<2>(tp.add(2 * j + 1));
+                            let (w1r, w1i) = V::load_complex(tp.add(j));
+                            let (w2r, w2i) = V::load_complex(tp.add(m + j));
 
                             let (v1r, v1i) = cmul_v(x1r, x1i, w1r, w1i, inverse);
                             let (v2r, v2i) = cmul_v(x2r, x2i, w2r, w2i, inverse);
@@ -1079,8 +2400,8 @@ macro_rules! define_simd_backend {
 
                         while j < m {
                             let v0 = src[3 * j];
-                            let v1 = cmul_dir(src[3 * j + 1], twiddles[2 * j], inverse);
-                            let v2 = cmul_dir(src[3 * j + 2], twiddles[2 * j + 1], inverse);
+                            let v1 = cmul_dir(src[3 * j + 1], twiddles[j], inverse);
+                            let v2 = cmul_dir(src[3 * j + 2], twiddles[m + j], inverse);
 
                             let t1 = v1 + v2;
                             let t2 = v1 - v2;
@@ -1210,9 +2531,9 @@ macro_rules! define_simd_backend {
                             let (x2r, x2i) = V::gather_complex::<4>(sp.add(4 * j + 2));
                             let (x3r, x3i) = V::gather_complex::<4>(sp.add(4 * j + 3));
 
-                            let (w1r, w1i) = V::gather_complex::<3>(tp.add(3 * j));
-                            let (w2r, w2i) = V::gather_complex::<3>(tp.add(3 * j + 1));
-                            let (w3r, w3i) = V::gather_complex::<3>(tp.add(3 * j + 2));
+                            let (w1r, w1i) = V::load_complex(tp.add(j));
+                            let (w2r, w2i) = V::load_complex(tp.add(m + j));
+                            let (w3r, w3i) = V::load_complex(tp.add(2 * m + j));
 
                             let (v1r, v1i) = cmul_v(x1r, x1i, w1r, w1i, inverse);
                             let (v2r, v2i) = cmul_v(x2r, x2i, w2r, w2i, inverse);
@@ -1229,9 +2550,9 @@ macro_rules! define_simd_backend {
                         while j < m {
                             let b = 4 * j;
                             let v0 = src[b];
-                            let v1 = cmul_dir(src[b + 1], twiddles[3 * j], inverse);
-                            let v2 = cmul_dir(src[b + 2], twiddles[3 * j + 1], inverse);
-                            let v3 = cmul_dir(src[b + 3], twiddles[3 * j + 2], inverse);
+                            let v1 = cmul_dir(src[b + 1], twiddles[j], inverse);
+                            let v2 = cmul_dir(src[b + 2], twiddles[m + j], inverse);
+                            let v3 = cmul_dir(src[b + 3], twiddles[2 * m + j], inverse);
 
                             let (t0, t1, t2, t3) = (v0 + v2, v0 - v2, v1 + v3, v1 - v3);
                             let rot = if inverse {
@@ -1375,10 +2696,10 @@ macro_rules! define_simd_backend {
                         while j + l <= m {
                             let v0 = V::gather_complex::<5>(sp.add(5 * j));
                             let mut v = [v0; 5];
-                            for t in 1..5 {
+                            for (t, slot) in v.iter_mut().enumerate().skip(1) {
                                 let (xr, xi) = V::gather_complex::<5>(sp.add(5 * j + t));
-                                let (wr, wi) = V::gather_complex::<4>(tp.add(4 * j + t - 1));
-                                v[t] = cmul_v(xr, xi, wr, wi, inverse);
+                                let (wr, wi) = V::load_complex(tp.add((t - 1) * m + j));
+                                *slot = cmul_v(xr, xi, wr, wi, inverse);
                             }
 
                             let y = bfly5_v(v, c1, c2, s1, s2, neg_s1);
@@ -1391,13 +2712,12 @@ macro_rules! define_simd_backend {
 
                         while j < m {
                             let b = 5 * j;
-                            let tb = 4 * j;
                             let y = portable::radix5_butterfly(
                                 src[b],
-                                cmul_dir(src[b + 1], twiddles[tb], inverse),
-                                cmul_dir(src[b + 2], twiddles[tb + 1], inverse),
-                                cmul_dir(src[b + 3], twiddles[tb + 2], inverse),
-                                cmul_dir(src[b + 4], twiddles[tb + 3], inverse),
+                                cmul_dir(src[b + 1], twiddles[j], inverse),
+                                cmul_dir(src[b + 2], twiddles[m + j], inverse),
+                                cmul_dir(src[b + 3], twiddles[2 * m + j], inverse),
+                                cmul_dir(src[b + 4], twiddles[3 * m + j], inverse),
                                 c1_s, c2_s, s1_s, s2_s,
                             );
 
@@ -1536,7 +2856,7 @@ macro_rules! define_simd_backend {
                             let mut v = [v0; 7];
                             for (t, slot) in v.iter_mut().enumerate().skip(1) {
                                 let (xr, xi) = V::gather_complex::<7>(sp.add(7 * j + t));
-                                let (wr, wi) = V::gather_complex::<6>(tp.add(6 * j + t - 1));
+                                let (wr, wi) = V::load_complex(tp.add((t - 1) * m + j));
                                 *slot = cmul_v(xr, xi, wr, wi, inverse);
                             }
 
@@ -1550,15 +2870,14 @@ macro_rules! define_simd_backend {
 
                         while j < m {
                             let b = 7 * j;
-                            let tb = 6 * j;
                             let y = radix7_butterfly(
                                 src[b],
-                                cmul_dir(src[b + 1], twiddles[tb], inverse),
-                                cmul_dir(src[b + 2], twiddles[tb + 1], inverse),
-                                cmul_dir(src[b + 3], twiddles[tb + 2], inverse),
-                                cmul_dir(src[b + 4], twiddles[tb + 3], inverse),
-                                cmul_dir(src[b + 5], twiddles[tb + 4], inverse),
-                                cmul_dir(src[b + 6], twiddles[tb + 5], inverse),
+                                cmul_dir(src[b + 1], twiddles[j], inverse),
+                                cmul_dir(src[b + 2], twiddles[m + j], inverse),
+                                cmul_dir(src[b + 3], twiddles[2 * m + j], inverse),
+                                cmul_dir(src[b + 4], twiddles[3 * m + j], inverse),
+                                cmul_dir(src[b + 5], twiddles[4 * m + j], inverse),
+                                cmul_dir(src[b + 6], twiddles[5 * m + j], inverse),
                                 c1_s, c2_s, c3_s, s1_s, s2_s, s3_s,
                             );
 
@@ -1693,7 +3012,7 @@ macro_rules! define_simd_backend {
                             let mut v = [v0; 8];
                             for (t, slot) in v.iter_mut().enumerate().skip(1) {
                                 let (xr, xi) = V::gather_complex::<8>(sp.add(8 * j + t));
-                                let (wr, wi) = V::gather_complex::<7>(tp.add(7 * j + t - 1));
+                                let (wr, wi) = V::load_complex(tp.add((t - 1) * m + j));
                                 *slot = cmul_v(xr, xi, wr, wi, inverse);
                             }
 
@@ -1707,16 +3026,15 @@ macro_rules! define_simd_backend {
 
                         while j < m {
                             let b = 8 * j;
-                            let tb = 7 * j;
                             let y = radix8_butterfly(
                                 src[b],
-                                cmul_dir(src[b + 1], twiddles[tb], inverse),
-                                cmul_dir(src[b + 2], twiddles[tb + 1], inverse),
-                                cmul_dir(src[b + 3], twiddles[tb + 2], inverse),
-                                cmul_dir(src[b + 4], twiddles[tb + 3], inverse),
-                                cmul_dir(src[b + 5], twiddles[tb + 4], inverse),
-                                cmul_dir(src[b + 6], twiddles[tb + 5], inverse),
-                                cmul_dir(src[b + 7], twiddles[tb + 6], inverse),
+                                cmul_dir(src[b + 1], twiddles[j], inverse),
+                                cmul_dir(src[b + 2], twiddles[m + j], inverse),
+                                cmul_dir(src[b + 3], twiddles[2 * m + j], inverse),
+                                cmul_dir(src[b + 4], twiddles[3 * m + j], inverse),
+                                cmul_dir(src[b + 5], twiddles[4 * m + j], inverse),
+                                cmul_dir(src[b + 6], twiddles[5 * m + j], inverse),
+                                cmul_dir(src[b + 7], twiddles[6 * m + j], inverse),
                                 c_s, neg_c_s, inverse,
                             );
 
@@ -1781,6 +3099,140 @@ macro_rules! define_simd_backend {
                                 c_s, neg_c_s, inverse,
                             );
 
+                            for (t, &yt) in y.iter().enumerate() {
+                                dst[t * qm + d0 + p].write(yt);
+                            }
+                            p += 1;
+                        }
+                    }
+                }
+            }
+
+            $(#[target_feature(enable = $feat)])?
+            pub(super) unsafe fn stage_radix16(
+                src: &[Complex<S>],
+                dst: &mut [MaybeUninit<Complex<S>>],
+                m: usize,
+                q: usize,
+                twiddles: &[Complex<S>],
+                inverse: bool,
+            ) {
+                let n = 16 * m * q;
+                assert!(src.len() >= n && dst.len() >= n && twiddles.len() >= 15 * m);
+
+                let l = V::LANES;
+                let sp = src.as_ptr();
+                let dp = dst.as_mut_ptr();
+                let tp = twiddles.as_ptr();
+
+                unsafe {
+                    if m == 1 {
+                        let mut p = 0;
+                        while p + l <= q {
+                            let v0 = V::load_complex(sp.add(p));
+                            let mut v = [v0; 16];
+                            for (t, slot) in v.iter_mut().enumerate().skip(1) {
+                                *slot = V::load_complex(sp.add(t * q + p));
+                            }
+
+                            let y = bfly16_v(v, inverse);
+                            for (t, &(yr, yi)) in y.iter().enumerate() {
+                                V::store_complex(dp.add(t * q + p), yr, yi);
+                            }
+                            p += l;
+                        }
+
+                        while p < q {
+                            let mut v = [Complex::new(S::ZERO, S::ZERO); 16];
+                            for (t, slot) in v.iter_mut().enumerate() {
+                                *slot = src[t * q + p];
+                            }
+
+                            let y = radix16_butterfly(v, inverse);
+                            for (t, &yt) in y.iter().enumerate() {
+                                dst[t * q + p].write(yt);
+                            }
+                            p += 1;
+                        }
+
+                        return;
+                    }
+
+                    if q == 1 {
+                        let mut j = 0;
+                        while j + l <= m {
+                            let v0 = V::gather_complex::<16>(sp.add(16 * j));
+                            let mut v = [v0; 16];
+                            for (t, slot) in v.iter_mut().enumerate().skip(1) {
+                                let (xr, xi) = V::gather_complex::<16>(sp.add(16 * j + t));
+                                let (wr, wi) = V::load_complex(tp.add((t - 1) * m + j));
+                                *slot = cmul_v(xr, xi, wr, wi, inverse);
+                            }
+
+                            let y = bfly16_v(v, inverse);
+                            for (t, &(yr, yi)) in y.iter().enumerate() {
+                                V::store_complex(dp.add(t * m + j), yr, yi);
+                            }
+                            j += l;
+                        }
+
+                        while j < m {
+                            let b = 16 * j;
+                            let mut v = [Complex::new(S::ZERO, S::ZERO); 16];
+                            v[0] = src[b];
+                            for (t, slot) in v.iter_mut().enumerate().skip(1) {
+                                *slot = cmul_dir(src[b + t], twiddles[(t - 1) * m + j], inverse);
+                            }
+
+                            let y = radix16_butterfly(v, inverse);
+                            for (t, &yt) in y.iter().enumerate() {
+                                dst[t * m + j].write(yt);
+                            }
+                            j += 1;
+                        }
+
+                        return;
+                    }
+
+                    let qm = m * q;
+                    let stride = 16 * q;
+
+                    for j in 0..m {
+                        let tb = 15 * j;
+                        let sb = j * stride;
+                        let d0 = j * q;
+                        let mut p = 0;
+
+                        while p + l <= q {
+                            let v0 = V::load_complex(sp.add(sb + p));
+                            let mut v = [v0; 16];
+                            for (t, slot) in v.iter_mut().enumerate().skip(1) {
+                                let w = twiddles[tb + t - 1];
+                                let (xr, xi) = V::load_complex(sp.add(sb + t * q + p));
+                                *slot = cmul_v(
+                                    xr,
+                                    xi,
+                                    V::splat(w.re),
+                                    V::splat(w.im),
+                                    inverse,
+                                );
+                            }
+
+                            let y = bfly16_v(v, inverse);
+                            for (t, &(yr, yi)) in y.iter().enumerate() {
+                                V::store_complex(dp.add(t * qm + d0 + p), yr, yi);
+                            }
+                            p += l;
+                        }
+
+                        while p < q {
+                            let mut v = [Complex::new(S::ZERO, S::ZERO); 16];
+                            v[0] = src[sb + p];
+                            for (t, slot) in v.iter_mut().enumerate().skip(1) {
+                                *slot = cmul_dir(src[sb + t * q + p], twiddles[tb + t - 1], inverse);
+                            }
+
+                            let y = radix16_butterfly(v, inverse);
                             for (t, &yt) in y.iter().enumerate() {
                                 dst[t * qm + d0 + p].write(yt);
                             }
@@ -2171,33 +3623,693 @@ macro_rules! define_simd_backend {
                     }
                 }
             }
+
+            // ---- Zero-Global-Transpose 2-Pass Vertical SIMD Four-Step (`n1, n2 in {16, 32, 64, 128}`) ----
+
+            macro_rules! vfft_fused {
+                (16, $_tw:expr, $inverse:expr, |$li:ident| $load:expr, |$sk:ident, $sv:ident| $store:expr) => {{
+                    let c8 = V::splat(S::from_f64(0.923_879_532_511_286_7));
+                    let s8 = V::splat(S::from_f64(0.382_683_432_365_089_8));
+                    let sq = V::splat(S::from_f64(core::f64::consts::FRAC_1_SQRT_2));
+
+                    let (w1i, w2i, w3i, w6i, w9i) = if $inverse {
+                        (s8, sq, c8, sq, s8.neg())
+                    } else {
+                        (s8.neg(), sq.neg(), c8.neg(), sq.neg(), s8)
+                    };
+                    let neg_sq = sq.neg();
+                    let neg_c8 = c8.neg();
+
+                    let c0 = {
+                        let v0 = { let $li = 0usize; $load };
+                        let v4 = { let $li = 4usize; $load };
+                        let v8 = { let $li = 8usize; $load };
+                        let v12 = { let $li = 12usize; $load };
+                        bfly4_v(v0.0, v0.1, v4.0, v4.1, v8.0, v8.1, v12.0, v12.1, $inverse)
+                    };
+                    let c1 = {
+                        let v1 = { let $li = 1usize; $load };
+                        let v5 = { let $li = 5usize; $load };
+                        let v9 = { let $li = 9usize; $load };
+                        let v13 = { let $li = 13usize; $load };
+                        bfly4_v(v1.0, v1.1, v5.0, v5.1, v9.0, v9.1, v13.0, v13.1, $inverse)
+                    };
+                    let c2 = {
+                        let v2 = { let $li = 2usize; $load };
+                        let v6 = { let $li = 6usize; $load };
+                        let v10 = { let $li = 10usize; $load };
+                        let v14 = { let $li = 14usize; $load };
+                        bfly4_v(v2.0, v2.1, v6.0, v6.1, v10.0, v10.1, v14.0, v14.1, $inverse)
+                    };
+                    let c3 = {
+                        let v3 = { let $li = 3usize; $load };
+                        let v7 = { let $li = 7usize; $load };
+                        let v11 = { let $li = 11usize; $load };
+                        let v15 = { let $li = 15usize; $load };
+                        bfly4_v(v3.0, v3.1, v7.0, v7.1, v11.0, v11.1, v15.0, v15.1, $inverse)
+                    };
+
+                    let r0 = bfly4_v(
+                        c0[0].0, c0[0].1, c1[0].0, c1[0].1, c2[0].0, c2[0].1, c3[0].0, c3[0].1,
+                        $inverse,
+                    );
+                    { let ($sk, $sv) = (0usize, r0[0]); $store }
+                    { let ($sk, $sv) = (4usize, r0[1]); $store }
+                    { let ($sk, $sv) = (8usize, r0[2]); $store }
+                    { let ($sk, $sv) = (12usize, r0[3]); $store }
+
+                    let m11 = cmul_v(c1[1].0, c1[1].1, c8, w1i, false);
+                    let m21 = cmul_v(c2[1].0, c2[1].1, sq, w2i, false);
+                    let m31 = cmul_v(c3[1].0, c3[1].1, s8, w3i, false);
+                    let r1 = bfly4_v(
+                        c0[1].0, c0[1].1, m11.0, m11.1, m21.0, m21.1, m31.0, m31.1, $inverse,
+                    );
+                    { let ($sk, $sv) = (1usize, r1[0]); $store }
+                    { let ($sk, $sv) = (5usize, r1[1]); $store }
+                    { let ($sk, $sv) = (9usize, r1[2]); $store }
+                    { let ($sk, $sv) = (13usize, r1[3]); $store }
+
+                    let m12 = cmul_v(c1[2].0, c1[2].1, sq, w2i, false);
+                    let m22 = if $inverse {
+                        (c2[2].1.neg(), c2[2].0)
+                    } else {
+                        (c2[2].1, c2[2].0.neg())
+                    };
+                    let m32 = cmul_v(c3[2].0, c3[2].1, neg_sq, w6i, false);
+                    let r2 = bfly4_v(
+                        c0[2].0, c0[2].1, m12.0, m12.1, m22.0, m22.1, m32.0, m32.1, $inverse,
+                    );
+                    { let ($sk, $sv) = (2usize, r2[0]); $store }
+                    { let ($sk, $sv) = (6usize, r2[1]); $store }
+                    { let ($sk, $sv) = (10usize, r2[2]); $store }
+                    { let ($sk, $sv) = (14usize, r2[3]); $store }
+
+                    let m13 = cmul_v(c1[3].0, c1[3].1, s8, w3i, false);
+                    let m23 = cmul_v(c2[3].0, c2[3].1, neg_sq, w6i, false);
+                    let m33 = cmul_v(c3[3].0, c3[3].1, neg_c8, w9i, false);
+                    let r3 = bfly4_v(
+                        c0[3].0, c0[3].1, m13.0, m13.1, m23.0, m23.1, m33.0, m33.1, $inverse,
+                    );
+                    { let ($sk, $sv) = (3usize, r3[0]); $store }
+                    { let ($sk, $sv) = (7usize, r3[1]); $store }
+                    { let ($sk, $sv) = (11usize, r3[2]); $store }
+                    { let ($sk, $sv) = (15usize, r3[3]); $store }
+                }};
+
+                (32, $tw:expr, $inverse:expr, |$li:ident| $load:expr, |$sk:ident, $sv:ident| $store:expr) => {{
+                    let mut tmp: [MaybeUninit<(V, V)>; 32] = [const { MaybeUninit::uninit() }; 32];
+                    let twp = $tw.as_ptr();
+
+                    for c_sub in 0..8usize {
+                        let v0 = { let $li = c_sub; $load };
+                        let v1 = { let $li = 8 + c_sub; $load };
+                        let v2 = { let $li = 16 + c_sub; $load };
+                        let v3 = { let $li = 24 + c_sub; $load };
+
+                        let y = bfly4_v(v0.0, v0.1, v1.0, v1.1, v2.0, v2.1, v3.0, v3.1, $inverse);
+
+                        tmp[c_sub].write(y[0]);
+                        if c_sub == 0 {
+                            tmp[8].write(y[1]);
+                            tmp[16].write(y[2]);
+                            tmp[24].write(y[3]);
+                        } else {
+                            let w1 = *twp.add(c_sub);
+                            let w2 = *twp.add(8 + c_sub);
+                            let w3 = *twp.add(16 + c_sub);
+                            tmp[8 + c_sub].write(cmul_v(
+                                y[1].0, y[1].1, V::splat(w1.re), V::splat(w1.im), $inverse,
+                            ));
+                            tmp[16 + c_sub].write(cmul_v(
+                                y[2].0, y[2].1, V::splat(w2.re), V::splat(w2.im), $inverse,
+                            ));
+                            tmp[24 + c_sub].write(cmul_v(
+                                y[3].0, y[3].1, V::splat(w3.re), V::splat(w3.im), $inverse,
+                            ));
+                        }
+                    }
+
+                    let cv = V::splat(S::from_f64(core::f64::consts::FRAC_1_SQRT_2));
+                    let neg_cv = cv.neg();
+
+                    for r_sub in 0..4usize {
+                        let base = 8 * r_sub;
+                        let out = bfly8_v(
+                            [
+                                tmp[base].assume_init(),
+                                tmp[base + 1].assume_init(),
+                                tmp[base + 2].assume_init(),
+                                tmp[base + 3].assume_init(),
+                                tmp[base + 4].assume_init(),
+                                tmp[base + 5].assume_init(),
+                                tmp[base + 6].assume_init(),
+                                tmp[base + 7].assume_init(),
+                            ],
+                            cv,
+                            neg_cv,
+                            $inverse,
+                        );
+
+                        for (k2, &val) in out.iter().enumerate() {
+                            let $sk = r_sub + 4 * k2;
+                            let $sv = val;
+                            $store
+                        }
+                    }
+                }};
+
+                (64, $tw:expr, $inverse:expr, |$li:ident| $load:expr, |$sk:ident, $sv:ident| $store:expr) => {{
+                    let cv = V::splat(S::from_f64(core::f64::consts::FRAC_1_SQRT_2));
+                    let neg_cv = cv.neg();
+                    let mut tmp: [MaybeUninit<(V, V)>; 64] = [const { MaybeUninit::uninit() }; 64];
+                    let twp = $tw.as_ptr();
+
+                    for c_sub in 0..8usize {
+                        let y = bfly8_v(
+                            [
+                                { let $li = c_sub; $load },
+                                { let $li = 8 + c_sub; $load },
+                                { let $li = 16 + c_sub; $load },
+                                { let $li = 24 + c_sub; $load },
+                                { let $li = 32 + c_sub; $load },
+                                { let $li = 40 + c_sub; $load },
+                                { let $li = 48 + c_sub; $load },
+                                { let $li = 56 + c_sub; $load },
+                            ],
+                            cv,
+                            neg_cv,
+                            $inverse,
+                        );
+
+                        tmp[c_sub].write(y[0]);
+                        if c_sub == 0 {
+                            for (r_sub, &yr) in y.iter().enumerate().skip(1) {
+                                tmp[8 * r_sub].write(yr);
+                            }
+                        } else {
+                            for (r_sub, &yr) in y.iter().enumerate().skip(1) {
+                                let w = *twp.add((r_sub - 1) * 8 + c_sub);
+                                tmp[8 * r_sub + c_sub].write(cmul_v(
+                                    yr.0, yr.1, V::splat(w.re), V::splat(w.im), $inverse,
+                                ));
+                            }
+                        }
+                    }
+
+                    for r_sub in 0..8usize {
+                        let base = 8 * r_sub;
+                        let out = bfly8_v(
+                            [
+                                tmp[base].assume_init(),
+                                tmp[base + 1].assume_init(),
+                                tmp[base + 2].assume_init(),
+                                tmp[base + 3].assume_init(),
+                                tmp[base + 4].assume_init(),
+                                tmp[base + 5].assume_init(),
+                                tmp[base + 6].assume_init(),
+                                tmp[base + 7].assume_init(),
+                            ],
+                            cv,
+                            neg_cv,
+                            $inverse,
+                        );
+
+                        for (k2, &val) in out.iter().enumerate() {
+                            let $sk = r_sub + 8 * k2;
+                            let $sv = val;
+                            $store
+                        }
+                    }
+                }};
+
+                (128, $tw:expr, $inverse:expr, |$li:ident| $load:expr, |$sk:ident, $sv:ident| $store:expr) => {{
+                    let cv = V::splat(S::from_f64(core::f64::consts::FRAC_1_SQRT_2));
+                    let neg_cv = cv.neg();
+                    let mut tmp: [MaybeUninit<(V, V)>; 128] =
+                        [const { MaybeUninit::uninit() }; 128];
+                    let twp = $tw.as_ptr();
+
+                    for c_sub in 0..16usize {
+                        let y = bfly8_v(
+                            [
+                                { let $li = c_sub; $load },
+                                { let $li = 16 + c_sub; $load },
+                                { let $li = 32 + c_sub; $load },
+                                { let $li = 48 + c_sub; $load },
+                                { let $li = 64 + c_sub; $load },
+                                { let $li = 80 + c_sub; $load },
+                                { let $li = 96 + c_sub; $load },
+                                { let $li = 112 + c_sub; $load },
+                            ],
+                            cv,
+                            neg_cv,
+                            $inverse,
+                        );
+
+                        tmp[c_sub].write(y[0]);
+                        if c_sub == 0 {
+                            for (r_sub, &yr) in y.iter().enumerate().skip(1) {
+                                tmp[16 * r_sub].write(yr);
+                            }
+                        } else {
+                            for (r_sub, &yr) in y.iter().enumerate().skip(1) {
+                                let w = *twp.add((r_sub - 1) * 16 + c_sub);
+                                tmp[16 * r_sub + c_sub].write(cmul_v(
+                                    yr.0, yr.1, V::splat(w.re), V::splat(w.im), $inverse,
+                                ));
+                            }
+                        }
+                    }
+
+                    for r_sub in 0..8usize {
+                        let row_base = 16 * r_sub;
+                        vfft_fused!(
+                            16,
+                            $tw,
+                            $inverse,
+                            |i16| tmp[row_base + i16].assume_init(),
+                            |k16, v16| {
+                                let $sk = r_sub + 8 * k16;
+                                let $sv = v16;
+                                $store
+                            }
+                        );
+                    }
+                }};
+            }
+
+            macro_rules! define_vertical_pair {
+                ($aos_fn:ident, $split_fn:ident, $n1:tt, $n2:tt) => {
+                    #[allow(clippy::too_many_arguments)]
+                    $(#[target_feature(enable = $feat)])?
+                    unsafe fn $aos_fn(
+                        input: *const Complex<S>,
+                        output: *mut Complex<S>,
+                        scr_re: &mut [MaybeUninit<S>],
+                        scr_im: &mut [MaybeUninit<S>],
+                        s_stride: usize,
+                        tw1: &[Complex<S>],
+                        tw2: &[Complex<S>],
+                        tw_inter: &[Complex<S>],
+                        inverse: bool,
+                        scale: Option<S>,
+                    ) {
+                        const N1: usize = $n1;
+                        const N2: usize = $n2;
+                        let _ = (tw1, tw2);
+                        let l = V::LANES;
+
+                        let sr_mut = scr_re.as_mut_ptr();
+                        let si_mut = scr_im.as_mut_ptr();
+                        let tp = tw_inter.as_ptr();
+
+                        unsafe {
+                            let mut c = 0usize;
+                            while c < N2 {
+                                vfft_fused!(
+                                    $n1,
+                                    tw1,
+                                    inverse,
+                                    |i1| V::load_complex(input.add(i1 * N2 + c)),
+                                    |k1, val| {
+                                        if k1 == 0 {
+                                            V::store_real(sr_mut.add(c), val.0);
+                                            V::store_real(si_mut.add(c), val.1);
+                                        } else {
+                                            let (wr, wi) = V::load_complex(tp.add(k1 * N2 + c));
+                                            let (zr, zi) = cmul_v(val.0, val.1, wr, wi, inverse);
+                                            V::store_real(sr_mut.add(k1 * s_stride + c), zr);
+                                            V::store_real(si_mut.add(k1 * s_stride + c), zi);
+                                        }
+                                    }
+                                );
+
+                                c += l;
+                            }
+
+                            let sr = sr_mut.cast::<S>() as *const S;
+                            let si = si_mut.cast::<S>() as *const S;
+                            let out_u = output.cast::<MaybeUninit<Complex<S>>>();
+                            let zero_v = V::splat(S::ZERO);
+                            let mut br = [zero_v; 8];
+                            let mut bi = [zero_v; 8];
+                            let mut row_buf: [MaybeUninit<(V, V)>; N2] =
+                                [const { MaybeUninit::uninit() }; N2];
+
+                            if let Some(sc) = scale {
+                                let sv = V::splat(sc);
+                                let mut r = 0usize;
+                                while r < N1 {
+                                    let row_base = r * s_stride;
+                                    let mut i2 = 0usize;
+
+                                    while i2 < N2 {
+                                        V::load_transposed_real_block(
+                                            sr.add(row_base + i2),
+                                            s_stride,
+                                            &mut br[..l],
+                                        );
+                                        V::load_transposed_real_block(
+                                            si.add(row_base + i2),
+                                            s_stride,
+                                            &mut bi[..l],
+                                        );
+
+                                        for k in 0..l {
+                                            row_buf[i2 + k].write((br[k], bi[k]));
+                                        }
+                                        i2 += l;
+                                    }
+
+                                    vfft_fused!(
+                                        $n2,
+                                        tw2,
+                                        inverse,
+                                        |idx| row_buf[idx].assume_init(),
+                                        |k2, val| {
+                                            V::store_complex(
+                                                out_u.add(k2 * N1 + r),
+                                                val.0.mul(sv),
+                                                val.1.mul(sv),
+                                            );
+                                        }
+                                    );
+
+                                    r += l;
+                                }
+                            } else {
+                                let mut r = 0usize;
+                                while r < N1 {
+                                    let row_base = r * s_stride;
+                                    let mut i2 = 0usize;
+
+                                    while i2 < N2 {
+                                        V::load_transposed_real_block(
+                                            sr.add(row_base + i2),
+                                            s_stride,
+                                            &mut br[..l],
+                                        );
+                                        V::load_transposed_real_block(
+                                            si.add(row_base + i2),
+                                            s_stride,
+                                            &mut bi[..l],
+                                        );
+
+                                        for k in 0..l {
+                                            row_buf[i2 + k].write((br[k], bi[k]));
+                                        }
+                                        i2 += l;
+                                    }
+
+                                    vfft_fused!(
+                                        $n2,
+                                        tw2,
+                                        inverse,
+                                        |idx| row_buf[idx].assume_init(),
+                                        |k2, val| {
+                                            V::store_complex(out_u.add(k2 * N1 + r), val.0, val.1);
+                                        }
+                                    );
+
+                                    r += l;
+                                }
+                            }
+                        }
+                    }
+
+                    #[allow(clippy::too_many_arguments)]
+                    $(#[target_feature(enable = $feat)])?
+                    unsafe fn $split_fn(
+                        re: &mut [S],
+                        im: &mut [S],
+                        scr_re: &mut [MaybeUninit<S>],
+                        scr_im: &mut [MaybeUninit<S>],
+                        s_stride: usize,
+                        tw1: &[Complex<S>],
+                        tw2: &[Complex<S>],
+                        tw_inter: &[Complex<S>],
+                        inverse: bool,
+                        scale: Option<S>,
+                    ) {
+                        const N1: usize = $n1;
+                        const N2: usize = $n2;
+                        let _ = (tw1, tw2);
+                        let l = V::LANES;
+
+                        let rp = re.as_ptr();
+                        let ip = im.as_ptr();
+                        let sr_mut = scr_re.as_mut_ptr();
+                        let si_mut = scr_im.as_mut_ptr();
+                        let tp = tw_inter.as_ptr();
+
+                        unsafe {
+                            let mut c = 0usize;
+                            while c < N2 {
+                                vfft_fused!(
+                                    $n1,
+                                    tw1,
+                                    inverse,
+                                    |i1| {
+                                        let off = i1 * N2 + c;
+                                        (V::load_real(rp.add(off)), V::load_real(ip.add(off)))
+                                    },
+                                    |k1, val| {
+                                        if k1 == 0 {
+                                            V::store_real(sr_mut.add(c), val.0);
+                                            V::store_real(si_mut.add(c), val.1);
+                                        } else {
+                                            let (wr, wi) = V::load_complex(tp.add(k1 * N2 + c));
+                                            let (zr, zi) = cmul_v(val.0, val.1, wr, wi, inverse);
+                                            V::store_real(sr_mut.add(k1 * s_stride + c), zr);
+                                            V::store_real(si_mut.add(k1 * s_stride + c), zi);
+                                        }
+                                    }
+                                );
+
+                                c += l;
+                            }
+
+                            let sr = sr_mut.cast::<S>() as *const S;
+                            let si = si_mut.cast::<S>() as *const S;
+                            let dr = re.as_mut_ptr().cast::<MaybeUninit<S>>();
+                            let di = im.as_mut_ptr().cast::<MaybeUninit<S>>();
+                            let zero_v = V::splat(S::ZERO);
+                            let mut br = [zero_v; 8];
+                            let mut bi = [zero_v; 8];
+                            let mut row_buf: [MaybeUninit<(V, V)>; N2] =
+                                [const { MaybeUninit::uninit() }; N2];
+
+                            if let Some(sc) = scale {
+                                let sv = V::splat(sc);
+                                let mut r = 0usize;
+                                while r < N1 {
+                                    let row_base = r * s_stride;
+                                    let mut i2 = 0usize;
+
+                                    while i2 < N2 {
+                                        V::load_transposed_real_block(
+                                            sr.add(row_base + i2),
+                                            s_stride,
+                                            &mut br[..l],
+                                        );
+                                        V::load_transposed_real_block(
+                                            si.add(row_base + i2),
+                                            s_stride,
+                                            &mut bi[..l],
+                                        );
+
+                                        for k in 0..l {
+                                            row_buf[i2 + k].write((br[k], bi[k]));
+                                        }
+                                        i2 += l;
+                                    }
+
+                                    vfft_fused!(
+                                        $n2,
+                                        tw2,
+                                        inverse,
+                                        |idx| row_buf[idx].assume_init(),
+                                        |k2, val| {
+                                            let off = k2 * N1 + r;
+                                            V::store_real(dr.add(off), val.0.mul(sv));
+                                            V::store_real(di.add(off), val.1.mul(sv));
+                                        }
+                                    );
+
+                                    r += l;
+                                }
+                            } else {
+                                let mut r = 0usize;
+                                while r < N1 {
+                                    let row_base = r * s_stride;
+                                    let mut i2 = 0usize;
+
+                                    while i2 < N2 {
+                                        V::load_transposed_real_block(
+                                            sr.add(row_base + i2),
+                                            s_stride,
+                                            &mut br[..l],
+                                        );
+                                        V::load_transposed_real_block(
+                                            si.add(row_base + i2),
+                                            s_stride,
+                                            &mut bi[..l],
+                                        );
+
+                                        for k in 0..l {
+                                            row_buf[i2 + k].write((br[k], bi[k]));
+                                        }
+                                        i2 += l;
+                                    }
+
+                                    vfft_fused!(
+                                        $n2,
+                                        tw2,
+                                        inverse,
+                                        |idx| row_buf[idx].assume_init(),
+                                        |k2, val| {
+                                            let off = k2 * N1 + r;
+                                            V::store_real(dr.add(off), val.0);
+                                            V::store_real(di.add(off), val.1);
+                                        }
+                                    );
+
+                                    r += l;
+                                }
+                            }
+                        }
+                    }
+                };
+            }
+
+            define_vertical_pair!(v4s_aos_16x16, v4s_split_16x16, 16, 16);
+            define_vertical_pair!(v4s_aos_16x32, v4s_split_16x32, 16, 32);
+            define_vertical_pair!(v4s_aos_32x32, v4s_split_32x32, 32, 32);
+            define_vertical_pair!(v4s_aos_32x64, v4s_split_32x64, 32, 64);
+            define_vertical_pair!(v4s_aos_64x64, v4s_split_64x64, 64, 64);
+            define_vertical_pair!(v4s_aos_64x128, v4s_split_64x128, 64, 128);
+
+            #[allow(clippy::too_many_arguments)]
+            $(#[target_feature(enable = $feat)])?
+            pub(super) unsafe fn vertical_four_step_aos(
+                input: *const Complex<S>,
+                output: *mut Complex<S>,
+                scr_re: &mut [MaybeUninit<S>],
+                scr_im: &mut [MaybeUninit<S>],
+                n1: usize,
+                n2: usize,
+                s_stride: usize,
+                tw1: &[Complex<S>],
+                tw2: &[Complex<S>],
+                tw_inter: &[Complex<S>],
+                inverse: bool,
+                scale: Option<S>,
+            ) {
+                debug_assert!(scr_re.len() >= n1 * s_stride && scr_im.len() >= n1 * s_stride);
+                debug_assert!(tw_inter.len() >= n1 * n2);
+
+                unsafe {
+                    match (n1, n2) {
+                        (16, 16) => v4s_aos_16x16(
+                            input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse,
+                            scale,
+                        ),
+                        (16, 32) => v4s_aos_16x32(
+                            input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse,
+                            scale,
+                        ),
+                        (32, 32) => v4s_aos_32x32(
+                            input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse,
+                            scale,
+                        ),
+                        (32, 64) => v4s_aos_32x64(
+                            input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse,
+                            scale,
+                        ),
+                        (64, 64) => v4s_aos_64x64(
+                            input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse,
+                            scale,
+                        ),
+                        (64, 128) => v4s_aos_64x128(
+                            input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse,
+                            scale,
+                        ),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            $(#[target_feature(enable = $feat)])?
+            pub(super) unsafe fn vertical_four_step_split(
+                re: &mut [S],
+                im: &mut [S],
+                scr_re: &mut [MaybeUninit<S>],
+                scr_im: &mut [MaybeUninit<S>],
+                n1: usize,
+                n2: usize,
+                s_stride: usize,
+                tw1: &[Complex<S>],
+                tw2: &[Complex<S>],
+                tw_inter: &[Complex<S>],
+                inverse: bool,
+                scale: Option<S>,
+            ) {
+                debug_assert!(re.len() >= n1 * n2 && im.len() >= n1 * n2);
+                debug_assert!(scr_re.len() >= n1 * s_stride && scr_im.len() >= n1 * s_stride);
+                debug_assert!(tw_inter.len() >= n1 * n2);
+
+                unsafe {
+                    match (n1, n2) {
+                        (16, 16) => v4s_split_16x16(
+                            re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse, scale,
+                        ),
+                        (16, 32) => v4s_split_16x32(
+                            re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse, scale,
+                        ),
+                        (32, 32) => v4s_split_32x32(
+                            re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse, scale,
+                        ),
+                        (32, 64) => v4s_split_32x64(
+                            re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse, scale,
+                        ),
+                        (64, 64) => v4s_split_64x64(
+                            re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse, scale,
+                        ),
+                        (64, 128) => v4s_split_64x128(
+                            re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse, scale,
+                        ),
+                        _ => unreachable!(),
+                    }
+                }
+            }
         }
     };
 }
 
 #[cfg(target_arch = "aarch64")]
-use arch_neon::{NeonF32x4, NeonF64x2};
+pub(super) use arch_neon::{NeonF32x4, NeonF64x2};
 #[cfg(target_arch = "aarch64")]
 define_simd_backend!(backend_f64, NeonF64x2, f64);
 #[cfg(target_arch = "aarch64")]
 define_simd_backend!(backend_f32, NeonF32x4, f32);
 
 #[cfg(target_arch = "x86_64")]
-use arch_avx2::{Avx2F32x8, Avx2F64x4};
+pub(super) use arch_avx2::{Avx2F32x8, Avx2F64x4};
 #[cfg(target_arch = "x86_64")]
 define_simd_backend!(backend_f64, Avx2F64x4, f64, #[target_feature(enable = "avx2,fma")]);
 #[cfg(target_arch = "x86_64")]
 define_simd_backend!(backend_f32, Avx2F32x8, f32, #[target_feature(enable = "avx2,fma")]);
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-use arch_wasm::{WasmF32x4, WasmF64x2};
+pub(super) use arch_wasm::{WasmF32x4, WasmF64x2};
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 define_simd_backend!(backend_f64, WasmF64x2, f64);
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 define_simd_backend!(backend_f32, WasmF32x4, f32);
 
 #[inline(always)]
-fn simd_available() -> bool {
+pub(super) fn simd_available() -> bool {
     #[cfg(any(
         target_arch = "aarch64",
         all(target_arch = "wasm32", target_feature = "simd128")
@@ -2281,6 +4393,7 @@ dispatch_stage!(try_stage_radix4, stage_radix4);
 dispatch_stage!(try_stage_radix5, stage_radix5);
 dispatch_stage!(try_stage_radix7, stage_radix7);
 dispatch_stage!(try_stage_radix8, stage_radix8);
+dispatch_stage!(try_stage_radix16, stage_radix16);
 dispatch_stage!(try_dif_split_radix4, dif_split_radix4);
 dispatch_stage!(try_dif_split_radix8, dif_split_radix8);
 
@@ -2468,6 +4581,304 @@ pub(crate) fn try_scale_slice<F: Float>(data: &mut [Complex<F>], scale: F) -> bo
     false
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn try_vertical_four_step_aos_in_place<F: Float>(
+    buf: &mut [Complex<F>],
+    scr_re: &mut [MaybeUninit<F>],
+    scr_im: &mut [MaybeUninit<F>],
+    n1: usize,
+    n2: usize,
+    s_stride: usize,
+    tw1: &[Complex<F>],
+    tw2: &[Complex<F>],
+    tw_inter: &[Complex<F>],
+    inverse: bool,
+    scale: Option<F>,
+) -> bool {
+    if !simd_available() {
+        return false;
+    }
+
+    assert!(buf.len() >= n1 * n2);
+
+    if TypeId::of::<F>() == TypeId::of::<f64>() {
+        // SAFETY: `TypeId` proves `F == f64`; Pass A reads `buf` into scratch before Pass B writes `buf`.
+        unsafe {
+            let bp = buf.as_mut_ptr().cast::<Complex<f64>>();
+            let sr = core::slice::from_raw_parts_mut(
+                scr_re.as_mut_ptr().cast::<MaybeUninit<f64>>(),
+                scr_re.len(),
+            );
+            let si = core::slice::from_raw_parts_mut(
+                scr_im.as_mut_ptr().cast::<MaybeUninit<f64>>(),
+                scr_im.len(),
+            );
+            let t1 = core::slice::from_raw_parts(tw1.as_ptr().cast::<Complex<f64>>(), tw1.len());
+            let t2 = core::slice::from_raw_parts(tw2.as_ptr().cast::<Complex<f64>>(), tw2.len());
+            let ti = core::slice::from_raw_parts(
+                tw_inter.as_ptr().cast::<Complex<f64>>(),
+                tw_inter.len(),
+            );
+
+            backend_f64::vertical_four_step_aos(
+                bp,
+                bp,
+                sr,
+                si,
+                n1,
+                n2,
+                s_stride,
+                t1,
+                t2,
+                ti,
+                inverse,
+                scale.map(Float::to_f64),
+            );
+        }
+        return true;
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f32>() {
+        // SAFETY: `TypeId` proves `F == f32`; Pass A reads `buf` into scratch before Pass B writes `buf`.
+        unsafe {
+            let bp = buf.as_mut_ptr().cast::<Complex<f32>>();
+            let sr = core::slice::from_raw_parts_mut(
+                scr_re.as_mut_ptr().cast::<MaybeUninit<f32>>(),
+                scr_re.len(),
+            );
+            let si = core::slice::from_raw_parts_mut(
+                scr_im.as_mut_ptr().cast::<MaybeUninit<f32>>(),
+                scr_im.len(),
+            );
+            let t1 = core::slice::from_raw_parts(tw1.as_ptr().cast::<Complex<f32>>(), tw1.len());
+            let t2 = core::slice::from_raw_parts(tw2.as_ptr().cast::<Complex<f32>>(), tw2.len());
+            let ti = core::slice::from_raw_parts(
+                tw_inter.as_ptr().cast::<Complex<f32>>(),
+                tw_inter.len(),
+            );
+
+            backend_f32::vertical_four_step_aos(
+                bp,
+                bp,
+                sr,
+                si,
+                n1,
+                n2,
+                s_stride,
+                t1,
+                t2,
+                ti,
+                inverse,
+                scale.map(|v| v.to_f64() as f32),
+            );
+        }
+        return true;
+    }
+
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn try_vertical_four_step_aos_out_of_place<F: Float>(
+    input: &[Complex<F>],
+    output: &mut [Complex<F>],
+    scr_re: &mut [MaybeUninit<F>],
+    scr_im: &mut [MaybeUninit<F>],
+    n1: usize,
+    n2: usize,
+    s_stride: usize,
+    tw1: &[Complex<F>],
+    tw2: &[Complex<F>],
+    tw_inter: &[Complex<F>],
+    inverse: bool,
+    scale: Option<F>,
+) -> bool {
+    if !simd_available() {
+        return false;
+    }
+
+    assert!(input.len() >= n1 * n2 && output.len() >= n1 * n2);
+
+    if TypeId::of::<F>() == TypeId::of::<f64>() {
+        // SAFETY: `TypeId` proves `F == f64` and `simd_available()` verified ISA support.
+        unsafe {
+            let ip = input.as_ptr().cast::<Complex<f64>>();
+            let op = output.as_mut_ptr().cast::<Complex<f64>>();
+            let sr = core::slice::from_raw_parts_mut(
+                scr_re.as_mut_ptr().cast::<MaybeUninit<f64>>(),
+                scr_re.len(),
+            );
+            let si = core::slice::from_raw_parts_mut(
+                scr_im.as_mut_ptr().cast::<MaybeUninit<f64>>(),
+                scr_im.len(),
+            );
+            let t1 = core::slice::from_raw_parts(tw1.as_ptr().cast::<Complex<f64>>(), tw1.len());
+            let t2 = core::slice::from_raw_parts(tw2.as_ptr().cast::<Complex<f64>>(), tw2.len());
+            let ti = core::slice::from_raw_parts(
+                tw_inter.as_ptr().cast::<Complex<f64>>(),
+                tw_inter.len(),
+            );
+
+            backend_f64::vertical_four_step_aos(
+                ip,
+                op,
+                sr,
+                si,
+                n1,
+                n2,
+                s_stride,
+                t1,
+                t2,
+                ti,
+                inverse,
+                scale.map(Float::to_f64),
+            );
+        }
+        return true;
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f32>() {
+        // SAFETY: `TypeId` proves `F == f32` and `simd_available()` verified ISA support.
+        unsafe {
+            let ip = input.as_ptr().cast::<Complex<f32>>();
+            let op = output.as_mut_ptr().cast::<Complex<f32>>();
+            let sr = core::slice::from_raw_parts_mut(
+                scr_re.as_mut_ptr().cast::<MaybeUninit<f32>>(),
+                scr_re.len(),
+            );
+            let si = core::slice::from_raw_parts_mut(
+                scr_im.as_mut_ptr().cast::<MaybeUninit<f32>>(),
+                scr_im.len(),
+            );
+            let t1 = core::slice::from_raw_parts(tw1.as_ptr().cast::<Complex<f32>>(), tw1.len());
+            let t2 = core::slice::from_raw_parts(tw2.as_ptr().cast::<Complex<f32>>(), tw2.len());
+            let ti = core::slice::from_raw_parts(
+                tw_inter.as_ptr().cast::<Complex<f32>>(),
+                tw_inter.len(),
+            );
+
+            backend_f32::vertical_four_step_aos(
+                ip,
+                op,
+                sr,
+                si,
+                n1,
+                n2,
+                s_stride,
+                t1,
+                t2,
+                ti,
+                inverse,
+                scale.map(|v| v.to_f64() as f32),
+            );
+        }
+        return true;
+    }
+
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn try_vertical_four_step_split_in_place<F: Float>(
+    re: &mut [F],
+    im: &mut [F],
+    scr_re: &mut [MaybeUninit<F>],
+    scr_im: &mut [MaybeUninit<F>],
+    n1: usize,
+    n2: usize,
+    s_stride: usize,
+    tw1: &[Complex<F>],
+    tw2: &[Complex<F>],
+    tw_inter: &[Complex<F>],
+    inverse: bool,
+    scale: Option<F>,
+) -> bool {
+    if !simd_available() {
+        return false;
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f64>() {
+        // SAFETY: `TypeId` proves `F == f64` and `simd_available()` verified ISA support.
+        unsafe {
+            let r = core::slice::from_raw_parts_mut(re.as_mut_ptr().cast::<f64>(), re.len());
+            let i = core::slice::from_raw_parts_mut(im.as_mut_ptr().cast::<f64>(), im.len());
+            let sr = core::slice::from_raw_parts_mut(
+                scr_re.as_mut_ptr().cast::<MaybeUninit<f64>>(),
+                scr_re.len(),
+            );
+            let si = core::slice::from_raw_parts_mut(
+                scr_im.as_mut_ptr().cast::<MaybeUninit<f64>>(),
+                scr_im.len(),
+            );
+            let t1 = core::slice::from_raw_parts(tw1.as_ptr().cast::<Complex<f64>>(), tw1.len());
+            let t2 = core::slice::from_raw_parts(tw2.as_ptr().cast::<Complex<f64>>(), tw2.len());
+            let ti = core::slice::from_raw_parts(
+                tw_inter.as_ptr().cast::<Complex<f64>>(),
+                tw_inter.len(),
+            );
+
+            backend_f64::vertical_four_step_split(
+                r,
+                i,
+                sr,
+                si,
+                n1,
+                n2,
+                s_stride,
+                t1,
+                t2,
+                ti,
+                inverse,
+                scale.map(Float::to_f64),
+            );
+        }
+        return true;
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f32>() {
+        // SAFETY: `TypeId` proves `F == f32` and `simd_available()` verified ISA support.
+        unsafe {
+            let r = core::slice::from_raw_parts_mut(re.as_mut_ptr().cast::<f32>(), re.len());
+            let i = core::slice::from_raw_parts_mut(im.as_mut_ptr().cast::<f32>(), im.len());
+            let sr = core::slice::from_raw_parts_mut(
+                scr_re.as_mut_ptr().cast::<MaybeUninit<f32>>(),
+                scr_re.len(),
+            );
+            let si = core::slice::from_raw_parts_mut(
+                scr_im.as_mut_ptr().cast::<MaybeUninit<f32>>(),
+                scr_im.len(),
+            );
+            let t1 = core::slice::from_raw_parts(tw1.as_ptr().cast::<Complex<f32>>(), tw1.len());
+            let t2 = core::slice::from_raw_parts(tw2.as_ptr().cast::<Complex<f32>>(), tw2.len());
+            let ti = core::slice::from_raw_parts(
+                tw_inter.as_ptr().cast::<Complex<f32>>(),
+                tw_inter.len(),
+            );
+
+            backend_f32::vertical_four_step_split(
+                r,
+                i,
+                sr,
+                si,
+                n1,
+                n2,
+                s_stride,
+                t1,
+                t2,
+                ti,
+                inverse,
+                scale.map(|v| v.to_f64() as f32),
+            );
+        }
+        return true;
+    }
+
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2485,13 +4896,21 @@ mod tests {
             .collect()
     }
 
-    fn make_twiddles<F: Float>(radix: usize, m: usize) -> Vec<Complex<F>> {
+    fn make_twiddles<F: Float>(radix: usize, m: usize, q: usize) -> Vec<Complex<F>> {
         let rm = radix * m;
         let mut tw = Vec::with_capacity((radix - 1) * m);
 
-        for j in 0..m {
+        if q == 1 {
             for t in 1..radix {
-                tw.push(twiddle(t * j, rm, false));
+                for j in 0..m {
+                    tw.push(twiddle(t * j, rm, false));
+                }
+            }
+        } else {
+            for j in 0..m {
+                for t in 1..radix {
+                    tw.push(twiddle(t * j, rm, false));
+                }
             }
         }
 
@@ -2499,17 +4918,17 @@ mod tests {
     }
 
     #[test]
-    fn simd_radix2_3_4_5_7_8_are_bit_identical_to_portable() {
+    fn simd_radix2_3_4_5_7_8_16_are_bit_identical_to_portable() {
         if !simd_available() {
             return;
         }
 
         for &(m, q) in &[(1usize, 13usize), (11, 1), (9, 7), (8, 8)] {
             for inverse in [false, true] {
-                for &radix in &[2usize, 3, 4, 5, 7, 8] {
+                for &radix in &[2usize, 3, 4, 5, 7, 8, 16] {
                     let n = radix * m * q;
                     let src64 = make_input::<f64>(n);
-                    let tw64 = make_twiddles::<f64>(radix, m);
+                    let tw64 = make_twiddles::<f64>(radix, m, q);
                     let mut p_dst64 = vec![MaybeUninit::uninit(); n];
                     let mut s_dst64 = vec![MaybeUninit::uninit(); n];
 
@@ -2538,6 +4957,17 @@ mod tests {
                             portable::stage_radix8(&src64, &mut p_dst64, m, q, &tw64, inverse);
                             assert!(try_stage_radix8(&src64, &mut s_dst64, m, q, &tw64, inverse));
                         }
+                        16 => {
+                            portable::stage_radix16(&src64, &mut p_dst64, m, q, &tw64, inverse);
+                            assert!(try_stage_radix16(
+                                &src64,
+                                &mut s_dst64,
+                                m,
+                                q,
+                                &tw64,
+                                inverse
+                            ));
+                        }
                         _ => unreachable!(),
                     }
 
@@ -2552,7 +4982,7 @@ mod tests {
                     }
 
                     let src32 = make_input::<f32>(n);
-                    let tw32 = make_twiddles::<f32>(radix, m);
+                    let tw32 = make_twiddles::<f32>(radix, m, q);
                     let mut p_dst32 = vec![MaybeUninit::uninit(); n];
                     let mut s_dst32 = vec![MaybeUninit::uninit(); n];
 
@@ -2580,6 +5010,17 @@ mod tests {
                         8 => {
                             portable::stage_radix8(&src32, &mut p_dst32, m, q, &tw32, inverse);
                             assert!(try_stage_radix8(&src32, &mut s_dst32, m, q, &tw32, inverse));
+                        }
+                        16 => {
+                            portable::stage_radix16(&src32, &mut p_dst32, m, q, &tw32, inverse);
+                            assert!(try_stage_radix16(
+                                &src32,
+                                &mut s_dst32,
+                                m,
+                                q,
+                                &tw32,
+                                inverse
+                            ));
                         }
                         _ => unreachable!(),
                     }

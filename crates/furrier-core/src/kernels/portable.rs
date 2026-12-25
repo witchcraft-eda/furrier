@@ -1,4 +1,4 @@
-//! Portable Stockham mixed-radix `(2, 3, 4, 5, 7, 8)` butterfly stages.
+//! Portable Stockham mixed-radix `(2, 3, 4, 5, 7, 8, 16)` butterfly stages.
 
 use core::mem::MaybeUninit;
 
@@ -132,9 +132,9 @@ pub(crate) fn stage_radix4<F: Float>(
 
     if q == 1 {
         for j in 0..m {
-            let w1 = twiddles[3 * j];
-            let w2 = twiddles[3 * j + 1];
-            let w3 = twiddles[3 * j + 2];
+            let w1 = twiddles[j];
+            let w2 = twiddles[m + j];
+            let w3 = twiddles[2 * m + j];
 
             let base = 4 * j;
             let v0 = src[base];
@@ -259,8 +259,8 @@ pub(crate) fn stage_radix3<F: Float>(
         for j in 0..m {
             let base = 3 * j;
             let v0 = src[base];
-            let v1 = cmul_dir(src[base + 1], twiddles[2 * j], inverse);
-            let v2 = cmul_dir(src[base + 2], twiddles[2 * j + 1], inverse);
+            let v1 = cmul_dir(src[base + 1], twiddles[j], inverse);
+            let v2 = cmul_dir(src[base + 2], twiddles[m + j], inverse);
 
             let (y0, y1, y2) = radix3_butterfly(v0, v1, v2, neg_half, s);
 
@@ -384,10 +384,10 @@ pub(crate) fn stage_radix5<F: Float>(
         for j in 0..m {
             let base = 5 * j;
             let v0 = src[base];
-            let v1 = cmul_dir(src[base + 1], twiddles[4 * j], inverse);
-            let v2 = cmul_dir(src[base + 2], twiddles[4 * j + 1], inverse);
-            let v3 = cmul_dir(src[base + 3], twiddles[4 * j + 2], inverse);
-            let v4 = cmul_dir(src[base + 4], twiddles[4 * j + 3], inverse);
+            let v1 = cmul_dir(src[base + 1], twiddles[j], inverse);
+            let v2 = cmul_dir(src[base + 2], twiddles[m + j], inverse);
+            let v3 = cmul_dir(src[base + 3], twiddles[2 * m + j], inverse);
+            let v4 = cmul_dir(src[base + 4], twiddles[3 * m + j], inverse);
 
             let [y0, y1, y2, y3, y4] = radix5_butterfly(v0, v1, v2, v3, v4, c1, c2, s1, s2);
 
@@ -555,16 +555,15 @@ pub(crate) fn stage_radix7<F: Float>(
     if q == 1 {
         for j in 0..m {
             let base = 7 * j;
-            let tb = 6 * j;
 
             let [y0, y1, y2, y3, y4, y5, y6] = radix7_butterfly(
                 src[base],
-                cmul_dir(src[base + 1], twiddles[tb], inverse),
-                cmul_dir(src[base + 2], twiddles[tb + 1], inverse),
-                cmul_dir(src[base + 3], twiddles[tb + 2], inverse),
-                cmul_dir(src[base + 4], twiddles[tb + 3], inverse),
-                cmul_dir(src[base + 5], twiddles[tb + 4], inverse),
-                cmul_dir(src[base + 6], twiddles[tb + 5], inverse),
+                cmul_dir(src[base + 1], twiddles[j], inverse),
+                cmul_dir(src[base + 2], twiddles[m + j], inverse),
+                cmul_dir(src[base + 3], twiddles[2 * m + j], inverse),
+                cmul_dir(src[base + 4], twiddles[3 * m + j], inverse),
+                cmul_dir(src[base + 5], twiddles[4 * m + j], inverse),
+                cmul_dir(src[base + 6], twiddles[5 * m + j], inverse),
                 c1,
                 c2,
                 c3,
@@ -753,17 +752,16 @@ pub(crate) fn stage_radix8<F: Float>(
     if q == 1 {
         for j in 0..m {
             let base = 8 * j;
-            let tb = 7 * j;
 
             let [y0, y1, y2, y3, y4, y5, y6, y7] = radix8_butterfly(
                 src[base],
-                cmul_dir(src[base + 1], twiddles[tb], inverse),
-                cmul_dir(src[base + 2], twiddles[tb + 1], inverse),
-                cmul_dir(src[base + 3], twiddles[tb + 2], inverse),
-                cmul_dir(src[base + 4], twiddles[tb + 3], inverse),
-                cmul_dir(src[base + 5], twiddles[tb + 4], inverse),
-                cmul_dir(src[base + 6], twiddles[tb + 5], inverse),
-                cmul_dir(src[base + 7], twiddles[tb + 6], inverse),
+                cmul_dir(src[base + 1], twiddles[j], inverse),
+                cmul_dir(src[base + 2], twiddles[m + j], inverse),
+                cmul_dir(src[base + 3], twiddles[2 * m + j], inverse),
+                cmul_dir(src[base + 4], twiddles[3 * m + j], inverse),
+                cmul_dir(src[base + 5], twiddles[4 * m + j], inverse),
+                cmul_dir(src[base + 6], twiddles[5 * m + j], inverse),
+                cmul_dir(src[base + 7], twiddles[6 * m + j], inverse),
                 c,
                 neg_c,
                 inverse,
@@ -1016,5 +1014,156 @@ pub(crate) fn dif_split_radix8<F: Float>(
 pub(crate) fn scale_slice<F: Float>(data: &mut [Complex<F>], scale: F) {
     for z in data.iter_mut() {
         *z = Complex::new(z.re * scale, z.im * scale);
+    }
+}
+
+#[inline(always)]
+fn bfly4_c<F: Float>(
+    v0: Complex<F>,
+    v1: Complex<F>,
+    v2: Complex<F>,
+    v3: Complex<F>,
+    inverse: bool,
+) -> [Complex<F>; 4] {
+    let t0 = v0 + v2;
+    let t1 = v0 - v2;
+    let t2 = v1 + v3;
+    let t3 = v1 - v3;
+    let rot = if inverse {
+        Complex::new(-t3.im, t3.re)
+    } else {
+        Complex::new(t3.im, -t3.re)
+    };
+
+    [t0 + t2, t1 + rot, t0 - t2, t1 - rot]
+}
+
+/// Fused 4x4 in-register radix-16 butterfly (bit-identical to SIMD `bfly16_v`).
+#[inline(always)]
+pub(crate) fn radix16_butterfly<F: Float>(v: [Complex<F>; 16], inverse: bool) -> [Complex<F>; 16] {
+    let c8 = F::from_f64(0.923_879_532_511_286_7);
+    let s8 = F::from_f64(0.382_683_432_365_089_8);
+    let sq = F::from_f64(core::f64::consts::FRAC_1_SQRT_2);
+
+    let (w1, w2, w3, w6, w9) = if inverse {
+        (
+            Complex::new(c8, s8),
+            Complex::new(sq, sq),
+            Complex::new(s8, c8),
+            Complex::new(-sq, sq),
+            Complex::new(-c8, -s8),
+        )
+    } else {
+        (
+            Complex::new(c8, -s8),
+            Complex::new(sq, -sq),
+            Complex::new(s8, -c8),
+            Complex::new(-sq, -sq),
+            Complex::new(-c8, s8),
+        )
+    };
+
+    let c0 = bfly4_c(v[0], v[4], v[8], v[12], inverse);
+    let c1 = bfly4_c(v[1], v[5], v[9], v[13], inverse);
+    let c2 = bfly4_c(v[2], v[6], v[10], v[14], inverse);
+    let c3 = bfly4_c(v[3], v[7], v[11], v[15], inverse);
+
+    let m22 = if inverse {
+        Complex::new(-c2[2].im, c2[2].re)
+    } else {
+        Complex::new(c2[2].im, -c2[2].re)
+    };
+
+    let r0 = bfly4_c(c0[0], c1[0], c2[0], c3[0], inverse);
+    let r1 = bfly4_c(
+        c0[1],
+        cmul(c1[1], w1),
+        cmul(c2[1], w2),
+        cmul(c3[1], w3),
+        inverse,
+    );
+    let r2 = bfly4_c(c0[2], cmul(c1[2], w2), m22, cmul(c3[2], w6), inverse);
+    let r3 = bfly4_c(
+        c0[3],
+        cmul(c1[3], w3),
+        cmul(c2[3], w6),
+        cmul(c3[3], w9),
+        inverse,
+    );
+
+    [
+        r0[0], r1[0], r2[0], r3[0], r0[1], r1[1], r2[1], r3[1], r0[2], r1[2], r2[2], r3[2], r0[3],
+        r1[3], r2[3], r3[3],
+    ]
+}
+
+/// Stockham radix-16 stage: `src` -> `dst`, where `n = 16 * m * q`.
+///
+/// For `q == 1`, `twiddles` is stored in contiguous t-major order `twiddles[(t - 1) * m + j]`;
+/// for `q > 1`, `twiddles` is stored in j-major order `twiddles[15 * j + (t - 1)]`.
+pub(crate) fn stage_radix16<F: Float>(
+    src: &[Complex<F>],
+    dst: &mut [MaybeUninit<Complex<F>>],
+    m: usize,
+    q: usize,
+    twiddles: &[Complex<F>],
+    inverse: bool,
+) {
+    let stride_src = 16 * q;
+    let qm = m * q;
+
+    if m == 1 {
+        for p in 0..q {
+            let mut v = [Complex::new(F::ZERO, F::ZERO); 16];
+            for (t, slot) in v.iter_mut().enumerate() {
+                *slot = src[t * q + p];
+            }
+
+            let y = radix16_butterfly(v, inverse);
+            for (t, &yt) in y.iter().enumerate() {
+                dst[t * q + p].write(yt);
+            }
+        }
+
+        return;
+    }
+
+    if q == 1 {
+        for j in 0..m {
+            let base = 16 * j;
+            let mut v = [Complex::new(F::ZERO, F::ZERO); 16];
+            v[0] = src[base];
+
+            for (t, slot) in v.iter_mut().enumerate().skip(1) {
+                *slot = cmul_dir(src[base + t], twiddles[(t - 1) * m + j], inverse);
+            }
+
+            let y = radix16_butterfly(v, inverse);
+            for (t, &yt) in y.iter().enumerate() {
+                dst[t * m + j].write(yt);
+            }
+        }
+
+        return;
+    }
+
+    for j in 0..m {
+        let tb = 15 * j;
+        let sb = j * stride_src;
+        let d0 = j * q;
+
+        for p in 0..q {
+            let mut v = [Complex::new(F::ZERO, F::ZERO); 16];
+            v[0] = src[sb + p];
+
+            for (t, slot) in v.iter_mut().enumerate().skip(1) {
+                *slot = cmul_dir(src[sb + t * q + p], twiddles[tb + t - 1], inverse);
+            }
+
+            let y = radix16_butterfly(v, inverse);
+            for (t, &yt) in y.iter().enumerate() {
+                dst[t * qm + d0 + p].write(yt);
+            }
+        }
     }
 }
