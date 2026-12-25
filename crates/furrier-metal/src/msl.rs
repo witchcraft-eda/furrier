@@ -15,6 +15,7 @@ const SHADER_RFFT: &str = include_str!("../shaders/rfft.metal");
 const SHADER_TRANSPOSE: &str = include_str!("../shaders/transpose.metal");
 const SHADER_DCT_CONV: &str = include_str!("../shaders/dct_conv.metal");
 const SHADER_SPECTRAL: &str = include_str!("../shaders/spectral.metal");
+const SHADER_TORUS: &str = include_str!("../shaders/torus.metal");
 
 /// Parameters for single-pass threadgroup-SRAM radix-2 FP32 FFT (`N <= 1024`).
 #[repr(C)]
@@ -215,6 +216,22 @@ pub(crate) struct WelchAccumParams {
 // SAFETY: `#[repr(C)]` struct of `u32` and `f32` fields with no padding bytes.
 unsafe impl MetalPod for WelchAccumParams {}
 
+/// Parameters for batched GPU Harmonic Balance torus spectrum zero/scatter/gather kernels.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TorusParams {
+    pub num_tones: u32,
+    pub spec_buf_len: u32,
+    pub batch: u32,
+    pub _pad0: u32,
+    pub inv_s_hi: f32,
+    pub inv_s_lo: f32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+// SAFETY: `#[repr(C)]` struct of `u32` and `f32` fields with no padding bytes.
+unsafe impl MetalPod for TorusParams {}
+
 /// `OnceLock`-cached compiled Metal compute pipelines for `furrier-metal`.
 pub(crate) struct MetalFftKernels {
     pub fft_tg_radix2_f32: Arc<MetalPipeline>,
@@ -254,6 +271,9 @@ pub(crate) struct MetalFftKernels {
     pub stft_frame_window_f32: Arc<MetalPipeline>,
     pub welch_frame_window_f32: Arc<MetalPipeline>,
     pub welch_power_accum_f32: Arc<MetalPipeline>,
+    pub zero_complex_f32: Arc<MetalPipeline>,
+    pub torus_scatter_f32: Arc<MetalPipeline>,
+    pub torus_gather_f32: Arc<MetalPipeline>,
 
     pub fft_tg_radix2_ds: Arc<MetalPipeline>,
     pub fft_tg_mixed_ds: Arc<MetalPipeline>,
@@ -292,6 +312,9 @@ pub(crate) struct MetalFftKernels {
     pub stft_frame_window_ds: Arc<MetalPipeline>,
     pub welch_frame_window_ds: Arc<MetalPipeline>,
     pub welch_power_accum_ds: Arc<MetalPipeline>,
+    pub zero_complex_ds: Arc<MetalPipeline>,
+    pub torus_scatter_ds: Arc<MetalPipeline>,
+    pub torus_gather_ds: Arc<MetalPipeline>,
 }
 
 impl MetalFftKernels {
@@ -319,7 +342,8 @@ impl MetalFftKernels {
             + SHADER_RFFT.len()
             + SHADER_TRANSPOSE.len()
             + SHADER_DCT_CONV.len()
-            + SHADER_SPECTRAL.len();
+            + SHADER_SPECTRAL.len()
+            + SHADER_TORUS.len();
 
         let mut src = String::with_capacity(total_len);
         src.push_str("#include <metal_stdlib>\n");
@@ -333,6 +357,7 @@ impl MetalFftKernels {
         src.push_str(SHADER_TRANSPOSE);
         src.push_str(SHADER_DCT_CONV);
         src.push_str(SHADER_SPECTRAL);
+        src.push_str(SHADER_TORUS);
 
         let names = [
             "fft_tg_radix2_f32",
@@ -372,6 +397,9 @@ impl MetalFftKernels {
             "stft_frame_window_f32",
             "welch_frame_window_f32",
             "welch_power_accum_f32",
+            "zero_complex_f32",
+            "torus_scatter_f32",
+            "torus_gather_f32",
             "fft_tg_radix2_ds",
             "fft_tg_mixed_ds",
             "stockham_r2_ds",
@@ -409,6 +437,9 @@ impl MetalFftKernels {
             "stft_frame_window_ds",
             "welch_frame_window_ds",
             "welch_power_accum_ds",
+            "zero_complex_ds",
+            "torus_scatter_ds",
+            "torus_gather_ds",
         ];
 
         // Compile with `fast_math = false` so Knuth/Dekker double-single transforms stay exact.
@@ -455,6 +486,9 @@ impl MetalFftKernels {
             stft_frame_window_f32: iter.next().unwrap(),
             welch_frame_window_f32: iter.next().unwrap(),
             welch_power_accum_f32: iter.next().unwrap(),
+            zero_complex_f32: iter.next().unwrap(),
+            torus_scatter_f32: iter.next().unwrap(),
+            torus_gather_f32: iter.next().unwrap(),
 
             fft_tg_radix2_ds: iter.next().unwrap(),
             fft_tg_mixed_ds: iter.next().unwrap(),
@@ -493,6 +527,9 @@ impl MetalFftKernels {
             stft_frame_window_ds: iter.next().unwrap(),
             welch_frame_window_ds: iter.next().unwrap(),
             welch_power_accum_ds: iter.next().unwrap(),
+            zero_complex_ds: iter.next().unwrap(),
+            torus_scatter_ds: iter.next().unwrap(),
+            torus_gather_ds: iter.next().unwrap(),
         })
     }
 }

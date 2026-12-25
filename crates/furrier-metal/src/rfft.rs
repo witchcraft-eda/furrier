@@ -12,6 +12,7 @@ use furrier_core::{FftError, Normalization};
 use gemmstone_metal::{MetalBufferBinding, MetalContext, MetalError, SharedMetalBuffer};
 
 use crate::MetalFftError;
+use crate::graph::MetalFftGraph;
 use crate::msl::{MetalFftKernels, RfftParams};
 use crate::plan1d::{
     MetalFftPlan, ParamBox, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up, to_u32,
@@ -205,6 +206,10 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
         batch: usize,
         rec: &mut PassRecorder<'b>,
     ) -> Result<(), MetalFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+
         let n_u32 = to_u32(self.len)?;
         let spec_len = self.spectrum_len();
         let spec_u32 = to_u32(spec_len)?;
@@ -381,6 +386,10 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
         scale: [f32; 2],
         rec: &mut PassRecorder<'b>,
     ) -> Result<(), MetalFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+
         let n_u32 = to_u32(self.len)?;
         let spec_len = self.spectrum_len();
         let spec_u32 = to_u32(spec_len)?;
@@ -516,16 +525,28 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
         Ok(())
     }
 
-    /// Execute batched forward GPU RFFT directly on caller-owned [`SharedMetalBuffer`]s.
-    pub fn forward_shared(
-        &self,
-        real_work: &mut SharedMetalBuffer,
-        spectrum: &mut SharedMetalBuffer,
-        scratch: Option<&mut SharedMetalBuffer>,
+    /// Record a batched forward 1D GPU RFFT into `graph` for deferred single-command-buffer
+    /// execution.
+    ///
+    /// For even lengths, `real_work` is overwritten in place during the half-length complex FFT.
+    /// `real_work`, `spectrum`, and `scratch` (when required) must be distinct buffers.
+    pub fn encode_forward_shared<'b>(
+        &'b self,
+        real_work: &'b SharedMetalBuffer,
+        spectrum: &'b SharedMetalBuffer,
+        scratch: Option<&'b SharedMetalBuffer>,
         batch: usize,
+        graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         if batch == 0 {
             return Ok(());
+        }
+
+        if std::ptr::eq(real_work, spectrum) {
+            return Err(MetalError::InvalidArgument {
+                message: "MetalRfftPlan real_work and spectrum buffers must be distinct".into(),
+            }
+            .into());
         }
 
         let need_real = batch
@@ -554,6 +575,14 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
         let need_scratch = self.checked_scratch_bytes(batch)?;
         let scratch_ref = match scratch {
             Some(s) => {
+                if need_scratch > 0 && (std::ptr::eq(real_work, s) || std::ptr::eq(spectrum, s)) {
+                    return Err(MetalError::InvalidArgument {
+                        message: "MetalRfftPlan scratch buffer must be distinct from IO buffers"
+                            .into(),
+                    }
+                    .into());
+                }
+
                 if s.logical_bytes() < need_scratch {
                     return Err(MetalError::InvalidArgument {
                         message: "SharedMetalBuffer too small for MetalRfftPlan scratch".into(),
@@ -561,7 +590,7 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                     .into());
                 }
 
-                Some(&*s)
+                (need_scratch > 0).then_some(s)
             }
             None if need_scratch == 0 => None,
             None => {
@@ -572,26 +601,38 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
             }
         };
 
-        let mut rec = PassRecorder::new();
-        self.encode_forward(real_work, spectrum, scratch_ref, 0, batch, &mut rec)?;
-
-        // SAFETY: Buffers are exclusively borrowed and verified large enough.
-        unsafe { rec.execute(self.ctx)? };
-
-        Ok(())
+        self.encode_forward(
+            real_work,
+            spectrum,
+            scratch_ref,
+            0,
+            batch,
+            graph.recorder_mut(),
+        )
     }
 
-    /// Execute batched inverse GPU RFFT directly on caller-owned [`SharedMetalBuffer`]s.
-    pub fn inverse_shared(
-        &self,
-        spectrum: &SharedMetalBuffer,
-        real_out: &mut SharedMetalBuffer,
-        scratch: Option<&mut SharedMetalBuffer>,
+    /// Record a batched inverse 1D GPU RFFT into `graph` for deferred single-command-buffer
+    /// execution.
+    ///
+    /// `spectrum`, `real_out`, and `scratch` (when required) must be distinct buffers.
+    pub fn encode_inverse_shared<'b>(
+        &'b self,
+        spectrum: &'b SharedMetalBuffer,
+        real_out: &'b SharedMetalBuffer,
+        scratch: Option<&'b SharedMetalBuffer>,
         batch: usize,
         normalization: Normalization,
+        graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         if batch == 0 {
             return Ok(());
+        }
+
+        if std::ptr::eq(spectrum, real_out) {
+            return Err(MetalError::InvalidArgument {
+                message: "MetalRfftPlan spectrum and real_out buffers must be distinct".into(),
+            }
+            .into());
         }
 
         let need_spec = batch
@@ -620,6 +661,14 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
         let need_scratch = self.checked_scratch_bytes(batch)?;
         let scratch_ref = match scratch {
             Some(s) => {
+                if need_scratch > 0 && (std::ptr::eq(spectrum, s) || std::ptr::eq(real_out, s)) {
+                    return Err(MetalError::InvalidArgument {
+                        message: "MetalRfftPlan scratch buffer must be distinct from IO buffers"
+                            .into(),
+                    }
+                    .into());
+                }
+
                 if s.logical_bytes() < need_scratch {
                     return Err(MetalError::InvalidArgument {
                         message: "SharedMetalBuffer too small for MetalRfftPlan scratch".into(),
@@ -627,7 +676,7 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                     .into());
                 }
 
-                Some(&*s)
+                (need_scratch > 0).then_some(s)
             }
             None if need_scratch == 0 => None,
             None => {
@@ -643,13 +692,53 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
             Normalization::Unnormalized => S::ONE_SCALE,
         };
 
-        let mut rec = PassRecorder::new();
-        self.encode_inverse(spectrum, real_out, scratch_ref, 0, batch, scale, &mut rec)?;
+        self.encode_inverse(
+            spectrum,
+            real_out,
+            scratch_ref,
+            0,
+            batch,
+            scale,
+            graph.recorder_mut(),
+        )
+    }
+
+    /// Execute batched forward GPU RFFT directly on caller-owned [`SharedMetalBuffer`]s.
+    pub fn forward_shared(
+        &self,
+        real_work: &mut SharedMetalBuffer,
+        spectrum: &mut SharedMetalBuffer,
+        scratch: Option<&mut SharedMetalBuffer>,
+        batch: usize,
+    ) -> Result<(), MetalFftError> {
+        let mut graph = MetalFftGraph::with_context(self.ctx);
+        self.encode_forward_shared(real_work, spectrum, scratch.as_deref(), batch, &mut graph)?;
+
+        // SAFETY: Buffers are exclusively borrowed and verified large enough.
+        unsafe { graph.execute() }
+    }
+
+    /// Execute batched inverse GPU RFFT directly on caller-owned [`SharedMetalBuffer`]s.
+    pub fn inverse_shared(
+        &self,
+        spectrum: &SharedMetalBuffer,
+        real_out: &mut SharedMetalBuffer,
+        scratch: Option<&mut SharedMetalBuffer>,
+        batch: usize,
+        normalization: Normalization,
+    ) -> Result<(), MetalFftError> {
+        let mut graph = MetalFftGraph::with_context(self.ctx);
+        self.encode_inverse_shared(
+            spectrum,
+            real_out,
+            scratch.as_deref(),
+            batch,
+            normalization,
+            &mut graph,
+        )?;
 
         // SAFETY: Buffers are disjoint and verified large enough.
-        unsafe { rec.execute(self.ctx)? };
-
-        Ok(())
+        unsafe { graph.execute() }
     }
 
     /// Execute batched forward GPU RFFT reusing pooled Unified-Memory buffers in `workspace`.

@@ -10,6 +10,7 @@ use furrier_core::{FftError, next_fast_len};
 use gemmstone_metal::{MetalBufferBinding, MetalContext, MetalError, SharedMetalBuffer};
 
 use crate::MetalFftError;
+use crate::graph::MetalFftGraph;
 use crate::msl::{CmulBroadcastParams, MetalFftKernels};
 use crate::plan1d::{ParamBox, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up, to_u32};
 use crate::rfft::MetalRfftPlan;
@@ -173,15 +174,23 @@ impl<S: MetalScalar> MetalConvolver<S> {
             .unwrap_or(usize::MAX)
     }
 
-    fn execute_shared(
-        &self,
-        padded_io: &mut SharedMetalBuffer,
-        scratch: &mut SharedMetalBuffer,
-        spec_buf_kernel: &SharedMetalBuffer,
+    fn encode_shared_with_kernel<'b>(
+        &'b self,
+        padded_io: &'b SharedMetalBuffer,
+        scratch: &'b SharedMetalBuffer,
+        spec_buf_kernel: &'b SharedMetalBuffer,
         batch: usize,
+        graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         if batch == 0 {
             return Ok(());
+        }
+
+        if std::ptr::eq(padded_io, scratch) {
+            return Err(MetalError::InvalidArgument {
+                message: "MetalConvolver padded_io and scratch buffers must be distinct".into(),
+            }
+            .into());
         }
 
         let spec_len = self.rfft.spectrum_len();
@@ -214,13 +223,12 @@ impl<S: MetalScalar> MetalConvolver<S> {
             .into());
         }
 
-        let inner_buf = (need_scratch > spec_bytes).then_some(&*scratch);
+        let inner_buf = (need_scratch > spec_bytes).then_some(scratch);
         let inv_scale = S::scale_from_f64(1.0 / (self.nfft as f64));
-        let mut rec = PassRecorder::new();
+        let rec = graph.recorder_mut();
 
-        self.rfft.encode_forward_at(
-            padded_io, 0, scratch, 0, inner_buf, spec_bytes, batch, &mut rec,
-        )?;
+        self.rfft
+            .encode_forward_at(padded_io, 0, scratch, 0, inner_buf, spec_bytes, batch, rec)?;
 
         rec.push_1d(
             S::pipe_cmul_broadcast(self.kernels),
@@ -239,12 +247,34 @@ impl<S: MetalScalar> MetalConvolver<S> {
         );
 
         self.rfft.encode_inverse_at(
-            scratch, 0, padded_io, 0, inner_buf, spec_bytes, batch, inv_scale, &mut rec,
+            scratch, 0, padded_io, 0, inner_buf, spec_bytes, batch, inv_scale, rec,
         )?;
 
-        // SAFETY: Buffers are exclusively borrowed and bounds-checked above.
-        unsafe { rec.execute(self.ctx)? };
         Ok(())
+    }
+
+    /// Record a batched in-place GPU linear convolution into `graph` for deferred
+    /// single-command-buffer execution.
+    pub fn encode_convolve_shared<'b>(
+        &'b self,
+        padded_io: &'b SharedMetalBuffer,
+        scratch: &'b SharedMetalBuffer,
+        batch: usize,
+        graph: &mut MetalFftGraph<'b>,
+    ) -> Result<(), MetalFftError> {
+        self.encode_shared_with_kernel(padded_io, scratch, &self.kernel_spec, batch, graph)
+    }
+
+    /// Record a batched in-place GPU linear cross-correlation into `graph` for deferred
+    /// single-command-buffer execution.
+    pub fn encode_correlate_shared<'b>(
+        &'b self,
+        padded_io: &'b SharedMetalBuffer,
+        scratch: &'b SharedMetalBuffer,
+        batch: usize,
+        graph: &mut MetalFftGraph<'b>,
+    ) -> Result<(), MetalFftError> {
+        self.encode_shared_with_kernel(padded_io, scratch, &self.corr_spec, batch, graph)
     }
 
     /// Execute batched GPU linear convolution in place on zero-padded Unified-Memory buffers
@@ -256,7 +286,11 @@ impl<S: MetalScalar> MetalConvolver<S> {
         scratch: &mut SharedMetalBuffer,
         batch: usize,
     ) -> Result<(), MetalFftError> {
-        self.execute_shared(padded_io, scratch, &self.kernel_spec, batch)
+        let mut graph = MetalFftGraph::with_context(self.ctx);
+        self.encode_convolve_shared(padded_io, scratch, batch, &mut graph)?;
+
+        // SAFETY: Buffers are exclusively borrowed and bounds-checked above.
+        unsafe { graph.execute() }
     }
 
     /// Execute batched GPU linear cross-correlation in place on zero-padded Unified-Memory buffers.
@@ -266,7 +300,11 @@ impl<S: MetalScalar> MetalConvolver<S> {
         scratch: &mut SharedMetalBuffer,
         batch: usize,
     ) -> Result<(), MetalFftError> {
-        self.execute_shared(padded_io, scratch, &self.corr_spec, batch)
+        let mut graph = MetalFftGraph::with_context(self.ctx);
+        self.encode_correlate_shared(padded_io, scratch, batch, &mut graph)?;
+
+        // SAFETY: Buffers are exclusively borrowed and bounds-checked above.
+        unsafe { graph.execute() }
     }
 
     fn execute_batch_with(

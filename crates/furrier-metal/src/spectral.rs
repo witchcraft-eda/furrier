@@ -12,6 +12,7 @@ use furrier_core::FftError;
 use gemmstone_metal::{MetalBufferBinding, MetalContext, MetalError, MtlSize, SharedMetalBuffer};
 
 use crate::MetalFftError;
+use crate::graph::MetalFftGraph;
 use crate::msl::{MetalFftKernels, StftFrameParams, WelchAccumParams};
 use crate::plan1d::{ParamBox, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up, to_u32};
 use crate::rfft::MetalRfftPlan;
@@ -285,18 +286,19 @@ impl<S: MetalScalar> MetalStftPlan<S> {
         Ok(())
     }
 
-    /// Execute batched GPU STFT directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s.
+    /// Record a batched GPU STFT into `graph` for deferred single-command-buffer execution.
     ///
     /// `signal` must hold `batch * signal_len` GPU reals; `output` must hold
-    /// `batch * frame_count(signal_len) * freq_bins()` GPU complex values; `scratch` must hold
-    /// at least `scratch_bytes(signal_len, batch)` bytes.
-    pub fn stft_shared(
-        &self,
-        signal: &SharedMetalBuffer,
-        output: &mut SharedMetalBuffer,
-        scratch: &mut SharedMetalBuffer,
+    /// `batch * frame_count(signal_len) * freq_bins()` GPU complex values; `scratch` must be
+    /// distinct from `signal` and `output` and hold at least `scratch_bytes(signal_len, batch)` bytes.
+    pub fn encode_stft_shared<'b>(
+        &'b self,
+        signal: &'b SharedMetalBuffer,
+        output: &'b SharedMetalBuffer,
+        scratch: &'b SharedMetalBuffer,
         signal_len: usize,
         batch: usize,
+        graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         let num_frames = self.frame_count(signal_len);
         if batch == 0 {
@@ -306,6 +308,13 @@ impl<S: MetalScalar> MetalStftPlan<S> {
         if num_frames == 0 {
             return Err(FftError::InvalidParameter {
                 message: "STFT signal_len is too short to produce any frame".into(),
+            }
+            .into());
+        }
+
+        if std::ptr::eq(signal, scratch) || std::ptr::eq(output, scratch) {
+            return Err(MetalError::InvalidArgument {
+                message: "MetalStftPlan scratch buffer must be distinct from IO buffers".into(),
             }
             .into());
         }
@@ -335,12 +344,34 @@ impl<S: MetalScalar> MetalStftPlan<S> {
             .into());
         }
 
-        let mut rec = PassRecorder::new();
-        self.encode_stft(signal, output, scratch, signal_len, batch, &mut rec)?;
+        self.encode_stft(
+            signal,
+            output,
+            scratch,
+            signal_len,
+            batch,
+            graph.recorder_mut(),
+        )
+    }
+
+    /// Execute batched GPU STFT directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s.
+    ///
+    /// `signal` must hold `batch * signal_len` GPU reals; `output` must hold
+    /// `batch * frame_count(signal_len) * freq_bins()` GPU complex values; `scratch` must hold
+    /// at least `scratch_bytes(signal_len, batch)` bytes.
+    pub fn stft_shared(
+        &self,
+        signal: &SharedMetalBuffer,
+        output: &mut SharedMetalBuffer,
+        scratch: &mut SharedMetalBuffer,
+        signal_len: usize,
+        batch: usize,
+    ) -> Result<(), MetalFftError> {
+        let mut graph = MetalFftGraph::with_context(self.ctx);
+        self.encode_stft_shared(signal, output, scratch, signal_len, batch, &mut graph)?;
 
         // SAFETY: Buffers are verified large enough and exclusively borrowed for `output`/`scratch`.
-        unsafe { rec.execute(self.ctx)? };
-        Ok(())
+        unsafe { graph.execute() }
     }
 
     /// Execute batched GPU STFT over `batch` contiguous length-`signal_len` real signals
@@ -824,20 +855,22 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
         Ok(())
     }
 
-    /// Execute batched GPU Welch PSD directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s.
+    /// Record a batched GPU Welch PSD computation into `graph` for deferred
+    /// single-command-buffer execution.
     ///
     /// When `density` is `true`, computes spectral density (`V^2/Hz`); when `false`, computes
-    /// power spectrum (`V^2`).
+    /// power spectrum (`V^2`). `scratch` must be distinct from `signal` and `output`.
     #[allow(clippy::too_many_arguments)]
-    pub fn psd_shared(
-        &self,
-        signal: &SharedMetalBuffer,
-        output: &mut SharedMetalBuffer,
-        scratch: &mut SharedMetalBuffer,
+    pub fn encode_psd_shared<'b>(
+        &'b self,
+        signal: &'b SharedMetalBuffer,
+        output: &'b SharedMetalBuffer,
+        scratch: &'b SharedMetalBuffer,
         signal_len: usize,
         batch: usize,
         sample_rate_hz: S,
         density: bool,
+        graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         let num_segs = self.segment_count(signal_len);
         if batch == 0 {
@@ -847,6 +880,13 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
         if num_segs == 0 {
             return Err(FftError::InvalidParameter {
                 message: "Welch signal_len must be >= segment_len".into(),
+            }
+            .into());
+        }
+
+        if std::ptr::eq(signal, scratch) || std::ptr::eq(output, scratch) {
+            return Err(MetalError::InvalidArgument {
+                message: "MetalWelchPlan scratch buffer must be distinct from IO buffers".into(),
             }
             .into());
         }
@@ -875,7 +915,6 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
             .into());
         }
 
-        let mut rec = PassRecorder::new();
         self.encode_welch(
             signal,
             output,
@@ -884,12 +923,39 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
             batch,
             sample_rate_hz.to_f64(),
             density,
-            &mut rec,
+            graph.recorder_mut(),
+        )
+    }
+
+    /// Execute batched GPU Welch PSD directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s.
+    ///
+    /// When `density` is `true`, computes spectral density (`V^2/Hz`); when `false`, computes
+    /// power spectrum (`V^2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn psd_shared(
+        &self,
+        signal: &SharedMetalBuffer,
+        output: &mut SharedMetalBuffer,
+        scratch: &mut SharedMetalBuffer,
+        signal_len: usize,
+        batch: usize,
+        sample_rate_hz: S,
+        density: bool,
+    ) -> Result<(), MetalFftError> {
+        let mut graph = MetalFftGraph::with_context(self.ctx);
+        self.encode_psd_shared(
+            signal,
+            output,
+            scratch,
+            signal_len,
+            batch,
+            sample_rate_hz,
+            density,
+            &mut graph,
         )?;
 
         // SAFETY: Buffers are verified large enough and exclusively borrowed for `output`/`scratch`.
-        unsafe { rec.execute(self.ctx)? };
-        Ok(())
+        unsafe { graph.execute() }
     }
 
     /// Execute batched GPU Welch PSD across `batch` contiguous length-`signal_len` real signals

@@ -12,6 +12,7 @@ use furrier_core::{Direction, FftError, Normalization};
 use gemmstone_metal::{MetalContext, MetalError, SharedMetalBuffer};
 
 use crate::MetalFftError;
+use crate::graph::MetalFftGraph;
 use crate::msl::MetalFftKernels;
 use crate::plan1d::{
     MetalFftPlan, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up, encode_transpose, to_u32,
@@ -124,7 +125,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
         (self.d1 > 1 && self.d2 > 1) || (self.d0 > 1 && self.d1 * self.d2 > 1)
     }
 
-    fn checked_scratch_bytes(&self, batch: usize) -> Result<usize, MetalFftError> {
+    pub(crate) fn checked_scratch_bytes(&self, batch: usize) -> Result<usize, MetalFftError> {
         if batch == 0 {
             return Ok(0);
         }
@@ -168,14 +169,16 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
         self.checked_scratch_bytes(batch).unwrap_or(usize::MAX)
     }
 
-    /// Execute a batched 3D complex FFT in place directly on Unified-Memory [`SharedMetalBuffer`]s.
-    pub fn process_shared(
-        &self,
-        data: &mut SharedMetalBuffer,
-        scratch: Option<&mut SharedMetalBuffer>,
+    /// Record an in-place batched 3D complex GPU FFT into `graph` for deferred
+    /// single-command-buffer execution.
+    pub fn encode_shared<'b>(
+        &'b self,
+        data: &'b SharedMetalBuffer,
+        scratch: Option<&'b SharedMetalBuffer>,
         batch: usize,
         direction: Direction,
         normalization: Normalization,
+        graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         if batch == 0 {
             return Ok(());
@@ -205,6 +208,13 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
                 message: "MetalFftPlan3D requires a scratch SharedMetalBuffer".into(),
             })?;
 
+            if std::ptr::eq(data, buf) {
+                return Err(MetalError::InvalidArgument {
+                    message: "MetalFftPlan3D data and scratch buffers must be distinct".into(),
+                }
+                .into());
+            }
+
             if buf.logical_bytes() < need_scratch {
                 return Err(MetalError::InvalidArgument {
                     message: "SharedMetalBuffer too small for MetalFftPlan3D scratch".into(),
@@ -212,7 +222,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
                 .into());
             }
 
-            Some(&*buf)
+            Some(buf)
         } else {
             None
         };
@@ -252,7 +262,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
         };
 
         let trans_pipe = S::pipe_transpose_2d(self.kernels);
-        let mut rec = PassRecorder::new();
+        let rec = graph.recorder_mut();
 
         // 1. Axis 2 (contiguous rows of length `d2`)
         if self.d2 > 1 {
@@ -264,7 +274,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
                 batch * self.d0 * self.d1,
                 inverse,
                 scale_d2,
-                &mut rec,
+                rec,
             )?;
         }
 
@@ -282,7 +292,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
                     self.d1,
                     self.d2,
                     batch * self.d0,
-                    &mut rec,
+                    rec,
                 )?;
 
                 self.plan_d1.encode_passes(
@@ -293,7 +303,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
                     batch * self.d0 * self.d2,
                     inverse,
                     scale_d1,
-                    &mut rec,
+                    rec,
                 )?;
 
                 encode_transpose(
@@ -305,7 +315,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
                     self.d2,
                     self.d1,
                     batch * self.d0,
-                    &mut rec,
+                    rec,
                 )?;
             } else {
                 self.plan_d1.encode_passes(
@@ -316,7 +326,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
                     batch * self.d0,
                     inverse,
                     scale_d1,
-                    &mut rec,
+                    rec,
                 )?;
             }
         }
@@ -337,7 +347,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
                     self.d0,
                     plane,
                     batch,
-                    &mut rec,
+                    rec,
                 )?;
 
                 self.plan_d0.encode_passes(
@@ -348,7 +358,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
                     batch * plane,
                     inverse,
                     scale_d0,
-                    &mut rec,
+                    rec,
                 )?;
 
                 encode_transpose(
@@ -360,7 +370,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
                     plane,
                     self.d0,
                     batch,
-                    &mut rec,
+                    rec,
                 )?;
             } else {
                 self.plan_d0.encode_passes(
@@ -371,15 +381,35 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
                     batch,
                     inverse,
                     scale_d0,
-                    &mut rec,
+                    rec,
                 )?;
             }
         }
 
-        // SAFETY: `data` and `scratch` are exclusively borrowed and bounds-checked above.
-        unsafe { rec.execute(self.ctx)? };
-
         Ok(())
+    }
+
+    /// Execute a batched 3D complex FFT in place directly on Unified-Memory [`SharedMetalBuffer`]s.
+    pub fn process_shared(
+        &self,
+        data: &mut SharedMetalBuffer,
+        scratch: Option<&mut SharedMetalBuffer>,
+        batch: usize,
+        direction: Direction,
+        normalization: Normalization,
+    ) -> Result<(), MetalFftError> {
+        let mut graph = MetalFftGraph::with_context(self.ctx);
+        self.encode_shared(
+            data,
+            scratch.as_deref(),
+            batch,
+            direction,
+            normalization,
+            &mut graph,
+        )?;
+
+        // SAFETY: `data` and `scratch` are exclusively borrowed and bounds-checked above.
+        unsafe { graph.execute() }
     }
 
     /// Execute a batched 3D complex FFT in place reusing pooled buffers in `workspace`.
@@ -564,7 +594,7 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
         (self.d1 > 1 && spec_d2 > 1) || (self.d0 > 1 && self.d1 * spec_d2 > 1)
     }
 
-    fn checked_scratch_bytes(&self, batch: usize) -> Result<usize, MetalFftError> {
+    pub(crate) fn checked_scratch_bytes(&self, batch: usize) -> Result<usize, MetalFftError> {
         if batch == 0 {
             return Ok(0);
         }
@@ -609,13 +639,18 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
         self.checked_scratch_bytes(batch).unwrap_or(usize::MAX)
     }
 
-    /// Execute batched forward 3D GPU RFFT directly on Unified-Memory buffers.
-    pub fn forward_shared(
-        &self,
-        real_work: &mut SharedMetalBuffer,
-        spectrum: &mut SharedMetalBuffer,
-        scratch: Option<&mut SharedMetalBuffer>,
+    /// Encode batched forward 3D RFFT passes with explicit byte offsets on all buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_forward_at<'b>(
+        &'b self,
+        real_work: &'b SharedMetalBuffer,
+        real_offset: usize,
+        spectrum: &'b SharedMetalBuffer,
+        spec_offset: usize,
+        scratch: Option<&'b SharedMetalBuffer>,
+        scratch_offset: usize,
         batch: usize,
+        rec: &mut PassRecorder<'b>,
     ) -> Result<(), MetalFftError> {
         if batch == 0 {
             return Ok(());
@@ -628,6 +663,364 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
         let total_spec = batch.checked_mul(spec_vol).ok_or(FftError::SizeOverflow)?;
         let _ = to_u32(total_real)?;
         let _ = to_u32(total_spec)?;
+
+        let need_spec = total_spec
+            .checked_mul(S::COMPLEX_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let need_scratch = self.checked_scratch_bytes(batch)?;
+        let scratch_ref = if need_scratch > 0 {
+            Some(scratch.ok_or_else(|| MetalError::InvalidArgument {
+                message: "MetalRfftPlan3D requires a scratch SharedMetalBuffer".into(),
+            })?)
+        } else {
+            None
+        };
+
+        let trans_bytes = if self.needs_transpose() {
+            checked_align_up(need_spec, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?
+        } else {
+            0
+        };
+        let inner_off = scratch_offset
+            .checked_add(trans_bytes)
+            .ok_or(FftError::SizeOverflow)?;
+        let inner_buf = if need_scratch > trans_bytes {
+            scratch_ref
+        } else {
+            None
+        };
+
+        let trans_pipe = S::pipe_transpose_2d(self.kernels);
+
+        // 1. Axis 2: real-to-complex FFT along contiguous rows
+        self.rfft_d2.encode_forward_at(
+            real_work,
+            real_offset,
+            spectrum,
+            spec_offset,
+            inner_buf,
+            inner_off,
+            batch * self.d0 * self.d1,
+            rec,
+        )?;
+
+        // 2. Axis 1: complex FFT along `d1`
+        if self.d1 > 1 {
+            if spec_d2 > 1 {
+                let scratch_buf = scratch_ref.expect("validated transpose scratch");
+
+                encode_transpose(
+                    trans_pipe,
+                    spectrum,
+                    spec_offset,
+                    scratch_buf,
+                    scratch_offset,
+                    self.d1,
+                    spec_d2,
+                    batch * self.d0,
+                    rec,
+                )?;
+
+                self.plan_d1.encode_passes(
+                    scratch_buf,
+                    scratch_offset,
+                    inner_buf,
+                    inner_off,
+                    batch * self.d0 * spec_d2,
+                    false,
+                    S::ONE_SCALE,
+                    rec,
+                )?;
+
+                encode_transpose(
+                    trans_pipe,
+                    scratch_buf,
+                    scratch_offset,
+                    spectrum,
+                    spec_offset,
+                    spec_d2,
+                    self.d1,
+                    batch * self.d0,
+                    rec,
+                )?;
+            } else {
+                self.plan_d1.encode_passes(
+                    spectrum,
+                    spec_offset,
+                    inner_buf,
+                    inner_off,
+                    batch * self.d0,
+                    false,
+                    S::ONE_SCALE,
+                    rec,
+                )?;
+            }
+        }
+
+        // 3. Axis 0: complex FFT along `d0`
+        if self.d0 > 1 {
+            let spec_plane = self.d1 * spec_d2;
+
+            if spec_plane > 1 {
+                let scratch_buf = scratch_ref.expect("validated transpose scratch");
+
+                encode_transpose(
+                    trans_pipe,
+                    spectrum,
+                    spec_offset,
+                    scratch_buf,
+                    scratch_offset,
+                    self.d0,
+                    spec_plane,
+                    batch,
+                    rec,
+                )?;
+
+                self.plan_d0.encode_passes(
+                    scratch_buf,
+                    scratch_offset,
+                    inner_buf,
+                    inner_off,
+                    batch * spec_plane,
+                    false,
+                    S::ONE_SCALE,
+                    rec,
+                )?;
+
+                encode_transpose(
+                    trans_pipe,
+                    scratch_buf,
+                    scratch_offset,
+                    spectrum,
+                    spec_offset,
+                    spec_plane,
+                    self.d0,
+                    batch,
+                    rec,
+                )?;
+            } else {
+                self.plan_d0.encode_passes(
+                    spectrum,
+                    spec_offset,
+                    inner_buf,
+                    inner_off,
+                    batch,
+                    false,
+                    S::ONE_SCALE,
+                    rec,
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Encode batched inverse 3D RFFT passes with explicit byte offsets on all buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_inverse_at<'b>(
+        &'b self,
+        spectrum_work: &'b SharedMetalBuffer,
+        spec_offset: usize,
+        real_out: &'b SharedMetalBuffer,
+        real_offset: usize,
+        scratch: Option<&'b SharedMetalBuffer>,
+        scratch_offset: usize,
+        batch: usize,
+        scale: [f32; 2],
+        rec: &mut PassRecorder<'b>,
+    ) -> Result<(), MetalFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+
+        let real_vol = self.d0 * self.d1 * self.d2;
+        let spec_d2 = self.rfft_d2.spectrum_len();
+        let spec_vol = self.d0 * self.d1 * spec_d2;
+        let total_real = batch.checked_mul(real_vol).ok_or(FftError::SizeOverflow)?;
+        let total_spec = batch.checked_mul(spec_vol).ok_or(FftError::SizeOverflow)?;
+        let _ = to_u32(total_real)?;
+        let _ = to_u32(total_spec)?;
+
+        let need_spec = total_spec
+            .checked_mul(S::COMPLEX_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let need_scratch = self.checked_scratch_bytes(batch)?;
+        let scratch_ref = if need_scratch > 0 {
+            Some(scratch.ok_or_else(|| MetalError::InvalidArgument {
+                message: "MetalRfftPlan3D requires a scratch SharedMetalBuffer".into(),
+            })?)
+        } else {
+            None
+        };
+
+        let trans_bytes = if self.needs_transpose() {
+            checked_align_up(need_spec, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?
+        } else {
+            0
+        };
+        let inner_off = scratch_offset
+            .checked_add(trans_bytes)
+            .ok_or(FftError::SizeOverflow)?;
+        let inner_buf = if need_scratch > trans_bytes {
+            scratch_ref
+        } else {
+            None
+        };
+
+        let trans_pipe = S::pipe_transpose_2d(self.kernels);
+
+        // 1. Axis 0 inverse complex FFT
+        if self.d0 > 1 {
+            let spec_plane = self.d1 * spec_d2;
+
+            if spec_plane > 1 {
+                let scratch_buf = scratch_ref.expect("validated transpose scratch");
+
+                encode_transpose(
+                    trans_pipe,
+                    spectrum_work,
+                    spec_offset,
+                    scratch_buf,
+                    scratch_offset,
+                    self.d0,
+                    spec_plane,
+                    batch,
+                    rec,
+                )?;
+
+                self.plan_d0.encode_passes(
+                    scratch_buf,
+                    scratch_offset,
+                    inner_buf,
+                    inner_off,
+                    batch * spec_plane,
+                    true,
+                    S::ONE_SCALE,
+                    rec,
+                )?;
+
+                encode_transpose(
+                    trans_pipe,
+                    scratch_buf,
+                    scratch_offset,
+                    spectrum_work,
+                    spec_offset,
+                    spec_plane,
+                    self.d0,
+                    batch,
+                    rec,
+                )?;
+            } else {
+                self.plan_d0.encode_passes(
+                    spectrum_work,
+                    spec_offset,
+                    inner_buf,
+                    inner_off,
+                    batch,
+                    true,
+                    S::ONE_SCALE,
+                    rec,
+                )?;
+            }
+        }
+
+        // 2. Axis 1 inverse complex FFT
+        if self.d1 > 1 {
+            if spec_d2 > 1 {
+                let scratch_buf = scratch_ref.expect("validated transpose scratch");
+
+                encode_transpose(
+                    trans_pipe,
+                    spectrum_work,
+                    spec_offset,
+                    scratch_buf,
+                    scratch_offset,
+                    self.d1,
+                    spec_d2,
+                    batch * self.d0,
+                    rec,
+                )?;
+
+                self.plan_d1.encode_passes(
+                    scratch_buf,
+                    scratch_offset,
+                    inner_buf,
+                    inner_off,
+                    batch * self.d0 * spec_d2,
+                    true,
+                    S::ONE_SCALE,
+                    rec,
+                )?;
+
+                encode_transpose(
+                    trans_pipe,
+                    scratch_buf,
+                    scratch_offset,
+                    spectrum_work,
+                    spec_offset,
+                    spec_d2,
+                    self.d1,
+                    batch * self.d0,
+                    rec,
+                )?;
+            } else {
+                self.plan_d1.encode_passes(
+                    spectrum_work,
+                    spec_offset,
+                    inner_buf,
+                    inner_off,
+                    batch * self.d0,
+                    true,
+                    S::ONE_SCALE,
+                    rec,
+                )?;
+            }
+        }
+
+        // 3. Axis 2 inverse complex-to-real FFT with fused normalization
+        self.rfft_d2.encode_inverse_at(
+            spectrum_work,
+            spec_offset,
+            real_out,
+            real_offset,
+            inner_buf,
+            inner_off,
+            batch * self.d0 * self.d1,
+            scale,
+            rec,
+        )?;
+
+        Ok(())
+    }
+
+    /// Record a batched forward 3D GPU RFFT into `graph` for deferred single-command-buffer
+    /// execution.
+    ///
+    /// For even `d2`, `real_work` is overwritten in place during axis-2 RFFTs.
+    pub fn encode_forward_shared<'b>(
+        &'b self,
+        real_work: &'b SharedMetalBuffer,
+        spectrum: &'b SharedMetalBuffer,
+        scratch: Option<&'b SharedMetalBuffer>,
+        batch: usize,
+        graph: &mut MetalFftGraph<'b>,
+    ) -> Result<(), MetalFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+
+        if std::ptr::eq(real_work, spectrum) {
+            return Err(MetalError::InvalidArgument {
+                message: "MetalRfftPlan3D real_work and spectrum buffers must be distinct".into(),
+            }
+            .into());
+        }
+
+        let real_vol = self.d0 * self.d1 * self.d2;
+        let spec_d2 = self.rfft_d2.spectrum_len();
+        let spec_vol = self.d0 * self.d1 * spec_d2;
+        let total_real = batch.checked_mul(real_vol).ok_or(FftError::SizeOverflow)?;
+        let total_spec = batch.checked_mul(spec_vol).ok_or(FftError::SizeOverflow)?;
 
         let need_real = total_real
             .checked_mul(S::REAL_BYTES)
@@ -656,6 +1049,14 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
                 message: "MetalRfftPlan3D requires a scratch SharedMetalBuffer".into(),
             })?;
 
+            if std::ptr::eq(real_work, buf) || std::ptr::eq(spectrum, buf) {
+                return Err(MetalError::InvalidArgument {
+                    message: "MetalRfftPlan3D scratch buffer must be distinct from IO buffers"
+                        .into(),
+                }
+                .into());
+            }
+
             if buf.logical_bytes() < need_scratch {
                 return Err(MetalError::InvalidArgument {
                     message: "SharedMetalBuffer too small for MetalRfftPlan3D scratch".into(),
@@ -663,160 +1064,46 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
                 .into());
             }
 
-            Some(&*buf)
+            Some(buf)
         } else {
             None
         };
 
-        let trans_bytes = if self.needs_transpose() {
-            checked_align_up(need_spec, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?
-        } else {
-            0
-        };
-        let inner_buf = if need_scratch > trans_bytes {
-            scratch_ref
-        } else {
-            None
-        };
-
-        let trans_pipe = S::pipe_transpose_2d(self.kernels);
-        let mut rec = PassRecorder::new();
-
-        // 1. Axis 2: real-to-complex FFT along contiguous rows
-        self.rfft_d2.encode_forward(
+        self.encode_forward_at(
             real_work,
+            0,
             spectrum,
-            inner_buf,
-            trans_bytes,
-            batch * self.d0 * self.d1,
-            &mut rec,
-        )?;
-
-        // 2. Axis 1: complex FFT along `d1`
-        if self.d1 > 1 {
-            if spec_d2 > 1 {
-                let scratch_buf = scratch_ref.expect("validated transpose scratch");
-
-                encode_transpose(
-                    trans_pipe,
-                    spectrum,
-                    0,
-                    scratch_buf,
-                    0,
-                    self.d1,
-                    spec_d2,
-                    batch * self.d0,
-                    &mut rec,
-                )?;
-
-                self.plan_d1.encode_passes(
-                    scratch_buf,
-                    0,
-                    inner_buf,
-                    trans_bytes,
-                    batch * self.d0 * spec_d2,
-                    false,
-                    S::ONE_SCALE,
-                    &mut rec,
-                )?;
-
-                encode_transpose(
-                    trans_pipe,
-                    scratch_buf,
-                    0,
-                    spectrum,
-                    0,
-                    spec_d2,
-                    self.d1,
-                    batch * self.d0,
-                    &mut rec,
-                )?;
-            } else {
-                self.plan_d1.encode_passes(
-                    spectrum,
-                    0,
-                    inner_buf,
-                    trans_bytes,
-                    batch * self.d0,
-                    false,
-                    S::ONE_SCALE,
-                    &mut rec,
-                )?;
-            }
-        }
-
-        // 3. Axis 0: complex FFT along `d0`
-        if self.d0 > 1 {
-            let spec_plane = self.d1 * spec_d2;
-
-            if spec_plane > 1 {
-                let scratch_buf = scratch_ref.expect("validated transpose scratch");
-
-                encode_transpose(
-                    trans_pipe,
-                    spectrum,
-                    0,
-                    scratch_buf,
-                    0,
-                    self.d0,
-                    spec_plane,
-                    batch,
-                    &mut rec,
-                )?;
-
-                self.plan_d0.encode_passes(
-                    scratch_buf,
-                    0,
-                    inner_buf,
-                    trans_bytes,
-                    batch * spec_plane,
-                    false,
-                    S::ONE_SCALE,
-                    &mut rec,
-                )?;
-
-                encode_transpose(
-                    trans_pipe,
-                    scratch_buf,
-                    0,
-                    spectrum,
-                    0,
-                    spec_plane,
-                    self.d0,
-                    batch,
-                    &mut rec,
-                )?;
-            } else {
-                self.plan_d0.encode_passes(
-                    spectrum,
-                    0,
-                    inner_buf,
-                    trans_bytes,
-                    batch,
-                    false,
-                    S::ONE_SCALE,
-                    &mut rec,
-                )?;
-            }
-        }
-
-        // SAFETY: Buffers are exclusively borrowed and bounds-checked above.
-        unsafe { rec.execute(self.ctx)? };
-
-        Ok(())
+            0,
+            scratch_ref,
+            0,
+            batch,
+            graph.recorder_mut(),
+        )
     }
 
-    /// Execute batched inverse 3D GPU complex-to-real FFT directly on Unified-Memory buffers.
-    pub fn inverse_shared(
-        &self,
-        spectrum_work: &mut SharedMetalBuffer,
-        real_out: &mut SharedMetalBuffer,
-        scratch: Option<&mut SharedMetalBuffer>,
+    /// Record a batched inverse 3D GPU complex-to-real FFT into `graph` for deferred
+    /// single-command-buffer execution.
+    ///
+    /// `spectrum_work` is overwritten in place during axis-0 and axis-1 transforms.
+    pub fn encode_inverse_shared<'b>(
+        &'b self,
+        spectrum_work: &'b SharedMetalBuffer,
+        real_out: &'b SharedMetalBuffer,
+        scratch: Option<&'b SharedMetalBuffer>,
         batch: usize,
         normalization: Normalization,
+        graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         if batch == 0 {
             return Ok(());
+        }
+
+        if std::ptr::eq(spectrum_work, real_out) {
+            return Err(MetalError::InvalidArgument {
+                message: "MetalRfftPlan3D spectrum_work and real_out buffers must be distinct"
+                    .into(),
+            }
+            .into());
         }
 
         let real_vol = self.d0 * self.d1 * self.d2;
@@ -824,8 +1111,6 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
         let spec_vol = self.d0 * self.d1 * spec_d2;
         let total_real = batch.checked_mul(real_vol).ok_or(FftError::SizeOverflow)?;
         let total_spec = batch.checked_mul(spec_vol).ok_or(FftError::SizeOverflow)?;
-        let _ = to_u32(total_real)?;
-        let _ = to_u32(total_spec)?;
 
         let need_spec = total_spec
             .checked_mul(S::COMPLEX_BYTES)
@@ -854,6 +1139,14 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
                 message: "MetalRfftPlan3D requires a scratch SharedMetalBuffer".into(),
             })?;
 
+            if std::ptr::eq(spectrum_work, buf) || std::ptr::eq(real_out, buf) {
+                return Err(MetalError::InvalidArgument {
+                    message: "MetalRfftPlan3D scratch buffer must be distinct from IO buffers"
+                        .into(),
+                }
+                .into());
+            }
+
             if buf.logical_bytes() < need_scratch {
                 return Err(MetalError::InvalidArgument {
                     message: "SharedMetalBuffer too small for MetalRfftPlan3D scratch".into(),
@@ -861,18 +1154,7 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
                 .into());
             }
 
-            Some(&*buf)
-        } else {
-            None
-        };
-
-        let trans_bytes = if self.needs_transpose() {
-            checked_align_up(need_spec, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?
-        } else {
-            0
-        };
-        let inner_buf = if need_scratch > trans_bytes {
-            scratch_ref
+            Some(buf)
         } else {
             None
         };
@@ -882,132 +1164,55 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
             Normalization::Unnormalized => S::ONE_SCALE,
         };
 
-        let trans_pipe = S::pipe_transpose_2d(self.kernels);
-        let mut rec = PassRecorder::new();
+        self.encode_inverse_at(
+            spectrum_work,
+            0,
+            real_out,
+            0,
+            scratch_ref,
+            0,
+            batch,
+            scale,
+            graph.recorder_mut(),
+        )
+    }
 
-        // 1. Axis 0 inverse complex FFT
-        if self.d0 > 1 {
-            let spec_plane = self.d1 * spec_d2;
+    /// Execute batched forward 3D GPU RFFT directly on Unified-Memory buffers.
+    pub fn forward_shared(
+        &self,
+        real_work: &mut SharedMetalBuffer,
+        spectrum: &mut SharedMetalBuffer,
+        scratch: Option<&mut SharedMetalBuffer>,
+        batch: usize,
+    ) -> Result<(), MetalFftError> {
+        let mut graph = MetalFftGraph::with_context(self.ctx);
+        self.encode_forward_shared(real_work, spectrum, scratch.as_deref(), batch, &mut graph)?;
 
-            if spec_plane > 1 {
-                let scratch_buf = scratch_ref.expect("validated transpose scratch");
+        // SAFETY: Buffers are exclusively borrowed and bounds-checked above.
+        unsafe { graph.execute() }
+    }
 
-                encode_transpose(
-                    trans_pipe,
-                    spectrum_work,
-                    0,
-                    scratch_buf,
-                    0,
-                    self.d0,
-                    spec_plane,
-                    batch,
-                    &mut rec,
-                )?;
-
-                self.plan_d0.encode_passes(
-                    scratch_buf,
-                    0,
-                    inner_buf,
-                    trans_bytes,
-                    batch * spec_plane,
-                    true,
-                    S::ONE_SCALE,
-                    &mut rec,
-                )?;
-
-                encode_transpose(
-                    trans_pipe,
-                    scratch_buf,
-                    0,
-                    spectrum_work,
-                    0,
-                    spec_plane,
-                    self.d0,
-                    batch,
-                    &mut rec,
-                )?;
-            } else {
-                self.plan_d0.encode_passes(
-                    spectrum_work,
-                    0,
-                    inner_buf,
-                    trans_bytes,
-                    batch,
-                    true,
-                    S::ONE_SCALE,
-                    &mut rec,
-                )?;
-            }
-        }
-
-        // 2. Axis 1 inverse complex FFT
-        if self.d1 > 1 {
-            if spec_d2 > 1 {
-                let scratch_buf = scratch_ref.expect("validated transpose scratch");
-
-                encode_transpose(
-                    trans_pipe,
-                    spectrum_work,
-                    0,
-                    scratch_buf,
-                    0,
-                    self.d1,
-                    spec_d2,
-                    batch * self.d0,
-                    &mut rec,
-                )?;
-
-                self.plan_d1.encode_passes(
-                    scratch_buf,
-                    0,
-                    inner_buf,
-                    trans_bytes,
-                    batch * self.d0 * spec_d2,
-                    true,
-                    S::ONE_SCALE,
-                    &mut rec,
-                )?;
-
-                encode_transpose(
-                    trans_pipe,
-                    scratch_buf,
-                    0,
-                    spectrum_work,
-                    0,
-                    spec_d2,
-                    self.d1,
-                    batch * self.d0,
-                    &mut rec,
-                )?;
-            } else {
-                self.plan_d1.encode_passes(
-                    spectrum_work,
-                    0,
-                    inner_buf,
-                    trans_bytes,
-                    batch * self.d0,
-                    true,
-                    S::ONE_SCALE,
-                    &mut rec,
-                )?;
-            }
-        }
-
-        // 3. Axis 2 inverse complex-to-real FFT with fused normalization
-        self.rfft_d2.encode_inverse(
+    /// Execute batched inverse 3D GPU complex-to-real FFT directly on Unified-Memory buffers.
+    pub fn inverse_shared(
+        &self,
+        spectrum_work: &mut SharedMetalBuffer,
+        real_out: &mut SharedMetalBuffer,
+        scratch: Option<&mut SharedMetalBuffer>,
+        batch: usize,
+        normalization: Normalization,
+    ) -> Result<(), MetalFftError> {
+        let mut graph = MetalFftGraph::with_context(self.ctx);
+        self.encode_inverse_shared(
             spectrum_work,
             real_out,
-            inner_buf,
-            trans_bytes,
-            batch * self.d0 * self.d1,
-            scale,
-            &mut rec,
+            scratch.as_deref(),
+            batch,
+            normalization,
+            &mut graph,
         )?;
 
         // SAFETY: Buffers are exclusively borrowed and bounds-checked above.
-        unsafe { rec.execute(self.ctx)? };
-
-        Ok(())
+        unsafe { graph.execute() }
     }
 
     /// Batched forward 3D GPU RFFT reusing pooled Unified-Memory buffers in `workspace`.

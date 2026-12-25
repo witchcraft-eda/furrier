@@ -13,6 +13,8 @@ Knuth/Dekker double-single precision):
   `MetalFftPlan3D<S>`, `MetalRfftPlan3D<S>`) and half-size real-to-complex packing (`MetalRfftPlan<S>`)
 - Single-command-buffer 1D & 2D GPU DCT/DST Types I–IV (`MetalDctPlan<S>`, `MetalDstPlan<S>`,
   `MetalDctPlan2D<S>`, `MetalDstPlan2D<S>`), batched FFT convolution & matched-filter correlation
-  (`MetalConvolver<S>`), batched GPU `MetalStftPlan<S>` and `MetalWelchPlan<S>`, and reusable
-  [`MetalWorkspace`] buffer pooling
+  (`MetalConvolver<S>`), batched GPU `MetalStftPlan<S>` and `MetalWelchPlan<S>`, batched 1–3 tone
+  Harmonic Balance torus transforms (`MetalTorusPlan<S>`, `MetalTorusPlanNd<S>`), composable
+  multi-op single-`MTLCommandBuffer` fusion (`MetalFftGraph`), and reusable [`MetalWorkspace`]
+  buffer pooling
 - Built directly on `gemmstone-metal` (honoring `HardwareArbiter` interactive GPU time-slicing)

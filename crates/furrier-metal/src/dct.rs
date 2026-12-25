@@ -12,6 +12,7 @@ use furrier_core::{DctNorm, DctType, DstType, FftError};
 use gemmstone_metal::{MetalBufferBinding, MetalContext, MetalError, SharedMetalBuffer};
 
 use crate::MetalFftError;
+use crate::graph::MetalFftGraph;
 use crate::msl::{DctParams, MetalFftKernels};
 use crate::plan1d::{
     MetalFftPlan, ParamBox, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up, encode_transpose,
@@ -739,15 +740,25 @@ impl<S: MetalScalar> MetalTrigCore<S> {
         Ok(())
     }
 
-    fn process_shared(
-        &self,
-        input: &SharedMetalBuffer,
-        output: &mut SharedMetalBuffer,
-        scratch: &mut SharedMetalBuffer,
+    fn encode_shared<'b>(
+        &'b self,
+        input: &'b SharedMetalBuffer,
+        output: &'b SharedMetalBuffer,
+        scratch: &'b SharedMetalBuffer,
         batch: usize,
+        graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         if batch == 0 {
             return Ok(());
+        }
+
+        if std::ptr::eq(input, scratch) || std::ptr::eq(output, scratch) {
+            return Err(MetalError::InvalidArgument {
+                message:
+                    "MetalDctPlan/MetalDstPlan scratch buffer must be distinct from IO buffers"
+                        .into(),
+            }
+            .into());
         }
 
         let real_bytes_raw = batch
@@ -770,12 +781,21 @@ impl<S: MetalScalar> MetalTrigCore<S> {
             .into());
         }
 
-        let mut rec = PassRecorder::new();
-        self.encode_at(input, 0, output, 0, scratch, 0, batch, &mut rec)?;
+        self.encode_at(input, 0, output, 0, scratch, 0, batch, graph.recorder_mut())
+    }
+
+    fn process_shared(
+        &self,
+        input: &SharedMetalBuffer,
+        output: &mut SharedMetalBuffer,
+        scratch: &mut SharedMetalBuffer,
+        batch: usize,
+    ) -> Result<(), MetalFftError> {
+        let mut graph = MetalFftGraph::with_context(self.ctx);
+        self.encode_shared(input, output, scratch, batch, &mut graph)?;
 
         // SAFETY: All buffers are verified large enough and exclusively borrowed for `output`/`scratch`.
-        unsafe { rec.execute(self.ctx)? };
-        Ok(())
+        unsafe { graph.execute() }
     }
 
     fn process_batch_with(
@@ -928,6 +948,21 @@ impl<S: MetalScalar> MetalDctPlan<S> {
             .unwrap_or(usize::MAX)
     }
 
+    /// Record a batched GPU DCT into `graph` for deferred single-command-buffer execution.
+    ///
+    /// `input` and `output` may alias for in-place chaining; `scratch` must be distinct from both.
+    pub fn encode_shared<'b>(
+        &'b self,
+        input: &'b SharedMetalBuffer,
+        output: &'b SharedMetalBuffer,
+        scratch: &'b SharedMetalBuffer,
+        batch: usize,
+        graph: &mut MetalFftGraph<'b>,
+    ) -> Result<(), MetalFftError> {
+        self.core
+            .encode_shared(input, output, scratch, batch, graph)
+    }
+
     /// Execute a batched GPU DCT directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s.
     pub fn process_shared(
         &self,
@@ -1047,6 +1082,21 @@ impl<S: MetalScalar> MetalDstPlan<S> {
         self.core
             .checked_shared_scratch_bytes(batch)
             .unwrap_or(usize::MAX)
+    }
+
+    /// Record a batched GPU DST into `graph` for deferred single-command-buffer execution.
+    ///
+    /// `input` and `output` may alias for in-place chaining; `scratch` must be distinct from both.
+    pub fn encode_shared<'b>(
+        &'b self,
+        input: &'b SharedMetalBuffer,
+        output: &'b SharedMetalBuffer,
+        scratch: &'b SharedMetalBuffer,
+        batch: usize,
+        graph: &mut MetalFftGraph<'b>,
+    ) -> Result<(), MetalFftError> {
+        self.core
+            .encode_shared(input, output, scratch, batch, graph)
     }
 
     /// Execute a batched GPU DST directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s.
@@ -1208,15 +1258,25 @@ impl<S: MetalScalar> MetalTrigCore2D<S> {
         Ok(())
     }
 
-    fn process_shared(
-        &self,
-        input: &SharedMetalBuffer,
-        output: &mut SharedMetalBuffer,
-        scratch: &mut SharedMetalBuffer,
+    fn encode_shared<'b>(
+        &'b self,
+        input: &'b SharedMetalBuffer,
+        output: &'b SharedMetalBuffer,
+        scratch: &'b SharedMetalBuffer,
         batch: usize,
+        graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         if batch == 0 {
             return Ok(());
+        }
+
+        if std::ptr::eq(input, scratch) || std::ptr::eq(output, scratch) {
+            return Err(MetalError::InvalidArgument {
+                message:
+                    "MetalDctPlan2D/MetalDstPlan2D scratch buffer must be distinct from IO buffers"
+                        .into(),
+            }
+            .into());
         }
 
         let mat_raw = batch
@@ -1241,12 +1301,21 @@ impl<S: MetalScalar> MetalTrigCore2D<S> {
             .into());
         }
 
-        let mut rec = PassRecorder::new();
-        self.encode_2d(input, output, scratch, batch, &mut rec)?;
+        self.encode_2d(input, output, scratch, batch, graph.recorder_mut())
+    }
+
+    fn process_shared(
+        &self,
+        input: &SharedMetalBuffer,
+        output: &mut SharedMetalBuffer,
+        scratch: &mut SharedMetalBuffer,
+        batch: usize,
+    ) -> Result<(), MetalFftError> {
+        let mut graph = MetalFftGraph::with_context(self.row_core.ctx);
+        self.encode_shared(input, output, scratch, batch, &mut graph)?;
 
         // SAFETY: All buffers are verified large enough and exclusively borrowed for `output`/`scratch`.
-        unsafe { rec.execute(self.row_core.ctx)? };
-        Ok(())
+        unsafe { graph.execute() }
     }
 
     fn process_batch_with(
@@ -1388,6 +1457,21 @@ impl<S: MetalScalar> MetalDctPlan2D<S> {
         self.core.checked_scratch_bytes(batch).unwrap_or(usize::MAX)
     }
 
+    /// Record a batched 2D GPU DCT into `graph` for deferred single-command-buffer execution.
+    ///
+    /// `input` and `output` may alias for in-place chaining; `scratch` must be distinct from both.
+    pub fn encode_shared<'b>(
+        &'b self,
+        input: &'b SharedMetalBuffer,
+        output: &'b SharedMetalBuffer,
+        scratch: &'b SharedMetalBuffer,
+        batch: usize,
+        graph: &mut MetalFftGraph<'b>,
+    ) -> Result<(), MetalFftError> {
+        self.core
+            .encode_shared(input, output, scratch, batch, graph)
+    }
+
     /// Execute a batched 2D GPU DCT directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s.
     pub fn process_shared(
         &self,
@@ -1516,6 +1600,21 @@ impl<S: MetalScalar> MetalDstPlan2D<S> {
     #[must_use]
     pub fn scratch_bytes(&self, batch: usize) -> usize {
         self.core.checked_scratch_bytes(batch).unwrap_or(usize::MAX)
+    }
+
+    /// Record a batched 2D GPU DST into `graph` for deferred single-command-buffer execution.
+    ///
+    /// `input` and `output` may alias for in-place chaining; `scratch` must be distinct from both.
+    pub fn encode_shared<'b>(
+        &'b self,
+        input: &'b SharedMetalBuffer,
+        output: &'b SharedMetalBuffer,
+        scratch: &'b SharedMetalBuffer,
+        batch: usize,
+        graph: &mut MetalFftGraph<'b>,
+    ) -> Result<(), MetalFftError> {
+        self.core
+            .encode_shared(input, output, scratch, batch, graph)
     }
 
     /// Execute a batched 2D GPU DST directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s.

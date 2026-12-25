@@ -170,3 +170,14 @@ struct WelchAccumParams {
     float inv_scale_hi;
     float inv_scale_lo;
 };
+
+struct TorusParams {
+    uint num_tones;
+    uint spec_buf_len;
+    uint batch;
+    uint _pad0;
+    float inv_s_hi;
+    float inv_s_lo;
+    uint _pad1;
+    uint _pad2;
+};

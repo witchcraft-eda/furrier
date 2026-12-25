@@ -608,6 +608,33 @@ pub(crate) trait MetalKernelsExt: MetalScalar {
             &k.welch_power_accum_f32
         }
     }
+
+    #[inline]
+    fn pipe_zero_complex(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.zero_complex_ds
+        } else {
+            &k.zero_complex_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_torus_scatter(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.torus_scatter_ds
+        } else {
+            &k.torus_scatter_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_torus_gather(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.torus_gather_ds
+        } else {
+            &k.torus_gather_f32
+        }
+    }
 }
 
 impl<S: MetalScalar> MetalKernelsExt for S {}

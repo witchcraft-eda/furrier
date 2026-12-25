@@ -16,10 +16,11 @@ use gemmstone_metal::{
 };
 
 use crate::MetalFftError;
+use crate::graph::MetalFftGraph;
 use crate::msl::{
     BluesteinParams, CmulBroadcastParams, DctParams, FourStepTwiddleParams, MAX_TG_MIXED_STAGES,
     MetalFftKernels, RfftParams, ScaleCopyParams, StftFrameParams, StockhamParams, TgMixedParams,
-    TgRadix2DsParams, TgRadix2Params, TransposeParams, WelchAccumParams,
+    TgRadix2DsParams, TgRadix2Params, TorusParams, TransposeParams, WelchAccumParams,
 };
 use crate::scalar::{MetalKernelsExt, MetalScalar};
 use crate::workspace::MetalWorkspace;
@@ -51,6 +52,7 @@ pub(crate) enum ParamBox {
     CmulBroadcast(CmulBroadcastParams),
     StftFrame(StftFrameParams),
     WelchAccum(WelchAccumParams),
+    Torus(TorusParams),
 }
 
 /// Inline stack-stored buffer bindings (up to 4 per dispatch) eliminating per-pass `Vec` allocations.
@@ -104,6 +106,21 @@ impl<'b> PassRecorder<'b> {
         Self {
             passes: Vec::with_capacity(16),
         }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.passes.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.passes.is_empty()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.passes.clear();
     }
 
     pub fn push_1d(
@@ -193,6 +210,7 @@ impl<'b> PassRecorder<'b> {
                     ParamBox::CmulBroadcast(p) => MetalBytesBinding::from_pod(pass.param_index, p),
                     ParamBox::StftFrame(p) => MetalBytesBinding::from_pod(pass.param_index, p),
                     ParamBox::WelchAccum(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+                    ParamBox::Torus(p) => MetalBytesBinding::from_pod(pass.param_index, p),
                 };
                 [b]
             })
@@ -1155,19 +1173,26 @@ impl<S: MetalScalar> MetalFftPlan<S> {
         Ok(())
     }
 
-    /// Execute in place directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s (zero copy).
+    /// Record an in-place batched 1D GPU FFT into `graph` for deferred single-command-buffer
+    /// execution.
     ///
     /// `data` must hold at least `batch * self.len()` GPU complex elements (`[f32; 2]` for `f32`,
     /// `[f32; 4]` packed `(re_hi, re_lo, im_hi, im_lo)` for `f64`).
-    /// `scratch` must hold at least `self.scratch_bytes(batch)` bytes (may be `None` when `0`).
-    pub fn process_shared(
-        &self,
-        data: &mut SharedMetalBuffer,
-        scratch: Option<&mut SharedMetalBuffer>,
+    /// `scratch` must be distinct from `data` and hold at least `self.scratch_bytes(batch)` bytes
+    /// (may be `None` when `0`).
+    pub fn encode_shared<'b>(
+        &'b self,
+        data: &'b SharedMetalBuffer,
+        scratch: Option<&'b SharedMetalBuffer>,
         batch: usize,
         direction: Direction,
         normalization: Normalization,
+        graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+
         let need_data = batch
             .checked_mul(self.len)
             .and_then(|v| v.checked_mul(S::COMPLEX_BYTES))
@@ -1183,6 +1208,13 @@ impl<S: MetalScalar> MetalFftPlan<S> {
         let need_scratch = self.checked_scratch_bytes(batch)?;
         let scratch_ref = match scratch {
             Some(s) => {
+                if need_scratch > 0 && std::ptr::eq(data, s) {
+                    return Err(MetalError::InvalidArgument {
+                        message: "MetalFftPlan data and scratch buffers must be distinct".into(),
+                    }
+                    .into());
+                }
+
                 if s.logical_bytes() < need_scratch {
                     return Err(MetalError::InvalidArgument {
                         message: "SharedMetalBuffer too small for MetalFftPlan scratch".into(),
@@ -1190,7 +1222,7 @@ impl<S: MetalScalar> MetalFftPlan<S> {
                     .into());
                 }
 
-                Some(&*s)
+                (need_scratch > 0).then_some(s)
             }
             None if need_scratch == 0 => None,
             None => {
@@ -1208,13 +1240,43 @@ impl<S: MetalScalar> MetalFftPlan<S> {
             S::ONE_SCALE
         };
 
-        let mut rec = PassRecorder::new();
-        self.encode_passes(data, 0, scratch_ref, 0, batch, inverse, scale, &mut rec)?;
+        self.encode_passes(
+            data,
+            0,
+            scratch_ref,
+            0,
+            batch,
+            inverse,
+            scale,
+            graph.recorder_mut(),
+        )
+    }
 
-        // SAFETY: `data` and `scratch` are exclusively borrowed and verified large enough.
-        unsafe { rec.execute(self.ctx)? };
+    /// Execute in place directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s (zero copy).
+    ///
+    /// `data` must hold at least `batch * self.len()` GPU complex elements (`[f32; 2]` for `f32`,
+    /// `[f32; 4]` packed `(re_hi, re_lo, im_hi, im_lo)` for `f64`).
+    /// `scratch` must hold at least `self.scratch_bytes(batch)` bytes (may be `None` when `0`).
+    pub fn process_shared(
+        &self,
+        data: &mut SharedMetalBuffer,
+        scratch: Option<&mut SharedMetalBuffer>,
+        batch: usize,
+        direction: Direction,
+        normalization: Normalization,
+    ) -> Result<(), MetalFftError> {
+        let mut graph = MetalFftGraph::with_context(self.ctx);
+        self.encode_shared(
+            data,
+            scratch.as_deref(),
+            batch,
+            direction,
+            normalization,
+            &mut graph,
+        )?;
 
-        Ok(())
+        // SAFETY: `data` and `scratch` are exclusively borrowed and bounds-checked above.
+        unsafe { graph.execute() }
     }
 
     /// Execute a batched GPU FFT on host memory reusing pooled Unified-Memory buffers in `workspace`.
