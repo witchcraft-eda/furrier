@@ -22,6 +22,16 @@ use crate::workspace::MetalWorkspace;
 /// cross-correlation) onto GPU Unified Memory once, then processes arbitrary batches of signals
 /// in one `MTLCommandBuffer` per call (forward RFFT -> broadcast spectrum multiply -> normalized
 /// inverse RFFT).
+///
+/// ```rust
+/// use furrier_metal::{MetalContext, MetalConvolver};
+///
+/// if MetalContext::global().is_some() {
+///     let conv = MetalConvolver::<f64>::new(4, &[1.0, 2.0]).unwrap();
+///     let y = conv.convolve(&[1.0, 0.0, 0.0, 0.0]).unwrap();
+///     assert!((y[0] - 1.0).abs() < 1e-10 && (y[1] - 2.0).abs() < 1e-10);
+/// }
+/// ```
 pub struct MetalConvolver<S: MetalScalar> {
     signal_len: usize,
     kernel_len: usize,

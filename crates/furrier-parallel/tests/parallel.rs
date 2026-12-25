@@ -311,9 +311,9 @@ fn parallel_1d_four_step_and_bluestein_match_serial() {
     let opts = DispatchOptions::interactive();
     let mut ws = FftWorkspace::new();
 
-    // Below threshold (serial fast path), square 4-step (16384), non-square smooth 4-step (24576),
-    // non-smooth composite 4-step (17000 = 1000 * 17), and prime Bluestein (16411).
-    for &n in &[1024usize, 16_384, 24_576, 17_000, 16_411] {
+    // Below threshold (serial fast path), square 4-step (65536), non-square smooth 4-step (98304),
+    // non-smooth composite 4-step (68000 = 4000 * 17), and prime Bluestein (65537).
+    for &n in &[1024usize, 65_536, 98_304, 68_000, 65_537] {
         let plan = FftPlan::<f64>::new(n).unwrap();
         let orig: Vec<Complex64> = (0..n)
             .map(|i| Complex64::new(((i as f64) * 0.13).sin(), ((i as f64) * 0.37).cos()))

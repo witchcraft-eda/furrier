@@ -338,8 +338,14 @@ fn errors_batch_and_shifts_behave_as_documented() {
 
     let plan128 = FftPlan::<f64>::new(128).unwrap();
     let mut buf128 = vec![Complex64::new(1.0, 0.0); 128];
+    plan128
+        .forward_with_stack(&mut buf128, MemStack::new(&mut small))
+        .unwrap();
+
+    let plan256 = FftPlan::<f64>::new(256).unwrap();
+    let mut buf256 = vec![Complex64::new(1.0, 0.0); 256];
     assert!(matches!(
-        plan128.forward_with_stack(&mut buf128, MemStack::new(&mut small)),
+        plan256.forward_with_stack(&mut buf256, MemStack::new(&mut small)),
         Err(FftError::ScratchTooSmall { .. })
     ));
 

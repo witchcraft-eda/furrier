@@ -38,6 +38,13 @@ jobs:
         run: cargo test --workspace --no-default-features
       - name: Run workspace tests (all features)
         run: cargo test --workspace --all-features
+      - name: Run runnable examples
+        run: |
+          cargo run --example basic_workspace
+          cargo run --example czt_and_nd
+          cargo run --example spectral_analysis
+          cargo run --example parallel_executor --features "parallel,spectral"
+          cargo run --example metal_gpu --features metal
       - name: Test Metal disable fallback via GEMMSTONE_DISABLE_METAL=1
         env:
           GEMMSTONE_DISABLE_METAL: "1"

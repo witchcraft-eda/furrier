@@ -66,3 +66,23 @@ serde_json.workspace = true
 name = "fft_bench"
 harness = false
 required-features = ["full"]
+
+[[example]]
+name = "basic_workspace"
+required-features = ["std"]
+
+[[example]]
+name = "czt_and_nd"
+required-features = ["std", "spectral"]
+
+[[example]]
+name = "spectral_analysis"
+required-features = ["std", "spectral"]
+
+[[example]]
+name = "parallel_executor"
+required-features = ["parallel", "spectral"]
+
+[[example]]
+name = "metal_gpu"
+required-features = ["metal"]

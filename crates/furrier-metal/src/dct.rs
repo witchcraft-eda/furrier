@@ -285,6 +285,20 @@ impl<S: MetalScalar> MetalTrigCore<S> {
 /// Uses Makhoul's real-FFT reduction entirely on GPU inside a single `MTLCommandBuffer`,
 /// matching [`furrier_core::DctPlan`] conventions for both [`DctNorm::Unnormalized`] and
 /// [`DctNorm::Ortho`].
+///
+/// ```rust
+/// use furrier_core::{DctNorm, DctType};
+/// use furrier_metal::{MetalContext, MetalDctPlan};
+///
+/// if MetalContext::global().is_some() {
+///     let dct = MetalDctPlan::<f64>::new(16, DctType::Type2, DctNorm::Ortho).unwrap();
+///     let idct = MetalDctPlan::<f64>::new(16, DctType::Type3, DctNorm::Ortho).unwrap();
+///     let x: Vec<f64> = (0..16).map(|i| (i as f64) * 0.25).collect();
+///     let y = dct.process(&x).unwrap();
+///     let rt = idct.process(&y).unwrap();
+///     assert!((rt[3] - x[3]).abs() < 1e-10);
+/// }
+/// ```
 pub struct MetalDctPlan<S: MetalScalar> {
     dct_type: DctType,
     core: MetalTrigCore<S>,

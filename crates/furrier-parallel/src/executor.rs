@@ -37,6 +37,20 @@ use crate::grid3d::{
 ///
 /// Use the `*_with` methods to pass a reusable [`FftWorkspace`] and avoid scratch heap
 /// allocations in both sequential and parallel modes.
+///
+/// ```rust
+/// use furrier_core::{Complex64, Direction, FftPlan2D, FftWorkspace};
+/// use furrier_parallel::{DispatchOptions, FftExecutor};
+///
+/// let plan = FftPlan2D::<f64>::new(16, 16).unwrap();
+/// let mut data = vec![Complex64::new(1.0, 0.0); 16 * 16];
+/// let mut ws = FftWorkspace::new();
+///
+/// let exec = FftExecutor::global_parallel(DispatchOptions::interactive());
+/// exec.fft_2d_with(&plan, &mut data, Direction::Forward, &mut ws).unwrap();
+/// exec.ifft_2d_normalized_with(&plan, &mut data, &mut ws).unwrap();
+/// assert!((data[0].re - 1.0).abs() < 1e-12);
+/// ```
 #[derive(Clone)]
 pub enum FftExecutor<'a> {
     /// Execute sequentially on the calling thread.

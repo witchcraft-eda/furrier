@@ -25,6 +25,19 @@ use crate::workspace::MetalWorkspace;
 /// Generic over [`MetalScalar`] (`f32` native FP32 or `f64` ~48-bit double-single).
 /// Runs axis-2, axis-1, and axis-0 transforms interleaved with tiled shared-memory transposes
 /// inside a single `MTLCommandBuffer`.
+///
+/// ```rust
+/// use furrier_core::Complex32;
+/// use furrier_metal::{MetalContext, MetalFftPlan3D};
+///
+/// if MetalContext::global().is_some() {
+///     let plan = MetalFftPlan3D::<f32>::new(4, 4, 8).unwrap();
+///     let input = vec![Complex32::new(1.0, 0.0); 4 * 4 * 8];
+///     let spec = plan.forward(&input).unwrap();
+///     let back = plan.inverse_normalized(&spec).unwrap();
+///     assert!((back[0].re - 1.0).abs() < 1e-5);
+/// }
+/// ```
 pub struct MetalFftPlan3D<S: MetalScalar> {
     d0: usize,
     d1: usize,

@@ -21,7 +21,7 @@ use crate::{Direction, FftError, FftWorkspace};
 
 /// Minimum 7-smooth length at which 1D transforms switch from flat Stockham to
 /// cache-blocked Bailey 4-step decomposition (`N = n1 * n2` with L1-resident sub-FFTs).
-const FOUR_STEP_SMOOTH_THRESHOLD: usize = 16_384;
+const FOUR_STEP_SMOOTH_THRESHOLD: usize = 65_536;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Radix {
@@ -93,6 +93,7 @@ enum PlanKind<F: Float> {
     Fixed16,
     Fixed32 { twiddles: Box<[Complex<F>; 24]> },
     Fixed64 { twiddles: Box<[Complex<F>; 56]> },
+    Fixed128 { twiddles: Box<[Complex<F>; 112]> },
     Stockham(Vec<StockhamStage<F>>),
     FourStep(FourStepData<F>),
     Rader(RaderData<F>),
@@ -139,7 +140,7 @@ pub struct BluesteinView<'a, F: Float> {
 /// to scale the inverse by `1 / N`.
 ///
 /// Execution strategy:
-/// - Small fixed lengths (`1, 2, 3, 4, 5, 7, 8, 16, 32, 64`): zero-scratch in-place codelets.
+/// - Small fixed lengths (`1, 2, 3, 4, 5, 7, 8, 16, 32, 64, 128`): zero-scratch in-place codelets.
 /// - 7-smooth lengths (`2^a * 3^b * 5^c * 7^d`): auto-sorting Stockham mixed-radix `(8, 4, 2, 3, 5, 7)`.
 /// - General composite lengths: four-step Cooley–Tukey split isolating smooth and prime factors.
 /// - Small primes `p <= 257` with 7-smooth `p - 1`: zero-padding Rader cyclic convolution.
@@ -526,6 +527,18 @@ fn build_fixed_64_twiddles<F: Float>() -> Box<[Complex<F>; 56]> {
     Box::new(tw)
 }
 
+fn build_fixed_128_twiddles<F: Float>() -> Box<[Complex<F>; 112]> {
+    let mut tw = [Complex::new(F::ONE, F::ZERO); 112];
+
+    for k1 in 1..8 {
+        for n2 in 0..16 {
+            tw[(k1 - 1) * 16 + n2] = twiddle(k1 * n2, 128, false);
+        }
+    }
+
+    Box::new(tw)
+}
+
 impl<F: Float> FftPlan<F> {
     /// Construct a reusable 1D FFT plan for length `len >= 1`.
     ///
@@ -551,6 +564,9 @@ impl<F: Float> FftPlan<F> {
             }),
             64 => Some(PlanKind::Fixed64 {
                 twiddles: build_fixed_64_twiddles(),
+            }),
+            128 => Some(PlanKind::Fixed128 {
+                twiddles: build_fixed_128_twiddles(),
             }),
             _ => None,
         };
@@ -705,6 +721,7 @@ impl<F: Float> FftPlan<F> {
             | PlanKind::Fixed16 => own,
             PlanKind::Fixed32 { .. } => own + 24 * elem,
             PlanKind::Fixed64 { .. } => own + 56 * elem,
+            PlanKind::Fixed128 { .. } => own + 112 * elem,
             PlanKind::Stockham(stages) => {
                 own + stages
                     .iter()
@@ -741,7 +758,8 @@ impl<F: Float> FftPlan<F> {
             | PlanKind::Fixed8
             | PlanKind::Fixed16
             | PlanKind::Fixed32 { .. }
-            | PlanKind::Fixed64 { .. } => StackReq::EMPTY,
+            | PlanKind::Fixed64 { .. }
+            | PlanKind::Fixed128 { .. } => StackReq::EMPTY,
             PlanKind::Stockham(_) => StackReq::new::<Complex<F>>(self.len),
             PlanKind::FourStep(fs) => {
                 let trans_elems = fs.n2 * padded_trans_stride(fs.n1);
@@ -792,6 +810,9 @@ impl<F: Float> FftPlan<F> {
             PlanKind::Fixed16 => kernels::codelets::fft_16(buffer, inverse),
             PlanKind::Fixed32 { twiddles } => kernels::codelets::fft_32(buffer, twiddles, inverse),
             PlanKind::Fixed64 { twiddles } => kernels::codelets::fft_64(buffer, twiddles, inverse),
+            PlanKind::Fixed128 { twiddles } => {
+                kernels::codelets::fft_128(buffer, twiddles, inverse)
+            }
             PlanKind::Stockham(stages) => {
                 let (scratch, _) = stack.make_uninit::<Complex<F>>(self.len);
                 run_stockham_in_place(stages, buffer, scratch, inverse);

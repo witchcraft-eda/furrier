@@ -279,18 +279,11 @@ impl<F: Float> RfftPlan<F> {
                 let (buf_uninit, rest) = stack.make_uninit::<Complex<F>>(*half);
                 let buf = kernels::rfft_pack_even(spectrum, twiddles_fwd, buf_uninit);
 
-                plan.process_unchecked(buf, Direction::Inverse, rest);
+                plan.process_scaled_unchecked(buf, Direction::Inverse, scale, rest);
 
-                if let Some(s) = scale {
-                    for (pair, &z) in output.as_chunks_mut::<2>().0.iter_mut().zip(buf.iter()) {
-                        pair[0] = z.re * s;
-                        pair[1] = z.im * s;
-                    }
-                } else {
-                    for (pair, &z) in output.as_chunks_mut::<2>().0.iter_mut().zip(buf.iter()) {
-                        pair[0] = z.re;
-                        pair[1] = z.im;
-                    }
+                for (pair, &z) in output.as_chunks_mut::<2>().0.iter_mut().zip(buf.iter()) {
+                    pair[0] = z.re;
+                    pair[1] = z.im;
                 }
 
                 Ok(())

@@ -1,4 +1,4 @@
-//! Zero-scratch unrolled small-N FFT codelets (`N = 2, 3, 4, 5, 7, 8, 16, 32, 64`).
+//! Zero-scratch unrolled small-N FFT codelets (`N = 2, 3, 4, 5, 7, 8, 16, 32, 64, 128`).
 //!
 //! All codelets operate strictly in-place with `StackReq::EMPTY`, avoiding `MemStack`
 //! zero-initialization and dynamic stage-dispatch overhead on small 1D transforms and
@@ -380,6 +380,62 @@ fn fft_64_portable<F: Float>(buf: &mut [Complex<F>], twiddles: &[Complex<F>; 56]
 
     for (k1, row) in rows.iter_mut().enumerate() {
         fft_8(row, inverse);
+
+        for (k2, &val) in row.iter().enumerate() {
+            buf[k1 + 8 * k2] = val;
+        }
+    }
+}
+
+/// Zero-scratch 128-point FFT (`8x16` Cooley–Tukey: `n = 16*n1 + n2`, `k = k1 + 8*k2`).
+///
+/// `twiddles` stores forward `W_128^(k1 * n2)` for `k1 in 1..8, n2 in 0..16` (112 entries),
+/// conjugated on the fly when `inverse == true`.
+#[inline]
+pub(crate) fn fft_128<F: Float>(
+    buf: &mut [Complex<F>],
+    twiddles: &[Complex<F>; 112],
+    inverse: bool,
+) {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if neon_codelets::try_fft_128(buf, twiddles, inverse) {
+            return;
+        }
+    }
+
+    fft_128_portable(buf, twiddles, inverse);
+}
+
+fn fft_128_portable<F: Float>(buf: &mut [Complex<F>], twiddles: &[Complex<F>; 112], inverse: bool) {
+    let mut rows = [[Complex::new(F::ZERO, F::ZERO); 16]; 8];
+
+    for n2 in 0..16 {
+        let y = bfly8(
+            buf[n2],
+            buf[16 + n2],
+            buf[32 + n2],
+            buf[48 + n2],
+            buf[64 + n2],
+            buf[80 + n2],
+            buf[96 + n2],
+            buf[112 + n2],
+            inverse,
+        );
+
+        rows[0][n2] = y[0];
+
+        for k1 in 1..8 {
+            rows[k1][n2] = if n2 == 0 {
+                y[k1]
+            } else {
+                cmul_dir(y[k1], twiddles[(k1 - 1) * 16 + n2], inverse)
+            };
+        }
+    }
+
+    for (k1, row) in rows.iter_mut().enumerate() {
+        fft_16_portable(row, inverse);
 
         for (k2, &val) in row.iter().enumerate() {
             buf[k1 + 8 * k2] = val;
@@ -1154,6 +1210,306 @@ mod neon_codelets {
             }
         }
     }
+
+    #[inline(always)]
+    unsafe fn bfly16_f64x2(
+        v: [(float64x2_t, float64x2_t); 16],
+        inverse: bool,
+    ) -> [(float64x2_t, float64x2_t); 16] {
+        unsafe {
+            let c8 = vdupq_n_f64(0.923_879_532_511_286_7);
+            let s8 = vdupq_n_f64(0.382_683_432_365_089_8);
+            let sq = vdupq_n_f64(core::f64::consts::FRAC_1_SQRT_2);
+
+            let c0 = bfly4_f64x2(
+                v[0].0, v[0].1, v[4].0, v[4].1, v[8].0, v[8].1, v[12].0, v[12].1, inverse,
+            );
+            let c1 = bfly4_f64x2(
+                v[1].0, v[1].1, v[5].0, v[5].1, v[9].0, v[9].1, v[13].0, v[13].1, inverse,
+            );
+            let c2 = bfly4_f64x2(
+                v[2].0, v[2].1, v[6].0, v[6].1, v[10].0, v[10].1, v[14].0, v[14].1, inverse,
+            );
+            let c3 = bfly4_f64x2(
+                v[3].0, v[3].1, v[7].0, v[7].1, v[11].0, v[11].1, v[15].0, v[15].1, inverse,
+            );
+
+            let (w1i, w2i, w3i, w6i, w9i) = if inverse {
+                (s8, sq, c8, sq, vnegq_f64(s8))
+            } else {
+                (
+                    vnegq_f64(s8),
+                    vnegq_f64(sq),
+                    vnegq_f64(c8),
+                    vnegq_f64(sq),
+                    s8,
+                )
+            };
+            let neg_sq = vnegq_f64(sq);
+            let neg_c8 = vnegq_f64(c8);
+
+            let m11 = cmul_dir_f64x2(c1[1].0, c1[1].1, c8, w1i, false);
+            let m21 = cmul_dir_f64x2(c2[1].0, c2[1].1, sq, w2i, false);
+            let m31 = cmul_dir_f64x2(c3[1].0, c3[1].1, s8, w3i, false);
+
+            let m12 = cmul_dir_f64x2(c1[2].0, c1[2].1, sq, w2i, false);
+            let m22 = if inverse {
+                (vnegq_f64(c2[2].1), c2[2].0)
+            } else {
+                (c2[2].1, vnegq_f64(c2[2].0))
+            };
+            let m32 = cmul_dir_f64x2(c3[2].0, c3[2].1, neg_sq, w6i, false);
+
+            let m13 = cmul_dir_f64x2(c1[3].0, c1[3].1, s8, w3i, false);
+            let m23 = cmul_dir_f64x2(c2[3].0, c2[3].1, neg_sq, w6i, false);
+            let m33 = cmul_dir_f64x2(c3[3].0, c3[3].1, neg_c8, w9i, false);
+
+            let r0 = bfly4_f64x2(
+                c0[0].0, c0[0].1, c1[0].0, c1[0].1, c2[0].0, c2[0].1, c3[0].0, c3[0].1, inverse,
+            );
+            let r1 = bfly4_f64x2(
+                c0[1].0, c0[1].1, m11.0, m11.1, m21.0, m21.1, m31.0, m31.1, inverse,
+            );
+            let r2 = bfly4_f64x2(
+                c0[2].0, c0[2].1, m12.0, m12.1, m22.0, m22.1, m32.0, m32.1, inverse,
+            );
+            let r3 = bfly4_f64x2(
+                c0[3].0, c0[3].1, m13.0, m13.1, m23.0, m23.1, m33.0, m33.1, inverse,
+            );
+
+            [
+                r0[0], r1[0], r2[0], r3[0], r0[1], r1[1], r2[1], r3[1], r0[2], r1[2], r2[2], r3[2],
+                r0[3], r1[3], r2[3], r3[3],
+            ]
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn bfly16_f32x4(
+        v: [(float32x4_t, float32x4_t); 16],
+        inverse: bool,
+    ) -> [(float32x4_t, float32x4_t); 16] {
+        unsafe {
+            let c8 = vdupq_n_f32(0.923_879_5_f32);
+            let s8 = vdupq_n_f32(0.382_683_43_f32);
+            let sq = vdupq_n_f32(core::f64::consts::FRAC_1_SQRT_2 as f32);
+
+            let c0 = bfly4_f32x4(
+                v[0].0, v[0].1, v[4].0, v[4].1, v[8].0, v[8].1, v[12].0, v[12].1, inverse,
+            );
+            let c1 = bfly4_f32x4(
+                v[1].0, v[1].1, v[5].0, v[5].1, v[9].0, v[9].1, v[13].0, v[13].1, inverse,
+            );
+            let c2 = bfly4_f32x4(
+                v[2].0, v[2].1, v[6].0, v[6].1, v[10].0, v[10].1, v[14].0, v[14].1, inverse,
+            );
+            let c3 = bfly4_f32x4(
+                v[3].0, v[3].1, v[7].0, v[7].1, v[11].0, v[11].1, v[15].0, v[15].1, inverse,
+            );
+
+            let (w1i, w2i, w3i, w6i, w9i) = if inverse {
+                (s8, sq, c8, sq, vnegq_f32(s8))
+            } else {
+                (
+                    vnegq_f32(s8),
+                    vnegq_f32(sq),
+                    vnegq_f32(c8),
+                    vnegq_f32(sq),
+                    s8,
+                )
+            };
+            let neg_sq = vnegq_f32(sq);
+            let neg_c8 = vnegq_f32(c8);
+
+            let m11 = cmul_dir_f32x4(c1[1].0, c1[1].1, c8, w1i, false);
+            let m21 = cmul_dir_f32x4(c2[1].0, c2[1].1, sq, w2i, false);
+            let m31 = cmul_dir_f32x4(c3[1].0, c3[1].1, s8, w3i, false);
+
+            let m12 = cmul_dir_f32x4(c1[2].0, c1[2].1, sq, w2i, false);
+            let m22 = if inverse {
+                (vnegq_f32(c2[2].1), c2[2].0)
+            } else {
+                (c2[2].1, vnegq_f32(c2[2].0))
+            };
+            let m32 = cmul_dir_f32x4(c3[2].0, c3[2].1, neg_sq, w6i, false);
+
+            let m13 = cmul_dir_f32x4(c1[3].0, c1[3].1, s8, w3i, false);
+            let m23 = cmul_dir_f32x4(c2[3].0, c2[3].1, neg_sq, w6i, false);
+            let m33 = cmul_dir_f32x4(c3[3].0, c3[3].1, neg_c8, w9i, false);
+
+            let r0 = bfly4_f32x4(
+                c0[0].0, c0[0].1, c1[0].0, c1[0].1, c2[0].0, c2[0].1, c3[0].0, c3[0].1, inverse,
+            );
+            let r1 = bfly4_f32x4(
+                c0[1].0, c0[1].1, m11.0, m11.1, m21.0, m21.1, m31.0, m31.1, inverse,
+            );
+            let r2 = bfly4_f32x4(
+                c0[2].0, c0[2].1, m12.0, m12.1, m22.0, m22.1, m32.0, m32.1, inverse,
+            );
+            let r3 = bfly4_f32x4(
+                c0[3].0, c0[3].1, m13.0, m13.1, m23.0, m23.1, m33.0, m33.1, inverse,
+            );
+
+            [
+                r0[0], r1[0], r2[0], r3[0], r0[1], r1[1], r2[1], r3[1], r0[2], r1[2], r2[2], r3[2],
+                r0[3], r1[3], r2[3], r3[3],
+            ]
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_fft_128<F: Float>(
+        buf: &mut [Complex<F>],
+        twiddles: &[Complex<F>; 112],
+        inverse: bool,
+    ) -> bool {
+        assert!(buf.len() >= 128);
+
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            unsafe {
+                let s =
+                    core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<Complex<f64>>(), 128);
+                let tw = &*(twiddles.as_ptr().cast::<[Complex<f64>; 112]>());
+                fft_128_f64(s, tw, inverse);
+            }
+            return true;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            unsafe {
+                let s =
+                    core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<Complex<f32>>(), 128);
+                let tw = &*(twiddles.as_ptr().cast::<[Complex<f32>; 112]>());
+                fft_128_f32(s, tw, inverse);
+            }
+            return true;
+        }
+
+        false
+    }
+
+    fn fft_128_f64(buf: &mut [Complex<f64>], twiddles: &[Complex<f64>; 112], inverse: bool) {
+        let mut tmp = [Complex::new(0.0_f64, 0.0); 128];
+        let src_ptr = buf.as_ptr().cast::<f64>();
+        let tw_ptr = twiddles.as_ptr().cast::<f64>();
+        let tmp_ptr = tmp.as_mut_ptr().cast::<f64>();
+        let dst_ptr = buf.as_mut_ptr().cast::<f64>();
+
+        // SAFETY: `buf.len() == 128`, `tmp.len() == 128`, `twiddles.len() == 112`.
+        unsafe {
+            // Pass 1: 8x16 vertical radix-8 in 8x2-wide passes -> twiddle -> write transposed 16x8 into `tmp`
+            for c_pair in 0..8usize {
+                let col = 2 * c_pair;
+                let mut x = [(vdupq_n_f64(0.0), vdupq_n_f64(0.0)); 8];
+
+                for (n1, slot) in x.iter_mut().enumerate() {
+                    let v = vld2q_f64(src_ptr.add(2 * (16 * n1 + col)));
+                    *slot = (v.0, v.1);
+                }
+
+                let mut y = bfly8_f64x2(x, inverse);
+
+                for (k1, slot) in y.iter_mut().enumerate().skip(1) {
+                    let w = vld2q_f64(tw_ptr.add(2 * ((k1 - 1) * 16 + col)));
+                    *slot = cmul_dir_f64x2(slot.0, slot.1, w.0, w.1, inverse);
+                }
+
+                for k_pair in 0..4usize {
+                    let k0 = 2 * k_pair;
+                    let r0 = float64x2x2_t(
+                        vtrn1q_f64(y[k0].0, y[k0 + 1].0),
+                        vtrn1q_f64(y[k0].1, y[k0 + 1].1),
+                    );
+                    let r1 = float64x2x2_t(
+                        vtrn2q_f64(y[k0].0, y[k0 + 1].0),
+                        vtrn2q_f64(y[k0].1, y[k0 + 1].1),
+                    );
+
+                    vst2q_f64(tmp_ptr.add(2 * (8 * col + k0)), r0);
+                    vst2q_f64(tmp_ptr.add(2 * (8 * (col + 1) + k0)), r1);
+                }
+            }
+
+            // Pass 2: vertical radix-16 across 8 cols of `tmp` -> directly lands at `buf[8*k2 + k1]`
+            for k_pair in 0..4usize {
+                let k_off = 2 * k_pair;
+                let mut x = [(vdupq_n_f64(0.0), vdupq_n_f64(0.0)); 16];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let v = vld2q_f64(tmp_ptr.add(2 * (8 * n2 + k_off)));
+                    *slot = (v.0, v.1);
+                }
+
+                let out = bfly16_f64x2(x, inverse);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    vst2q_f64(dst_ptr.add(2 * (8 * k2 + k_off)), float64x2x2_t(or, oi));
+                }
+            }
+        }
+    }
+
+    fn fft_128_f32(buf: &mut [Complex<f32>], twiddles: &[Complex<f32>; 112], inverse: bool) {
+        let mut tmp = [Complex::new(0.0_f32, 0.0); 128];
+        let src_ptr = buf.as_ptr().cast::<f32>();
+        let tw_ptr = twiddles.as_ptr().cast::<f32>();
+        let tmp_ptr = tmp.as_mut_ptr().cast::<f32>();
+        let dst_ptr = buf.as_mut_ptr().cast::<f32>();
+
+        // SAFETY: `buf.len() == 128`, `tmp.len() == 128`, `twiddles.len() == 112`.
+        unsafe {
+            // Pass 1: 8x16 vertical radix-8 in 4x4-wide passes -> twiddle -> 4x4 transposed into `tmp`
+            for quarter in 0..4usize {
+                let col = 4 * quarter;
+                let mut x = [(vdupq_n_f32(0.0), vdupq_n_f32(0.0)); 8];
+
+                for (n1, slot) in x.iter_mut().enumerate() {
+                    let v = vld2q_f32(src_ptr.add(2 * (16 * n1 + col)));
+                    *slot = (v.0, v.1);
+                }
+
+                let mut y = bfly8_f32x4(x, inverse);
+
+                for (k1, slot) in y.iter_mut().enumerate().skip(1) {
+                    let w = vld2q_f32(tw_ptr.add(2 * ((k1 - 1) * 16 + col)));
+                    *slot = cmul_dir_f32x4(slot.0, slot.1, w.0, w.1, inverse);
+                }
+
+                let tr0 = transpose_4x4_f32(y[0].0, y[1].0, y[2].0, y[3].0);
+                let ti0 = transpose_4x4_f32(y[0].1, y[1].1, y[2].1, y[3].1);
+                let tr1 = transpose_4x4_f32(y[4].0, y[5].0, y[6].0, y[7].0);
+                let ti1 = transpose_4x4_f32(y[4].1, y[5].1, y[6].1, y[7].1);
+
+                for r in 0..4 {
+                    vst2q_f32(
+                        tmp_ptr.add(2 * (8 * (col + r))),
+                        float32x4x2_t(tr0[r], ti0[r]),
+                    );
+                    vst2q_f32(
+                        tmp_ptr.add(2 * (8 * (col + r) + 4)),
+                        float32x4x2_t(tr1[r], ti1[r]),
+                    );
+                }
+            }
+
+            // Pass 2: vertical radix-16 across 8 cols of `tmp` in 2x4-wide passes
+            for half in 0..2usize {
+                let k_off = 4 * half;
+                let mut x = [(vdupq_n_f32(0.0), vdupq_n_f32(0.0)); 16];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let v = vld2q_f32(tmp_ptr.add(2 * (8 * n2 + k_off)));
+                    *slot = (v.0, v.1);
+                }
+
+                let out = bfly16_f32x4(x, inverse);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    vst2q_f32(dst_ptr.add(2 * (8 * k2 + k_off)), float32x4x2_t(or, oi));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(all(test, feature = "simd", target_arch = "aarch64"))]
@@ -1266,6 +1622,40 @@ mod tests {
                 assert!(
                     (a.re - b.re).abs() < 2e-5 && (a.im - b.im).abs() < 2e-5,
                     "fft64 f32 inv={inverse} i={i}"
+                );
+            }
+
+            // N = 128
+            let mut tw128_64 = [Complex::new(1.0_f64, 0.0); 112];
+            let mut tw128_32 = [Complex::new(1.0_f32, 0.0); 112];
+            for k1 in 1..8 {
+                for n2 in 0..16 {
+                    tw128_64[(k1 - 1) * 16 + n2] = twiddle(k1 * n2, 128, false);
+                    tw128_32[(k1 - 1) * 16 + n2] = twiddle(k1 * n2, 128, false);
+                }
+            }
+
+            let mut p128_64 = sample_data::<f64>(128);
+            let mut n128_64 = p128_64.clone();
+            fft_128_portable(&mut p128_64, &tw128_64, inverse);
+            assert!(neon_codelets::try_fft_128(&mut n128_64, &tw128_64, inverse));
+
+            for (i, (a, b)) in p128_64.iter().zip(n128_64.iter()).enumerate() {
+                assert!(
+                    (a.re - b.re).abs() < 1e-12 && (a.im - b.im).abs() < 1e-12,
+                    "fft128 f64 inv={inverse} i={i}"
+                );
+            }
+
+            let mut p128_32 = sample_data::<f32>(128);
+            let mut n128_32 = p128_32.clone();
+            fft_128_portable(&mut p128_32, &tw128_32, inverse);
+            assert!(neon_codelets::try_fft_128(&mut n128_32, &tw128_32, inverse));
+
+            for (i, (a, b)) in p128_32.iter().zip(n128_32.iter()).enumerate() {
+                assert!(
+                    (a.re - b.re).abs() < 3e-5 && (a.im - b.im).abs() < 3e-5,
+                    "fft128 f32 inv={inverse} i={i}"
                 );
             }
         }

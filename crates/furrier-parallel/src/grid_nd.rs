@@ -242,6 +242,21 @@ pub fn par_ifft_nd_normalized_with<F: Float>(
 }
 
 /// Execute an N-dimensional complex FFT in parallel.
+///
+/// ```rust
+/// use furrier_core::{Complex64, Direction, FftPlanNd};
+/// use furrier_parallel::{DispatchOptions, WorkScheduler, par_fft_nd, par_ifft_nd_normalized};
+///
+/// let plan = FftPlanNd::<f64>::new(&[2, 4, 4]).unwrap();
+/// let mut data: Vec<Complex64> = (0..32)
+///     .map(|i| Complex64::new(i as f64, 0.0))
+///     .collect();
+/// let orig = data.clone();
+///
+/// par_fft_nd(WorkScheduler::global(), &plan, &mut data, Direction::Forward, DispatchOptions::interactive()).unwrap();
+/// par_ifft_nd_normalized(WorkScheduler::global(), &plan, &mut data, DispatchOptions::interactive()).unwrap();
+/// assert!((data[5].re - orig[5].re).abs() < 1e-11);
+/// ```
 pub fn par_fft_nd<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlanNd<F>,

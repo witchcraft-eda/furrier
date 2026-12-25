@@ -53,7 +53,7 @@ pub use grid3d::{
 pub use spectral::{par_coherence, par_csd, par_stft, par_tfestimate, par_welch};
 
 /// Minimum single 1D FFT length to execute via multi-threaded Bailey 4-step / Bluestein.
-pub(crate) const PAR_1D_SINGLE_THRESHOLD: usize = 16_384;
+pub(crate) const PAR_1D_SINGLE_THRESHOLD: usize = 65_536;
 
 /// Minimum 1D batch element count (`batch * n`) to dispatch across worker threads.
 pub(crate) const PAR_1D_SERIAL_THRESHOLD: usize = 2048;

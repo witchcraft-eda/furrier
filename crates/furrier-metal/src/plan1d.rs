@@ -443,6 +443,19 @@ enum PlanKind<S: MetalScalar> {
 /// - Large 7-smooth: Stockham mixed-radix `(8, 4, 2, 3, 5, 7)`.
 /// - Non-7-smooth composites: GPU 4-step Cooley–Tukey split isolating smooth and prime factors.
 /// - Primes `>= 11`: GPU Bluestein over the smallest 7-smooth length `>= 2*N - 1`.
+///
+/// ```rust
+/// use furrier_core::Complex64;
+/// use furrier_metal::{MetalContext, MetalFftPlan, MetalWorkspace};
+///
+/// if MetalContext::global().is_some() {
+///     let plan = MetalFftPlan::<f64>::new(64).unwrap();
+///     let mut ws = MetalWorkspace::new().unwrap();
+///     let mut data = vec![Complex64::new(1.0, 0.0); 64];
+///     plan.forward_in_place_with(&mut data, &mut ws).unwrap();
+///     assert!((data[0].re - 64.0).abs() < 1e-10);
+/// }
+/// ```
 pub struct MetalFftPlan<S: MetalScalar> {
     len: usize,
     ctx: &'static MetalContext,
