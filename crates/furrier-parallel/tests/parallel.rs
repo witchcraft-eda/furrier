@@ -474,4 +474,149 @@ fn parallel_welch_and_stft_match_serial() {
     for (a, b) in par_stft_rep.frames.iter().zip(ser_stft.frames.iter()) {
         assert!((a.re - b.re).abs() < 1e-12 && (a.im - b.im).abs() < 1e-12);
     }
+
+    // Parallel CSD, coherence, and transfer function match serial WelchPlan
+    let sig_y: Vec<f64> = (0..16384)
+        .map(|i| {
+            let t = (i as f64) / fs;
+            0.75 * (TAU * f0 * t - 0.5).sin() + 0.1 * (TAU * 900.0 * t).cos()
+        })
+        .collect();
+
+    let w_opts = WelchOptions::new(512)
+        .with_overlap(256)
+        .with_nfft(1024)
+        .with_window(Window::Hann)
+        .with_detrend(Detrend::Linear)
+        .with_sides(SpectrumSides::OneSided);
+    let w_plan = WelchPlan::<f64>::new(w_opts).unwrap();
+    let par_exec = FftExecutor::global_parallel(DispatchOptions::interactive());
+
+    let ser_csd = w_plan.csd(&sig, &sig_y, fs).unwrap();
+    let par_csd_rep = par_exec.csd(&w_plan, &sig, &sig_y, fs).unwrap();
+    assert_eq!(par_csd_rep.segments, ser_csd.segments);
+    for (a, b) in par_csd_rep.values.iter().zip(ser_csd.values.iter()) {
+        assert!((a.re - b.re).abs() <= 1e-12 * b.re.abs().max(1.0));
+        assert!((a.im - b.im).abs() <= 1e-12 * b.im.abs().max(1.0));
+    }
+
+    let ser_coh = w_plan.coherence(&sig, &sig_y, fs).unwrap();
+    let par_coh_rep = par_exec.coherence(&w_plan, &sig, &sig_y, fs).unwrap();
+    for (a, b) in par_coh_rep.values.iter().zip(ser_coh.values.iter()) {
+        assert!((a - b).abs() < 1e-12);
+    }
+
+    let ser_tf = w_plan.tfestimate(&sig, &sig_y, fs).unwrap();
+    let par_tf_rep = par_exec.tfestimate(&w_plan, &sig, &sig_y, fs).unwrap();
+    for (a, b) in par_tf_rep.response.iter().zip(ser_tf.response.iter()) {
+        assert!((a.re - b.re).abs() <= 1e-11 * b.re.abs().max(1.0));
+        assert!((a.im - b.im).abs() <= 1e-11 * b.im.abs().max(1.0));
+    }
+}
+
+#[test]
+fn parallel_2d_dct_dst_and_nd_transforms_match_serial() {
+    use furrier_core::{DctPlan2D, DstPlan2D, FftPlanNd, RfftPlanNd};
+    use furrier_parallel::{par_dct_2d, par_dst_2d, par_fft_nd, par_rfft_nd};
+
+    let sched = WorkScheduler::global();
+    let opts = DispatchOptions::interactive();
+    let par_exec = FftExecutor::parallel(sched, opts.clone());
+    let mut ws = FftWorkspace::new();
+
+    // 2D DCT & DST above parallel threshold (> 4096 elements)
+    let (rows, cols) = (72usize, 80usize);
+    let real_grid: Vec<f64> = (0..rows * cols)
+        .map(|i| ((i as f64) * 0.13).sin() - 0.3 * ((i as f64) * 0.29).cos())
+        .collect();
+
+    let dct2d = DctPlan2D::<f64>::new(rows, cols, DctType::Type2, DctNorm::Ortho).unwrap();
+    let ser_dct = dct2d.process(&real_grid).unwrap();
+    let mut par_dct = vec![0.0_f64; rows * cols];
+    par_dct_2d(sched, &dct2d, &real_grid, &mut par_dct, opts.clone()).unwrap();
+    for (a, b) in par_dct.iter().zip(ser_dct.iter()) {
+        assert!((a - b).abs() < 1e-11);
+    }
+
+    let mut in_place_dct = real_grid.clone();
+    par_exec
+        .dct_2d_in_place_with(&dct2d, &mut in_place_dct, &mut ws)
+        .unwrap();
+    for (a, b) in in_place_dct.iter().zip(ser_dct.iter()) {
+        assert!((a - b).abs() < 1e-11);
+    }
+
+    let dst2d = DstPlan2D::<f64>::new(rows, cols, DstType::Type3, DctNorm::Ortho).unwrap();
+    let ser_dst = dst2d.process(&real_grid).unwrap();
+    let mut par_dst = vec![0.0_f64; rows * cols];
+    par_dst_2d(sched, &dst2d, &real_grid, &mut par_dst, opts.clone()).unwrap();
+    for (a, b) in par_dst.iter().zip(ser_dst.iter()) {
+        assert!((a - b).abs() < 1e-11);
+    }
+
+    // 4D complex & real ND FFT above parallel threshold (4 * 8 * 16 * 16 = 8192)
+    let shape = [4usize, 8, 16, 16];
+    let n_total: usize = shape.iter().product();
+    let nd_in: Vec<Complex64> = (0..n_total)
+        .map(|i| Complex64::new(((i as f64) * 0.09).sin(), ((i as f64) * 0.17).cos()))
+        .collect();
+
+    let nd_plan = FftPlanNd::<f64>::new(&shape).unwrap();
+    let ser_nd = nd_plan.forward(&nd_in).unwrap();
+
+    let mut par_nd = nd_in.clone();
+    par_fft_nd(
+        sched,
+        &nd_plan,
+        &mut par_nd,
+        Direction::Forward,
+        opts.clone(),
+    )
+    .unwrap();
+    for (a, b) in par_nd.iter().zip(ser_nd.iter()) {
+        assert!((a.re - b.re).abs() < 1e-10 && (a.im - b.im).abs() < 1e-10);
+    }
+
+    par_exec
+        .ifft_nd_normalized_with(&nd_plan, &mut par_nd, &mut ws)
+        .unwrap();
+    for (a, b) in par_nd.iter().zip(nd_in.iter()) {
+        assert!((a.re - b.re).abs() < 1e-11 && (a.im - b.im).abs() < 1e-11);
+    }
+
+    // Axis-selective ND parallel FFT (axes [0, 2] only)
+    let sel_plan = FftPlanNd::<f64>::new_axes(&shape, &[0, 2]).unwrap();
+    let ser_sel = sel_plan.forward(&nd_in).unwrap();
+    let mut par_sel = nd_in.clone();
+    par_exec
+        .fft_nd_with(&sel_plan, &mut par_sel, Direction::Forward, &mut ws)
+        .unwrap();
+    for (a, b) in par_sel.iter().zip(ser_sel.iter()) {
+        assert!((a.re - b.re).abs() < 1e-10 && (a.im - b.im).abs() < 1e-10);
+    }
+
+    // 4D real RFFT / IRFFT
+    let rnd_plan = RfftPlanNd::<f64>::new(&shape).unwrap();
+    let real_nd: Vec<f64> = nd_in.iter().map(|z| z.re).collect();
+    let ser_rnd = rnd_plan.forward(&real_nd).unwrap();
+
+    let mut par_rnd = vec![Complex64::new(0.0, 0.0); rnd_plan.spectrum_len()];
+    par_rfft_nd(sched, &rnd_plan, &real_nd, &mut par_rnd, opts).unwrap();
+    for (a, b) in par_rnd.iter().zip(ser_rnd.iter()) {
+        assert!((a.re - b.re).abs() < 1e-10 && (a.im - b.im).abs() < 1e-10);
+    }
+
+    let mut back_rnd = vec![0.0_f64; n_total];
+    par_exec
+        .irfft_nd_with(
+            &rnd_plan,
+            &par_rnd,
+            &mut back_rnd,
+            Normalization::Normalized,
+            &mut ws,
+        )
+        .unwrap();
+    for (a, b) in back_rnd.iter().zip(real_nd.iter()) {
+        assert!((a - b).abs() < 1e-11);
+    }
 }

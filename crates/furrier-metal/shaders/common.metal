@@ -126,3 +126,21 @@ struct TransposeParams {
     uint batch;
     uint _pad;
 };
+
+struct DctParams {
+    uint n;
+    uint spec_len;
+    uint batch;
+    uint flags;
+    float scale0_hi;
+    float scale0_lo;
+    float scale_hi;
+    float scale_lo;
+};
+
+struct CmulBroadcastParams {
+    uint total;
+    uint spec_len;
+    uint conjugate;
+    uint _pad;
+};

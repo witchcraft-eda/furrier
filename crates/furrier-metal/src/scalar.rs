@@ -420,6 +420,51 @@ pub(crate) trait MetalKernelsExt: MetalScalar {
             &k.transpose_2d_f32
         }
     }
+
+    #[inline]
+    fn pipe_dct2_reorder(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.dct2_reorder_ds
+        } else {
+            &k.dct2_reorder_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_dct2_post(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.dct2_post_ds
+        } else {
+            &k.dct2_post_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_dct3_pre(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.dct3_pre_ds
+        } else {
+            &k.dct3_pre_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_dct3_unreorder(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.dct3_unreorder_ds
+        } else {
+            &k.dct3_unreorder_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_cmul_broadcast(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.cmul_broadcast_ds
+        } else {
+            &k.cmul_broadcast_f32
+        }
+    }
 }
 
 impl<S: MetalScalar> MetalKernelsExt for S {}

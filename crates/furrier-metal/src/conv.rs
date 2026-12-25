@@ -1,0 +1,305 @@
+//! Apple Silicon Metal GPU batched FFT linear convolver and matched-filter correlator
+//! (`MetalConvolver<S>`) for FP32 (`f32`) and ~48-bit double-single (`f64`).
+
+#![deny(unsafe_op_in_unsafe_fn)]
+
+use std::fmt;
+use std::marker::PhantomData;
+
+use furrier_core::{FftError, next_fast_len};
+use gemmstone_metal::{MetalBufferBinding, MetalContext, MetalError, SharedMetalBuffer};
+
+use crate::MetalFftError;
+use crate::msl::{CmulBroadcastParams, MetalFftKernels};
+use crate::plan1d::{ParamBox, PassRecorder, to_u32};
+use crate::rfft::MetalRfftPlan;
+use crate::scalar::{MetalKernelsExt, MetalScalar};
+use crate::workspace::MetalWorkspace;
+
+/// Reusable Apple Silicon Metal GPU batched FFT linear convolver and matched-filter correlator.
+///
+/// Pre-transforms a fixed real kernel (and its time-reversed counterpart for linear
+/// cross-correlation) onto GPU Unified Memory once, then processes arbitrary batches of signals
+/// in one `MTLCommandBuffer` per call (forward RFFT -> broadcast spectrum multiply -> normalized
+/// inverse RFFT).
+pub struct MetalConvolver<S: MetalScalar> {
+    signal_len: usize,
+    kernel_len: usize,
+    output_len: usize,
+    nfft: usize,
+    ctx: &'static MetalContext,
+    kernels: &'static MetalFftKernels,
+    rfft: MetalRfftPlan<S>,
+    kernel_spec: SharedMetalBuffer,
+    corr_spec: SharedMetalBuffer,
+    _scalar: PhantomData<S>,
+}
+
+impl<S: MetalScalar> fmt::Debug for MetalConvolver<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetalConvolver")
+            .field("scalar", &S::LABEL)
+            .field("signal_len", &self.signal_len)
+            .field("kernel_len", &self.kernel_len)
+            .field("nfft", &self.nfft)
+            .finish()
+    }
+}
+
+impl<S: MetalScalar> MetalConvolver<S> {
+    /// Construct a GPU linear convolver for signals of length `signal_len` and impulse response
+    /// `kernel`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if `signal_len == 0` or `kernel.is_empty()`.
+    pub fn new(signal_len: usize, kernel: &[S]) -> Result<Self, MetalFftError> {
+        if signal_len == 0 || kernel.is_empty() {
+            return Err(FftError::ZeroLength.into());
+        }
+
+        let kernel_len = kernel.len();
+        let output_len = signal_len
+            .checked_add(kernel_len - 1)
+            .ok_or(FftError::SizeOverflow)?;
+        let nfft = next_fast_len(output_len);
+        let _ = to_u32(nfft)?;
+
+        let ctx = MetalContext::global().ok_or(MetalError::Unavailable)?;
+        let kernels = MetalFftKernels::global()?;
+        let rfft = MetalRfftPlan::<S>::new(nfft)?;
+        let spec_len = rfft.spectrum_len();
+
+        let mut padded_fwd = vec![S::ZERO; nfft];
+        padded_fwd[..kernel_len].copy_from_slice(kernel);
+        let host_fwd = rfft.forward(&padded_fwd)?;
+
+        let mut padded_rev = vec![S::ZERO; nfft];
+        for (i, &v) in kernel.iter().rev().enumerate() {
+            padded_rev[i] = v;
+        }
+        let host_rev = rfft.forward(&padded_rev)?;
+
+        let spec_bytes = spec_len
+            .checked_mul(S::COMPLEX_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let mut kernel_spec = ctx.alloc_shared_bytes(spec_bytes.max(1))?;
+        let mut corr_spec = ctx.alloc_shared_bytes(spec_bytes.max(1))?;
+
+        S::upload_complex(&host_fwd, &mut kernel_spec);
+        S::upload_complex(&host_rev, &mut corr_spec);
+
+        Ok(Self {
+            signal_len,
+            kernel_len,
+            output_len,
+            nfft,
+            ctx,
+            kernels,
+            rfft,
+            kernel_spec,
+            corr_spec,
+            _scalar: PhantomData,
+        })
+    }
+
+    /// Expected length of each input signal.
+    #[must_use]
+    #[inline]
+    pub fn signal_len(&self) -> usize {
+        self.signal_len
+    }
+
+    /// Length of the pre-transformed impulse response.
+    #[must_use]
+    #[inline]
+    pub fn kernel_len(&self) -> usize {
+        self.kernel_len
+    }
+
+    /// Full linear convolution/correlation output length `signal_len + kernel_len - 1`.
+    #[must_use]
+    #[inline]
+    pub fn output_len(&self) -> usize {
+        self.output_len
+    }
+
+    /// Padded FFT length used on GPU.
+    #[must_use]
+    #[inline]
+    pub fn nfft(&self) -> usize {
+        self.nfft
+    }
+
+    /// Borrow the underlying [`MetalContext`].
+    #[must_use]
+    #[inline]
+    pub fn context(&self) -> &'static MetalContext {
+        self.ctx
+    }
+
+    fn execute_batch_with(
+        &self,
+        signals: &[S],
+        outputs: &mut [S],
+        spec_buf_kernel: &SharedMetalBuffer,
+        workspace: &mut MetalWorkspace,
+    ) -> Result<(), MetalFftError> {
+        if !signals.len().is_multiple_of(self.signal_len) {
+            return Err(FftError::BatchLengthMismatch {
+                stride: self.signal_len,
+                actual: signals.len(),
+            }
+            .into());
+        }
+
+        let batch = signals.len() / self.signal_len;
+        let expected_out = batch
+            .checked_mul(self.output_len)
+            .ok_or(FftError::SizeOverflow)?;
+
+        if outputs.len() != expected_out {
+            return Err(FftError::LengthMismatch {
+                expected: expected_out,
+                actual: outputs.len(),
+            }
+            .into());
+        }
+
+        if batch == 0 {
+            return Ok(());
+        }
+
+        let spec_len = self.rfft.spectrum_len();
+        let total_real = batch.checked_mul(self.nfft).ok_or(FftError::SizeOverflow)?;
+        let total_spec = batch.checked_mul(spec_len).ok_or(FftError::SizeOverflow)?;
+        let total_spec_u32 = to_u32(total_spec)?;
+        let spec_u32 = to_u32(spec_len)?;
+
+        let real_bytes = total_real
+            .checked_mul(S::REAL_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let spec_bytes = total_spec
+            .checked_mul(S::COMPLEX_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let sb = self.rfft.checked_scratch_bytes(batch)?;
+
+        let (real_buf, spec_buf, scratch_opt) =
+            workspace.acquire_io_and_scratch(real_bytes, spec_bytes, sb)?;
+
+        // Stage zero-padded batch signals into Unified Memory
+        let mut padded = vec![S::ZERO; total_real];
+        for (b, sig) in signals.chunks_exact(self.signal_len).enumerate() {
+            let dst = &mut padded[b * self.nfft..b * self.nfft + self.signal_len];
+            dst.copy_from_slice(sig);
+        }
+        S::upload_real(&padded, real_buf);
+
+        let inv_scale = S::scale_from_f64(1.0 / (self.nfft as f64));
+        let scratch_ref = scratch_opt.as_deref();
+        let mut rec = PassRecorder::new();
+
+        self.rfft
+            .encode_forward(real_buf, spec_buf, scratch_ref, 0, batch, &mut rec)?;
+
+        rec.push_1d(
+            S::pipe_cmul_broadcast(self.kernels),
+            &[
+                MetalBufferBinding::new(0, spec_buf),
+                MetalBufferBinding::new(1, spec_buf_kernel),
+            ],
+            2,
+            ParamBox::CmulBroadcast(CmulBroadcastParams {
+                total: total_spec_u32,
+                spec_len: spec_u32,
+                conjugate: 0,
+                _pad: 0,
+            }),
+            total_spec,
+        );
+
+        self.rfft.encode_inverse(
+            spec_buf,
+            real_buf,
+            scratch_ref,
+            0,
+            batch,
+            inv_scale,
+            &mut rec,
+        )?;
+
+        // SAFETY: All buffers are exclusively borrowed and verified large enough.
+        unsafe { rec.execute(self.ctx)? };
+
+        S::download_real(real_buf, &mut padded);
+
+        for (b, out) in outputs.chunks_exact_mut(self.output_len).enumerate() {
+            out.copy_from_slice(&padded[b * self.nfft..b * self.nfft + self.output_len]);
+        }
+
+        Ok(())
+    }
+
+    /// Execute batched full linear convolution (`signals.len() == batch * signal_len`,
+    /// `outputs.len() == batch * output_len`) reusing pooled buffers in `workspace`.
+    pub fn convolve_batch_with(
+        &self,
+        signals: &[S],
+        outputs: &mut [S],
+        workspace: &mut MetalWorkspace,
+    ) -> Result<(), MetalFftError> {
+        self.execute_batch_with(signals, outputs, &self.kernel_spec, workspace)
+    }
+
+    /// Execute batched full linear convolution.
+    pub fn convolve_batch(&self, signals: &[S], outputs: &mut [S]) -> Result<(), MetalFftError> {
+        let mut ws = MetalWorkspace::with_context(self.ctx);
+        self.convolve_batch_with(signals, outputs, &mut ws)
+    }
+
+    /// Execute a single full linear convolution returning a newly allocated `Vec`.
+    pub fn convolve(&self, signal: &[S]) -> Result<Vec<S>, MetalFftError> {
+        if signal.len() != self.signal_len {
+            return Err(FftError::LengthMismatch {
+                expected: self.signal_len,
+                actual: signal.len(),
+            }
+            .into());
+        }
+
+        let mut out = vec![S::ZERO; self.output_len];
+        self.convolve_batch(signal, &mut out)?;
+        Ok(out)
+    }
+
+    /// Execute batched full linear cross-correlation (matched filter) reusing `workspace`.
+    pub fn correlate_batch_with(
+        &self,
+        signals: &[S],
+        outputs: &mut [S],
+        workspace: &mut MetalWorkspace,
+    ) -> Result<(), MetalFftError> {
+        self.execute_batch_with(signals, outputs, &self.corr_spec, workspace)
+    }
+
+    /// Execute batched full linear cross-correlation.
+    pub fn correlate_batch(&self, signals: &[S], outputs: &mut [S]) -> Result<(), MetalFftError> {
+        let mut ws = MetalWorkspace::with_context(self.ctx);
+        self.correlate_batch_with(signals, outputs, &mut ws)
+    }
+
+    /// Execute a single full linear cross-correlation returning a newly allocated `Vec`.
+    pub fn correlate(&self, signal: &[S]) -> Result<Vec<S>, MetalFftError> {
+        if signal.len() != self.signal_len {
+            return Err(FftError::LengthMismatch {
+                expected: self.signal_len,
+                actual: signal.len(),
+            }
+            .into());
+        }
+
+        let mut out = vec![S::ZERO; self.output_len];
+        self.correlate_batch(signal, &mut out)?;
+        Ok(out)
+    }
+}

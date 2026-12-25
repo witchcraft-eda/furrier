@@ -8,6 +8,7 @@ mod executor;
 mod fft1d;
 mod grid2d;
 mod grid3d;
+mod grid_nd;
 #[cfg(feature = "spectral")]
 mod spectral;
 
@@ -26,11 +27,21 @@ pub use fft1d::{
     par_fft_1d, par_fft_1d_scratch_req, par_fft_1d_with, par_fft_1d_with_stack,
     par_ifft_1d_normalized, par_ifft_1d_normalized_with, par_ifft_1d_normalized_with_stack,
 };
+pub use grid_nd::{
+    par_fft_nd, par_fft_nd_scratch_req, par_fft_nd_with, par_fft_nd_with_stack,
+    par_ifft_nd_normalized, par_ifft_nd_normalized_with, par_ifft_nd_normalized_with_stack,
+    par_irfft_nd, par_irfft_nd_scratch_req, par_irfft_nd_with, par_irfft_nd_with_stack,
+    par_rfft_nd, par_rfft_nd_scratch_req, par_rfft_nd_with, par_rfft_nd_with_stack,
+};
 pub use grid2d::{
-    par_fft_2d, par_fft_2d_scratch_req, par_fft_2d_with, par_fft_2d_with_stack,
-    par_ifft_2d_normalized, par_ifft_2d_normalized_with, par_ifft_2d_normalized_with_stack,
-    par_irfft_2d, par_irfft_2d_scratch_req, par_irfft_2d_with, par_irfft_2d_with_stack,
-    par_rfft_2d, par_rfft_2d_scratch_req, par_rfft_2d_with, par_rfft_2d_with_stack,
+    par_dct_2d, par_dct_2d_in_place, par_dct_2d_in_place_with, par_dct_2d_in_place_with_stack,
+    par_dct_2d_scratch_req, par_dct_2d_with, par_dct_2d_with_stack, par_dst_2d,
+    par_dst_2d_in_place, par_dst_2d_in_place_with, par_dst_2d_in_place_with_stack,
+    par_dst_2d_scratch_req, par_dst_2d_with, par_dst_2d_with_stack, par_fft_2d,
+    par_fft_2d_scratch_req, par_fft_2d_with, par_fft_2d_with_stack, par_ifft_2d_normalized,
+    par_ifft_2d_normalized_with, par_ifft_2d_normalized_with_stack, par_irfft_2d,
+    par_irfft_2d_scratch_req, par_irfft_2d_with, par_irfft_2d_with_stack, par_rfft_2d,
+    par_rfft_2d_scratch_req, par_rfft_2d_with, par_rfft_2d_with_stack,
 };
 pub use grid3d::{
     par_fft_3d, par_fft_3d_scratch_req, par_fft_3d_with, par_fft_3d_with_stack,
@@ -39,7 +50,7 @@ pub use grid3d::{
     par_rfft_3d, par_rfft_3d_scratch_req, par_rfft_3d_with, par_rfft_3d_with_stack,
 };
 #[cfg(feature = "spectral")]
-pub use spectral::{par_stft, par_welch};
+pub use spectral::{par_coherence, par_csd, par_stft, par_tfestimate, par_welch};
 
 /// Minimum single 1D FFT length to execute via multi-threaded Bailey 4-step / Bluestein.
 pub(crate) const PAR_1D_SINGLE_THRESHOLD: usize = 16_384;

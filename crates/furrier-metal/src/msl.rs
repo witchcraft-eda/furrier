@@ -13,6 +13,7 @@ const SHADER_TG_SRAM: &str = include_str!("../shaders/tg_sram.metal");
 const SHADER_BLUESTEIN: &str = include_str!("../shaders/bluestein.metal");
 const SHADER_RFFT: &str = include_str!("../shaders/rfft.metal");
 const SHADER_TRANSPOSE: &str = include_str!("../shaders/transpose.metal");
+const SHADER_DCT_CONV: &str = include_str!("../shaders/dct_conv.metal");
 
 /// Parameters for single-pass threadgroup-SRAM radix-2 FP32 FFT (`N <= 1024`).
 #[repr(C)]
@@ -149,6 +150,34 @@ pub(crate) struct TransposeParams {
 // SAFETY: `#[repr(C)]` struct of `u32` fields with no padding bytes.
 unsafe impl MetalPod for TransposeParams {}
 
+/// Parameters for batched GPU DCT-II / DCT-III / DST-II / DST-III pre/post kernels.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DctParams {
+    pub n: u32,
+    pub spec_len: u32,
+    pub batch: u32,
+    pub flags: u32,
+    pub scale0_hi: f32,
+    pub scale0_lo: f32,
+    pub scale_hi: f32,
+    pub scale_lo: f32,
+}
+// SAFETY: `#[repr(C)]` struct of `u32` and `f32` fields with no padding bytes.
+unsafe impl MetalPod for DctParams {}
+
+/// Parameters for broadcast pointwise complex multiplication (`data[b * spec_len + k] *= kernel[k]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CmulBroadcastParams {
+    pub total: u32,
+    pub spec_len: u32,
+    pub conjugate: u32,
+    pub _pad: u32,
+}
+// SAFETY: `#[repr(C)]` struct of `u32` fields with no padding bytes.
+unsafe impl MetalPod for CmulBroadcastParams {}
+
 /// `OnceLock`-cached compiled Metal compute pipelines for `furrier-metal`.
 pub(crate) struct MetalFftKernels {
     pub fft_tg_radix2_f32: Arc<MetalPipeline>,
@@ -171,6 +200,11 @@ pub(crate) struct MetalFftKernels {
     pub expand_hermitian_f32: Arc<MetalPipeline>,
     pub complex_to_real_f32: Arc<MetalPipeline>,
     pub transpose_2d_f32: Arc<MetalPipeline>,
+    pub dct2_reorder_f32: Arc<MetalPipeline>,
+    pub dct2_post_f32: Arc<MetalPipeline>,
+    pub dct3_pre_f32: Arc<MetalPipeline>,
+    pub dct3_unreorder_f32: Arc<MetalPipeline>,
+    pub cmul_broadcast_f32: Arc<MetalPipeline>,
 
     pub fft_tg_radix2_ds: Arc<MetalPipeline>,
     pub fft_tg_mixed_ds: Arc<MetalPipeline>,
@@ -192,6 +226,11 @@ pub(crate) struct MetalFftKernels {
     pub slice_spectrum_ds: Arc<MetalPipeline>,
     pub expand_hermitian_ds: Arc<MetalPipeline>,
     pub complex_to_real_ds: Arc<MetalPipeline>,
+    pub dct2_reorder_ds: Arc<MetalPipeline>,
+    pub dct2_post_ds: Arc<MetalPipeline>,
+    pub dct3_pre_ds: Arc<MetalPipeline>,
+    pub dct3_unreorder_ds: Arc<MetalPipeline>,
+    pub cmul_broadcast_ds: Arc<MetalPipeline>,
 }
 
 impl MetalFftKernels {
@@ -217,7 +256,8 @@ impl MetalFftKernels {
             + SHADER_TG_SRAM.len()
             + SHADER_BLUESTEIN.len()
             + SHADER_RFFT.len()
-            + SHADER_TRANSPOSE.len();
+            + SHADER_TRANSPOSE.len()
+            + SHADER_DCT_CONV.len();
 
         let mut src = String::with_capacity(total_len);
         src.push_str("#include <metal_stdlib>\n");
@@ -229,6 +269,7 @@ impl MetalFftKernels {
         src.push_str(SHADER_BLUESTEIN);
         src.push_str(SHADER_RFFT);
         src.push_str(SHADER_TRANSPOSE);
+        src.push_str(SHADER_DCT_CONV);
 
         let names = [
             "fft_tg_radix2_f32",
@@ -251,6 +292,11 @@ impl MetalFftKernels {
             "expand_hermitian_f32",
             "complex_to_real_f32",
             "transpose_2d_f32",
+            "dct2_reorder_f32",
+            "dct2_post_f32",
+            "dct3_pre_f32",
+            "dct3_unreorder_f32",
+            "cmul_broadcast_f32",
             "fft_tg_radix2_ds",
             "fft_tg_mixed_ds",
             "stockham_r2_ds",
@@ -271,6 +317,11 @@ impl MetalFftKernels {
             "slice_spectrum_ds",
             "expand_hermitian_ds",
             "complex_to_real_ds",
+            "dct2_reorder_ds",
+            "dct2_post_ds",
+            "dct3_pre_ds",
+            "dct3_unreorder_ds",
+            "cmul_broadcast_ds",
         ];
 
         // Compile with `fast_math = false` so Knuth/Dekker double-single transforms stay exact.
@@ -300,6 +351,11 @@ impl MetalFftKernels {
             expand_hermitian_f32: iter.next().unwrap(),
             complex_to_real_f32: iter.next().unwrap(),
             transpose_2d_f32: iter.next().unwrap(),
+            dct2_reorder_f32: iter.next().unwrap(),
+            dct2_post_f32: iter.next().unwrap(),
+            dct3_pre_f32: iter.next().unwrap(),
+            dct3_unreorder_f32: iter.next().unwrap(),
+            cmul_broadcast_f32: iter.next().unwrap(),
 
             fft_tg_radix2_ds: iter.next().unwrap(),
             fft_tg_mixed_ds: iter.next().unwrap(),
@@ -321,6 +377,11 @@ impl MetalFftKernels {
             slice_spectrum_ds: iter.next().unwrap(),
             expand_hermitian_ds: iter.next().unwrap(),
             complex_to_real_ds: iter.next().unwrap(),
+            dct2_reorder_ds: iter.next().unwrap(),
+            dct2_post_ds: iter.next().unwrap(),
+            dct3_pre_ds: iter.next().unwrap(),
+            dct3_unreorder_ds: iter.next().unwrap(),
+            cmul_broadcast_ds: iter.next().unwrap(),
         })
     }
 }

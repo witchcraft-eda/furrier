@@ -612,7 +612,7 @@ fn complex_detrend_params<F: Float>(
 
 /// Transform one detrended, windowed, and optionally zero-padded real segment into its
 /// Hermitian half-spectrum `out_half` (length `nfft / 2 + 1`).
-fn transform_real_segment<F: Float>(
+pub fn transform_real_segment<F: Float>(
     segment: &[F],
     win: &WindowCoefficients<F>,
     detrend: Detrend,

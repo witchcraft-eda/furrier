@@ -1,14 +1,17 @@
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use furrier_core::{
-    Direction, FftError, FftPlan2D, FftWorkspace, MemBuffer, MemStack, Normalization, RfftPlan2D,
-    StackReq, padded_trans_stride, scale_slice,
+    DctPlan2D, Direction, DstPlan2D, FftError, FftPlan2D, FftWorkspace, MemBuffer, MemStack,
+    Normalization, RfftPlan2D, StackReq, padded_trans_stride, scale_slice,
 };
 use gemmstone_scheduler::{DispatchOptions, WorkScheduler};
 
-use crate::batch::{par_fft_batch, par_irfft_batch_scaled, par_rfft_batch};
+use crate::batch::{
+    par_dct_batch, par_dst_batch, par_fft_batch, par_irfft_batch_scaled, par_rfft_batch,
+};
 use crate::disjoint::{
-    par_fft_strided_uninit_rows, par_transpose_strided_from_uninit, par_transpose_strided_uninit,
+    par_dct_strided_uninit_rows, par_dst_strided_uninit_rows, par_fft_strided_uninit_rows,
+    par_transpose_strided_from_uninit, par_transpose_strided_uninit,
     par_transpose_strided_uninit_to_uninit,
 };
 use crate::{PAR_2D_SERIAL_THRESHOLD, ParallelFftError, check_cancelled, check_stack};
@@ -504,4 +507,474 @@ pub fn par_irfft_2d<F: Float>(
         MemStack::new(&mut mem),
         opts,
     )
+}
+
+/// Scratch requirement for [`par_dct_2d_with_stack`] and [`par_dct_2d_in_place_with_stack`].
+#[must_use]
+#[inline]
+pub fn par_dct_2d_scratch_req<F: Float>(plan: &DctPlan2D<F>) -> StackReq {
+    let (rows, cols) = plan.shape();
+
+    if rows == 1 || cols == 1 || rows * cols <= PAR_2D_SERIAL_THRESHOLD {
+        return plan.scratch_req();
+    }
+
+    let trans_stride = padded_trans_stride(rows);
+    StackReq::new::<F>(cols * trans_stride)
+}
+
+/// Execute a 2D DCT from `input` into `output` in parallel using caller-owned scratch.
+pub fn par_dct_2d_with_stack<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &DctPlan2D<F>,
+    input: &[F],
+    output: &mut [F],
+    stack: &mut MemStack,
+    opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    let (rows, cols) = plan.shape();
+    let total = rows * cols;
+
+    if input.len() != total {
+        return Err(FftError::LengthMismatch {
+            expected: total,
+            actual: input.len(),
+        }
+        .into());
+    }
+
+    if output.len() != total {
+        return Err(FftError::LengthMismatch {
+            expected: total,
+            actual: output.len(),
+        }
+        .into());
+    }
+
+    check_stack(stack, par_dct_2d_scratch_req(plan))?;
+    check_cancelled(&opts)?;
+
+    if rows == 1 || cols == 1 || total <= PAR_2D_SERIAL_THRESHOLD {
+        plan.process_with_stack(input, output, stack)?;
+        return Ok(());
+    }
+
+    let trans_stride = padded_trans_stride(rows);
+    let (transposed, _) = stack.make_uninit::<F>(cols * trans_stride);
+
+    par_dct_batch(scheduler, plan.row_plan(), input, output, opts.clone())?;
+
+    par_transpose_strided_uninit(
+        scheduler,
+        output,
+        cols,
+        transposed,
+        trans_stride,
+        rows,
+        cols,
+        opts.clone(),
+    )?;
+
+    // SAFETY: `par_transpose_strided_uninit` initialized `..rows` of every column.
+    unsafe {
+        par_dct_strided_uninit_rows(
+            scheduler,
+            plan.col_plan(),
+            transposed,
+            trans_stride,
+            opts.clone(),
+        )?;
+
+        par_transpose_strided_from_uninit(
+            scheduler,
+            transposed,
+            trans_stride,
+            output,
+            cols,
+            cols,
+            rows,
+            opts,
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Execute a 2D DCT in place on `data` in parallel using caller-owned scratch.
+pub fn par_dct_2d_in_place_with_stack<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &DctPlan2D<F>,
+    data: &mut [F],
+    stack: &mut MemStack,
+    opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    let (rows, cols) = plan.shape();
+    let total = rows * cols;
+
+    if data.len() != total {
+        return Err(FftError::LengthMismatch {
+            expected: total,
+            actual: data.len(),
+        }
+        .into());
+    }
+
+    check_stack(stack, par_dct_2d_scratch_req(plan))?;
+    check_cancelled(&opts)?;
+
+    if rows == 1 || cols == 1 || total <= PAR_2D_SERIAL_THRESHOLD {
+        plan.process_in_place_with_stack(data, stack)?;
+        return Ok(());
+    }
+
+    let row_plan = plan.row_plan();
+    scheduler
+        .dispatch(opts.clone())
+        .scratch(row_plan.in_place_scratch_req())
+        .for_each_chunks_mut(data, cols, |_, row, ctx| {
+            row_plan
+                .process_in_place_with_stack(row, ctx.stack)
+                .expect("scheduler guaranteed scratch and valid length");
+        })?;
+
+    let trans_stride = padded_trans_stride(rows);
+    let (transposed, _) = stack.make_uninit::<F>(cols * trans_stride);
+
+    par_transpose_strided_uninit(
+        scheduler,
+        data,
+        cols,
+        transposed,
+        trans_stride,
+        rows,
+        cols,
+        opts.clone(),
+    )?;
+
+    // SAFETY: `par_transpose_strided_uninit` initialized `..rows` of every column.
+    unsafe {
+        par_dct_strided_uninit_rows(
+            scheduler,
+            plan.col_plan(),
+            transposed,
+            trans_stride,
+            opts.clone(),
+        )?;
+
+        par_transpose_strided_from_uninit(
+            scheduler,
+            transposed,
+            trans_stride,
+            data,
+            cols,
+            cols,
+            rows,
+            opts,
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Execute a 2D DCT from `input` into `output` in parallel using a reusable [`FftWorkspace`].
+#[inline]
+pub fn par_dct_2d_with<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &DctPlan2D<F>,
+    input: &[F],
+    output: &mut [F],
+    workspace: &mut FftWorkspace,
+    opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    par_dct_2d_with_stack(
+        scheduler,
+        plan,
+        input,
+        output,
+        workspace.stack_for(par_dct_2d_scratch_req(plan)),
+        opts,
+    )
+}
+
+/// Execute a 2D DCT in place in parallel using a reusable [`FftWorkspace`].
+#[inline]
+pub fn par_dct_2d_in_place_with<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &DctPlan2D<F>,
+    data: &mut [F],
+    workspace: &mut FftWorkspace,
+    opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    par_dct_2d_in_place_with_stack(
+        scheduler,
+        plan,
+        data,
+        workspace.stack_for(par_dct_2d_scratch_req(plan)),
+        opts,
+    )
+}
+
+/// Execute a 2D DCT from `input` into `output` in parallel.
+pub fn par_dct_2d<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &DctPlan2D<F>,
+    input: &[F],
+    output: &mut [F],
+    opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    let mut mem = MemBuffer::new(par_dct_2d_scratch_req(plan));
+    par_dct_2d_with_stack(
+        scheduler,
+        plan,
+        input,
+        output,
+        MemStack::new(&mut mem),
+        opts,
+    )
+}
+
+/// Execute a 2D DCT in place in parallel.
+pub fn par_dct_2d_in_place<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &DctPlan2D<F>,
+    data: &mut [F],
+    opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    let mut mem = MemBuffer::new(par_dct_2d_scratch_req(plan));
+    par_dct_2d_in_place_with_stack(scheduler, plan, data, MemStack::new(&mut mem), opts)
+}
+
+/// Scratch requirement for [`par_dst_2d_with_stack`] and [`par_dst_2d_in_place_with_stack`].
+#[must_use]
+#[inline]
+pub fn par_dst_2d_scratch_req<F: Float>(plan: &DstPlan2D<F>) -> StackReq {
+    let (rows, cols) = plan.shape();
+
+    if rows == 1 || cols == 1 || rows * cols <= PAR_2D_SERIAL_THRESHOLD {
+        return plan.scratch_req();
+    }
+
+    let trans_stride = padded_trans_stride(rows);
+    StackReq::new::<F>(cols * trans_stride)
+}
+
+/// Execute a 2D DST from `input` into `output` in parallel using caller-owned scratch.
+pub fn par_dst_2d_with_stack<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &DstPlan2D<F>,
+    input: &[F],
+    output: &mut [F],
+    stack: &mut MemStack,
+    opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    let (rows, cols) = plan.shape();
+    let total = rows * cols;
+
+    if input.len() != total {
+        return Err(FftError::LengthMismatch {
+            expected: total,
+            actual: input.len(),
+        }
+        .into());
+    }
+
+    if output.len() != total {
+        return Err(FftError::LengthMismatch {
+            expected: total,
+            actual: output.len(),
+        }
+        .into());
+    }
+
+    check_stack(stack, par_dst_2d_scratch_req(plan))?;
+    check_cancelled(&opts)?;
+
+    if rows == 1 || cols == 1 || total <= PAR_2D_SERIAL_THRESHOLD {
+        plan.process_with_stack(input, output, stack)?;
+        return Ok(());
+    }
+
+    let trans_stride = padded_trans_stride(rows);
+    let (transposed, _) = stack.make_uninit::<F>(cols * trans_stride);
+
+    par_dst_batch(scheduler, plan.row_plan(), input, output, opts.clone())?;
+
+    par_transpose_strided_uninit(
+        scheduler,
+        output,
+        cols,
+        transposed,
+        trans_stride,
+        rows,
+        cols,
+        opts.clone(),
+    )?;
+
+    // SAFETY: `par_transpose_strided_uninit` initialized `..rows` of every column.
+    unsafe {
+        par_dst_strided_uninit_rows(
+            scheduler,
+            plan.col_plan(),
+            transposed,
+            trans_stride,
+            opts.clone(),
+        )?;
+
+        par_transpose_strided_from_uninit(
+            scheduler,
+            transposed,
+            trans_stride,
+            output,
+            cols,
+            cols,
+            rows,
+            opts,
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Execute a 2D DST in place on `data` in parallel using caller-owned scratch.
+pub fn par_dst_2d_in_place_with_stack<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &DstPlan2D<F>,
+    data: &mut [F],
+    stack: &mut MemStack,
+    opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    let (rows, cols) = plan.shape();
+    let total = rows * cols;
+
+    if data.len() != total {
+        return Err(FftError::LengthMismatch {
+            expected: total,
+            actual: data.len(),
+        }
+        .into());
+    }
+
+    check_stack(stack, par_dst_2d_scratch_req(plan))?;
+    check_cancelled(&opts)?;
+
+    if rows == 1 || cols == 1 || total <= PAR_2D_SERIAL_THRESHOLD {
+        plan.process_in_place_with_stack(data, stack)?;
+        return Ok(());
+    }
+
+    let row_plan = plan.row_plan();
+    scheduler
+        .dispatch(opts.clone())
+        .scratch(row_plan.in_place_scratch_req())
+        .for_each_chunks_mut(data, cols, |_, row, ctx| {
+            row_plan
+                .process_in_place_with_stack(row, ctx.stack)
+                .expect("scheduler guaranteed scratch and valid length");
+        })?;
+
+    let trans_stride = padded_trans_stride(rows);
+    let (transposed, _) = stack.make_uninit::<F>(cols * trans_stride);
+
+    par_transpose_strided_uninit(
+        scheduler,
+        data,
+        cols,
+        transposed,
+        trans_stride,
+        rows,
+        cols,
+        opts.clone(),
+    )?;
+
+    // SAFETY: `par_transpose_strided_uninit` initialized `..rows` of every column.
+    unsafe {
+        par_dst_strided_uninit_rows(
+            scheduler,
+            plan.col_plan(),
+            transposed,
+            trans_stride,
+            opts.clone(),
+        )?;
+
+        par_transpose_strided_from_uninit(
+            scheduler,
+            transposed,
+            trans_stride,
+            data,
+            cols,
+            cols,
+            rows,
+            opts,
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Execute a 2D DST from `input` into `output` in parallel using a reusable [`FftWorkspace`].
+#[inline]
+pub fn par_dst_2d_with<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &DstPlan2D<F>,
+    input: &[F],
+    output: &mut [F],
+    workspace: &mut FftWorkspace,
+    opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    par_dst_2d_with_stack(
+        scheduler,
+        plan,
+        input,
+        output,
+        workspace.stack_for(par_dst_2d_scratch_req(plan)),
+        opts,
+    )
+}
+
+/// Execute a 2D DST in place in parallel using a reusable [`FftWorkspace`].
+#[inline]
+pub fn par_dst_2d_in_place_with<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &DstPlan2D<F>,
+    data: &mut [F],
+    workspace: &mut FftWorkspace,
+    opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    par_dst_2d_in_place_with_stack(
+        scheduler,
+        plan,
+        data,
+        workspace.stack_for(par_dst_2d_scratch_req(plan)),
+        opts,
+    )
+}
+
+/// Execute a 2D DST from `input` into `output` in parallel.
+pub fn par_dst_2d<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &DstPlan2D<F>,
+    input: &[F],
+    output: &mut [F],
+    opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    let mut mem = MemBuffer::new(par_dst_2d_scratch_req(plan));
+    par_dst_2d_with_stack(
+        scheduler,
+        plan,
+        input,
+        output,
+        MemStack::new(&mut mem),
+        opts,
+    )
+}
+
+/// Execute a 2D DST in place in parallel.
+pub fn par_dst_2d_in_place<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &DstPlan2D<F>,
+    data: &mut [F],
+    opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    let mut mem = MemBuffer::new(par_dst_2d_scratch_req(plan));
+    par_dst_2d_in_place_with_stack(scheduler, plan, data, MemStack::new(&mut mem), opts)
 }

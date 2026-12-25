@@ -3,7 +3,7 @@ use std::mem::MaybeUninit;
 
 use broomstick_complex::Complex;
 use broomstick_core::Float;
-use furrier_core::{FftPlan, scale_slice};
+use furrier_core::{DctPlan, DstPlan, FftPlan, scale_slice};
 use gemmstone_scheduler::{DispatchOptions, WorkScheduler};
 
 use crate::ParallelFftError;
@@ -104,6 +104,68 @@ impl<'a, T: Copy> DisjointFibersMut<'a, T> {
         for (i, &val) in src.iter().enumerate() {
             // SAFETY: `i * plane_size + k < d0 * plane_size == slice.len()`.
             unsafe { *self.ptr.add(i * self.plane_size + k) = val };
+        }
+    }
+}
+
+/// Disjoint fiber access across an N-dimensional tensor viewed as `[outer, axis_len, inner]`.
+pub(crate) struct DisjointNdFibersMut<'a, T> {
+    ptr: *mut T,
+    outer: usize,
+    axis_len: usize,
+    inner: usize,
+    _marker: PhantomData<&'a mut [T]>,
+}
+
+// SAFETY: Each `(o, k)` pair (`o in 0..outer`, `k in 0..inner`) addresses strictly disjoint
+// elements `o * (axis_len * inner) + i * inner + k` for `i in 0..axis_len`.
+unsafe impl<T: Send> Sync for DisjointNdFibersMut<'_, T> {}
+
+impl<'a, T: Copy> DisjointNdFibersMut<'a, T> {
+    #[inline]
+    pub(crate) fn new(slice: &'a mut [T], outer: usize, axis_len: usize, inner: usize) -> Self {
+        assert_eq!(slice.len(), outer * axis_len * inner);
+
+        Self {
+            ptr: slice.as_mut_ptr(),
+            outer,
+            axis_len,
+            inner,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Gather fiber `(o, k)` into `dst[0..axis_len]`.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `o < self.outer`, `k < self.inner`, `dst.len() == self.axis_len`,
+    /// and exclusive access to fiber `(o, k)`.
+    #[inline]
+    pub(crate) unsafe fn gather(&self, o: usize, k: usize, dst: &mut [T]) {
+        debug_assert!(o < self.outer && k < self.inner && dst.len() == self.axis_len);
+        let base = o * (self.axis_len * self.inner) + k;
+
+        for (i, slot) in dst.iter_mut().enumerate() {
+            // SAFETY: `base + i * inner < outer * axis_len * inner == slice.len()`.
+            *slot = unsafe { *self.ptr.add(base + i * self.inner) };
+        }
+    }
+
+    /// Scatter `src[0..axis_len]` back to fiber `(o, k)`.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `o < self.outer`, `k < self.inner`, `src.len() == self.axis_len`,
+    /// and exclusive access to fiber `(o, k)`.
+    #[inline]
+    pub(crate) unsafe fn scatter(&self, o: usize, k: usize, src: &[T]) {
+        debug_assert!(o < self.outer && k < self.inner && src.len() == self.axis_len);
+        let base = o * (self.axis_len * self.inner) + k;
+
+        for (i, &val) in src.iter().enumerate() {
+            // SAFETY: `base + i * inner < outer * axis_len * inner == slice.len()`.
+            unsafe { *self.ptr.add(base + i * self.inner) = val };
         }
     }
 }
@@ -372,6 +434,64 @@ pub(crate) unsafe fn par_fft_strided_uninit_rows<F: Float>(
             if let Some(s) = scale {
                 scale_slice(row, s);
             }
+        })?;
+
+    Ok(())
+}
+
+/// Run a 1D DCT plan in parallel across the initialized prefix `..plan.len()` of every `stride`-spaced row.
+///
+/// # Safety
+/// For every `row in 0..num_rows`, `data[row * stride .. row * stride + plan.len()]` must be initialized.
+pub(crate) unsafe fn par_dct_strided_uninit_rows<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &DctPlan<F>,
+    data: &mut [MaybeUninit<F>],
+    stride: usize,
+    opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    let active_len = plan.len();
+    debug_assert!(stride >= active_len && data.len().is_multiple_of(stride));
+
+    scheduler
+        .dispatch(opts)
+        .scratch(plan.in_place_scratch_req())
+        .for_each_chunks_mut(data, stride, |_, raw, ctx| {
+            // SAFETY: caller guarantees the first `active_len` elements of each row are initialized.
+            let row =
+                unsafe { std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<F>(), active_len) };
+
+            plan.process_in_place_with_stack(row, ctx.stack)
+                .expect("scheduler guaranteed scratch and valid length");
+        })?;
+
+    Ok(())
+}
+
+/// Run a 1D DST plan in parallel across the initialized prefix `..plan.len()` of every `stride`-spaced row.
+///
+/// # Safety
+/// For every `row in 0..num_rows`, `data[row * stride .. row * stride + plan.len()]` must be initialized.
+pub(crate) unsafe fn par_dst_strided_uninit_rows<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &DstPlan<F>,
+    data: &mut [MaybeUninit<F>],
+    stride: usize,
+    opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    let active_len = plan.len();
+    debug_assert!(stride >= active_len && data.len().is_multiple_of(stride));
+
+    scheduler
+        .dispatch(opts)
+        .scratch(plan.in_place_scratch_req())
+        .for_each_chunks_mut(data, stride, |_, raw, ctx| {
+            // SAFETY: caller guarantees the first `active_len` elements of each row are initialized.
+            let row =
+                unsafe { std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<F>(), active_len) };
+
+            plan.process_in_place_with_stack(row, ctx.stack)
+                .expect("scheduler guaranteed scratch and valid length");
         })?;
 
     Ok(())

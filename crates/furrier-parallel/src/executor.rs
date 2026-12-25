@@ -1,8 +1,8 @@
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use furrier_core::{
-    DctPlan, Direction, DstPlan, FftError, FftPlan, FftPlan2D, FftPlan3D, FftWorkspace,
-    Normalization, RfftPlan, RfftPlan2D, RfftPlan3D,
+    DctPlan, DctPlan2D, Direction, DstPlan, DstPlan2D, FftError, FftPlan, FftPlan2D, FftPlan3D,
+    FftPlanNd, FftWorkspace, Normalization, RfftPlan, RfftPlan2D, RfftPlan3D, RfftPlanNd,
 };
 use gemmstone_scheduler::{DispatchOptions, WorkScheduler};
 
@@ -14,9 +14,15 @@ use crate::batch::{
 use crate::fft1d::{
     par_fft_1d, par_fft_1d_with, par_ifft_1d_normalized, par_ifft_1d_normalized_with,
 };
+use crate::grid_nd::{
+    par_fft_nd, par_fft_nd_with, par_ifft_nd_normalized, par_ifft_nd_normalized_with, par_irfft_nd,
+    par_irfft_nd_with, par_rfft_nd, par_rfft_nd_with,
+};
 use crate::grid2d::{
-    par_fft_2d, par_fft_2d_with, par_ifft_2d_normalized, par_ifft_2d_normalized_with, par_irfft_2d,
-    par_irfft_2d_with, par_rfft_2d, par_rfft_2d_with,
+    par_dct_2d, par_dct_2d_in_place, par_dct_2d_in_place_with, par_dct_2d_with, par_dst_2d,
+    par_dst_2d_in_place, par_dst_2d_in_place_with, par_dst_2d_with, par_fft_2d, par_fft_2d_with,
+    par_ifft_2d_normalized, par_ifft_2d_normalized_with, par_irfft_2d, par_irfft_2d_with,
+    par_rfft_2d, par_rfft_2d_with,
 };
 use crate::grid3d::{
     par_fft_3d, par_fft_3d_with, par_ifft_3d_normalized, par_ifft_3d_normalized_with, par_irfft_3d,
@@ -709,6 +715,320 @@ impl<'a> FftExecutor<'a> {
         }
     }
 
+    /// Execute a 2D DCT from `input` into `output`.
+    pub fn dct_2d<F: Float>(
+        &self,
+        plan: &DctPlan2D<F>,
+        input: &[F],
+        output: &mut [F],
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                let mut ws = FftWorkspace::new();
+                plan.process_with(input, output, &mut ws)?;
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => {
+                par_dct_2d(scheduler, plan, input, output, options.clone())
+            }
+        }
+    }
+
+    /// Execute a 2D DCT from `input` into `output` using a reusable [`FftWorkspace`].
+    pub fn dct_2d_with<F: Float>(
+        &self,
+        plan: &DctPlan2D<F>,
+        input: &[F],
+        output: &mut [F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                plan.process_with(input, output, workspace)?;
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => {
+                par_dct_2d_with(scheduler, plan, input, output, workspace, options.clone())
+            }
+        }
+    }
+
+    /// Execute a 2D DCT in place.
+    pub fn dct_2d_in_place<F: Float>(
+        &self,
+        plan: &DctPlan2D<F>,
+        data: &mut [F],
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                plan.process_in_place(data)?;
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => {
+                par_dct_2d_in_place(scheduler, plan, data, options.clone())
+            }
+        }
+    }
+
+    /// Execute a 2D DCT in place using a reusable [`FftWorkspace`].
+    pub fn dct_2d_in_place_with<F: Float>(
+        &self,
+        plan: &DctPlan2D<F>,
+        data: &mut [F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                plan.process_in_place_with(data, workspace)?;
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => {
+                par_dct_2d_in_place_with(scheduler, plan, data, workspace, options.clone())
+            }
+        }
+    }
+
+    /// Execute a 2D DST from `input` into `output`.
+    pub fn dst_2d<F: Float>(
+        &self,
+        plan: &DstPlan2D<F>,
+        input: &[F],
+        output: &mut [F],
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                let mut ws = FftWorkspace::new();
+                plan.process_with(input, output, &mut ws)?;
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => {
+                par_dst_2d(scheduler, plan, input, output, options.clone())
+            }
+        }
+    }
+
+    /// Execute a 2D DST from `input` into `output` using a reusable [`FftWorkspace`].
+    pub fn dst_2d_with<F: Float>(
+        &self,
+        plan: &DstPlan2D<F>,
+        input: &[F],
+        output: &mut [F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                plan.process_with(input, output, workspace)?;
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => {
+                par_dst_2d_with(scheduler, plan, input, output, workspace, options.clone())
+            }
+        }
+    }
+
+    /// Execute a 2D DST in place.
+    pub fn dst_2d_in_place<F: Float>(
+        &self,
+        plan: &DstPlan2D<F>,
+        data: &mut [F],
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                plan.process_in_place(data)?;
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => {
+                par_dst_2d_in_place(scheduler, plan, data, options.clone())
+            }
+        }
+    }
+
+    /// Execute a 2D DST in place using a reusable [`FftWorkspace`].
+    pub fn dst_2d_in_place_with<F: Float>(
+        &self,
+        plan: &DstPlan2D<F>,
+        data: &mut [F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                plan.process_in_place_with(data, workspace)?;
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => {
+                par_dst_2d_in_place_with(scheduler, plan, data, workspace, options.clone())
+            }
+        }
+    }
+
+    /// Execute an arbitrary-rank N-dimensional complex FFT in place.
+    pub fn fft_nd<F: Float>(
+        &self,
+        plan: &FftPlanNd<F>,
+        data: &mut [Complex<F>],
+        direction: Direction,
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                plan.process_in_place(data, direction)?;
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => {
+                par_fft_nd(scheduler, plan, data, direction, options.clone())
+            }
+        }
+    }
+
+    /// Execute an N-dimensional complex FFT in place using a reusable [`FftWorkspace`].
+    pub fn fft_nd_with<F: Float>(
+        &self,
+        plan: &FftPlanNd<F>,
+        data: &mut [Complex<F>],
+        direction: Direction,
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                plan.process_with(data, direction, workspace)?;
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => {
+                par_fft_nd_with(scheduler, plan, data, direction, workspace, options.clone())
+            }
+        }
+    }
+
+    /// Execute a normalized inverse N-dimensional complex FFT in place.
+    pub fn ifft_nd_normalized<F: Float>(
+        &self,
+        plan: &FftPlanNd<F>,
+        data: &mut [Complex<F>],
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                plan.inverse_normalized_in_place(data)?;
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => {
+                par_ifft_nd_normalized(scheduler, plan, data, options.clone())
+            }
+        }
+    }
+
+    /// Execute a normalized inverse N-dimensional complex FFT in place using [`FftWorkspace`].
+    pub fn ifft_nd_normalized_with<F: Float>(
+        &self,
+        plan: &FftPlanNd<F>,
+        data: &mut [Complex<F>],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                plan.inverse_normalized_with(data, workspace)?;
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => {
+                par_ifft_nd_normalized_with(scheduler, plan, data, workspace, options.clone())
+            }
+        }
+    }
+
+    /// Execute a forward N-dimensional real-to-complex FFT.
+    pub fn rfft_nd<F: Float>(
+        &self,
+        plan: &RfftPlanNd<F>,
+        input: &[F],
+        output: &mut [Complex<F>],
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                let mut ws = FftWorkspace::new();
+                plan.forward_with(input, output, &mut ws)?;
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => {
+                par_rfft_nd(scheduler, plan, input, output, options.clone())
+            }
+        }
+    }
+
+    /// Execute a forward N-dimensional real-to-complex FFT using a reusable [`FftWorkspace`].
+    pub fn rfft_nd_with<F: Float>(
+        &self,
+        plan: &RfftPlanNd<F>,
+        input: &[F],
+        output: &mut [Complex<F>],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                plan.forward_with(input, output, workspace)?;
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => {
+                par_rfft_nd_with(scheduler, plan, input, output, workspace, options.clone())
+            }
+        }
+    }
+
+    /// Execute an inverse N-dimensional complex-to-real FFT.
+    pub fn irfft_nd<F: Float>(
+        &self,
+        plan: &RfftPlanNd<F>,
+        spectrum: &[Complex<F>],
+        output: &mut [F],
+        normalization: Normalization,
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                let mut ws = FftWorkspace::new();
+                self.irfft_nd_with(plan, spectrum, output, normalization, &mut ws)
+            }
+            Self::Parallel { scheduler, options } => par_irfft_nd(
+                scheduler,
+                plan,
+                spectrum,
+                output,
+                normalization,
+                options.clone(),
+            ),
+        }
+    }
+
+    /// Execute an inverse N-dimensional complex-to-real FFT using a reusable [`FftWorkspace`].
+    pub fn irfft_nd_with<F: Float>(
+        &self,
+        plan: &RfftPlanNd<F>,
+        spectrum: &[Complex<F>],
+        output: &mut [F],
+        normalization: Normalization,
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                match normalization {
+                    Normalization::Normalized => {
+                        plan.inverse_normalized_with(spectrum, output, workspace)?
+                    }
+                    Normalization::Unnormalized => {
+                        plan.inverse_with(spectrum, output, workspace)?
+                    }
+                }
+
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => par_irfft_nd_with(
+                scheduler,
+                plan,
+                spectrum,
+                output,
+                normalization,
+                workspace,
+                options.clone(),
+            ),
+        }
+    }
+
     /// Compute Welch PSD either sequentially or in parallel using a precomputed [`furrier_spectral::WelchPlan`].
     #[cfg(feature = "spectral")]
     pub fn welch<F: Float>(
@@ -723,6 +1043,67 @@ impl<'a> FftExecutor<'a> {
                 scheduler,
                 plan,
                 samples,
+                sample_rate_hz,
+                options.clone(),
+            ),
+        }
+    }
+
+    /// Compute cross-spectral density `P_xy(f)` either sequentially or in parallel.
+    #[cfg(feature = "spectral")]
+    pub fn csd<F: Float>(
+        &self,
+        plan: &furrier_spectral::WelchPlan<F>,
+        x: &[F],
+        y: &[F],
+        sample_rate_hz: F,
+    ) -> Result<furrier_spectral::CsdReport<F>, ParallelFftError> {
+        match self {
+            Self::Seq => Ok(plan.csd(x, y, sample_rate_hz)?),
+            Self::Parallel { scheduler, options } => {
+                crate::spectral::par_csd(scheduler, plan, x, y, sample_rate_hz, options.clone())
+            }
+        }
+    }
+
+    /// Compute magnitude-squared coherence `C_xy(f)` either sequentially or in parallel.
+    #[cfg(feature = "spectral")]
+    pub fn coherence<F: Float>(
+        &self,
+        plan: &furrier_spectral::WelchPlan<F>,
+        x: &[F],
+        y: &[F],
+        sample_rate_hz: F,
+    ) -> Result<furrier_spectral::CoherenceReport<F>, ParallelFftError> {
+        match self {
+            Self::Seq => Ok(plan.coherence(x, y, sample_rate_hz)?),
+            Self::Parallel { scheduler, options } => crate::spectral::par_coherence(
+                scheduler,
+                plan,
+                x,
+                y,
+                sample_rate_hz,
+                options.clone(),
+            ),
+        }
+    }
+
+    /// Compute empirical transfer function `H(f) = P_xy(f) / P_xx(f)` either sequentially or in parallel.
+    #[cfg(feature = "spectral")]
+    pub fn tfestimate<F: Float>(
+        &self,
+        plan: &furrier_spectral::WelchPlan<F>,
+        x: &[F],
+        y: &[F],
+        sample_rate_hz: F,
+    ) -> Result<furrier_spectral::TransferFunctionReport<F>, ParallelFftError> {
+        match self {
+            Self::Seq => Ok(plan.tfestimate(x, y, sample_rate_hz)?),
+            Self::Parallel { scheduler, options } => crate::spectral::par_tfestimate(
+                scheduler,
+                plan,
+                x,
+                y,
                 sample_rate_hz,
                 options.clone(),
             ),

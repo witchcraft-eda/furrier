@@ -519,3 +519,237 @@ fn metal_zero_copy_shared_buffer_path_matches_host_path() {
         assert!((g - w).abs() < 1e-4);
     }
 }
+
+#[test]
+fn metal_3d_dct_dst_and_convolver_match_cpu_in_f32_and_ds() {
+    use furrier_core::{DctNorm, DctPlan, DctType, DstPlan, DstType, FftPlan3D, RfftPlan3D};
+    use furrier_metal::{
+        MetalConvolver, MetalDctPlan, MetalDstPlan, MetalFftPlan3D, MetalRfftPlan3D,
+    };
+
+    if require_or_skip_metal().is_none() {
+        return;
+    }
+
+    let mut ws = MetalWorkspace::new().unwrap();
+
+    // 1. 3D Complex & Real FFT in FP32 and Double-Single (pow2, mixed-radix, odd, degenerate)
+    for &(d0, d1, d2) in &[(1usize, 8usize, 12usize), (4, 6, 8), (5, 7, 9), (6, 8, 15)] {
+        let total = d0 * d1 * d2;
+        let in_f64: Vec<Complex64> = (0..total)
+            .map(|i| {
+                let t = (i as f64) + 0.3;
+                Complex64::new((t * 0.19).sin(), (t * 0.43).cos())
+            })
+            .collect();
+        let in_f32: Vec<Complex32> = in_f64
+            .iter()
+            .map(|z| Complex32::new(z.re as f32, z.im as f32))
+            .collect();
+
+        let cpu3 = FftPlan3D::<f64>::new(d0, d1, d2).unwrap();
+        let cpu3_fwd = cpu3.forward(&in_f64).unwrap();
+
+        let gpu3_ds = MetalFftPlan3D::<f64>::new(d0, d1, d2).unwrap();
+        let mut ds_buf = in_f64.clone();
+        gpu3_ds
+            .process_batch_with(
+                &mut ds_buf,
+                Direction::Forward,
+                Normalization::Unnormalized,
+                &mut ws,
+            )
+            .unwrap();
+        assert!(
+            rel_err_c64(&ds_buf, &cpu3_fwd) < 1e-11,
+            "Metal DS 3D fwd ({d0}x{d1}x{d2})"
+        );
+
+        gpu3_ds
+            .process_batch_with(
+                &mut ds_buf,
+                Direction::Inverse,
+                Normalization::Normalized,
+                &mut ws,
+            )
+            .unwrap();
+        assert!(
+            rel_err_c64(&ds_buf, &in_f64) < 1e-11,
+            "Metal DS 3D rt ({d0}x{d1}x{d2})"
+        );
+
+        let gpu3_f32 = MetalFftPlan3D::<f32>::new(d0, d1, d2).unwrap();
+        let cpu3_f32_fwd: Vec<Complex32> = cpu3_fwd
+            .iter()
+            .map(|z| Complex32::new(z.re as f32, z.im as f32))
+            .collect();
+        let f32_fwd = gpu3_f32.forward(&in_f32).unwrap();
+        assert!(
+            rel_err_c32(&f32_fwd, &cpu3_f32_fwd) < 1e-4,
+            "Metal f32 3D fwd ({d0}x{d1}x{d2})"
+        );
+
+        let f32_rt = gpu3_f32.inverse_normalized(&f32_fwd).unwrap();
+        assert!(
+            rel_err_c32(&f32_rt, &in_f32) < 1e-4,
+            "Metal f32 3D rt ({d0}x{d1}x{d2})"
+        );
+
+        // 3D RFFT / IRFFT (DS & f32)
+        let real_f64: Vec<f64> = in_f64.iter().map(|z| z.re).collect();
+        let real_f32: Vec<f32> = real_f64.iter().map(|&v| v as f32).collect();
+
+        let cpur3 = RfftPlan3D::<f64>::new(d0, d1, d2).unwrap();
+        let cpur3_fwd = cpur3.forward(&real_f64).unwrap();
+
+        let gpur3_ds = MetalRfftPlan3D::<f64>::new(d0, d1, d2).unwrap();
+        let gpur3_ds_fwd = gpur3_ds.forward(&real_f64).unwrap();
+        assert!(
+            rel_err_c64(&gpur3_ds_fwd, &cpur3_fwd) < 1e-11,
+            "Metal DS 3D rfft ({d0}x{d1}x{d2})"
+        );
+
+        let gpur3_ds_rt = gpur3_ds.inverse_normalized(&gpur3_ds_fwd).unwrap();
+        for (&g, &w) in gpur3_ds_rt.iter().zip(real_f64.iter()) {
+            assert!((g - w).abs() < 1e-10, "Metal DS 3D irfft ({d0}x{d1}x{d2})");
+        }
+
+        let gpur3_f32 = MetalRfftPlan3D::<f32>::new(d0, d1, d2).unwrap();
+        let gpur3_f32_fwd = gpur3_f32.forward(&real_f32).unwrap();
+        let gpur3_f32_rt = gpur3_f32.inverse_normalized(&gpur3_f32_fwd).unwrap();
+        for (&g, &w) in gpur3_f32_rt.iter().zip(real_f32.iter()) {
+            assert!((g - w).abs() < 1e-4, "Metal f32 3D irfft ({d0}x{d1}x{d2})");
+        }
+    }
+
+    // 2. GPU DCT-II / DCT-III & DST-II / DST-III (even, odd, prime, N=1; Unnormalized & Ortho; batched)
+    for &n in &[1usize, 7, 16, 25, 64] {
+        let batch = 4usize;
+        let inp_f64: Vec<f64> = (0..batch * n)
+            .map(|i| ((i as f64) * 0.27).sin() - 0.4 * ((i as f64) * 0.63).cos())
+            .collect();
+        let inp_f32: Vec<f32> = inp_f64.iter().map(|&v| v as f32).collect();
+
+        for norm in [DctNorm::Unnormalized, DctNorm::Ortho] {
+            for ty in [DctType::Type2, DctType::Type3] {
+                let cpu = DctPlan::<f64>::new(n, ty, norm).unwrap();
+                let mut cpu_out = vec![0.0_f64; batch * n];
+                for (i, o) in inp_f64.chunks_exact(n).zip(cpu_out.chunks_exact_mut(n)) {
+                    let y = cpu.process(i).unwrap();
+                    o.copy_from_slice(&y);
+                }
+
+                let gpu_ds = MetalDctPlan::<f64>::new(n, ty, norm).unwrap();
+                let mut ds_out = vec![0.0_f64; batch * n];
+                gpu_ds
+                    .process_batch_with(&inp_f64, &mut ds_out, &mut ws)
+                    .unwrap();
+
+                let max_ref = cpu_out.iter().fold(1.0_f64, |acc, &v| acc.max(v.abs()));
+                for (&g, &w) in ds_out.iter().zip(cpu_out.iter()) {
+                    assert!(
+                        (g - w).abs() <= 1e-10 * max_ref,
+                        "Metal DS DCT {ty:?} {norm:?} n={n}: got={g}, want={w}"
+                    );
+                }
+
+                let gpu_f32 = MetalDctPlan::<f32>::new(n, ty, norm).unwrap();
+                let mut f32_out = vec![0.0_f32; batch * n];
+                gpu_f32
+                    .process_batch_with(&inp_f32, &mut f32_out, &mut ws)
+                    .unwrap();
+                for (&g, &w) in f32_out.iter().zip(cpu_out.iter()) {
+                    assert!(
+                        ((g as f64) - w).abs() <= 2e-4 * max_ref,
+                        "Metal f32 DCT {ty:?} {norm:?} n={n}: got={g}, want={w}"
+                    );
+                }
+            }
+
+            for ty in [DstType::Type2, DstType::Type3] {
+                let cpu = DstPlan::<f64>::new(n, ty, norm).unwrap();
+                let mut cpu_out = vec![0.0_f64; batch * n];
+                for (i, o) in inp_f64.chunks_exact(n).zip(cpu_out.chunks_exact_mut(n)) {
+                    let y = cpu.process(i).unwrap();
+                    o.copy_from_slice(&y);
+                }
+
+                let gpu_ds = MetalDstPlan::<f64>::new(n, ty, norm).unwrap();
+                let mut ds_out = vec![0.0_f64; batch * n];
+                gpu_ds
+                    .process_batch_with(&inp_f64, &mut ds_out, &mut ws)
+                    .unwrap();
+
+                let max_ref = cpu_out.iter().fold(1.0_f64, |acc, &v| acc.max(v.abs()));
+                for (&g, &w) in ds_out.iter().zip(cpu_out.iter()) {
+                    assert!(
+                        (g - w).abs() <= 1e-10 * max_ref,
+                        "Metal DS DST {ty:?} {norm:?} n={n}: got={g}, want={w}"
+                    );
+                }
+
+                let gpu_f32 = MetalDstPlan::<f32>::new(n, ty, norm).unwrap();
+                let mut f32_out = vec![0.0_f32; batch * n];
+                gpu_f32
+                    .process_batch_with(&inp_f32, &mut f32_out, &mut ws)
+                    .unwrap();
+                for (&g, &w) in f32_out.iter().zip(cpu_out.iter()) {
+                    assert!(
+                        ((g as f64) - w).abs() <= 2e-4 * max_ref,
+                        "Metal f32 DST {ty:?} {norm:?} n={n}: got={g}, want={w}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. GPU Batched Convolver & Correlator (DS & f32) against exact direct sum oracles
+    let sig_len = 53usize;
+    let ker_len = 19usize;
+    let out_len = sig_len + ker_len - 1;
+    let batch = 5usize;
+
+    let ker_f64: Vec<f64> = (0..ker_len)
+        .map(|i| (-0.12 * (i as f64)).exp() * ((i as f64) * 0.5).cos())
+        .collect();
+    let ker_f32: Vec<f32> = ker_f64.iter().map(|&v| v as f32).collect();
+    let sigs_f64: Vec<f64> = (0..batch * sig_len)
+        .map(|i| ((i as f64) * 0.21).sin() + 0.5 * ((i as f64) * 0.57).cos())
+        .collect();
+    let sigs_f32: Vec<f32> = sigs_f64.iter().map(|&v| v as f32).collect();
+
+    let conv_ds = MetalConvolver::<f64>::new(sig_len, &ker_f64).unwrap();
+    let mut ds_conv = vec![0.0_f64; batch * out_len];
+    conv_ds
+        .convolve_batch_with(&sigs_f64, &mut ds_conv, &mut ws)
+        .unwrap();
+
+    let mut ds_corr = vec![0.0_f64; batch * out_len];
+    conv_ds
+        .correlate_batch_with(&sigs_f64, &mut ds_corr, &mut ws)
+        .unwrap();
+
+    let conv_f32 = MetalConvolver::<f32>::new(sig_len, &ker_f32).unwrap();
+    let mut f32_conv = vec![0.0_f32; batch * out_len];
+    conv_f32
+        .convolve_batch_with(&sigs_f32, &mut f32_conv, &mut ws)
+        .unwrap();
+
+    for b in 0..batch {
+        let s = &sigs_f64[b * sig_len..(b + 1) * sig_len];
+        for n in 0..out_len {
+            let mut exact_conv = 0.0_f64;
+            let mut exact_corr = 0.0_f64;
+            for k in 0..ker_len {
+                if n >= k && n - k < sig_len {
+                    exact_conv += s[n - k] * ker_f64[k];
+                    exact_corr += s[n - k] * ker_f64[ker_len - 1 - k];
+                }
+            }
+
+            assert!((ds_conv[b * out_len + n] - exact_conv).abs() < 1e-10);
+            assert!((ds_corr[b * out_len + n] - exact_corr).abs() < 1e-10);
+            assert!(((f32_conv[b * out_len + n] as f64) - exact_conv).abs() < 1e-4);
+        }
+    }
+}
