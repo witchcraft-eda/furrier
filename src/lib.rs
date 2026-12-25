@@ -129,7 +129,10 @@ pub mod prelude {
     };
 
     #[cfg(all(feature = "parallel", feature = "spectral"))]
-    pub use crate::parallel::{par_coherence, par_csd, par_stft, par_tfestimate, par_welch};
+    pub use crate::parallel::{
+        par_coherence, par_csd, par_stft, par_tfestimate, par_torus_fft_batch,
+        par_torus_ifft_batch, par_torus_nd_fft_batch, par_torus_nd_ifft_batch, par_welch,
+    };
 
     #[cfg(feature = "metal")]
     pub use crate::metal::{

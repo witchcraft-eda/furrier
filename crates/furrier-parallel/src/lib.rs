@@ -50,7 +50,10 @@ pub use grid3d::{
     par_rfft_3d, par_rfft_3d_scratch_req, par_rfft_3d_with, par_rfft_3d_with_stack,
 };
 #[cfg(feature = "spectral")]
-pub use spectral::{par_coherence, par_csd, par_stft, par_tfestimate, par_welch};
+pub use spectral::{
+    par_coherence, par_csd, par_stft, par_tfestimate, par_torus_fft_batch, par_torus_ifft_batch,
+    par_torus_nd_fft_batch, par_torus_nd_ifft_batch, par_welch,
+};
 
 /// Minimum single 1D FFT length to execute via multi-threaded Bailey 4-step / Bluestein.
 pub(crate) const PAR_1D_SINGLE_THRESHOLD: usize = 65_536;

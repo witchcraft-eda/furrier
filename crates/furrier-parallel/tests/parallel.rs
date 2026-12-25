@@ -620,3 +620,102 @@ fn parallel_2d_dct_dst_and_nd_transforms_match_serial() {
         assert!((a - b).abs() < 1e-11);
     }
 }
+
+#[cfg(feature = "spectral")]
+#[test]
+fn parallel_batched_torus_and_nd_torus_match_serial() {
+    use furrier_parallel::{
+        par_torus_fft_batch, par_torus_ifft_batch, par_torus_nd_fft_batch, par_torus_nd_ifft_batch,
+    };
+    use furrier_spectral::{
+        RealTorusPlan, RealTorusPlanNd, TorusConfig, TorusConfigNd, TorusTruncation,
+    };
+
+    let sched = WorkScheduler::global();
+    let opts = DispatchOptions::interactive();
+    let par_exec = FftExecutor::parallel(sched, opts.clone());
+    let seq_exec = FftExecutor::seq();
+
+    // 2-tone batch above parallel threshold
+    let torus = RealTorusPlan::<f64>::new(
+        TorusConfig::two_tone(1.0e9, 4, 1.001e9, 3, TorusTruncation::Diamond).with_oversample(2),
+    )
+    .unwrap();
+    let batch = 16usize;
+    let nt = torus.num_tones();
+    let ns = torus.num_samples();
+
+    let mut specs = vec![Complex64::new(0.0, 0.0); batch * nt];
+    for b in 0..batch {
+        specs[b * nt] = Complex64::new(0.5 + 0.1 * (b as f64), 0.0);
+        for t in 1..nt {
+            let phase = (b * nt + t) as f64;
+            specs[b * nt + t] = Complex64::new(
+                0.2 * (phase * 0.31).cos() / (t as f64),
+                -0.15 * (phase * 0.53).sin() / (t as f64),
+            );
+        }
+    }
+
+    let mut par_samples = vec![0.0_f64; batch * ns];
+    let mut seq_samples = vec![0.0_f64; batch * ns];
+    par_torus_ifft_batch(sched, &torus, &specs, &mut par_samples, opts.clone()).unwrap();
+    seq_exec
+        .torus_ifft_batch(&torus, &specs, &mut seq_samples)
+        .unwrap();
+
+    for (a, b) in par_samples.iter().zip(seq_samples.iter()) {
+        assert!((a - b).abs() < 1e-13);
+    }
+
+    let mut par_back = vec![Complex64::new(0.0, 0.0); batch * nt];
+    par_torus_fft_batch(sched, &torus, &par_samples, &mut par_back, opts.clone()).unwrap();
+
+    for (a, b) in par_back.iter().zip(specs.iter()) {
+        assert!((a.re - b.re).abs() < 1e-13 && (a.im - b.im).abs() < 1e-13);
+    }
+
+    // 3-tone RealTorusPlanNd batch via free functions and FftExecutor
+    let cfg_nd = TorusConfigNd::new(
+        vec![1.0e9, 1.01e9, 1.013e9],
+        vec![2, 2, 2],
+        TorusTruncation::Diamond,
+    )
+    .with_oversample(2);
+    let torus_nd = RealTorusPlanNd::<f64>::new(cfg_nd).unwrap();
+    let nt_nd = torus_nd.num_tones();
+    let ns_nd = torus_nd.num_samples();
+    let batch_nd = 8usize;
+
+    let mut specs_nd = vec![Complex64::new(0.0, 0.0); batch_nd * nt_nd];
+    for b in 0..batch_nd {
+        specs_nd[b * nt_nd] = Complex64::new(1.0 + 0.05 * (b as f64), 0.0);
+        for t in 1..nt_nd {
+            let phase = (b * nt_nd + t) as f64;
+            specs_nd[b * nt_nd + t] = Complex64::new(
+                0.1 * (phase * 0.41).sin() / (t as f64),
+                0.08 * (phase * 0.73).cos() / (t as f64),
+            );
+        }
+    }
+
+    let mut par_samp_nd = vec![0.0_f64; batch_nd * ns_nd];
+    let mut exec_samp_nd = vec![0.0_f64; batch_nd * ns_nd];
+    par_torus_nd_ifft_batch(sched, &torus_nd, &specs_nd, &mut par_samp_nd, opts.clone()).unwrap();
+    par_exec
+        .torus_nd_ifft_batch(&torus_nd, &specs_nd, &mut exec_samp_nd)
+        .unwrap();
+    assert_eq!(par_samp_nd, exec_samp_nd);
+
+    let mut back_nd = vec![Complex64::new(0.0, 0.0); batch_nd * nt_nd];
+    let mut seq_back_nd = vec![Complex64::new(0.0, 0.0); batch_nd * nt_nd];
+    par_torus_nd_fft_batch(sched, &torus_nd, &par_samp_nd, &mut back_nd, opts).unwrap();
+    seq_exec
+        .torus_nd_fft_batch(&torus_nd, &par_samp_nd, &mut seq_back_nd)
+        .unwrap();
+
+    for ((a, b), c) in back_nd.iter().zip(seq_back_nd.iter()).zip(specs_nd.iter()) {
+        assert!((a.re - b.re).abs() < 1e-13 && (a.im - b.im).abs() < 1e-13);
+        assert!((a.re - c.re).abs() < 1e-13 && (a.im - c.im).abs() < 1e-13);
+    }
+}

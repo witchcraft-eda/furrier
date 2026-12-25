@@ -3,17 +3,17 @@ use std::sync::Mutex;
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use broomstick_sum::{Accumulator, Neumaier};
-use furrier_core::StackReq;
+use furrier_core::{FftError, MemBuffer, MemStack, StackReq};
 use furrier_spectral::psd::{
     build_psd_freqs, compute_segment_power, segment_power_scratch_req, transform_real_segment,
 };
 use furrier_spectral::{
-    CoherenceReport, CsdReport, PsdReport, SpectralError, SpectrumScaling, SpectrumSides, StftPlan,
-    StftReport, TransferFunctionReport, WelchPlan,
+    CoherenceReport, CsdReport, PsdReport, RealTorusPlan, RealTorusPlanNd, SpectralError,
+    SpectrumScaling, SpectrumSides, StftPlan, StftReport, TransferFunctionReport, WelchPlan,
 };
 use gemmstone_scheduler::{DispatchOptions, WorkScheduler};
 
-use crate::{ParallelFftError, check_cancelled};
+use crate::{PAR_1D_SERIAL_THRESHOLD, ParallelFftError, check_cancelled};
 
 /// Parallel Welch PSD estimation over [`WorkScheduler`] using a precomputed [`WelchPlan`].
 ///
@@ -542,4 +542,267 @@ pub fn par_tfestimate<F: Float>(
         df: F::from_f64(df),
         segments: n_segments,
     })
+}
+
+/// Parallel batched inverse real torus synthesis (`batch * num_tones -> batch * num_samples`)
+/// for a 1-tone or 2-tone [`RealTorusPlan`].
+///
+/// Designed for Harmonic Balance residual and matrix-free Jacobian matvecs transforming
+/// multiple nonlinear-active circuit nodes simultaneously across worker threads.
+pub fn par_torus_ifft_batch<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &RealTorusPlan<F>,
+    specs: &[Complex<F>],
+    out_samples: &mut [F],
+    dispatch_opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    check_cancelled(&dispatch_opts)?;
+
+    let num_tones = plan.num_tones();
+    let num_samples = plan.num_samples();
+
+    if !specs.len().is_multiple_of(num_tones) {
+        return Err(FftError::BatchLengthMismatch {
+            stride: num_tones,
+            actual: specs.len(),
+        }
+        .into());
+    }
+
+    let batch = specs.len() / num_tones;
+    let expected_out = batch
+        .checked_mul(num_samples)
+        .ok_or(FftError::SizeOverflow)?;
+
+    if out_samples.len() != expected_out {
+        return Err(FftError::LengthMismatch {
+            expected: expected_out,
+            actual: out_samples.len(),
+        }
+        .into());
+    }
+
+    if batch == 0 {
+        return Ok(());
+    }
+
+    let req = plan.scratch_req();
+    if batch == 1 || expected_out < PAR_1D_SERIAL_THRESHOLD {
+        let mut mem = MemBuffer::new(req);
+        let stack = MemStack::new(&mut mem);
+
+        for (spec, out) in specs
+            .chunks_exact(num_tones)
+            .zip(out_samples.chunks_exact_mut(num_samples))
+        {
+            plan.ifft_real_with_stack(spec, out, stack)?;
+        }
+
+        return Ok(());
+    }
+
+    scheduler
+        .dispatch(dispatch_opts)
+        .scratch(req)
+        .for_each_chunks_mut(out_samples, num_samples, |b, out_slice, ctx| {
+            let spec = &specs[b * num_tones..(b + 1) * num_tones];
+            plan.ifft_real_with_stack(spec, out_slice, ctx.stack)
+                .expect("validated torus batch dimensions and scheduler scratch");
+        })?;
+
+    Ok(())
+}
+
+/// Parallel batched forward real torus analysis (`batch * num_samples -> batch * num_tones`)
+/// for a 1-tone or 2-tone [`RealTorusPlan`].
+pub fn par_torus_fft_batch<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &RealTorusPlan<F>,
+    samples: &[F],
+    out_specs: &mut [Complex<F>],
+    dispatch_opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    check_cancelled(&dispatch_opts)?;
+
+    let num_tones = plan.num_tones();
+    let num_samples = plan.num_samples();
+
+    if !samples.len().is_multiple_of(num_samples) {
+        return Err(FftError::BatchLengthMismatch {
+            stride: num_samples,
+            actual: samples.len(),
+        }
+        .into());
+    }
+
+    let batch = samples.len() / num_samples;
+    let expected_out = batch.checked_mul(num_tones).ok_or(FftError::SizeOverflow)?;
+
+    if out_specs.len() != expected_out {
+        return Err(FftError::LengthMismatch {
+            expected: expected_out,
+            actual: out_specs.len(),
+        }
+        .into());
+    }
+
+    if batch == 0 {
+        return Ok(());
+    }
+
+    let req = plan.scratch_req();
+    if batch == 1 || samples.len() < PAR_1D_SERIAL_THRESHOLD {
+        let mut mem = MemBuffer::new(req);
+        let stack = MemStack::new(&mut mem);
+
+        for (samp, spec) in samples
+            .chunks_exact(num_samples)
+            .zip(out_specs.chunks_exact_mut(num_tones))
+        {
+            plan.fft_real_with_stack(samp, spec, stack)?;
+        }
+
+        return Ok(());
+    }
+
+    scheduler
+        .dispatch(dispatch_opts)
+        .scratch(req)
+        .for_each_chunks_mut(out_specs, num_tones, |b, spec_slice, ctx| {
+            let samp = &samples[b * num_samples..(b + 1) * num_samples];
+            plan.fft_real_with_stack(samp, spec_slice, ctx.stack)
+                .expect("validated torus batch dimensions and scheduler scratch");
+        })?;
+
+    Ok(())
+}
+
+/// Parallel batched inverse N-dimensional real torus synthesis
+/// (`batch * num_tones -> batch * num_samples`) for an arbitrary-tone [`RealTorusPlanNd`].
+pub fn par_torus_nd_ifft_batch<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &RealTorusPlanNd<F>,
+    specs: &[Complex<F>],
+    out_samples: &mut [F],
+    dispatch_opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    check_cancelled(&dispatch_opts)?;
+
+    let num_tones = plan.num_tones();
+    let num_samples = plan.num_samples();
+
+    if !specs.len().is_multiple_of(num_tones) {
+        return Err(FftError::BatchLengthMismatch {
+            stride: num_tones,
+            actual: specs.len(),
+        }
+        .into());
+    }
+
+    let batch = specs.len() / num_tones;
+    let expected_out = batch
+        .checked_mul(num_samples)
+        .ok_or(FftError::SizeOverflow)?;
+
+    if out_samples.len() != expected_out {
+        return Err(FftError::LengthMismatch {
+            expected: expected_out,
+            actual: out_samples.len(),
+        }
+        .into());
+    }
+
+    if batch == 0 {
+        return Ok(());
+    }
+
+    let req = plan.scratch_req();
+    if batch == 1 || expected_out < PAR_1D_SERIAL_THRESHOLD {
+        let mut mem = MemBuffer::new(req);
+        let stack = MemStack::new(&mut mem);
+
+        for (spec, out) in specs
+            .chunks_exact(num_tones)
+            .zip(out_samples.chunks_exact_mut(num_samples))
+        {
+            plan.ifft_real_with_stack(spec, out, stack)?;
+        }
+
+        return Ok(());
+    }
+
+    scheduler
+        .dispatch(dispatch_opts)
+        .scratch(req)
+        .for_each_chunks_mut(out_samples, num_samples, |b, out_slice, ctx| {
+            let spec = &specs[b * num_tones..(b + 1) * num_tones];
+            plan.ifft_real_with_stack(spec, out_slice, ctx.stack)
+                .expect("validated ND torus batch dimensions and scheduler scratch");
+        })?;
+
+    Ok(())
+}
+
+/// Parallel batched forward N-dimensional real torus analysis
+/// (`batch * num_samples -> batch * num_tones`) for an arbitrary-tone [`RealTorusPlanNd`].
+pub fn par_torus_nd_fft_batch<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &RealTorusPlanNd<F>,
+    samples: &[F],
+    out_specs: &mut [Complex<F>],
+    dispatch_opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    check_cancelled(&dispatch_opts)?;
+
+    let num_tones = plan.num_tones();
+    let num_samples = plan.num_samples();
+
+    if !samples.len().is_multiple_of(num_samples) {
+        return Err(FftError::BatchLengthMismatch {
+            stride: num_samples,
+            actual: samples.len(),
+        }
+        .into());
+    }
+
+    let batch = samples.len() / num_samples;
+    let expected_out = batch.checked_mul(num_tones).ok_or(FftError::SizeOverflow)?;
+
+    if out_specs.len() != expected_out {
+        return Err(FftError::LengthMismatch {
+            expected: expected_out,
+            actual: out_specs.len(),
+        }
+        .into());
+    }
+
+    if batch == 0 {
+        return Ok(());
+    }
+
+    let req = plan.scratch_req();
+    if batch == 1 || samples.len() < PAR_1D_SERIAL_THRESHOLD {
+        let mut mem = MemBuffer::new(req);
+        let stack = MemStack::new(&mut mem);
+
+        for (samp, spec) in samples
+            .chunks_exact(num_samples)
+            .zip(out_specs.chunks_exact_mut(num_tones))
+        {
+            plan.fft_real_with_stack(samp, spec, stack)?;
+        }
+
+        return Ok(());
+    }
+
+    scheduler
+        .dispatch(dispatch_opts)
+        .scratch(req)
+        .for_each_chunks_mut(out_specs, num_tones, |b, spec_slice, ctx| {
+            let samp = &samples[b * num_samples..(b + 1) * num_samples];
+            plan.fft_real_with_stack(samp, spec_slice, ctx.stack)
+                .expect("validated ND torus batch dimensions and scheduler scratch");
+        })?;
+
+    Ok(())
 }

@@ -1139,4 +1139,220 @@ impl<'a> FftExecutor<'a> {
             }
         }
     }
+
+    /// Execute a contiguous batch of inverse 1-tone or 2-tone real torus transforms.
+    #[cfg(feature = "spectral")]
+    pub fn torus_ifft_batch<F: Float>(
+        &self,
+        plan: &furrier_spectral::RealTorusPlan<F>,
+        specs: &[Complex<F>],
+        out_samples: &mut [F],
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                let mut ws = FftWorkspace::new();
+                let num_tones = plan.num_tones();
+                let num_samples = plan.num_samples();
+
+                if !specs.len().is_multiple_of(num_tones) {
+                    return Err(FftError::BatchLengthMismatch {
+                        stride: num_tones,
+                        actual: specs.len(),
+                    }
+                    .into());
+                }
+
+                let batch = specs.len() / num_tones;
+                let expected_out = batch
+                    .checked_mul(num_samples)
+                    .ok_or(FftError::SizeOverflow)?;
+
+                if out_samples.len() != expected_out {
+                    return Err(FftError::LengthMismatch {
+                        expected: expected_out,
+                        actual: out_samples.len(),
+                    }
+                    .into());
+                }
+
+                let stack = ws.stack_for(plan.scratch_req());
+                for (spec, out) in specs
+                    .chunks_exact(num_tones)
+                    .zip(out_samples.chunks_exact_mut(num_samples))
+                {
+                    plan.ifft_real_with_stack(spec, out, stack)?;
+                }
+
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => crate::spectral::par_torus_ifft_batch(
+                scheduler,
+                plan,
+                specs,
+                out_samples,
+                options.clone(),
+            ),
+        }
+    }
+
+    /// Execute a contiguous batch of forward 1-tone or 2-tone real torus transforms.
+    #[cfg(feature = "spectral")]
+    pub fn torus_fft_batch<F: Float>(
+        &self,
+        plan: &furrier_spectral::RealTorusPlan<F>,
+        samples: &[F],
+        out_specs: &mut [Complex<F>],
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                let mut ws = FftWorkspace::new();
+                let num_tones = plan.num_tones();
+                let num_samples = plan.num_samples();
+
+                if !samples.len().is_multiple_of(num_samples) {
+                    return Err(FftError::BatchLengthMismatch {
+                        stride: num_samples,
+                        actual: samples.len(),
+                    }
+                    .into());
+                }
+
+                let batch = samples.len() / num_samples;
+                let expected_out = batch.checked_mul(num_tones).ok_or(FftError::SizeOverflow)?;
+
+                if out_specs.len() != expected_out {
+                    return Err(FftError::LengthMismatch {
+                        expected: expected_out,
+                        actual: out_specs.len(),
+                    }
+                    .into());
+                }
+
+                let stack = ws.stack_for(plan.scratch_req());
+                for (samp, spec) in samples
+                    .chunks_exact(num_samples)
+                    .zip(out_specs.chunks_exact_mut(num_tones))
+                {
+                    plan.fft_real_with_stack(samp, spec, stack)?;
+                }
+
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => crate::spectral::par_torus_fft_batch(
+                scheduler,
+                plan,
+                samples,
+                out_specs,
+                options.clone(),
+            ),
+        }
+    }
+
+    /// Execute a contiguous batch of inverse N-dimensional real torus transforms.
+    #[cfg(feature = "spectral")]
+    pub fn torus_nd_ifft_batch<F: Float>(
+        &self,
+        plan: &furrier_spectral::RealTorusPlanNd<F>,
+        specs: &[Complex<F>],
+        out_samples: &mut [F],
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                let mut ws = FftWorkspace::new();
+                let num_tones = plan.num_tones();
+                let num_samples = plan.num_samples();
+
+                if !specs.len().is_multiple_of(num_tones) {
+                    return Err(FftError::BatchLengthMismatch {
+                        stride: num_tones,
+                        actual: specs.len(),
+                    }
+                    .into());
+                }
+
+                let batch = specs.len() / num_tones;
+                let expected_out = batch
+                    .checked_mul(num_samples)
+                    .ok_or(FftError::SizeOverflow)?;
+
+                if out_samples.len() != expected_out {
+                    return Err(FftError::LengthMismatch {
+                        expected: expected_out,
+                        actual: out_samples.len(),
+                    }
+                    .into());
+                }
+
+                let stack = ws.stack_for(plan.scratch_req());
+                for (spec, out) in specs
+                    .chunks_exact(num_tones)
+                    .zip(out_samples.chunks_exact_mut(num_samples))
+                {
+                    plan.ifft_real_with_stack(spec, out, stack)?;
+                }
+
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => crate::spectral::par_torus_nd_ifft_batch(
+                scheduler,
+                plan,
+                specs,
+                out_samples,
+                options.clone(),
+            ),
+        }
+    }
+
+    /// Execute a contiguous batch of forward N-dimensional real torus transforms.
+    #[cfg(feature = "spectral")]
+    pub fn torus_nd_fft_batch<F: Float>(
+        &self,
+        plan: &furrier_spectral::RealTorusPlanNd<F>,
+        samples: &[F],
+        out_specs: &mut [Complex<F>],
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                let mut ws = FftWorkspace::new();
+                let num_tones = plan.num_tones();
+                let num_samples = plan.num_samples();
+
+                if !samples.len().is_multiple_of(num_samples) {
+                    return Err(FftError::BatchLengthMismatch {
+                        stride: num_samples,
+                        actual: samples.len(),
+                    }
+                    .into());
+                }
+
+                let batch = samples.len() / num_samples;
+                let expected_out = batch.checked_mul(num_tones).ok_or(FftError::SizeOverflow)?;
+
+                if out_specs.len() != expected_out {
+                    return Err(FftError::LengthMismatch {
+                        expected: expected_out,
+                        actual: out_specs.len(),
+                    }
+                    .into());
+                }
+
+                let stack = ws.stack_for(plan.scratch_req());
+                for (samp, spec) in samples
+                    .chunks_exact(num_samples)
+                    .zip(out_specs.chunks_exact_mut(num_tones))
+                {
+                    plan.fft_real_with_stack(samp, spec, stack)?;
+                }
+
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => crate::spectral::par_torus_nd_fft_batch(
+                scheduler,
+                plan,
+                samples,
+                out_specs,
+                options.clone(),
+            ),
+        }
+    }
 }
