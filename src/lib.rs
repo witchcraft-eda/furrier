@@ -24,7 +24,8 @@
 //! let _ = fft(&[Complex64::new(1.0, 0.0); 8]).unwrap();
 //! ```
 
-/// Core 1D/2D/3D complex FFT, real-to-complex FFT, DCT/DST, workspace, and planner types.
+/// Core 1D/2D/3D/ND complex FFT (AoS & split-complex SoA), real-to-complex FFT,
+/// 1D NUFFT (Types 1–3), CZT/Zoom-FFT, DCT/DST, workspace, and planner types.
 pub mod core {
     #[doc(inline)]
     pub use furrier_core::*;
@@ -46,7 +47,8 @@ pub mod parallel {
     pub use furrier_parallel::*;
 }
 
-/// Apple Silicon Metal GPU FP32 (`f32`) and ~48-bit double-single (`f64`) 1D/batched/2D/RFFT plans.
+/// Apple Silicon Metal GPU FP32 (`f32`) and ~48-bit double-single (`f64`) 1D/2D/3D FFT & RFFT,
+/// DCT/DST, convolution, STFT/Welch, Harmonic Balance torus, and composable command-graph plans.
 #[cfg(feature = "metal")]
 pub mod metal {
     #[doc(inline)]
@@ -59,11 +61,12 @@ pub use furrier_core::Planner;
 pub use furrier_core::{
     Complex, Complex32, Complex64, CztPlan, DctNorm, DctPlan, DctPlan2D, DctType, Direction,
     DstPlan, DstPlan2D, DstType, FftError, FftPlan, FftPlan2D, FftPlan3D, FftPlanNd, FftWorkspace,
-    Float, MemBuffer, MemStack, Normalization, RfftPlan, RfftPlan2D, RfftPlan3D, RfftPlanNd,
-    StackReq, czt, dct, dst, fft, fftfreq, fftfreq_hz, fftshift, fftshift_2d, fftshift_2d_view,
-    fftshift_3d, ifft, ifft_normalized, ifftshift, ifftshift_2d, ifftshift_2d_view, ifftshift_3d,
-    irfft, irfft_normalized, next_fast_len, rfft, rfftfreq, rfftfreq_hz, zoom_fft, zoom_fft_freqs,
-    zoom_fft_real,
+    Float, MemBuffer, MemStack, Normalization, NufftOptions, NufftPlan1D, RfftPlan, RfftPlan2D,
+    RfftPlan3D, RfftPlanNd, StackReq, czt, dct, dst, fft, fftfreq, fftfreq_hz, fftshift,
+    fftshift_2d, fftshift_2d_view, fftshift_3d, ifft, ifft_normalized, ifftshift, ifftshift_2d,
+    ifftshift_2d_view, ifftshift_3d, irfft, irfft_normalized, next_fast_len, nufft_mode_indices,
+    nufft1d1, nufft1d2, nufft1d3, nufft1d3_with_options, rfft, rfftfreq, rfftfreq_hz, zoom_fft,
+    zoom_fft_freqs, zoom_fft_real,
 };
 
 /// Convenient glob re-exports for enabled `furrier` features.
@@ -74,11 +77,12 @@ pub mod prelude {
     pub use crate::core::{
         Complex, Complex32, Complex64, CztPlan, DctNorm, DctPlan, DctPlan2D, DctType, Direction,
         DstPlan, DstPlan2D, DstType, FftError, FftPlan, FftPlan2D, FftPlan3D, FftPlanNd,
-        FftWorkspace, Float, MemBuffer, MemStack, Normalization, RfftPlan, RfftPlan2D, RfftPlan3D,
-        RfftPlanNd, StackReq, czt, dct, dst, fft, fftfreq, fftfreq_hz, fftshift, fftshift_2d,
-        fftshift_2d_view, fftshift_3d, ifft, ifft_normalized, ifftshift, ifftshift_2d,
-        ifftshift_2d_view, ifftshift_3d, irfft, irfft_normalized, next_fast_len, rfft, rfftfreq,
-        rfftfreq_hz, zoom_fft, zoom_fft_freqs, zoom_fft_real,
+        FftWorkspace, Float, MemBuffer, MemStack, Normalization, NufftOptions, NufftPlan1D,
+        RfftPlan, RfftPlan2D, RfftPlan3D, RfftPlanNd, StackReq, czt, dct, dst, fft, fftfreq,
+        fftfreq_hz, fftshift, fftshift_2d, fftshift_2d_view, fftshift_3d, ifft, ifft_normalized,
+        ifftshift, ifftshift_2d, ifftshift_2d_view, ifftshift_3d, irfft, irfft_normalized,
+        next_fast_len, nufft_mode_indices, nufft1d1, nufft1d2, nufft1d3, nufft1d3_with_options,
+        rfft, rfftfreq, rfftfreq_hz, zoom_fft, zoom_fft_freqs, zoom_fft_real,
     };
 
     #[cfg(feature = "spectral")]
@@ -137,7 +141,8 @@ pub mod prelude {
     #[cfg(feature = "metal")]
     pub use crate::metal::{
         MetalContext, MetalConvolver, MetalDctPlan, MetalDctPlan2D, MetalDstPlan, MetalDstPlan2D,
-        MetalFftPlan, MetalFftPlan2D, MetalFftPlan3D, MetalRfftPlan, MetalRfftPlan2D,
-        MetalRfftPlan3D, MetalScalar, MetalStftPlan, MetalWelchPlan, MetalWorkspace,
+        MetalFftGraph, MetalFftPlan, MetalFftPlan2D, MetalFftPlan3D, MetalRfftPlan,
+        MetalRfftPlan2D, MetalRfftPlan3D, MetalScalar, MetalStftPlan, MetalTorusPlan,
+        MetalTorusPlanNd, MetalTorusTruncation, MetalWelchPlan, MetalWorkspace,
     };
 }

@@ -16,6 +16,57 @@ fn root_core_prelude_round_trip() {
         assert!((g.re - w.re).abs() < 1e-12);
         assert!((g.im - w.im).abs() < 1e-12);
     }
+
+    // Split-complex (SoA) round-trip and agreement with interleaved FFT.
+    let plan64 = FftPlan::<f64>::new(64).unwrap();
+    let mut re: Vec<f64> = (0..64).map(|i| ((i as f64) * 0.31).sin()).collect();
+    let mut im: Vec<f64> = (0..64).map(|i| ((i as f64) * 0.17).cos()).collect();
+    let mut interleaved: Vec<Complex64> = re
+        .iter()
+        .zip(im.iter())
+        .map(|(&r, &i)| Complex64::new(r, i))
+        .collect();
+
+    plan64.forward_with(&mut interleaved, &mut ws).unwrap();
+    plan64
+        .forward_split_with(&mut re, &mut im, &mut ws)
+        .unwrap();
+
+    for (k, z) in interleaved.iter().enumerate() {
+        assert!((re[k] - z.re).abs() < 1e-12);
+        assert!((im[k] - z.im).abs() < 1e-12);
+    }
+
+    // 1D NUFFT Types 1, 2, and 3 via root prelude.
+    let nufft = NufftPlan1D::<f64>::new(16, NufftOptions::new(1e-11)).unwrap();
+    let x = [0.25_f64, -1.4, 2.75, 4.9];
+    let strengths = [
+        Complex64::new(1.0, -0.3),
+        Complex64::new(-0.4, 0.8),
+        Complex64::new(0.6, 0.2),
+        Complex64::new(-0.7, -0.5),
+    ];
+    let mut modes = vec![Complex64::ZERO; nufft.num_modes()];
+    nufft
+        .type1_with(&x, &strengths, &mut modes, Direction::Forward, &mut ws)
+        .unwrap();
+
+    let t1_oneshot = nufft1d1(&x, &strengths, 16, Direction::Forward, 1e-11).unwrap();
+    for (a, b) in modes.iter().zip(t1_oneshot.iter()) {
+        assert!((a.re - b.re).abs() < 1e-12 && (a.im - b.im).abs() < 1e-12);
+    }
+
+    let targets: Vec<f64> = nufft_mode_indices(16)
+        .into_iter()
+        .map(|k| k as f64)
+        .collect();
+    let t3 = nufft1d3(&x, &strengths, &targets, Direction::Forward, 1e-11).unwrap();
+    for (a, b) in modes.iter().zip(t3.iter()) {
+        assert!((a.re - b.re).abs() < 1e-10 && (a.im - b.im).abs() < 1e-10);
+    }
+
+    let t2 = nufft1d2(&x, &modes, Direction::Inverse, 1e-11).unwrap();
+    assert_eq!(t2.len(), x.len());
 }
 
 #[cfg(feature = "spectral")]
@@ -149,6 +200,109 @@ fn root_metal_prelude_matches_cpu_core() {
         let max_p = psd_cpu.values.iter().copied().fold(1.0_f64, f64::max);
         for (&a, &b) in psd_gpu.iter().zip(psd_cpu.values.iter()) {
             assert!((a - b).abs() <= 1e-10 * max_p);
+        }
+
+        // Verify MetalTorusPlan (2-tone Diamond) matches furrier-spectral::RealTorusPlan
+        let cpu_t2 = RealTorusPlan::<f64>::new(
+            TorusConfig::two_tone(1.0e9, 5, 1.07e9, 3, TorusTruncation::Diamond).with_oversample(2),
+        )
+        .unwrap();
+        let gpu_t2 =
+            MetalTorusPlan::<f64>::two_tone(1.0e9, 5, 1.07e9, 3, MetalTorusTruncation::Diamond, 2)
+                .unwrap();
+
+        assert_eq!(gpu_t2.tones(), cpu_t2.tones());
+        assert_eq!(gpu_t2.grid_shape(), cpu_t2.grid_shape());
+
+        let spec2: Vec<Complex64> = (0..cpu_t2.num_tones())
+            .map(|i| {
+                if i == 0 {
+                    Complex64::new(0.75, 0.0)
+                } else {
+                    Complex64::new(((i as f64) * 0.41).cos(), ((i as f64) * 0.29).sin())
+                }
+            })
+            .collect();
+
+        let samples_cpu2 = cpu_t2.ifft_real(&spec2).unwrap();
+        let samples_gpu2 = gpu_t2.ifft_real(&spec2).unwrap();
+        for (&a, &b) in samples_gpu2.iter().zip(samples_cpu2.iter()) {
+            assert!((a - b).abs() < 1e-10, "2-tone ifft mismatch: {a} vs {b}");
+        }
+
+        let back_cpu2 = cpu_t2.fft_real(&samples_cpu2).unwrap();
+        let back_gpu2 = gpu_t2.fft_real(&samples_gpu2).unwrap();
+        for (a, b) in back_gpu2.iter().zip(back_cpu2.iter()) {
+            assert!(
+                (a.re - b.re).abs() < 1e-10 && (a.im - b.im).abs() < 1e-10,
+                "2-tone fft mismatch: {a:?} vs {b:?}"
+            );
+        }
+
+        // Verify MetalTorusPlanNd (3-tone Box) matches furrier-spectral::RealTorusPlanNd
+        let freqs3 = [1.0e9, 1.13e9, 1.17e9];
+        let harms3 = [3, 2, 2];
+        let cpu_t3 = RealTorusPlanNd::<f64>::new(
+            TorusConfigNd::new(freqs3.to_vec(), harms3.to_vec(), TorusTruncation::Box)
+                .with_oversample(2),
+        )
+        .unwrap();
+        let gpu_t3 =
+            MetalTorusPlanNd::<f64>::new(&freqs3, &harms3, MetalTorusTruncation::Box, 2).unwrap();
+
+        assert_eq!(gpu_t3.num_tones(), cpu_t3.num_tones());
+        assert_eq!(gpu_t3.grid_shape(), cpu_t3.grid_shape());
+        for t in 0..cpu_t3.num_tones() {
+            assert_eq!(gpu_t3.tone_indices(t), cpu_t3.tone_indices(t));
+        }
+
+        let spec3: Vec<Complex64> = (0..cpu_t3.num_tones())
+            .map(|i| {
+                if i == 0 {
+                    Complex64::new(-0.35, 0.0)
+                } else {
+                    Complex64::new(((i as f64) * 0.19).sin(), ((i as f64) * 0.37).cos())
+                }
+            })
+            .collect();
+
+        let samples_cpu3 = cpu_t3.ifft_real(&spec3).unwrap();
+        let samples_gpu3 = gpu_t3.ifft_real(&spec3).unwrap();
+        for (&a, &b) in samples_gpu3.iter().zip(samples_cpu3.iter()) {
+            assert!((a - b).abs() < 1e-9, "3-tone ifft mismatch: {a} vs {b}");
+        }
+
+        // Verify MetalFftGraph fuses 3-tone IFFT -> FFT into a single command buffer.
+        let ctx = MetalContext::global().unwrap();
+        let mut spec_in_buf = ctx.alloc_shared::<[f32; 4]>(gpu_t3.num_tones()).unwrap();
+        let real_buf = ctx.alloc_shared::<[f32; 2]>(gpu_t3.num_samples()).unwrap();
+        let spec_out_buf = ctx.alloc_shared::<[f32; 4]>(gpu_t3.num_tones()).unwrap();
+        let scratch_buf = ctx.alloc_shared_bytes(gpu_t3.scratch_bytes(1)).unwrap();
+
+        {
+            let dst = spec_in_buf.as_mut_slice::<[f32; 4]>(gpu_t3.num_tones());
+            for (slot, &z) in dst.iter_mut().zip(spec3.iter()) {
+                let [rhi, rlo] = furrier::metal::f64_to_ds(z.re);
+                let [ihi, ilo] = furrier::metal::f64_to_ds(z.im);
+                *slot = [rhi, rlo, ihi, ilo];
+            }
+        }
+
+        let mut graph = MetalFftGraph::with_context(ctx);
+        gpu_t3
+            .encode_ifft_shared(&spec_in_buf, &real_buf, &scratch_buf, 1, &mut graph)
+            .unwrap();
+        gpu_t3
+            .encode_fft_shared(&real_buf, &spec_out_buf, &scratch_buf, 1, &mut graph)
+            .unwrap();
+        // SAFETY: No CPU slices borrow these shared buffers during GPU execution.
+        unsafe { graph.execute().unwrap() };
+
+        let got_ds = spec_out_buf.as_slice::<[f32; 4]>(gpu_t3.num_tones());
+        for (slot, &want) in got_ds.iter().zip(spec3.iter()) {
+            let re = furrier::metal::ds_to_f64([slot[0], slot[1]]);
+            let im = furrier::metal::ds_to_f64([slot[2], slot[3]]);
+            assert!((re - want.re).abs() < 1e-9 && (im - want.im).abs() < 1e-9);
         }
     }
 }

@@ -474,14 +474,15 @@ fn run_bench_suite(suite: Suite, min_time: Duration, out: &mut Vec<BenchRow>) {
     bench_2d_c2c_f64(suite, min_time, out);
     bench_batched_c2c(suite, min_time, out);
     bench_metal_shared_extra(suite, min_time, out);
+    bench_nufft_1d(suite, min_time, out);
 }
 
 fn bench_1d_c2c_f64(suite: Suite, min_time: Duration, out: &mut Vec<BenchRow>) {
     println!("## 3. Performance: 1D Complex-to-Complex f64 (`mflops = 5 N log2(N) / us`)");
     println!(
-        "| Problem | furrier (us / Mf) | fftw3-est (us / Mf) | fftw3-meas (us / Mf) | pocketfft (us / Mf) | vDSP-split (us / Mf) | furrier / fftw-meas |"
+        "| Problem | furrier (us / Mf) | furrier-split (us / Mf) | fftw3-est (us / Mf) | fftw3-meas (us / Mf) | pocketfft (us / Mf) | vDSP-split (us / Mf) | furrier / fftw-meas |"
     );
-    println!("|---|---:|---:|---:|---:|---:|---:|");
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|");
 
     let sizes: &[(&str, usize)] = match suite {
         Suite::Quick => &[
@@ -554,7 +555,7 @@ fn bench_1d_c2c_f64(suite: Suite, min_time: Duration, out: &mut Vec<BenchRow>) {
         let label = format!("{kind}:{n}");
         let input = oracle::rand_complex64(n, 0x1111_u64 ^ (n as u64));
 
-        // furrier
+        // furrier AoS + split-complex SoA
         let plan = FftPlan::<f64>::new(n).unwrap();
         let mut mem = MemBuffer::new(plan.scratch_req());
         let mut buf = input.clone();
@@ -563,6 +564,19 @@ fn bench_1d_c2c_f64(suite: Suite, min_time: Duration, out: &mut Vec<BenchRow>) {
                 .unwrap();
         });
         let mf_fur = mflops_complex(n, us_fur);
+
+        let mut split_mem = MemBuffer::new(plan.split_scratch_req());
+        let mut re_split: Vec<f64> = input.iter().map(|z| z.re).collect();
+        let mut im_split: Vec<f64> = input.iter().map(|z| z.im).collect();
+        let us_split = measure_us(min_time, || {
+            plan.forward_split_with_stack(
+                black_box(&mut re_split),
+                black_box(&mut im_split),
+                MemStack::new(&mut split_mem),
+            )
+            .unwrap();
+        });
+        let mf_split = mflops_complex(n, us_split);
 
         // fftw3 estimate + measure
         #[cfg(has_fftw3)]
@@ -612,8 +626,9 @@ fn bench_1d_c2c_f64(suite: Suite, min_time: Duration, out: &mut Vec<BenchRow>) {
         };
 
         println!(
-            "| {label:<12} | {} | {} | {} | {} | {} | {} |",
+            "| {label:<12} | {} | {} | {} | {} | {} | {} | {} |",
             fmt_cell(Some((us_fur, mf_fur))),
+            fmt_cell(Some((us_split, mf_split))),
             fmt_cell(us_fe.is_finite().then_some((us_fe, mf_fe))),
             fmt_cell(us_fm.is_finite().then_some((us_fm, mf_fm))),
             fmt_cell(us_pf.is_finite().then_some((us_pf, mf_pf))),
@@ -624,6 +639,15 @@ fn bench_1d_c2c_f64(suite: Suite, min_time: Duration, out: &mut Vec<BenchRow>) {
         );
 
         push_bench(out, "c2c-1d-f64", &label, "furrier", us_fur, mf_fur, ratio);
+        push_bench(
+            out,
+            "c2c-1d-f64",
+            &label,
+            "furrier-split",
+            us_split,
+            mf_split,
+            us_fm.is_finite().then_some(us_fm / us_split),
+        );
         if us_fe.is_finite() {
             push_bench(out, "c2c-1d-f64", &label, "fftw3-est", us_fe, mf_fe, Some(us_fm / us_fe));
             push_bench(out, "c2c-1d-f64", &label, "fftw3-meas", us_fm, mf_fm, Some(1.0));
@@ -643,9 +667,9 @@ fn bench_1d_c2c_f64(suite: Suite, min_time: Duration, out: &mut Vec<BenchRow>) {
 fn bench_1d_c2c_f32(suite: Suite, min_time: Duration, out: &mut Vec<BenchRow>) {
     println!("## 4. Performance: 1D Complex-to-Complex f32 (`mflops = 5 N log2(N) / us`)");
     println!(
-        "| Problem | furrier-f32 (us / Mf) | fftw3f-meas (us / Mf) | pocketfft-f32 (us / Mf) | vDSP-f32 (us / Mf) | furrier / fftw3f |"
+        "| Problem | furrier-f32 (us / Mf) | furrier-split (us / Mf) | fftw3f-meas (us / Mf) | pocketfft-f32 (us / Mf) | vDSP-f32 (us / Mf) | furrier / fftw3f |"
     );
-    println!("|---|---:|---:|---:|---:|---:|");
+    println!("|---|---:|---:|---:|---:|---:|---:|");
 
     let sizes: &[(&str, usize)] = match suite {
         Suite::Quick => &[("pow2", 256), ("pow2", 1024), ("pow2", 4096), ("smooth", 1000)],
@@ -688,6 +712,19 @@ fn bench_1d_c2c_f32(suite: Suite, min_time: Duration, out: &mut Vec<BenchRow>) {
         });
         let mf_fur = mflops_complex(n, us_fur);
 
+        let mut split_mem = MemBuffer::new(plan.split_scratch_req());
+        let mut re_split: Vec<f32> = input.iter().map(|z| z.re).collect();
+        let mut im_split: Vec<f32> = input.iter().map(|z| z.im).collect();
+        let us_split = measure_us(min_time, || {
+            plan.forward_split_with_stack(
+                black_box(&mut re_split),
+                black_box(&mut im_split),
+                MemStack::new(&mut split_mem),
+            )
+            .unwrap();
+        });
+        let mf_split = mflops_complex(n, us_split);
+
         #[cfg(has_fftw3)]
         let (us_fm, mf_fm) = {
             let pm = backends::fftw3::Plan1DF32::new_in_place(n, backends::fftw3::FFTW_MEASURE);
@@ -725,8 +762,9 @@ fn bench_1d_c2c_f32(suite: Suite, min_time: Duration, out: &mut Vec<BenchRow>) {
 
         let ratio = us_fm.is_finite().then_some(us_fm / us_fur);
         println!(
-            "| {label:<12} | {} | {} | {} | {} | {} |",
+            "| {label:<12} | {} | {} | {} | {} | {} | {} |",
             fmt_cell(Some((us_fur, mf_fur))),
+            fmt_cell(Some((us_split, mf_split))),
             fmt_cell(us_fm.is_finite().then_some((us_fm, mf_fm))),
             fmt_cell(us_pf.is_finite().then_some((us_pf, mf_pf))),
             fmt_cell(vdsp_res),
@@ -734,6 +772,15 @@ fn bench_1d_c2c_f32(suite: Suite, min_time: Duration, out: &mut Vec<BenchRow>) {
         );
 
         push_bench(out, "c2c-1d-f32", &label, "furrier-f32", us_fur, mf_fur, ratio);
+        push_bench(
+            out,
+            "c2c-1d-f32",
+            &label,
+            "furrier-split-f32",
+            us_split,
+            mf_split,
+            us_fm.is_finite().then_some(us_fm / us_split),
+        );
         if us_fm.is_finite() {
             push_bench(out, "c2c-1d-f32", &label, "fftw3f-meas", us_fm, mf_fm, Some(1.0));
         }
@@ -1268,6 +1315,210 @@ fn bench_metal_shared_extra(suite: Suite, min_time: Duration, out: &mut Vec<Benc
         println!("| metal-welch-f32 | {:<10} | {} |", "262k/1024", fmt_cell(Some((us_w, mf_w))));
         push_bench(out, "metal-welch-f32", "262k/1024", "furrier-metal-welch-shared", us_w, mf_w, None);
     }
+
+    // MetalFftGraph fused 2-op (Forward + Inverse Normalized) in 1 command buffer vs 2 separate
+    {
+        let (batch, n) = (256usize, 1024usize);
+        let plan = MetalFftPlan::<f32>::new(n).unwrap();
+        let mut shared = ctx.alloc_shared::<[f32; 2]>(batch * n).unwrap();
+        let sb = plan.scratch_bytes(batch);
+        let mut scratch = (sb > 0).then(|| ctx.alloc_shared_bytes(sb).unwrap());
+
+        let us_sep = measure_us(min_time, || {
+            plan.process_shared(
+                &mut shared,
+                scratch.as_mut(),
+                batch,
+                Direction::Forward,
+                Normalization::Unnormalized,
+            )
+            .unwrap();
+            plan.process_shared(
+                &mut shared,
+                scratch.as_mut(),
+                batch,
+                Direction::Inverse,
+                Normalization::Normalized,
+            )
+            .unwrap();
+        });
+        let mf_sep = 2.0 * mflops_batch(batch, n, us_sep);
+
+        let mut graph = MetalFftGraph::with_context(ctx);
+        plan.encode_shared(
+            &shared,
+            scratch.as_ref(),
+            batch,
+            Direction::Forward,
+            Normalization::Unnormalized,
+            &mut graph,
+        )
+        .unwrap();
+        plan.encode_shared(
+            &shared,
+            scratch.as_ref(),
+            batch,
+            Direction::Inverse,
+            Normalization::Normalized,
+            &mut graph,
+        )
+        .unwrap();
+
+        let us_graph = measure_us(min_time, || {
+            // SAFETY: No CPU slices borrow `shared` or `scratch` during GPU execution.
+            unsafe { graph.execute().unwrap() };
+        });
+        let mf_graph = 2.0 * mflops_batch(batch, n, us_graph);
+
+        println!(
+            "| metal-2op-sep   | {:<10} | {} |",
+            "256x1024",
+            fmt_cell(Some((us_sep, mf_sep)))
+        );
+        println!(
+            "| metal-graph-f32 | {:<10} | {} |",
+            "256x1024",
+            fmt_cell(Some((us_graph, mf_graph)))
+        );
+        push_bench(out, "metal-graph-f32", "256x1024-sep", "furrier-metal-2op-sep", us_sep, mf_sep, None);
+        push_bench(out, "metal-graph-f32", "256x1024-fused", "furrier-metal-graph", us_graph, mf_graph, Some(us_sep / us_graph));
+    }
+
+    // Metal GPU Harmonic Balance Torus (2-tone & 3-tone batched in ~48-bit DS)
+    {
+        let batch = 64usize;
+        let t2 = MetalTorusPlan::<f64>::two_tone(
+            1.0e9,
+            7,
+            1.07e9,
+            5,
+            MetalTorusTruncation::Box,
+            2,
+        )
+        .unwrap();
+        let spec_buf = ctx.alloc_shared::<[f32; 4]>(batch * t2.num_tones()).unwrap();
+        let real_buf = ctx.alloc_shared::<[f32; 2]>(batch * t2.num_samples()).unwrap();
+        let spec_out = ctx.alloc_shared::<[f32; 4]>(batch * t2.num_tones()).unwrap();
+        let scratch = ctx.alloc_shared_bytes(t2.scratch_bytes(batch)).unwrap();
+
+        let mut graph = MetalFftGraph::with_context(ctx);
+        t2.encode_ifft_shared(&spec_buf, &real_buf, &scratch, batch, &mut graph)
+            .unwrap();
+        t2.encode_fft_shared(&real_buf, &spec_out, &scratch, batch, &mut graph)
+            .unwrap();
+        let us_t2 = measure_us(min_time, || {
+            // SAFETY: No CPU slices borrow these shared buffers during GPU execution.
+            unsafe { graph.execute().unwrap() };
+        });
+        let mf_t2 = 2.0 * 2.5 * (batch as f64) * (t2.num_samples() as f64) * (t2.num_samples() as f64).log2() / us_t2;
+        let label2 = format!("64x{}x{}", t2.grid_shape().0, t2.grid_shape().1);
+        println!(
+            "| metal-torus2-ds | {label2:<10} | {} |",
+            fmt_cell(Some((us_t2, mf_t2)))
+        );
+        push_bench(out, "metal-torus2-ds", &label2, "furrier-metal-torus2d-ds", us_t2, mf_t2, None);
+
+        let t3 = MetalTorusPlanNd::<f64>::new(
+            &[1.0e9, 1.13e9, 1.17e9],
+            &[5, 3, 3],
+            MetalTorusTruncation::Diamond,
+            2,
+        )
+        .unwrap();
+        let spec3_buf = ctx.alloc_shared::<[f32; 4]>(batch * t3.num_tones()).unwrap();
+        let real3_buf = ctx.alloc_shared::<[f32; 2]>(batch * t3.num_samples()).unwrap();
+        let spec3_out = ctx.alloc_shared::<[f32; 4]>(batch * t3.num_tones()).unwrap();
+        let scratch3 = ctx.alloc_shared_bytes(t3.scratch_bytes(batch)).unwrap();
+
+        let mut graph3 = MetalFftGraph::with_context(ctx);
+        t3.encode_ifft_shared(&spec3_buf, &real3_buf, &scratch3, batch, &mut graph3)
+            .unwrap();
+        t3.encode_fft_shared(&real3_buf, &spec3_out, &scratch3, batch, &mut graph3)
+            .unwrap();
+        let us_t3 = measure_us(min_time, || {
+            // SAFETY: No CPU slices borrow these shared buffers during GPU execution.
+            unsafe { graph3.execute().unwrap() };
+        });
+        let mf_t3 = 2.0 * 2.5 * (batch as f64) * (t3.num_samples() as f64) * (t3.num_samples() as f64).log2() / us_t3;
+        let gs = t3.grid_shape();
+        let label3 = format!("64x{}x{}x{}", gs[0], gs[1], gs[2]);
+        println!(
+            "| metal-torus3-ds | {label3:<10} | {} |",
+            fmt_cell(Some((us_t3, mf_t3)))
+        );
+        push_bench(out, "metal-torus3-ds", &label3, "furrier-metal-torus3d-ds", us_t3, mf_t3, None);
+    }
+    println!();
+}
+
+fn bench_nufft_1d(suite: Suite, min_time: Duration, out: &mut Vec<BenchRow>) {
+    println!("## 9. Performance: 1D NUFFT Types 1, 2, and 3 (f64)");
+    println!("| Variant | Problem | Tolerance | Latency (us) | Throughput (Mpts/s) |");
+    println!("|---|---|---:|---:|---:|");
+
+    let cases: &[(usize, usize, f64)] = match suite {
+        Suite::Quick => &[(1024, 4096, 1e-6), (1024, 4096, 1e-12)],
+        Suite::Standard | Suite::Full => &[
+            (1024, 10_000, 1e-6),
+            (1024, 10_000, 1e-9),
+            (1024, 10_000, 1e-12),
+        ],
+    };
+
+    for &(n_modes, n_pts, tol) in cases {
+        let x: Vec<f64> = (0..n_pts)
+            .map(|i| -std::f64::consts::PI + std::f64::consts::TAU * (((i * 2654435761) & 0xFFFF) as f64) / 65536.0)
+            .collect();
+        let strengths = oracle::rand_complex64(n_pts, 0x9999_u64 ^ (n_pts as u64));
+        let modes_in = oracle::rand_complex64(n_modes, 0x8888_u64 ^ (n_modes as u64));
+
+        let plan = NufftPlan1D::<f64>::new(n_modes, NufftOptions::new(tol)).unwrap();
+        let mut ws = FftWorkspace::new();
+        let mut out_modes = vec![Complex64::ZERO; n_modes];
+        let mut out_pts = vec![Complex64::ZERO; n_pts];
+
+        let us_t1 = measure_us(min_time, || {
+            plan.type1_with(
+                black_box(&x),
+                black_box(&strengths),
+                black_box(&mut out_modes),
+                Direction::Forward,
+                &mut ws,
+            )
+            .unwrap();
+        });
+        let mpts_t1 = (n_pts as f64) / us_t1;
+        let label = format!("M={n_pts},N={n_modes}");
+        println!("| nufft1d1 | {label:<14} | {tol:.0e} | {us_t1:10.2} | {mpts_t1:10.2} |");
+        push_bench(out, "nufft-1d-f64", &format!("t1:{label}:{tol:.0e}"), "furrier-nufft", us_t1, mpts_t1, None);
+
+        let us_t2 = measure_us(min_time, || {
+            plan.type2_with(
+                black_box(&x),
+                black_box(&modes_in),
+                black_box(&mut out_pts),
+                Direction::Inverse,
+                &mut ws,
+            )
+            .unwrap();
+        });
+        let mpts_t2 = (n_pts as f64) / us_t2;
+        println!("| nufft1d2 | {label:<14} | {tol:.0e} | {us_t2:10.2} | {mpts_t2:10.2} |");
+        push_bench(out, "nufft-1d-f64", &format!("t2:{label}:{tol:.0e}"), "furrier-nufft", us_t2, mpts_t2, None);
+    }
+
+    // Type 3
+    let m3 = 1024usize;
+    let x3: Vec<f64> = (0..m3).map(|i| -5.0 + 10.0 * (i as f64) / (m3 as f64)).collect();
+    let s3: Vec<f64> = (0..m3).map(|i| -12.0 + 24.0 * ((i as f64) / (m3 as f64)).powi(2)).collect();
+    let c3 = oracle::rand_complex64(m3, 0x7777_u64);
+    let us_t3 = measure_us(min_time, || {
+        let res = nufft1d3(black_box(&x3), black_box(&c3), black_box(&s3), Direction::Forward, 1e-9).unwrap();
+        black_box(res);
+    });
+    let mpts_t3 = (m3 as f64) / us_t3;
+    println!("| nufft1d3 | {:<14} | 1e-9 | {us_t3:10.2} | {mpts_t3:10.2} |", "M=1024,K=1024");
+    push_bench(out, "nufft-1d-f64", "t3:M=1024,K=1024:1e-9", "furrier-nufft", us_t3, mpts_t3, None);
     println!();
 }
 
