@@ -10,6 +10,7 @@ use alloc::string::String;
 mod czt;
 mod dct;
 mod kernels;
+mod nufft;
 mod plan1d;
 mod plan2d;
 mod plan3d;
@@ -27,6 +28,10 @@ pub use dyn_stack::{MemBuffer, MemStack, StackReq};
 
 pub use czt::{CztPlan, zoom_fft_freqs};
 pub use dct::{DctNorm, DctPlan, DctPlan2D, DctType, DstPlan, DstPlan2D, DstType};
+pub use nufft::{
+    NufftOptions, NufftPlan1D, nufft_mode_indices, nufft1d1, nufft1d2, nufft1d3,
+    nufft1d3_with_options,
+};
 pub use plan_nd::{FftPlanNd, RfftPlanNd};
 pub use plan1d::FftPlan;
 pub use plan2d::{FftPlan2D, RfftPlan2D, transpose_tiled};
