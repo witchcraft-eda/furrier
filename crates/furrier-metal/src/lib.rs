@@ -22,7 +22,10 @@ pub use cauldrun_metal::{
 
 pub use conv::MetalConvolver;
 pub use dct::{MetalDctPlan, MetalDctPlan2D, MetalDstPlan, MetalDstPlan2D};
-pub use graph::MetalFftGraph;
+pub use graph::{
+    GraphBuffer, GraphScratch, MetalFftGraph, TransientAllocation, TransientBuffer,
+    TransientMemoryPlan,
+};
 pub use plan1d::MetalFftPlan;
 pub use plan2d::{MetalFftPlan2D, MetalRfftPlan2D};
 pub use plan3d::{MetalFftPlan3D, MetalRfftPlan3D};

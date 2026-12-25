@@ -73,6 +73,7 @@ mod sealed {
         const IS_DS: bool;
         const COMPLEX_BYTES: usize;
         const REAL_BYTES: usize;
+        const TG_HIGH_RADIX_MAX_LEN: usize;
         const TG_MIXED_MAX_LEN: usize;
         const ONE_SCALE: [f32; 2] = [1.0, 0.0];
         const LABEL: &'static str;
@@ -85,6 +86,11 @@ mod sealed {
         }
 
         fn tg_radix2_sram_bytes(n: usize) -> usize;
+
+        #[inline]
+        fn tg_high_radix_sram_bytes(n: usize) -> usize {
+            align_up_16(n * Self::COMPLEX_BYTES)
+        }
 
         #[inline]
         fn tg_mixed_sram_bytes(n: usize) -> usize {
@@ -111,6 +117,7 @@ mod sealed {
         const IS_DS: bool = false;
         const COMPLEX_BYTES: usize = size_of::<[f32; 2]>();
         const REAL_BYTES: usize = size_of::<f32>();
+        const TG_HIGH_RADIX_MAX_LEN: usize = 4096;
         const TG_MIXED_MAX_LEN: usize = 1024;
         const LABEL: &'static str = "f32";
 
@@ -181,6 +188,7 @@ mod sealed {
         const IS_DS: bool = true;
         const COMPLEX_BYTES: usize = size_of::<[f32; 4]>();
         const REAL_BYTES: usize = size_of::<[f32; 2]>();
+        const TG_HIGH_RADIX_MAX_LEN: usize = 2048;
         const TG_MIXED_MAX_LEN: usize = 512;
         const LABEL: &'static str = "f64(ds)";
 
@@ -290,6 +298,33 @@ pub(crate) trait MetalKernelsExt: MetalScalar {
             &k.fft_tg_radix2_ds
         } else {
             &k.fft_tg_radix2_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_tg_high_radix(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.fft_tg_high_radix_ds
+        } else {
+            &k.fft_tg_high_radix_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_rfft_tg_even(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.rfft_tg_even_ds
+        } else {
+            &k.rfft_tg_even_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_irfft_tg_even(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.irfft_tg_even_ds
+        } else {
+            &k.irfft_tg_even_f32
         }
     }
 

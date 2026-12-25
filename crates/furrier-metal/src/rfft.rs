@@ -8,20 +8,31 @@ use std::marker::PhantomData;
 
 use broomstick_complex::Complex;
 use broomstick_core::Float;
-use cauldrun_metal::{MetalBufferBinding, MetalContext, MetalError, SharedMetalBuffer};
+use cauldrun_metal::{MetalContext, MetalError, MtlSize, SharedMetalBuffer};
 use furrier_core::{FftError, Normalization};
 
 use crate::MetalFftError;
-use crate::graph::MetalFftGraph;
-use crate::msl::{MetalFftKernels, RfftParams};
+use crate::graph::{GraphBuffer, GraphScratch, MetalFftGraph};
+use crate::msl::{MAX_TG_HIGH_RADIX_STAGES, MetalFftKernels, RfftParams, TgHighRadixParams};
 use crate::plan1d::{
-    MetalFftPlan, ParamBox, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up, to_u32,
+    MetalFftPlan, ParamBox, PassBufferBinding, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up,
+    factor_high_radix_pow2, high_radix_tg_size, to_u32, twiddle_f64,
 };
 use crate::scalar::{MetalKernelsExt, MetalScalar};
 use crate::workspace::MetalWorkspace;
 
 enum MetalRfftInner<S: MetalScalar> {
     Trivial,
+    /// Fused single-pass SRAM RFFT/IRFFT for even power-of-two `N = 2 * half` where
+    /// `16 <= half <= S::TG_HIGH_RADIX_MAX_LEN` (`N <= 8192` FP32 / `<= 4096` DS).
+    TgEven {
+        half: usize,
+        log2_half: u32,
+        radices: [u32; MAX_TG_HIGH_RADIX_STAGES],
+        num_stages: usize,
+        fft_twiddles: SharedMetalBuffer,
+        half_twiddles: SharedMetalBuffer,
+    },
     Even {
         half: usize,
         half_plan: MetalFftPlan<S>,
@@ -78,7 +89,6 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
 
         if len.is_multiple_of(2) {
             let half = len / 2;
-            let half_plan = MetalFftPlan::<S>::new(half)?;
 
             let host_tw: Vec<(f64, f64)> = (0..half)
                 .map(|k| {
@@ -88,6 +98,31 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                 })
                 .collect();
             let half_twiddles = S::alloc_complex_table(ctx, &host_tw)?;
+
+            if half <= S::TG_HIGH_RADIX_MAX_LEN
+                && let Some((log2_half, radices, num_stages)) = factor_high_radix_pow2(half)
+            {
+                let fft_tw_host: Vec<(f64, f64)> =
+                    (0..half).map(|k| twiddle_f64(k, half)).collect();
+                let fft_twiddles = S::alloc_complex_table(ctx, &fft_tw_host)?;
+
+                return Ok(Self {
+                    len,
+                    ctx,
+                    kernels,
+                    inner: MetalRfftInner::TgEven {
+                        half,
+                        log2_half,
+                        radices,
+                        num_stages,
+                        fft_twiddles,
+                        half_twiddles,
+                    },
+                    _scalar: PhantomData,
+                });
+            }
+
+            let half_plan = MetalFftPlan::<S>::new(half)?;
 
             Ok(Self {
                 len,
@@ -147,7 +182,7 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
         }
 
         match &self.inner {
-            MetalRfftInner::Trivial => Ok(0),
+            MetalRfftInner::Trivial | MetalRfftInner::TgEven { .. } => Ok(0),
             MetalRfftInner::Even { half_plan, .. } => half_plan.checked_scratch_bytes(batch),
             MetalRfftInner::Odd { full_plan } => {
                 let raw = batch
@@ -169,14 +204,14 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
         self.checked_scratch_bytes(batch).unwrap_or(usize::MAX)
     }
 
-    /// Encode forward RFFT passes (`real_work_buf` is overwritten in place for even `N`, or
-    /// preserved for odd `N`) writing `batch * spectrum_len` complex values into `spec_buf`.
+    /// Encode forward RFFT passes (`real_work_buf` is overwritten in place for non-SRAM even `N`)
+    /// writing `batch * spectrum_len` complex values into `spec_buf`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_forward<'b>(
         &'b self,
-        real_work_buf: &'b SharedMetalBuffer,
-        spec_buf: &'b SharedMetalBuffer,
-        scratch_buf: Option<&'b SharedMetalBuffer>,
+        real_work_buf: GraphBuffer<'b>,
+        spec_buf: GraphBuffer<'b>,
+        scratch_buf: Option<GraphBuffer<'b>>,
         scratch_offset: usize,
         batch: usize,
         rec: &mut PassRecorder<'b>,
@@ -197,11 +232,11 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_forward_at<'b>(
         &'b self,
-        real_work_buf: &'b SharedMetalBuffer,
+        real_work_buf: GraphBuffer<'b>,
         real_offset: usize,
-        spec_buf: &'b SharedMetalBuffer,
+        spec_buf: GraphBuffer<'b>,
         spec_offset: usize,
-        scratch_buf: Option<&'b SharedMetalBuffer>,
+        scratch_buf: Option<GraphBuffer<'b>>,
         scratch_offset: usize,
         batch: usize,
         rec: &mut PassRecorder<'b>,
@@ -224,8 +259,8 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                 rec.push_1d(
                     S::pipe_real_to_complex(self.kernels),
                     &[
-                        MetalBufferBinding::with_offset(0, real_work_buf, real_offset),
-                        MetalBufferBinding::with_offset(1, spec_buf, spec_offset),
+                        PassBufferBinding::with_offset(0, real_work_buf, real_offset),
+                        PassBufferBinding::with_offset(1, spec_buf, spec_offset),
                     ],
                     2,
                     ParamBox::Rfft(RfftParams {
@@ -239,6 +274,46 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                         _pad2: 0,
                     }),
                     batch,
+                );
+            }
+
+            MetalRfftInner::TgEven {
+                half,
+                log2_half,
+                radices,
+                num_stages,
+                fft_twiddles,
+                half_twiddles,
+            } => {
+                let pipe = S::pipe_rfft_tg_even(self.kernels);
+                let shared_bytes = S::tg_high_radix_sram_bytes(*half);
+                let tg_size = high_radix_tg_size(*half, pipe);
+
+                rec.push_threadgroups(
+                    pipe,
+                    &[
+                        PassBufferBinding::with_offset(0, real_work_buf, real_offset),
+                        PassBufferBinding::with_offset(1, spec_buf, spec_offset),
+                        PassBufferBinding::new(2, fft_twiddles),
+                        PassBufferBinding::new(3, half_twiddles),
+                    ],
+                    4,
+                    ParamBox::TgHighRadix(TgHighRadixParams {
+                        n: to_u32(*half)?,
+                        log2_n: *log2_half,
+                        num_stages: *num_stages as u32,
+                        inverse: 0,
+                        scale_hi: 1.0,
+                        scale_lo: 0.0,
+                        _pad0: 0,
+                        _pad1: 0,
+                        radices: *radices,
+                        _pad2: 0,
+                        _pad3: 0,
+                    }),
+                    Some((0, shared_bytes)),
+                    MtlSize::new_1d(batch),
+                    MtlSize::new_1d(tg_size),
                 );
             }
 
@@ -263,9 +338,9 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                 rec.push_1d(
                     S::pipe_rfft_unpack_even(self.kernels),
                     &[
-                        MetalBufferBinding::with_offset(0, real_work_buf, real_offset),
-                        MetalBufferBinding::with_offset(1, spec_buf, spec_offset),
-                        MetalBufferBinding::new(2, half_twiddles),
+                        PassBufferBinding::with_offset(0, real_work_buf, real_offset),
+                        PassBufferBinding::with_offset(1, spec_buf, spec_offset),
+                        PassBufferBinding::new(2, half_twiddles),
                     ],
                     3,
                     ParamBox::Rfft(RfftParams {
@@ -311,8 +386,8 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                 rec.push_1d(
                     S::pipe_real_to_complex(self.kernels),
                     &[
-                        MetalBufferBinding::with_offset(0, real_work_buf, real_offset),
-                        MetalBufferBinding::with_offset(1, scratch, scratch_offset),
+                        PassBufferBinding::with_offset(0, real_work_buf, real_offset),
+                        PassBufferBinding::with_offset(1, scratch, scratch_offset),
                     ],
                     2,
                     ParamBox::Rfft(params),
@@ -333,8 +408,8 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                 rec.push_1d(
                     S::pipe_slice_spectrum(self.kernels),
                     &[
-                        MetalBufferBinding::with_offset(0, scratch, scratch_offset),
-                        MetalBufferBinding::with_offset(1, spec_buf, spec_offset),
+                        PassBufferBinding::with_offset(0, scratch, scratch_offset),
+                        PassBufferBinding::with_offset(1, spec_buf, spec_offset),
                     ],
                     2,
                     ParamBox::Rfft(params),
@@ -351,9 +426,9 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_inverse<'b>(
         &'b self,
-        spec_buf: &'b SharedMetalBuffer,
-        real_out_buf: &'b SharedMetalBuffer,
-        scratch_buf: Option<&'b SharedMetalBuffer>,
+        spec_buf: GraphBuffer<'b>,
+        real_out_buf: GraphBuffer<'b>,
+        scratch_buf: Option<GraphBuffer<'b>>,
         scratch_offset: usize,
         batch: usize,
         scale: [f32; 2],
@@ -376,11 +451,11 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_inverse_at<'b>(
         &'b self,
-        spec_buf: &'b SharedMetalBuffer,
+        spec_buf: GraphBuffer<'b>,
         spec_offset: usize,
-        real_out_buf: &'b SharedMetalBuffer,
+        real_out_buf: GraphBuffer<'b>,
         real_offset: usize,
-        scratch_buf: Option<&'b SharedMetalBuffer>,
+        scratch_buf: Option<GraphBuffer<'b>>,
         scratch_offset: usize,
         batch: usize,
         scale: [f32; 2],
@@ -404,8 +479,8 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                 rec.push_1d(
                     S::pipe_complex_to_real(self.kernels),
                     &[
-                        MetalBufferBinding::with_offset(0, spec_buf, spec_offset),
-                        MetalBufferBinding::with_offset(1, real_out_buf, real_offset),
+                        PassBufferBinding::with_offset(0, spec_buf, spec_offset),
+                        PassBufferBinding::with_offset(1, real_out_buf, real_offset),
                     ],
                     2,
                     ParamBox::Rfft(RfftParams {
@@ -422,6 +497,46 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                 );
             }
 
+            MetalRfftInner::TgEven {
+                half,
+                log2_half,
+                radices,
+                num_stages,
+                fft_twiddles,
+                half_twiddles,
+            } => {
+                let pipe = S::pipe_irfft_tg_even(self.kernels);
+                let shared_bytes = S::tg_high_radix_sram_bytes(*half);
+                let tg_size = high_radix_tg_size(*half, pipe);
+
+                rec.push_threadgroups(
+                    pipe,
+                    &[
+                        PassBufferBinding::with_offset(0, spec_buf, spec_offset),
+                        PassBufferBinding::with_offset(1, real_out_buf, real_offset),
+                        PassBufferBinding::new(2, fft_twiddles),
+                        PassBufferBinding::new(3, half_twiddles),
+                    ],
+                    4,
+                    ParamBox::TgHighRadix(TgHighRadixParams {
+                        n: to_u32(*half)?,
+                        log2_n: *log2_half,
+                        num_stages: *num_stages as u32,
+                        inverse: 1,
+                        scale_hi: scale[0],
+                        scale_lo: scale[1],
+                        _pad0: 0,
+                        _pad1: 0,
+                        radices: *radices,
+                        _pad2: 0,
+                        _pad3: 0,
+                    }),
+                    Some((0, shared_bytes)),
+                    MtlSize::new_1d(batch),
+                    MtlSize::new_1d(tg_size),
+                );
+            }
+
             MetalRfftInner::Even {
                 half,
                 half_plan,
@@ -431,9 +546,9 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                 rec.push_1d(
                     S::pipe_irfft_pack_even(self.kernels),
                     &[
-                        MetalBufferBinding::with_offset(0, spec_buf, spec_offset),
-                        MetalBufferBinding::with_offset(1, real_out_buf, real_offset),
-                        MetalBufferBinding::new(2, half_twiddles),
+                        PassBufferBinding::with_offset(0, spec_buf, spec_offset),
+                        PassBufferBinding::with_offset(1, real_out_buf, real_offset),
+                        PassBufferBinding::new(2, half_twiddles),
                     ],
                     3,
                     ParamBox::Rfft(RfftParams {
@@ -490,8 +605,8 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                 rec.push_1d(
                     S::pipe_expand_hermitian(self.kernels),
                     &[
-                        MetalBufferBinding::with_offset(0, spec_buf, spec_offset),
-                        MetalBufferBinding::with_offset(1, scratch, scratch_offset),
+                        PassBufferBinding::with_offset(0, spec_buf, spec_offset),
+                        PassBufferBinding::with_offset(1, scratch, scratch_offset),
                     ],
                     2,
                     ParamBox::Rfft(params),
@@ -512,8 +627,8 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                 rec.push_1d(
                     S::pipe_complex_to_real(self.kernels),
                     &[
-                        MetalBufferBinding::with_offset(0, scratch, scratch_offset),
-                        MetalBufferBinding::with_offset(1, real_out_buf, real_offset),
+                        PassBufferBinding::with_offset(0, scratch, scratch_offset),
+                        PassBufferBinding::with_offset(1, real_out_buf, real_offset),
                     ],
                     2,
                     ParamBox::Rfft(params),
@@ -528,13 +643,13 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
     /// Record a batched forward 1D GPU RFFT into `graph` for deferred single-command-buffer
     /// execution.
     ///
-    /// For even lengths, `real_work` is overwritten in place during the half-length complex FFT.
+    /// For non-SRAM even lengths, `real_work` is overwritten in place during the half-length FFT.
     /// `real_work`, `spectrum`, and `scratch` (when required) must be distinct buffers.
     pub fn encode_forward_shared<'b>(
         &'b self,
-        real_work: &'b SharedMetalBuffer,
-        spectrum: &'b SharedMetalBuffer,
-        scratch: Option<&'b SharedMetalBuffer>,
+        real_work: impl Into<GraphBuffer<'b>>,
+        spectrum: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
         batch: usize,
         graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
@@ -542,7 +657,10 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
             return Ok(());
         }
 
-        if std::ptr::eq(real_work, spectrum) {
+        let real_buf = real_work.into();
+        let spec_buf = spectrum.into();
+
+        if real_buf.same_backing(spec_buf) {
             return Err(MetalError::InvalidArgument {
                 message: "MetalRfftPlan real_work and spectrum buffers must be distinct".into(),
             }
@@ -558,14 +676,14 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
             .and_then(|v| v.checked_mul(S::COMPLEX_BYTES))
             .ok_or(FftError::SizeOverflow)?;
 
-        if real_work.logical_bytes() < need_real {
+        if real_buf.logical_bytes() < need_real {
             return Err(MetalError::InvalidArgument {
                 message: "SharedMetalBuffer too small for MetalRfftPlan real input".into(),
             }
             .into());
         }
 
-        if spectrum.logical_bytes() < need_spec {
+        if spec_buf.logical_bytes() < need_spec {
             return Err(MetalError::InvalidArgument {
                 message: "SharedMetalBuffer too small for MetalRfftPlan spectrum output".into(),
             }
@@ -573,37 +691,16 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
         }
 
         let need_scratch = self.checked_scratch_bytes(batch)?;
-        let scratch_ref = match scratch {
-            Some(s) => {
-                if need_scratch > 0 && (std::ptr::eq(real_work, s) || std::ptr::eq(spectrum, s)) {
-                    return Err(MetalError::InvalidArgument {
-                        message: "MetalRfftPlan scratch buffer must be distinct from IO buffers"
-                            .into(),
-                    }
-                    .into());
-                }
-
-                if s.logical_bytes() < need_scratch {
-                    return Err(MetalError::InvalidArgument {
-                        message: "SharedMetalBuffer too small for MetalRfftPlan scratch".into(),
-                    }
-                    .into());
-                }
-
-                (need_scratch > 0).then_some(s)
-            }
-            None if need_scratch == 0 => None,
-            None => {
-                return Err(MetalError::InvalidArgument {
-                    message: "MetalRfftPlan requires a scratch SharedMetalBuffer".into(),
-                }
-                .into());
-            }
-        };
+        let scratch_ref = graph.resolve_scratch(
+            scratch.into(),
+            need_scratch,
+            &[real_buf, spec_buf],
+            "MetalRfftPlan",
+        )?;
 
         self.encode_forward(
-            real_work,
-            spectrum,
+            real_buf,
+            spec_buf,
             scratch_ref,
             0,
             batch,
@@ -617,9 +714,9 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
     /// `spectrum`, `real_out`, and `scratch` (when required) must be distinct buffers.
     pub fn encode_inverse_shared<'b>(
         &'b self,
-        spectrum: &'b SharedMetalBuffer,
-        real_out: &'b SharedMetalBuffer,
-        scratch: Option<&'b SharedMetalBuffer>,
+        spectrum: impl Into<GraphBuffer<'b>>,
+        real_out: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
         batch: usize,
         normalization: Normalization,
         graph: &mut MetalFftGraph<'b>,
@@ -628,7 +725,10 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
             return Ok(());
         }
 
-        if std::ptr::eq(spectrum, real_out) {
+        let spec_buf = spectrum.into();
+        let real_buf = real_out.into();
+
+        if spec_buf.same_backing(real_buf) {
             return Err(MetalError::InvalidArgument {
                 message: "MetalRfftPlan spectrum and real_out buffers must be distinct".into(),
             }
@@ -644,14 +744,14 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
             .and_then(|v| v.checked_mul(S::REAL_BYTES))
             .ok_or(FftError::SizeOverflow)?;
 
-        if spectrum.logical_bytes() < need_spec {
+        if spec_buf.logical_bytes() < need_spec {
             return Err(MetalError::InvalidArgument {
                 message: "SharedMetalBuffer too small for MetalRfftPlan spectrum input".into(),
             }
             .into());
         }
 
-        if real_out.logical_bytes() < need_real {
+        if real_buf.logical_bytes() < need_real {
             return Err(MetalError::InvalidArgument {
                 message: "SharedMetalBuffer too small for MetalRfftPlan real output".into(),
             }
@@ -659,33 +759,12 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
         }
 
         let need_scratch = self.checked_scratch_bytes(batch)?;
-        let scratch_ref = match scratch {
-            Some(s) => {
-                if need_scratch > 0 && (std::ptr::eq(spectrum, s) || std::ptr::eq(real_out, s)) {
-                    return Err(MetalError::InvalidArgument {
-                        message: "MetalRfftPlan scratch buffer must be distinct from IO buffers"
-                            .into(),
-                    }
-                    .into());
-                }
-
-                if s.logical_bytes() < need_scratch {
-                    return Err(MetalError::InvalidArgument {
-                        message: "SharedMetalBuffer too small for MetalRfftPlan scratch".into(),
-                    }
-                    .into());
-                }
-
-                (need_scratch > 0).then_some(s)
-            }
-            None if need_scratch == 0 => None,
-            None => {
-                return Err(MetalError::InvalidArgument {
-                    message: "MetalRfftPlan requires a scratch SharedMetalBuffer".into(),
-                }
-                .into());
-            }
-        };
+        let scratch_ref = graph.resolve_scratch(
+            scratch.into(),
+            need_scratch,
+            &[spec_buf, real_buf],
+            "MetalRfftPlan",
+        )?;
 
         let scale = match normalization {
             Normalization::Normalized => S::scale_from_f64(1.0 / (self.len as f64)),
@@ -693,8 +772,8 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
         };
 
         self.encode_inverse(
-            spectrum,
-            real_out,
+            spec_buf,
+            real_buf,
             scratch_ref,
             0,
             batch,

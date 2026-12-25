@@ -6,13 +6,15 @@
 use std::fmt;
 use std::marker::PhantomData;
 
-use cauldrun_metal::{MetalBufferBinding, MetalContext, MetalError, SharedMetalBuffer};
+use cauldrun_metal::{MetalContext, MetalError, SharedMetalBuffer};
 use furrier_core::{FftError, next_fast_len};
 
 use crate::MetalFftError;
-use crate::graph::MetalFftGraph;
+use crate::graph::{GraphBuffer, GraphScratch, MetalFftGraph};
 use crate::msl::{CmulBroadcastParams, MetalFftKernels};
-use crate::plan1d::{ParamBox, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up, to_u32};
+use crate::plan1d::{
+    ParamBox, PassBufferBinding, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up, to_u32,
+};
 use crate::rfft::MetalRfftPlan;
 use crate::scalar::{MetalKernelsExt, MetalScalar};
 use crate::workspace::MetalWorkspace;
@@ -176,21 +178,14 @@ impl<S: MetalScalar> MetalConvolver<S> {
 
     fn encode_shared_with_kernel<'b>(
         &'b self,
-        padded_io: &'b SharedMetalBuffer,
-        scratch: &'b SharedMetalBuffer,
+        padded_io: GraphBuffer<'b>,
+        scratch: GraphScratch<'b>,
         spec_buf_kernel: &'b SharedMetalBuffer,
         batch: usize,
         graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         if batch == 0 {
             return Ok(());
-        }
-
-        if std::ptr::eq(padded_io, scratch) {
-            return Err(MetalError::InvalidArgument {
-                message: "MetalConvolver padded_io and scratch buffers must be distinct".into(),
-            }
-            .into());
         }
 
         let spec_len = self.rfft.spectrum_len();
@@ -216,25 +211,30 @@ impl<S: MetalScalar> MetalConvolver<S> {
             .into());
         }
 
-        if scratch.logical_bytes() < need_scratch {
-            return Err(MetalError::InvalidArgument {
-                message: "SharedMetalBuffer too small for MetalConvolver scratch".into(),
-            }
-            .into());
-        }
+        let scratch_buf = graph
+            .resolve_scratch(scratch, need_scratch, &[padded_io], "MetalConvolver")?
+            .expect("MetalConvolver requires scratch for batch > 0");
 
-        let inner_buf = (need_scratch > spec_bytes).then_some(scratch);
+        let inner_buf = (need_scratch > spec_bytes).then_some(scratch_buf);
         let inv_scale = S::scale_from_f64(1.0 / (self.nfft as f64));
         let rec = graph.recorder_mut();
 
-        self.rfft
-            .encode_forward_at(padded_io, 0, scratch, 0, inner_buf, spec_bytes, batch, rec)?;
+        self.rfft.encode_forward_at(
+            padded_io,
+            0,
+            scratch_buf,
+            0,
+            inner_buf,
+            spec_bytes,
+            batch,
+            rec,
+        )?;
 
         rec.push_1d(
             S::pipe_cmul_broadcast(self.kernels),
             &[
-                MetalBufferBinding::with_offset(0, scratch, 0),
-                MetalBufferBinding::new(1, spec_buf_kernel),
+                PassBufferBinding::with_offset(0, scratch_buf, 0),
+                PassBufferBinding::new(1, spec_buf_kernel),
             ],
             2,
             ParamBox::CmulBroadcast(CmulBroadcastParams {
@@ -247,7 +247,15 @@ impl<S: MetalScalar> MetalConvolver<S> {
         );
 
         self.rfft.encode_inverse_at(
-            scratch, 0, padded_io, 0, inner_buf, spec_bytes, batch, inv_scale, rec,
+            scratch_buf,
+            0,
+            padded_io,
+            0,
+            inner_buf,
+            spec_bytes,
+            batch,
+            inv_scale,
+            rec,
         )?;
 
         Ok(())
@@ -257,24 +265,36 @@ impl<S: MetalScalar> MetalConvolver<S> {
     /// single-command-buffer execution.
     pub fn encode_convolve_shared<'b>(
         &'b self,
-        padded_io: &'b SharedMetalBuffer,
-        scratch: &'b SharedMetalBuffer,
+        padded_io: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
         batch: usize,
         graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
-        self.encode_shared_with_kernel(padded_io, scratch, &self.kernel_spec, batch, graph)
+        self.encode_shared_with_kernel(
+            padded_io.into(),
+            scratch.into(),
+            &self.kernel_spec,
+            batch,
+            graph,
+        )
     }
 
     /// Record a batched in-place GPU linear cross-correlation into `graph` for deferred
     /// single-command-buffer execution.
     pub fn encode_correlate_shared<'b>(
         &'b self,
-        padded_io: &'b SharedMetalBuffer,
-        scratch: &'b SharedMetalBuffer,
+        padded_io: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
         batch: usize,
         graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
-        self.encode_shared_with_kernel(padded_io, scratch, &self.corr_spec, batch, graph)
+        self.encode_shared_with_kernel(
+            padded_io.into(),
+            scratch.into(),
+            &self.corr_spec,
+            batch,
+            graph,
+        )
     }
 
     /// Execute batched GPU linear convolution in place on zero-padded Unified-Memory buffers
@@ -365,17 +385,23 @@ impl<S: MetalScalar> MetalConvolver<S> {
         S::upload_real(&padded, real_buf);
 
         let inv_scale = S::scale_from_f64(1.0 / (self.nfft as f64));
-        let scratch_ref = scratch_opt.as_deref();
+        let scratch_ref = scratch_opt.as_deref().map(GraphBuffer::External);
         let mut rec = PassRecorder::new();
 
-        self.rfft
-            .encode_forward(real_buf, spec_buf, scratch_ref, 0, batch, &mut rec)?;
+        self.rfft.encode_forward(
+            GraphBuffer::External(real_buf),
+            GraphBuffer::External(spec_buf),
+            scratch_ref,
+            0,
+            batch,
+            &mut rec,
+        )?;
 
         rec.push_1d(
             S::pipe_cmul_broadcast(self.kernels),
             &[
-                MetalBufferBinding::new(0, spec_buf),
-                MetalBufferBinding::new(1, spec_buf_kernel),
+                PassBufferBinding::new(0, &*spec_buf),
+                PassBufferBinding::new(1, spec_buf_kernel),
             ],
             2,
             ParamBox::CmulBroadcast(CmulBroadcastParams {
@@ -388,8 +414,8 @@ impl<S: MetalScalar> MetalConvolver<S> {
         );
 
         self.rfft.encode_inverse(
-            spec_buf,
-            real_buf,
+            GraphBuffer::External(spec_buf),
+            GraphBuffer::External(real_buf),
             scratch_ref,
             0,
             batch,

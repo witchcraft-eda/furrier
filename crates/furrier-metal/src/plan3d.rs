@@ -12,7 +12,7 @@ use cauldrun_metal::{MetalContext, MetalError, SharedMetalBuffer};
 use furrier_core::{Direction, FftError, Normalization};
 
 use crate::MetalFftError;
-use crate::graph::MetalFftGraph;
+use crate::graph::{GraphBuffer, GraphScratch, MetalFftGraph};
 use crate::msl::MetalFftKernels;
 use crate::plan1d::{
     MetalFftPlan, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up, encode_transpose, to_u32,
@@ -173,8 +173,8 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
     /// single-command-buffer execution.
     pub fn encode_shared<'b>(
         &'b self,
-        data: &'b SharedMetalBuffer,
-        scratch: Option<&'b SharedMetalBuffer>,
+        data: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
         batch: usize,
         direction: Direction,
         normalization: Normalization,
@@ -184,6 +184,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
             return Ok(());
         }
 
+        let data_buf = data.into();
         let vol = self.len();
         let total = batch.checked_mul(vol).ok_or(FftError::SizeOverflow)?;
         let _ = to_u32(total)?;
@@ -191,7 +192,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
             .checked_mul(S::COMPLEX_BYTES)
             .ok_or(FftError::SizeOverflow)?;
 
-        if data.logical_bytes() < need_data {
+        if data_buf.logical_bytes() < need_data {
             return Err(MetalError::InvalidArgument {
                 message: "SharedMetalBuffer too small for MetalFftPlan3D data".into(),
             }
@@ -199,33 +200,13 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
         }
 
         if vol == 1 {
+            graph.validate_buffer(data_buf)?;
             return Ok(());
         }
 
         let need_scratch = self.checked_scratch_bytes(batch)?;
-        let scratch_ref = if need_scratch > 0 {
-            let buf = scratch.ok_or_else(|| MetalError::InvalidArgument {
-                message: "MetalFftPlan3D requires a scratch SharedMetalBuffer".into(),
-            })?;
-
-            if std::ptr::eq(data, buf) {
-                return Err(MetalError::InvalidArgument {
-                    message: "MetalFftPlan3D data and scratch buffers must be distinct".into(),
-                }
-                .into());
-            }
-
-            if buf.logical_bytes() < need_scratch {
-                return Err(MetalError::InvalidArgument {
-                    message: "SharedMetalBuffer too small for MetalFftPlan3D scratch".into(),
-                }
-                .into());
-            }
-
-            Some(buf)
-        } else {
-            None
-        };
+        let scratch_ref =
+            graph.resolve_scratch(scratch.into(), need_scratch, &[data_buf], "MetalFftPlan3D")?;
 
         let trans_bytes = if self.needs_transpose() {
             checked_align_up(need_data, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?
@@ -267,7 +248,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
         // 1. Axis 2 (contiguous rows of length `d2`)
         if self.d2 > 1 {
             self.plan_d2.encode_passes(
-                data,
+                data_buf,
                 0,
                 inner_buf,
                 trans_bytes,
@@ -285,7 +266,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
 
                 encode_transpose(
                     trans_pipe,
-                    data,
+                    data_buf,
                     0,
                     scratch_buf,
                     0,
@@ -310,7 +291,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
                     trans_pipe,
                     scratch_buf,
                     0,
-                    data,
+                    data_buf,
                     0,
                     self.d2,
                     self.d1,
@@ -319,7 +300,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
                 )?;
             } else {
                 self.plan_d1.encode_passes(
-                    data,
+                    data_buf,
                     0,
                     inner_buf,
                     trans_bytes,
@@ -340,7 +321,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
 
                 encode_transpose(
                     trans_pipe,
-                    data,
+                    data_buf,
                     0,
                     scratch_buf,
                     0,
@@ -365,7 +346,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
                     trans_pipe,
                     scratch_buf,
                     0,
-                    data,
+                    data_buf,
                     0,
                     plane,
                     self.d0,
@@ -374,7 +355,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
                 )?;
             } else {
                 self.plan_d0.encode_passes(
-                    data,
+                    data_buf,
                     0,
                     inner_buf,
                     trans_bytes,
@@ -643,11 +624,11 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_forward_at<'b>(
         &'b self,
-        real_work: &'b SharedMetalBuffer,
+        real_work: GraphBuffer<'b>,
         real_offset: usize,
-        spectrum: &'b SharedMetalBuffer,
+        spectrum: GraphBuffer<'b>,
         spec_offset: usize,
-        scratch: Option<&'b SharedMetalBuffer>,
+        scratch: Option<GraphBuffer<'b>>,
         scratch_offset: usize,
         batch: usize,
         rec: &mut PassRecorder<'b>,
@@ -819,11 +800,11 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_inverse_at<'b>(
         &'b self,
-        spectrum_work: &'b SharedMetalBuffer,
+        spectrum_work: GraphBuffer<'b>,
         spec_offset: usize,
-        real_out: &'b SharedMetalBuffer,
+        real_out: GraphBuffer<'b>,
         real_offset: usize,
-        scratch: Option<&'b SharedMetalBuffer>,
+        scratch: Option<GraphBuffer<'b>>,
         scratch_offset: usize,
         batch: usize,
         scale: [f32; 2],
@@ -996,12 +977,12 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
     /// Record a batched forward 3D GPU RFFT into `graph` for deferred single-command-buffer
     /// execution.
     ///
-    /// For even `d2`, `real_work` is overwritten in place during axis-2 RFFTs.
+    /// For non-SRAM even `d2`, `real_work` is overwritten in place during axis-2 RFFTs.
     pub fn encode_forward_shared<'b>(
         &'b self,
-        real_work: &'b SharedMetalBuffer,
-        spectrum: &'b SharedMetalBuffer,
-        scratch: Option<&'b SharedMetalBuffer>,
+        real_work: impl Into<GraphBuffer<'b>>,
+        spectrum: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
         batch: usize,
         graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
@@ -1009,7 +990,10 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
             return Ok(());
         }
 
-        if std::ptr::eq(real_work, spectrum) {
+        let real_buf = real_work.into();
+        let spec_buf = spectrum.into();
+
+        if real_buf.same_backing(spec_buf) {
             return Err(MetalError::InvalidArgument {
                 message: "MetalRfftPlan3D real_work and spectrum buffers must be distinct".into(),
             }
@@ -1029,14 +1013,14 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
             .checked_mul(S::COMPLEX_BYTES)
             .ok_or(FftError::SizeOverflow)?;
 
-        if real_work.logical_bytes() < need_real {
+        if real_buf.logical_bytes() < need_real {
             return Err(MetalError::InvalidArgument {
                 message: "SharedMetalBuffer too small for MetalRfftPlan3D real input".into(),
             }
             .into());
         }
 
-        if spectrum.logical_bytes() < need_spec {
+        if spec_buf.logical_bytes() < need_spec {
             return Err(MetalError::InvalidArgument {
                 message: "SharedMetalBuffer too small for MetalRfftPlan3D spectrum output".into(),
             }
@@ -1044,35 +1028,17 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
         }
 
         let need_scratch = self.checked_scratch_bytes(batch)?;
-        let scratch_ref = if need_scratch > 0 {
-            let buf = scratch.ok_or_else(|| MetalError::InvalidArgument {
-                message: "MetalRfftPlan3D requires a scratch SharedMetalBuffer".into(),
-            })?;
-
-            if std::ptr::eq(real_work, buf) || std::ptr::eq(spectrum, buf) {
-                return Err(MetalError::InvalidArgument {
-                    message: "MetalRfftPlan3D scratch buffer must be distinct from IO buffers"
-                        .into(),
-                }
-                .into());
-            }
-
-            if buf.logical_bytes() < need_scratch {
-                return Err(MetalError::InvalidArgument {
-                    message: "SharedMetalBuffer too small for MetalRfftPlan3D scratch".into(),
-                }
-                .into());
-            }
-
-            Some(buf)
-        } else {
-            None
-        };
+        let scratch_ref = graph.resolve_scratch(
+            scratch.into(),
+            need_scratch,
+            &[real_buf, spec_buf],
+            "MetalRfftPlan3D",
+        )?;
 
         self.encode_forward_at(
-            real_work,
+            real_buf,
             0,
-            spectrum,
+            spec_buf,
             0,
             scratch_ref,
             0,
@@ -1087,9 +1053,9 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
     /// `spectrum_work` is overwritten in place during axis-0 and axis-1 transforms.
     pub fn encode_inverse_shared<'b>(
         &'b self,
-        spectrum_work: &'b SharedMetalBuffer,
-        real_out: &'b SharedMetalBuffer,
-        scratch: Option<&'b SharedMetalBuffer>,
+        spectrum_work: impl Into<GraphBuffer<'b>>,
+        real_out: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
         batch: usize,
         normalization: Normalization,
         graph: &mut MetalFftGraph<'b>,
@@ -1098,7 +1064,10 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
             return Ok(());
         }
 
-        if std::ptr::eq(spectrum_work, real_out) {
+        let spec_buf = spectrum_work.into();
+        let real_buf = real_out.into();
+
+        if spec_buf.same_backing(real_buf) {
             return Err(MetalError::InvalidArgument {
                 message: "MetalRfftPlan3D spectrum_work and real_out buffers must be distinct"
                     .into(),
@@ -1119,14 +1088,14 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
             .checked_mul(S::REAL_BYTES)
             .ok_or(FftError::SizeOverflow)?;
 
-        if spectrum_work.logical_bytes() < need_spec {
+        if spec_buf.logical_bytes() < need_spec {
             return Err(MetalError::InvalidArgument {
                 message: "SharedMetalBuffer too small for MetalRfftPlan3D spectrum input".into(),
             }
             .into());
         }
 
-        if real_out.logical_bytes() < need_real {
+        if real_buf.logical_bytes() < need_real {
             return Err(MetalError::InvalidArgument {
                 message: "SharedMetalBuffer too small for MetalRfftPlan3D real output".into(),
             }
@@ -1134,30 +1103,12 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
         }
 
         let need_scratch = self.checked_scratch_bytes(batch)?;
-        let scratch_ref = if need_scratch > 0 {
-            let buf = scratch.ok_or_else(|| MetalError::InvalidArgument {
-                message: "MetalRfftPlan3D requires a scratch SharedMetalBuffer".into(),
-            })?;
-
-            if std::ptr::eq(spectrum_work, buf) || std::ptr::eq(real_out, buf) {
-                return Err(MetalError::InvalidArgument {
-                    message: "MetalRfftPlan3D scratch buffer must be distinct from IO buffers"
-                        .into(),
-                }
-                .into());
-            }
-
-            if buf.logical_bytes() < need_scratch {
-                return Err(MetalError::InvalidArgument {
-                    message: "SharedMetalBuffer too small for MetalRfftPlan3D scratch".into(),
-                }
-                .into());
-            }
-
-            Some(buf)
-        } else {
-            None
-        };
+        let scratch_ref = graph.resolve_scratch(
+            scratch.into(),
+            need_scratch,
+            &[spec_buf, real_buf],
+            "MetalRfftPlan3D",
+        )?;
 
         let scale = match normalization {
             Normalization::Normalized => S::scale_from_f64(1.0 / (real_vol as f64)),
@@ -1165,9 +1116,9 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
         };
 
         self.encode_inverse_at(
-            spectrum_work,
+            spec_buf,
             0,
-            real_out,
+            real_buf,
             0,
             scratch_ref,
             0,

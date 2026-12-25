@@ -1,4 +1,4 @@
-// ---- Bank-conflict-padded index maps for Apple Silicon 32-bank threadgroup SRAM ----
+// ---- Bank-conflict-padded & XOR-swizzled index maps for Apple Silicon 32-bank threadgroup SRAM ----
 
 inline uint tg_pad_f32(uint i) {
     return i + (i >> 4);
@@ -6,6 +6,336 @@ inline uint tg_pad_f32(uint i) {
 
 inline uint tg_pad_ds(uint i) {
     return i + (i >> 3);
+}
+
+// Zero-overhead bijections on 0..2^k avoiding 32-bank SRAM conflicts for all radix-4/8 strides,
+// allowing N = 4096 FP32 and N = 2048 double-single to fit inside Apple Silicon's 32 KiB SRAM.
+inline uint tg_swizzle_f32(uint i) {
+    return i ^ ((i >> 4) & 0xFu) ^ ((i >> 8) & 0xFu);
+}
+
+inline uint tg_swizzle_ds(uint i) {
+    return i ^ ((i >> 3) & 7u) ^ ((i >> 6) & 7u) ^ ((i >> 9) & 7u);
+}
+
+// Register-blocked radix-4 / radix-8 DIT SRAM engine (FP32) on bit-reversed XOR-swizzled `sdata`.
+inline void tg_high_radix_stages_f32(
+    threadgroup float2* sdata,
+    device const float2* twiddles,
+    constant TgHighRadixParams& p,
+    uint tid,
+    uint tg_size,
+    bool write_global,
+    device float2* global_out,
+    uint global_base)
+{
+    uint n = p.n;
+    bool inv = (p.inverse != 0u);
+    float scale = p.scale_hi;
+    uint m_log2 = 0u;
+
+    for (uint st = 0u; st < p.num_stages; ++st) {
+        uint r = p.radices[st];
+        uint r_log2 = (r == 8u) ? 3u : 2u;
+        uint m = 1u << m_log2;
+        uint m_mask = m - 1u;
+        uint rm_log2 = m_log2 + r_log2;
+        uint tw_step = n >> rm_log2;
+        uint bf_count = n >> r_log2;
+        bool is_last = (st + 1u == p.num_stages);
+
+        if (r == 4u) {
+            for (uint idx = tid; idx < bf_count; idx += tg_size) {
+                uint group = idx >> m_log2;
+                uint j = idx & m_mask;
+                uint g = (group << rm_log2) + j;
+
+                float2 x0 = sdata[tg_swizzle_f32(g)];
+                float2 x1 = sdata[tg_swizzle_f32(g + (m << 1))];
+                float2 x2 = sdata[tg_swizzle_f32(g + m)];
+                float2 x3 = sdata[tg_swizzle_f32(g + 3u * m)];
+
+                if (j != 0u) {
+                    uint k1 = j * tw_step;
+                    float2 w1 = twiddles[k1];
+                    float2 w2 = twiddles[k1 << 1];
+                    float2 w3 = twiddles[k1 * 3u];
+                    if (inv) {
+                        w1.y = -w1.y;
+                        w2.y = -w2.y;
+                        w3.y = -w3.y;
+                    }
+                    x1 = c_mul(x1, w1);
+                    x2 = c_mul(x2, w2);
+                    x3 = c_mul(x3, w3);
+                }
+
+                float2 out[4];
+                bfly4_f32(x0, x1, x2, x3, inv, out);
+
+                if (is_last && write_global) {
+                    global_out[global_base + g] = out[0] * scale;
+                    global_out[global_base + g + m] = out[1] * scale;
+                    global_out[global_base + g + (m << 1)] = out[2] * scale;
+                    global_out[global_base + g + 3u * m] = out[3] * scale;
+                } else {
+                    sdata[tg_swizzle_f32(g)] = out[0];
+                    sdata[tg_swizzle_f32(g + m)] = out[1];
+                    sdata[tg_swizzle_f32(g + (m << 1))] = out[2];
+                    sdata[tg_swizzle_f32(g + 3u * m)] = out[3];
+                }
+            }
+        } else {
+            for (uint idx = tid; idx < bf_count; idx += tg_size) {
+                uint group = idx >> m_log2;
+                uint j = idx & m_mask;
+                uint g = (group << rm_log2) + j;
+
+                float2 x0 = sdata[tg_swizzle_f32(g)];
+                float2 x1 = sdata[tg_swizzle_f32(g + (m << 2))];
+                float2 x2 = sdata[tg_swizzle_f32(g + (m << 1))];
+                float2 x3 = sdata[tg_swizzle_f32(g + 6u * m)];
+                float2 x4 = sdata[tg_swizzle_f32(g + m)];
+                float2 x5 = sdata[tg_swizzle_f32(g + 5u * m)];
+                float2 x6 = sdata[tg_swizzle_f32(g + 3u * m)];
+                float2 x7 = sdata[tg_swizzle_f32(g + 7u * m)];
+
+                if (j != 0u) {
+                    uint k1 = j * tw_step;
+                    float2 w1 = twiddles[k1];
+                    float2 w2 = twiddles[k1 << 1];
+                    float2 w3 = twiddles[k1 * 3u];
+                    float2 w4 = twiddles[k1 << 2];
+                    float2 w5 = twiddles[k1 * 5u];
+                    float2 w6 = twiddles[k1 * 6u];
+                    float2 w7 = twiddles[k1 * 7u];
+                    if (inv) {
+                        w1.y = -w1.y; w2.y = -w2.y; w3.y = -w3.y;
+                        w4.y = -w4.y; w5.y = -w5.y; w6.y = -w6.y; w7.y = -w7.y;
+                    }
+                    x1 = c_mul(x1, w1);
+                    x2 = c_mul(x2, w2);
+                    x3 = c_mul(x3, w3);
+                    x4 = c_mul(x4, w4);
+                    x5 = c_mul(x5, w5);
+                    x6 = c_mul(x6, w6);
+                    x7 = c_mul(x7, w7);
+                }
+
+                float2 out[8];
+                bfly8_f32(x0, x1, x2, x3, x4, x5, x6, x7, inv, out);
+
+                if (is_last && write_global) {
+                    global_out[global_base + g] = out[0] * scale;
+                    global_out[global_base + g + m] = out[1] * scale;
+                    global_out[global_base + g + (m << 1)] = out[2] * scale;
+                    global_out[global_base + g + 3u * m] = out[3] * scale;
+                    global_out[global_base + g + (m << 2)] = out[4] * scale;
+                    global_out[global_base + g + 5u * m] = out[5] * scale;
+                    global_out[global_base + g + 6u * m] = out[6] * scale;
+                    global_out[global_base + g + 7u * m] = out[7] * scale;
+                } else {
+                    sdata[tg_swizzle_f32(g)] = out[0];
+                    sdata[tg_swizzle_f32(g + m)] = out[1];
+                    sdata[tg_swizzle_f32(g + (m << 1))] = out[2];
+                    sdata[tg_swizzle_f32(g + 3u * m)] = out[3];
+                    sdata[tg_swizzle_f32(g + (m << 2))] = out[4];
+                    sdata[tg_swizzle_f32(g + 5u * m)] = out[5];
+                    sdata[tg_swizzle_f32(g + 6u * m)] = out[6];
+                    sdata[tg_swizzle_f32(g + 7u * m)] = out[7];
+                }
+            }
+        }
+
+        if (!is_last || !write_global) {
+            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        }
+
+        m_log2 = rm_log2;
+    }
+}
+
+// Register-blocked radix-4 / radix-8 DIT SRAM engine (double-single ~48-bit) on XOR-swizzled `sdata`.
+inline void tg_high_radix_stages_ds(
+    threadgroup float4* sdata,
+    device const float4* twiddles,
+    constant TgHighRadixParams& p,
+    uint tid,
+    uint tg_size,
+    bool write_global,
+    device float4* global_out,
+    uint global_base)
+{
+    uint n = p.n;
+    bool inv = (p.inverse != 0u);
+    float2 scale = float2(p.scale_hi, p.scale_lo);
+    uint m_log2 = 0u;
+
+    for (uint st = 0u; st < p.num_stages; ++st) {
+        uint r = p.radices[st];
+        uint r_log2 = (r == 8u) ? 3u : 2u;
+        uint m = 1u << m_log2;
+        uint m_mask = m - 1u;
+        uint rm_log2 = m_log2 + r_log2;
+        uint tw_step = n >> rm_log2;
+        uint bf_count = n >> r_log2;
+        bool is_last = (st + 1u == p.num_stages);
+
+        if (r == 4u) {
+            for (uint idx = tid; idx < bf_count; idx += tg_size) {
+                uint group = idx >> m_log2;
+                uint j = idx & m_mask;
+                uint g = (group << rm_log2) + j;
+
+                float4 x0 = sdata[tg_swizzle_ds(g)];
+                float4 x1 = sdata[tg_swizzle_ds(g + (m << 1))];
+                float4 x2 = sdata[tg_swizzle_ds(g + m)];
+                float4 x3 = sdata[tg_swizzle_ds(g + 3u * m)];
+
+                if (j != 0u) {
+                    uint k1 = j * tw_step;
+                    float4 w1 = twiddles[k1];
+                    float4 w2 = twiddles[k1 << 1];
+                    float4 w3 = twiddles[k1 * 3u];
+                    if (inv) {
+                        w1 = cds_conj(w1);
+                        w2 = cds_conj(w2);
+                        w3 = cds_conj(w3);
+                    }
+                    x1 = cds_mul(x1, w1);
+                    x2 = cds_mul(x2, w2);
+                    x3 = cds_mul(x3, w3);
+                }
+
+                float4 out[4];
+                bfly4_ds(x0, x1, x2, x3, inv, out);
+
+                if (is_last && write_global) {
+                    global_out[global_base + g] = cds_scale(out[0], scale);
+                    global_out[global_base + g + m] = cds_scale(out[1], scale);
+                    global_out[global_base + g + (m << 1)] = cds_scale(out[2], scale);
+                    global_out[global_base + g + 3u * m] = cds_scale(out[3], scale);
+                } else {
+                    sdata[tg_swizzle_ds(g)] = out[0];
+                    sdata[tg_swizzle_ds(g + m)] = out[1];
+                    sdata[tg_swizzle_ds(g + (m << 1))] = out[2];
+                    sdata[tg_swizzle_ds(g + 3u * m)] = out[3];
+                }
+            }
+        } else {
+            for (uint idx = tid; idx < bf_count; idx += tg_size) {
+                uint group = idx >> m_log2;
+                uint j = idx & m_mask;
+                uint g = (group << rm_log2) + j;
+
+                float4 x0 = sdata[tg_swizzle_ds(g)];
+                float4 x1 = sdata[tg_swizzle_ds(g + (m << 2))];
+                float4 x2 = sdata[tg_swizzle_ds(g + (m << 1))];
+                float4 x3 = sdata[tg_swizzle_ds(g + 6u * m)];
+                float4 x4 = sdata[tg_swizzle_ds(g + m)];
+                float4 x5 = sdata[tg_swizzle_ds(g + 5u * m)];
+                float4 x6 = sdata[tg_swizzle_ds(g + 3u * m)];
+                float4 x7 = sdata[tg_swizzle_ds(g + 7u * m)];
+
+                if (j != 0u) {
+                    uint k1 = j * tw_step;
+                    float4 w1 = twiddles[k1];
+                    float4 w2 = twiddles[k1 << 1];
+                    float4 w3 = twiddles[k1 * 3u];
+                    float4 w4 = twiddles[k1 << 2];
+                    float4 w5 = twiddles[k1 * 5u];
+                    float4 w6 = twiddles[k1 * 6u];
+                    float4 w7 = twiddles[k1 * 7u];
+                    if (inv) {
+                        w1 = cds_conj(w1); w2 = cds_conj(w2); w3 = cds_conj(w3);
+                        w4 = cds_conj(w4); w5 = cds_conj(w5); w6 = cds_conj(w6); w7 = cds_conj(w7);
+                    }
+                    x1 = cds_mul(x1, w1);
+                    x2 = cds_mul(x2, w2);
+                    x3 = cds_mul(x3, w3);
+                    x4 = cds_mul(x4, w4);
+                    x5 = cds_mul(x5, w5);
+                    x6 = cds_mul(x6, w6);
+                    x7 = cds_mul(x7, w7);
+                }
+
+                float4 out[8];
+                bfly8_ds(x0, x1, x2, x3, x4, x5, x6, x7, inv, out);
+
+                if (is_last && write_global) {
+                    global_out[global_base + g] = cds_scale(out[0], scale);
+                    global_out[global_base + g + m] = cds_scale(out[1], scale);
+                    global_out[global_base + g + (m << 1)] = cds_scale(out[2], scale);
+                    global_out[global_base + g + 3u * m] = cds_scale(out[3], scale);
+                    global_out[global_base + g + (m << 2)] = cds_scale(out[4], scale);
+                    global_out[global_base + g + 5u * m] = cds_scale(out[5], scale);
+                    global_out[global_base + g + 6u * m] = cds_scale(out[6], scale);
+                    global_out[global_base + g + 7u * m] = cds_scale(out[7], scale);
+                } else {
+                    sdata[tg_swizzle_ds(g)] = out[0];
+                    sdata[tg_swizzle_ds(g + m)] = out[1];
+                    sdata[tg_swizzle_ds(g + (m << 1))] = out[2];
+                    sdata[tg_swizzle_ds(g + 3u * m)] = out[3];
+                    sdata[tg_swizzle_ds(g + (m << 2))] = out[4];
+                    sdata[tg_swizzle_ds(g + 5u * m)] = out[5];
+                    sdata[tg_swizzle_ds(g + 6u * m)] = out[6];
+                    sdata[tg_swizzle_ds(g + 7u * m)] = out[7];
+                }
+            }
+        }
+
+        if (!is_last || !write_global) {
+            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        }
+
+        m_log2 = rm_log2;
+    }
+}
+
+// Single-pass register-blocked radix-4/8 threadgroup-SRAM FP32 FFT (power-of-two 16 <= N <= 4096).
+kernel void fft_tg_high_radix_f32(
+    device float2* data [[buffer(0)]],
+    device const float2* twiddles [[buffer(1)]],
+    constant TgHighRadixParams& p [[buffer(2)]],
+    threadgroup float2* sdata [[threadgroup(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint bid [[threadgroup_position_in_grid]])
+{
+    uint n = p.n;
+    uint base = bid * n;
+    uint shift = 32u - p.log2_n;
+
+    for (uint idx = tid; idx < n; idx += tg_size) {
+        sdata[tg_swizzle_f32(metal::reverse_bits(idx) >> shift)] = data[base + idx];
+    }
+
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    tg_high_radix_stages_f32(sdata, twiddles, p, tid, tg_size, true, data, base);
+}
+
+// Single-pass register-blocked radix-4/8 threadgroup-SRAM double-single FFT (power-of-two 16 <= N <= 2048).
+kernel void fft_tg_high_radix_ds(
+    device float4* data [[buffer(0)]],
+    device const float4* twiddles [[buffer(1)]],
+    constant TgHighRadixParams& p [[buffer(2)]],
+    threadgroup float4* sdata [[threadgroup(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint bid [[threadgroup_position_in_grid]])
+{
+    uint n = p.n;
+    uint base = bid * n;
+    uint shift = 32u - p.log2_n;
+
+    for (uint idx = tid; idx < n; idx += tg_size) {
+        sdata[tg_swizzle_ds(metal::reverse_bits(idx) >> shift)] = data[base + idx];
+    }
+
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    tg_high_radix_stages_ds(sdata, twiddles, p, tid, tg_size, true, data, base);
 }
 
 // Single-pass bank-conflict-padded threadgroup-SRAM radix-2 FP32 FFT (power-of-two N <= 1024).

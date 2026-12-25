@@ -3,9 +3,9 @@ use std::f64::consts::TAU;
 use broomstick_complex::{Complex32, Complex64};
 use furrier_core::{DctNorm, DctType, Direction, DstType, Normalization};
 use furrier_metal::{
-    MetalContext, MetalConvolver, MetalDctPlan, MetalDctPlan2D, MetalDstPlan, MetalDstPlan2D,
-    MetalError, MetalFftError, MetalFftGraph, MetalFftPlan, MetalFftPlan2D, MetalFftPlan3D,
-    MetalRfftPlan, MetalRfftPlan2D, MetalRfftPlan3D, MetalStftPlan, MetalTorusPlan,
+    GraphScratch, MetalContext, MetalConvolver, MetalDctPlan, MetalDctPlan2D, MetalDstPlan,
+    MetalDstPlan2D, MetalError, MetalFftError, MetalFftGraph, MetalFftPlan, MetalFftPlan2D,
+    MetalFftPlan3D, MetalRfftPlan, MetalRfftPlan2D, MetalRfftPlan3D, MetalStftPlan, MetalTorusPlan,
     MetalTorusPlanNd, MetalTorusTruncation, MetalWelchPlan, MetalWorkspace, SharedMetalBuffer,
     ds_to_f64, f64_to_ds,
 };
@@ -232,7 +232,8 @@ fn graph_chains_1d_fft_and_rfft_single_command_buffer_f32_and_f64() {
         )
         .unwrap();
 
-    assert!(graph.pass_count() > 4);
+    // All four ops (`N=2048` FP32 C2C and `N=512` FP32 RFFT/IRFFT) execute as single-pass SRAM kernels.
+    assert_eq!(graph.pass_count(), 4);
     assert!(!graph.is_empty());
 
     // Execute twice to verify graph replayability, then execute_and_clear.
@@ -629,8 +630,9 @@ fn graph_rejects_aliased_scratch_and_undersized_buffers() {
         return;
     };
 
-    let plan = MetalFftPlan::<f32>::new(2048).unwrap();
-    let buf = ctx.alloc_shared::<[f32; 2]>(2048).unwrap();
+    // `N = 8192` FP32 uses multi-stage Stockham and requires global scratch.
+    let plan = MetalFftPlan::<f32>::new(8192).unwrap();
+    let buf = ctx.alloc_shared::<[f32; 2]>(8192).unwrap();
     let tiny = ctx.alloc_shared::<[f32; 2]>(4).unwrap();
     let mut graph = MetalFftGraph::new().unwrap();
 
@@ -1084,4 +1086,481 @@ fn graph_chains_torus_ifft_and_fft_single_command_buffer() {
 
     assert!(rel_err_c64(&got2, &s2_in) < 1e-11);
     assert!(rel_err_c32(&got3, &s3_in) < 1e-4);
+}
+
+#[test]
+fn high_radix_sram_and_fused_rfft_up_to_4096_f32_and_2048_ds() {
+    let Some(ctx) = require_or_skip_metal() else {
+        return;
+    };
+
+    // --- 1D C2C single-pass zero-scratch high-radix SRAM (FP32 up to N=4096, DS up to N=2048) ---
+    for &n in &[128usize, 256, 512, 1024, 2048, 4096] {
+        let batch = 3;
+        let gpu32 = MetalFftPlan::<f32>::new(n).unwrap();
+        let cpu32 = furrier_core::FftPlan::<f32>::new(n).unwrap();
+
+        assert_eq!(
+            gpu32.scratch_bytes(batch),
+            0,
+            "FP32 N={n} must use 0 scratch"
+        );
+
+        let input32: Vec<Complex32> = (0..batch * n)
+            .map(|i| {
+                let t = (i as f64) * 0.037 + 0.11;
+                Complex32::new(t.sin() as f32, (t * 0.73).cos() as f32)
+            })
+            .collect();
+
+        let mut expected_fwd = input32.clone();
+        for chunk in expected_fwd.chunks_exact_mut(n) {
+            cpu32.forward_in_place(chunk).unwrap();
+        }
+
+        let mut buf32 = ctx.alloc_shared::<[f32; 2]>(batch * n).unwrap();
+        upload_c32(&input32, &mut buf32);
+
+        let mut graph = MetalFftGraph::with_context(ctx);
+        gpu32
+            .encode_shared(
+                &buf32,
+                None,
+                batch,
+                Direction::Forward,
+                Normalization::Unnormalized,
+                &mut graph,
+            )
+            .unwrap();
+        assert_eq!(graph.pass_count(), 1, "FP32 N={n} must run in 1 SRAM pass");
+
+        // SAFETY: No CPU references to `buf32` exist during GPU execution.
+        unsafe { graph.execute_and_clear().unwrap() };
+
+        let got_fwd = download_c32(&buf32, batch * n);
+        let err_fwd = rel_err_c32(&got_fwd, &expected_fwd);
+        assert!(err_fwd < 1e-5, "FP32 C2C fwd N={n} rel_err={err_fwd:.3e}");
+
+        gpu32
+            .encode_shared(
+                &buf32,
+                None,
+                batch,
+                Direction::Inverse,
+                Normalization::Normalized,
+                &mut graph,
+            )
+            .unwrap();
+        assert_eq!(graph.pass_count(), 1);
+
+        // SAFETY: No CPU references to `buf32` exist during GPU execution.
+        unsafe { graph.execute_and_clear().unwrap() };
+
+        let got_inv = download_c32(&buf32, batch * n);
+        let err_inv = rel_err_c32(&got_inv, &input32);
+        assert!(err_inv < 1e-5, "FP32 C2C inv N={n} rel_err={err_inv:.3e}");
+    }
+
+    for &n in &[128usize, 256, 512, 1024, 2048] {
+        let batch = 3;
+        let gpu64 = MetalFftPlan::<f64>::new(n).unwrap();
+        let cpu64 = furrier_core::FftPlan::<f64>::new(n).unwrap();
+
+        assert_eq!(gpu64.scratch_bytes(batch), 0, "DS N={n} must use 0 scratch");
+
+        let input64: Vec<Complex64> = (0..batch * n)
+            .map(|i| {
+                let t = (i as f64) * 0.041 - 0.23;
+                Complex64::new(t.sin(), (t * 0.61).cos())
+            })
+            .collect();
+
+        let mut expected_fwd = input64.clone();
+        for chunk in expected_fwd.chunks_exact_mut(n) {
+            cpu64.forward_in_place(chunk).unwrap();
+        }
+
+        let mut buf64 = ctx.alloc_shared::<[f32; 4]>(batch * n).unwrap();
+        upload_c64_ds(&input64, &mut buf64);
+
+        let mut graph = MetalFftGraph::with_context(ctx);
+        gpu64
+            .encode_shared(
+                &buf64,
+                None,
+                batch,
+                Direction::Forward,
+                Normalization::Unnormalized,
+                &mut graph,
+            )
+            .unwrap();
+        assert_eq!(graph.pass_count(), 1, "DS N={n} must run in 1 SRAM pass");
+
+        // SAFETY: No CPU references to `buf64` exist during GPU execution.
+        unsafe { graph.execute_and_clear().unwrap() };
+
+        let got_fwd = download_c64_ds(&buf64, batch * n);
+        let err_fwd = rel_err_c64(&got_fwd, &expected_fwd);
+        assert!(err_fwd < 1e-13, "DS C2C fwd N={n} rel_err={err_fwd:.3e}");
+
+        gpu64
+            .encode_shared(
+                &buf64,
+                None,
+                batch,
+                Direction::Inverse,
+                Normalization::Normalized,
+                &mut graph,
+            )
+            .unwrap();
+        assert_eq!(graph.pass_count(), 1);
+
+        // SAFETY: No CPU references to `buf64` exist during GPU execution.
+        unsafe { graph.execute_and_clear().unwrap() };
+
+        let got_inv = download_c64_ds(&buf64, batch * n);
+        let err_inv = rel_err_c64(&got_inv, &input64);
+        assert!(err_inv < 1e-13, "DS C2C inv N={n} rel_err={err_inv:.3e}");
+    }
+
+    // --- Fused single-pass SRAM RFFT / IRFFT (FP32 up to N=8192, DS up to N=4096) ---
+    for &n in &[32usize, 64, 128, 256, 512, 1024, 2048, 4096, 8192] {
+        let batch = 2;
+        let gpu32 = MetalRfftPlan::<f32>::new(n).unwrap();
+        let cpu32 = furrier_core::RfftPlan::<f32>::new(n).unwrap();
+        let spec_len = gpu32.spectrum_len();
+
+        assert_eq!(
+            gpu32.scratch_bytes(batch),
+            0,
+            "FP32 RFFT N={n} must use 0 scratch"
+        );
+
+        let input32: Vec<f32> = (0..batch * n)
+            .map(|i| ((i as f64) * 0.053 + 0.17).sin() as f32)
+            .collect();
+
+        let mut expected_spec = vec![Complex32::new(0.0, 0.0); batch * spec_len];
+        for (src, dst) in input32
+            .chunks_exact(n)
+            .zip(expected_spec.chunks_exact_mut(spec_len))
+        {
+            dst.copy_from_slice(&cpu32.forward(src).unwrap());
+        }
+
+        let mut b_in = ctx.alloc_shared::<f32>(batch * n).unwrap();
+        let b_spec = ctx.alloc_shared::<[f32; 2]>(batch * spec_len).unwrap();
+        let b_out = ctx.alloc_shared::<f32>(batch * n).unwrap();
+        b_in.as_mut_slice::<f32>(batch * n)
+            .copy_from_slice(&input32);
+
+        let mut graph = MetalFftGraph::with_context(ctx);
+        gpu32
+            .encode_forward_shared(&b_in, &b_spec, None, batch, &mut graph)
+            .unwrap();
+        assert_eq!(
+            graph.pass_count(),
+            1,
+            "FP32 RFFT N={n} must be 1 fused pass"
+        );
+
+        gpu32
+            .encode_inverse_shared(
+                &b_spec,
+                &b_out,
+                None,
+                batch,
+                Normalization::Normalized,
+                &mut graph,
+            )
+            .unwrap();
+        assert_eq!(
+            graph.pass_count(),
+            2,
+            "FP32 RFFT+IRFFT N={n} must be 2 fused passes"
+        );
+
+        // SAFETY: No CPU references to GPU buffers exist during execution.
+        unsafe { graph.execute_and_clear().unwrap() };
+
+        let got_spec = download_c32(&b_spec, batch * spec_len);
+        let got_out = b_out.as_slice::<f32>(batch * n);
+        let err_spec = rel_err_c32(&got_spec, &expected_spec);
+        let err_rt = rel_err_f32(got_out, &input32);
+
+        assert!(
+            err_spec < 1e-5,
+            "FP32 RFFT N={n} spec rel_err={err_spec:.3e}"
+        );
+        assert!(err_rt < 1e-5, "FP32 IRFFT N={n} rt rel_err={err_rt:.3e}");
+    }
+
+    for &n in &[32usize, 64, 128, 256, 512, 1024, 2048, 4096] {
+        let batch = 2;
+        let gpu64 = MetalRfftPlan::<f64>::new(n).unwrap();
+        let cpu64 = furrier_core::RfftPlan::<f64>::new(n).unwrap();
+        let spec_len = gpu64.spectrum_len();
+
+        assert_eq!(
+            gpu64.scratch_bytes(batch),
+            0,
+            "DS RFFT N={n} must use 0 scratch"
+        );
+
+        let input64: Vec<f64> = (0..batch * n)
+            .map(|i| ((i as f64) * 0.029 - 0.41).cos())
+            .collect();
+
+        let mut expected_spec = vec![Complex64::new(0.0, 0.0); batch * spec_len];
+        for (src, dst) in input64
+            .chunks_exact(n)
+            .zip(expected_spec.chunks_exact_mut(spec_len))
+        {
+            dst.copy_from_slice(&cpu64.forward(src).unwrap());
+        }
+
+        let mut b_in = ctx.alloc_shared::<[f32; 2]>(batch * n).unwrap();
+        let b_spec = ctx.alloc_shared::<[f32; 4]>(batch * spec_len).unwrap();
+        let b_out = ctx.alloc_shared::<[f32; 2]>(batch * n).unwrap();
+        upload_f64_ds(&input64, &mut b_in);
+
+        let mut graph = MetalFftGraph::with_context(ctx);
+        gpu64
+            .encode_forward_shared(&b_in, &b_spec, None, batch, &mut graph)
+            .unwrap();
+        assert_eq!(graph.pass_count(), 1, "DS RFFT N={n} must be 1 fused pass");
+
+        gpu64
+            .encode_inverse_shared(
+                &b_spec,
+                &b_out,
+                None,
+                batch,
+                Normalization::Normalized,
+                &mut graph,
+            )
+            .unwrap();
+        assert_eq!(
+            graph.pass_count(),
+            2,
+            "DS RFFT+IRFFT N={n} must be 2 fused passes"
+        );
+
+        // SAFETY: No CPU references to GPU buffers exist during execution.
+        unsafe { graph.execute_and_clear().unwrap() };
+
+        let got_spec = download_c64_ds(&b_spec, batch * spec_len);
+        let got_out = download_f64_ds(&b_out, batch * n);
+        let err_spec = rel_err_c64(&got_spec, &expected_spec);
+        let err_rt = rel_err_f64(&got_out, &input64);
+
+        assert!(
+            err_spec < 1e-13,
+            "DS RFFT N={n} spec rel_err={err_spec:.3e}"
+        );
+        assert!(err_rt < 1e-13, "DS IRFFT N={n} rt rel_err={err_rt:.3e}");
+    }
+}
+
+#[test]
+fn graph_transient_aliasing_chains_3d_conv_and_torus_with_reduced_peak_memory() {
+    let Some(ctx) = require_or_skip_metal() else {
+        return;
+    };
+
+    // Chain 3D FFT round-trip + RFFT->transient->IRFFT + MetalConvolver + MetalTorusPlan
+    // using `GraphScratch::Auto` and graph-managed intermediate `TransientBuffer`s.
+    let plan3d = MetalFftPlan3D::<f32>::new(8, 12, 16).unwrap();
+    let vol3d = plan3d.len();
+    let orig_3d: Vec<Complex32> = (0..vol3d)
+        .map(|i| {
+            let t = (i as f64) * 0.09 + 0.1;
+            Complex32::new(t.sin() as f32, (t * 0.5).cos() as f32)
+        })
+        .collect();
+
+    let rfft = MetalRfftPlan::<f32>::new(512).unwrap();
+    let orig_r: Vec<f32> = (0..512)
+        .map(|i| ((i as f64) * 0.11 - 0.3).sin() as f32)
+        .collect();
+
+    let kernel = vec![0.25_f32, -0.5, 0.75, 0.1, -0.2];
+    let conv_in: Vec<f32> = (0..128).map(|i| ((i as f64) * 0.17).cos() as f32).collect();
+    let conv = MetalConvolver::<f32>::new(conv_in.len(), &kernel).unwrap();
+    let expected_conv = conv.convolve(&conv_in).unwrap();
+
+    let torus =
+        MetalTorusPlan::<f64>::two_tone(1.0e9, 4, 1.1e9, 3, MetalTorusTruncation::Box, 2).unwrap();
+    let mut torus_in = vec![Complex64::new(0.0, 0.0); torus.num_tones()];
+    torus_in[0] = Complex64::new(1.25, 0.0);
+    for (idx, slot) in torus_in.iter_mut().enumerate().skip(1) {
+        let a = (idx as f64) * 0.31;
+        *slot = Complex64::new(a.cos() * 0.4, a.sin() * 0.25);
+    }
+
+    let mut b_3d = ctx.alloc_shared::<[f32; 2]>(vol3d).unwrap();
+    let mut b_r_in = ctx.alloc_shared::<f32>(512).unwrap();
+    let b_r_out = ctx.alloc_shared::<f32>(512).unwrap();
+    let mut b_conv = ctx.alloc_shared::<f32>(conv.nfft()).unwrap();
+    let mut b_t_in = ctx.alloc_shared::<[f32; 4]>(torus.num_tones()).unwrap();
+    let b_t_out = ctx.alloc_shared::<[f32; 4]>(torus.num_tones()).unwrap();
+
+    upload_c32(&orig_3d, &mut b_3d);
+    b_r_in.as_mut_slice::<f32>(512).copy_from_slice(&orig_r);
+    {
+        let s = b_conv.as_mut_slice::<f32>(conv.nfft());
+        s.fill(0.0);
+        s[..conv_in.len()].copy_from_slice(&conv_in);
+    }
+    upload_c64_ds(&torus_in, &mut b_t_in);
+
+    let mut graph = MetalFftGraph::with_context(ctx);
+
+    // Allocate an intermediate spectrum transient that stays live across an intervening 3D FFT
+    // so both overlapping and non-overlapping transient intervals are exercised simultaneously.
+    let t_rfft_spec = graph
+        .alloc_transient(rfft.spectrum_len() * std::mem::size_of::<[f32; 2]>())
+        .unwrap();
+    let t_torus_time = graph
+        .alloc_transient(torus.num_samples() * std::mem::size_of::<[f32; 2]>())
+        .unwrap();
+
+    // 1. Produce `t_rfft_spec` (live until step 3).
+    rfft.encode_forward_shared(&b_r_in, t_rfft_spec, GraphScratch::Auto, 1, &mut graph)
+        .unwrap();
+
+    // 2. Intervening 3D FFT round-trip (uses auto transient scratch while `t_rfft_spec` is live!).
+    plan3d
+        .encode_shared(
+            &b_3d,
+            GraphScratch::Auto,
+            1,
+            Direction::Forward,
+            Normalization::Unnormalized,
+            &mut graph,
+        )
+        .unwrap();
+    plan3d
+        .encode_shared(
+            &b_3d,
+            GraphScratch::Auto,
+            1,
+            Direction::Inverse,
+            Normalization::Normalized,
+            &mut graph,
+        )
+        .unwrap();
+
+    // 3. Consume `t_rfft_spec` (now dead after this pass!).
+    rfft.encode_inverse_shared(
+        t_rfft_spec,
+        &b_r_out,
+        GraphScratch::Auto,
+        1,
+        Normalization::Normalized,
+        &mut graph,
+    )
+    .unwrap();
+
+    // 4. Convolution (auto transient scratch aliases dead 3D & RFFT transients!).
+    conv.encode_convolve_shared(&b_conv, GraphScratch::Auto, 1, &mut graph)
+        .unwrap();
+
+    // 5. Harmonic Balance 2-tone DS torus synthesis -> `t_torus_time` -> analysis (all auto-aliased!).
+    torus
+        .encode_ifft_shared(&b_t_in, t_torus_time, GraphScratch::Auto, 1, &mut graph)
+        .unwrap();
+    torus
+        .encode_fft_shared(t_torus_time, &b_t_out, GraphScratch::Auto, 1, &mut graph)
+        .unwrap();
+
+    let mem_plan = graph.transient_memory_plan();
+    assert!(mem_plan.peak_bytes() > 0);
+    assert!(
+        mem_plan.peak_bytes() < mem_plan.unaliased_bytes(),
+        "expected transient aliasing savings: peak={} unaliased={}",
+        mem_plan.peak_bytes(),
+        mem_plan.unaliased_bytes()
+    );
+    assert!(mem_plan.savings_bytes() > 0);
+
+    // Verify no two overlapping allocations intersect in arena byte range.
+    let allocs = mem_plan.allocations();
+    for (i, a) in allocs.iter().enumerate() {
+        assert_eq!(a.offset % 256, 0);
+        for b in &allocs[i + 1..] {
+            let live_overlap = a.first_pass <= b.last_pass && b.first_pass <= a.last_pass;
+            if live_overlap {
+                let byte_disjoint = (a.offset + a.aligned_bytes <= b.offset)
+                    || (b.offset + b.aligned_bytes <= a.offset);
+                assert!(
+                    byte_disjoint,
+                    "overlapping live transients {a:?} and {b:?} must not alias"
+                );
+            }
+        }
+    }
+
+    // Calling `execute()` without an arena or workspace must fail cleanly when transients are live.
+    let err_no_arena = unsafe { graph.execute() }.unwrap_err();
+    assert!(matches!(
+        err_no_arena,
+        MetalFftError::Metal(MetalError::InvalidArgument { .. })
+    ));
+
+    // Undersized explicit arena must be rejected cleanly.
+    let tiny_arena = ctx.alloc_shared_bytes(256).unwrap();
+    let err_small_arena = unsafe { graph.execute_with_arena(&tiny_arena) }.unwrap_err();
+    assert!(matches!(
+        err_small_arena,
+        MetalFftError::Metal(MetalError::InvalidArgument { .. })
+    ));
+
+    // Cross-graph transient buffer must be rejected cleanly.
+    let mut other_graph = MetalFftGraph::with_context(ctx);
+    let err_cross = rfft
+        .encode_forward_shared(&b_r_in, t_rfft_spec, None, 1, &mut other_graph)
+        .unwrap_err();
+    assert!(matches!(
+        err_cross,
+        MetalFftError::Metal(MetalError::InvalidArgument { .. })
+    ));
+
+    // Execute via MetalWorkspace (allocates one aliased arena of size `peak_bytes()`), verify, and replay!
+    let mut ws = MetalWorkspace::with_context(ctx);
+    // SAFETY: No CPU references to external buffers exist during GPU execution.
+    unsafe { graph.execute_with_workspace(&mut ws).unwrap() };
+
+    let got_3d = download_c32(&b_3d, vol3d);
+    let got_r = b_r_out.as_slice::<f32>(512);
+    let got_conv = &b_conv.as_slice::<f32>(conv.nfft())[..conv.output_len()];
+    let got_torus = download_c64_ds(&b_t_out, torus.num_tones());
+
+    assert!(rel_err_c32(&got_3d, &orig_3d) < 1e-4);
+    assert!(rel_err_f32(got_r, &orig_r) < 1e-4);
+    assert!(rel_err_f32(got_conv, &expected_conv) < 1e-4);
+    assert!(rel_err_c64(&got_torus, &torus_in) < 1e-11);
+
+    // Replay the exact same recorded graph without re-encoding, then clear.
+    // SAFETY: No CPU references to external buffers exist during GPU execution.
+    unsafe { graph.execute_with_workspace_and_clear(&mut ws).unwrap() };
+    assert!(graph.is_empty());
+    assert_eq!(graph.peak_transient_bytes(), 0);
+
+    let got_3d_2 = download_c32(&b_3d, vol3d);
+    let got_r_2 = b_r_out.as_slice::<f32>(512);
+    let got_torus2 = download_c64_ds(&b_t_out, torus.num_tones());
+
+    assert!(rel_err_c32(&got_3d_2, &orig_3d) < 2e-4);
+    assert!(rel_err_f32(got_r_2, &orig_r) < 1e-4);
+    assert!(rel_err_c64(&got_torus2, &torus_in) < 1e-11);
+
+    // Stale `t_rfft_spec` from before `clear()` must now be rejected cleanly.
+    let err_stale = rfft
+        .encode_forward_shared(&b_r_in, t_rfft_spec, None, 1, &mut graph)
+        .unwrap_err();
+    assert!(matches!(
+        err_stale,
+        MetalFftError::Metal(MetalError::InvalidArgument { .. })
+    ));
 }

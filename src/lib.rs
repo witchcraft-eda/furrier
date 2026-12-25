@@ -140,9 +140,10 @@ pub mod prelude {
 
     #[cfg(feature = "metal")]
     pub use crate::metal::{
-        MetalContext, MetalConvolver, MetalDctPlan, MetalDctPlan2D, MetalDstPlan, MetalDstPlan2D,
-        MetalFftGraph, MetalFftPlan, MetalFftPlan2D, MetalFftPlan3D, MetalRfftPlan,
-        MetalRfftPlan2D, MetalRfftPlan3D, MetalScalar, MetalStftPlan, MetalTorusPlan,
-        MetalTorusPlanNd, MetalTorusTruncation, MetalWelchPlan, MetalWorkspace,
+        GraphBuffer, GraphScratch, MetalContext, MetalConvolver, MetalDctPlan, MetalDctPlan2D,
+        MetalDstPlan, MetalDstPlan2D, MetalFftGraph, MetalFftPlan, MetalFftPlan2D, MetalFftPlan3D,
+        MetalRfftPlan, MetalRfftPlan2D, MetalRfftPlan3D, MetalScalar, MetalStftPlan,
+        MetalTorusPlan, MetalTorusPlanNd, MetalTorusTruncation, MetalWelchPlan, MetalWorkspace,
+        TransientAllocation, TransientBuffer, TransientMemoryPlan,
     };
 }

@@ -8,13 +8,15 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use broomstick_complex::Complex;
-use cauldrun_metal::{MetalBufferBinding, MetalContext, MetalError, MtlSize, SharedMetalBuffer};
+use cauldrun_metal::{MetalContext, MetalError, MtlSize, SharedMetalBuffer};
 use furrier_core::FftError;
 
 use crate::MetalFftError;
-use crate::graph::MetalFftGraph;
+use crate::graph::{GraphBuffer, GraphScratch, MetalFftGraph};
 use crate::msl::{MetalFftKernels, StftFrameParams, WelchAccumParams};
-use crate::plan1d::{ParamBox, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up, to_u32};
+use crate::plan1d::{
+    ParamBox, PassBufferBinding, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up, to_u32,
+};
 use crate::rfft::MetalRfftPlan;
 use crate::scalar::{MetalKernelsExt, MetalScalar};
 use crate::workspace::MetalWorkspace;
@@ -211,9 +213,9 @@ impl<S: MetalScalar> MetalStftPlan<S> {
 
     fn encode_stft<'b>(
         &'b self,
-        signal: &'b SharedMetalBuffer,
-        output: &'b SharedMetalBuffer,
-        scratch: &'b SharedMetalBuffer,
+        signal: GraphBuffer<'b>,
+        output: GraphBuffer<'b>,
+        scratch: GraphBuffer<'b>,
         signal_len: usize,
         batch: usize,
         rec: &mut PassRecorder<'b>,
@@ -263,9 +265,9 @@ impl<S: MetalScalar> MetalStftPlan<S> {
         rec.push_1d(
             S::pipe_stft_frame_window(self.kernels),
             &[
-                MetalBufferBinding::new(0, signal),
-                MetalBufferBinding::new(1, &self.window_buf),
-                MetalBufferBinding::with_offset(2, scratch, 0),
+                PassBufferBinding::new(0, signal),
+                PassBufferBinding::new(1, &self.window_buf),
+                PassBufferBinding::with_offset(2, scratch, 0),
             ],
             3,
             ParamBox::StftFrame(params),
@@ -293,9 +295,9 @@ impl<S: MetalScalar> MetalStftPlan<S> {
     /// distinct from `signal` and `output` and hold at least `scratch_bytes(signal_len, batch)` bytes.
     pub fn encode_stft_shared<'b>(
         &'b self,
-        signal: &'b SharedMetalBuffer,
-        output: &'b SharedMetalBuffer,
-        scratch: &'b SharedMetalBuffer,
+        signal: impl Into<GraphBuffer<'b>>,
+        output: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
         signal_len: usize,
         batch: usize,
         graph: &mut MetalFftGraph<'b>,
@@ -312,12 +314,8 @@ impl<S: MetalScalar> MetalStftPlan<S> {
             .into());
         }
 
-        if std::ptr::eq(signal, scratch) || std::ptr::eq(output, scratch) {
-            return Err(MetalError::InvalidArgument {
-                message: "MetalStftPlan scratch buffer must be distinct from IO buffers".into(),
-            }
-            .into());
-        }
+        let sig_buf = signal.into();
+        let out_buf = output.into();
 
         let in_bytes = batch
             .checked_mul(signal_len)
@@ -330,24 +328,26 @@ impl<S: MetalScalar> MetalStftPlan<S> {
             .ok_or(FftError::SizeOverflow)?;
         let need_scratch = self.checked_scratch_bytes(signal_len, batch)?;
 
-        if signal.logical_bytes() < in_bytes || output.logical_bytes() < out_bytes {
+        if sig_buf.logical_bytes() < in_bytes || out_buf.logical_bytes() < out_bytes {
             return Err(MetalError::InvalidArgument {
                 message: "SharedMetalBuffer too small for MetalStftPlan IO".into(),
             }
             .into());
         }
 
-        if scratch.logical_bytes() < need_scratch {
-            return Err(MetalError::InvalidArgument {
-                message: "SharedMetalBuffer too small for MetalStftPlan scratch".into(),
-            }
-            .into());
-        }
+        let scratch_buf = graph
+            .resolve_scratch(
+                scratch.into(),
+                need_scratch,
+                &[sig_buf, out_buf],
+                "MetalStftPlan",
+            )?
+            .expect("MetalStftPlan requires scratch for non-empty STFT");
 
         self.encode_stft(
-            signal,
-            output,
-            scratch,
+            sig_buf,
+            out_buf,
+            scratch_buf,
             signal_len,
             batch,
             graph.recorder_mut(),
@@ -437,7 +437,14 @@ impl<S: MetalScalar> MetalStftPlan<S> {
         S::upload_real(signals, in_buf);
 
         let mut rec = PassRecorder::new();
-        self.encode_stft(in_buf, out_buf, scratch, signal_len, batch, &mut rec)?;
+        self.encode_stft(
+            GraphBuffer::External(in_buf),
+            GraphBuffer::External(out_buf),
+            GraphBuffer::External(scratch),
+            signal_len,
+            batch,
+            &mut rec,
+        )?;
 
         // SAFETY: All buffers are exclusively owned by `workspace` and bounds-checked above.
         unsafe { rec.execute(self.ctx)? };
@@ -710,9 +717,9 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
     #[allow(clippy::too_many_arguments)]
     fn encode_welch<'b>(
         &'b self,
-        signal: &'b SharedMetalBuffer,
-        output: &'b SharedMetalBuffer,
-        scratch: &'b SharedMetalBuffer,
+        signal: GraphBuffer<'b>,
+        output: GraphBuffer<'b>,
+        scratch: GraphBuffer<'b>,
         signal_len: usize,
         batch: usize,
         sample_rate_hz: f64,
@@ -794,9 +801,9 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
         rec.push_threadgroups(
             S::pipe_welch_frame_window(self.kernels),
             &[
-                MetalBufferBinding::new(0, signal),
-                MetalBufferBinding::new(1, &self.window_buf),
-                MetalBufferBinding::with_offset(2, scratch, 0),
+                PassBufferBinding::new(0, signal),
+                PassBufferBinding::new(1, &self.window_buf),
+                PassBufferBinding::with_offset(2, scratch, 0),
             ],
             3,
             ParamBox::StftFrame(frame_params),
@@ -844,8 +851,8 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
         rec.push_1d(
             S::pipe_welch_power_accum(self.kernels),
             &[
-                MetalBufferBinding::with_offset(0, scratch, spec_off),
-                MetalBufferBinding::new(1, output),
+                PassBufferBinding::with_offset(0, scratch, spec_off),
+                PassBufferBinding::new(1, output),
             ],
             2,
             ParamBox::WelchAccum(accum_params),
@@ -863,9 +870,9 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
     #[allow(clippy::too_many_arguments)]
     pub fn encode_psd_shared<'b>(
         &'b self,
-        signal: &'b SharedMetalBuffer,
-        output: &'b SharedMetalBuffer,
-        scratch: &'b SharedMetalBuffer,
+        signal: impl Into<GraphBuffer<'b>>,
+        output: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
         signal_len: usize,
         batch: usize,
         sample_rate_hz: S,
@@ -884,12 +891,8 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
             .into());
         }
 
-        if std::ptr::eq(signal, scratch) || std::ptr::eq(output, scratch) {
-            return Err(MetalError::InvalidArgument {
-                message: "MetalWelchPlan scratch buffer must be distinct from IO buffers".into(),
-            }
-            .into());
-        }
+        let sig_buf = signal.into();
+        let out_buf = output.into();
 
         let in_bytes = batch
             .checked_mul(signal_len)
@@ -901,24 +904,26 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
             .ok_or(FftError::SizeOverflow)?;
         let need_scratch = self.checked_scratch_bytes(signal_len, batch)?;
 
-        if signal.logical_bytes() < in_bytes || output.logical_bytes() < out_bytes {
+        if sig_buf.logical_bytes() < in_bytes || out_buf.logical_bytes() < out_bytes {
             return Err(MetalError::InvalidArgument {
                 message: "SharedMetalBuffer too small for MetalWelchPlan IO".into(),
             }
             .into());
         }
 
-        if scratch.logical_bytes() < need_scratch {
-            return Err(MetalError::InvalidArgument {
-                message: "SharedMetalBuffer too small for MetalWelchPlan scratch".into(),
-            }
-            .into());
-        }
+        let scratch_buf = graph
+            .resolve_scratch(
+                scratch.into(),
+                need_scratch,
+                &[sig_buf, out_buf],
+                "MetalWelchPlan",
+            )?
+            .expect("MetalWelchPlan requires scratch for non-empty Welch");
 
         self.encode_welch(
-            signal,
-            output,
-            scratch,
+            sig_buf,
+            out_buf,
+            scratch_buf,
             signal_len,
             batch,
             sample_rate_hz.to_f64(),
@@ -1023,9 +1028,9 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
 
         let mut rec = PassRecorder::new();
         self.encode_welch(
-            in_buf,
-            out_buf,
-            scratch,
+            GraphBuffer::External(in_buf),
+            GraphBuffer::External(out_buf),
+            GraphBuffer::External(scratch),
             signal_len,
             batch,
             sample_rate_hz.to_f64(),

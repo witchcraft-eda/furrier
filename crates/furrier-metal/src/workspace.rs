@@ -82,6 +82,13 @@ impl MetalWorkspace {
         Ok(slot.as_mut().expect("allocated above"))
     }
 
+    pub(crate) fn ensure_scratch(
+        &mut self,
+        bytes: usize,
+    ) -> Result<&mut SharedMetalBuffer, MetalFftError> {
+        Self::ensure_slot(self.ctx, &mut self.scratch, bytes)
+    }
+
     pub(crate) fn acquire_primary_and_scratch(
         &mut self,
         primary_bytes: usize,

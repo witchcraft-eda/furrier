@@ -288,3 +288,174 @@ kernel void complex_to_real_ds(
 
     dst[gid] = ds_mul(src[gid].xy, float2(p.scale, p.scale_lo));
 }
+
+// ---- Fused single-pass threadgroup-SRAM RFFT & IRFFT (even power-of-two N <= 8192 FP32 / 4096 DS) ----
+
+kernel void rfft_tg_even_f32(
+    device const float2* real_in [[buffer(0)]],
+    device float2* spec [[buffer(1)]],
+    device const float2* fft_twiddles [[buffer(2)]],
+    device const float2* half_twiddles [[buffer(3)]],
+    constant TgHighRadixParams& p [[buffer(4)]],
+    threadgroup float2* sdata [[threadgroup(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint bid [[threadgroup_position_in_grid]])
+{
+    uint half_n = p.n;
+    uint in_base = bid * half_n;
+    uint spec_base = bid * (half_n + 1u);
+    uint shift = 32u - p.log2_n;
+
+    for (uint idx = tid; idx < half_n; idx += tg_size) {
+        sdata[tg_swizzle_f32(metal::reverse_bits(idx) >> shift)] = real_in[in_base + idx];
+    }
+
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    tg_high_radix_stages_f32(sdata, fft_twiddles, p, tid, tg_size, false, spec, spec_base);
+
+    for (uint k = tid; k <= half_n; k += tg_size) {
+        if (k == 0u) {
+            float2 z0 = sdata[tg_swizzle_f32(0u)];
+            spec[spec_base] = float2(z0.x + z0.y, 0.0f);
+        } else if (k == half_n) {
+            float2 z0 = sdata[tg_swizzle_f32(0u)];
+            spec[spec_base + half_n] = float2(z0.x - z0.y, 0.0f);
+        } else {
+            float2 a = sdata[tg_swizzle_f32(k)];
+            float2 bval = c_conj(sdata[tg_swizzle_f32(half_n - k)]);
+            float2 even_part = 0.5f * (a + bval);
+            float2 odd_part = float2(0.5f * (a.y - bval.y), 0.5f * (bval.x - a.x));
+            spec[spec_base + k] = even_part + c_mul(odd_part, half_twiddles[k]);
+        }
+    }
+}
+
+kernel void irfft_tg_even_f32(
+    device const float2* spec [[buffer(0)]],
+    device float2* real_out [[buffer(1)]],
+    device const float2* fft_twiddles [[buffer(2)]],
+    device const float2* half_twiddles [[buffer(3)]],
+    constant TgHighRadixParams& p [[buffer(4)]],
+    threadgroup float2* sdata [[threadgroup(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint bid [[threadgroup_position_in_grid]])
+{
+    uint half_n = p.n;
+    uint spec_base = bid * (half_n + 1u);
+    uint out_base = bid * half_n;
+    uint shift = 32u - p.log2_n;
+
+    for (uint k = tid; k < half_n; k += tg_size) {
+        float2 packed;
+        if (k == 0u) {
+            float dc = spec[spec_base].x;
+            float nyq = spec[spec_base + half_n].x;
+            packed = float2(dc + nyq, dc - nyq);
+        } else {
+            float2 a = spec[spec_base + k];
+            float2 bval = c_conj(spec[spec_base + (half_n - k)]);
+            float2 sum = a + bval;
+            float2 diff = a - bval;
+            float2 rot = c_mul(diff, c_conj(half_twiddles[k]));
+            packed = float2(sum.x - rot.y, sum.y + rot.x);
+        }
+
+        sdata[tg_swizzle_f32(metal::reverse_bits(k) >> shift)] = packed;
+    }
+
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    tg_high_radix_stages_f32(sdata, fft_twiddles, p, tid, tg_size, true, real_out, out_base);
+}
+
+kernel void rfft_tg_even_ds(
+    device const float4* real_in [[buffer(0)]],
+    device float4* spec [[buffer(1)]],
+    device const float4* fft_twiddles [[buffer(2)]],
+    device const float4* half_twiddles [[buffer(3)]],
+    constant TgHighRadixParams& p [[buffer(4)]],
+    threadgroup float4* sdata [[threadgroup(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint bid [[threadgroup_position_in_grid]])
+{
+    uint half_n = p.n;
+    uint in_base = bid * half_n;
+    uint spec_base = bid * (half_n + 1u);
+    uint shift = 32u - p.log2_n;
+
+    for (uint idx = tid; idx < half_n; idx += tg_size) {
+        sdata[tg_swizzle_ds(metal::reverse_bits(idx) >> shift)] = real_in[in_base + idx];
+    }
+
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    tg_high_radix_stages_ds(sdata, fft_twiddles, p, tid, tg_size, false, spec, spec_base);
+
+    const float2 half_s = float2(0.5f, 0.0f);
+    for (uint k = tid; k <= half_n; k += tg_size) {
+        if (k == 0u) {
+            float4 z0 = sdata[tg_swizzle_ds(0u)];
+            float2 re = ds_add(z0.xy, z0.zw);
+            spec[spec_base] = float4(re.x, re.y, 0.0f, 0.0f);
+        } else if (k == half_n) {
+            float4 z0 = sdata[tg_swizzle_ds(0u)];
+            float2 re = ds_sub(z0.xy, z0.zw);
+            spec[spec_base + half_n] = float4(re.x, re.y, 0.0f, 0.0f);
+        } else {
+            float4 a = sdata[tg_swizzle_ds(k)];
+            float4 bval = cds_conj(sdata[tg_swizzle_ds(half_n - k)]);
+            float4 even_part = cds_scale(cds_add(a, bval), half_s);
+            float2 odd_re = ds_mul(ds_sub(a.zw, bval.zw), half_s);
+            float2 odd_im = ds_mul(ds_sub(bval.xy, a.xy), half_s);
+            float4 odd_part = float4(odd_re.x, odd_re.y, odd_im.x, odd_im.y);
+            spec[spec_base + k] = cds_add(even_part, cds_mul(odd_part, half_twiddles[k]));
+        }
+    }
+}
+
+kernel void irfft_tg_even_ds(
+    device const float4* spec [[buffer(0)]],
+    device float4* real_out [[buffer(1)]],
+    device const float4* fft_twiddles [[buffer(2)]],
+    device const float4* half_twiddles [[buffer(3)]],
+    constant TgHighRadixParams& p [[buffer(4)]],
+    threadgroup float4* sdata [[threadgroup(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint bid [[threadgroup_position_in_grid]])
+{
+    uint half_n = p.n;
+    uint spec_base = bid * (half_n + 1u);
+    uint out_base = bid * half_n;
+    uint shift = 32u - p.log2_n;
+
+    for (uint k = tid; k < half_n; k += tg_size) {
+        float4 packed;
+        if (k == 0u) {
+            float2 dc = spec[spec_base].xy;
+            float2 nyq = spec[spec_base + half_n].xy;
+            float2 re = ds_add(dc, nyq);
+            float2 im = ds_sub(dc, nyq);
+            packed = float4(re.x, re.y, im.x, im.y);
+        } else {
+            float4 a = spec[spec_base + k];
+            float4 bval = cds_conj(spec[spec_base + (half_n - k)]);
+            float4 sum = cds_add(a, bval);
+            float4 diff = cds_sub(a, bval);
+            float4 rot = cds_mul(diff, cds_conj(half_twiddles[k]));
+            float2 re = ds_sub(sum.xy, rot.zw);
+            float2 im = ds_add(sum.zw, rot.xy);
+            packed = float4(re.x, re.y, im.x, im.y);
+        }
+
+        sdata[tg_swizzle_ds(metal::reverse_bits(k) >> shift)] = packed;
+    }
+
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    tg_high_radix_stages_ds(sdata, fft_twiddles, p, tid, tg_size, true, real_out, out_base);
+}

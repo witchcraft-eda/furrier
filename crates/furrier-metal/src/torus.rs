@@ -12,13 +12,15 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use broomstick_complex::Complex;
-use cauldrun_metal::{MetalBufferBinding, MetalContext, MetalError, SharedMetalBuffer};
+use cauldrun_metal::{MetalContext, MetalError, SharedMetalBuffer};
 use furrier_core::{FftError, next_fast_len};
 
 use crate::MetalFftError;
-use crate::graph::MetalFftGraph;
+use crate::graph::{GraphBuffer, GraphScratch, MetalFftGraph};
 use crate::msl::{MetalFftKernels, TorusParams};
-use crate::plan1d::{ParamBox, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up, to_u32};
+use crate::plan1d::{
+    ParamBox, PassBufferBinding, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up, to_u32,
+};
 use crate::plan2d::MetalRfftPlan2D;
 use crate::plan3d::MetalRfftPlan3D;
 use crate::rfft::MetalRfftPlan;
@@ -93,11 +95,11 @@ impl<S: MetalScalar> TorusRfftBackend<S> {
     #[allow(clippy::too_many_arguments)]
     fn encode_forward_at<'b>(
         &'b self,
-        real_work: &'b SharedMetalBuffer,
+        real_work: GraphBuffer<'b>,
         real_offset: usize,
-        spectrum: &'b SharedMetalBuffer,
+        spectrum: GraphBuffer<'b>,
         spec_offset: usize,
-        scratch: Option<&'b SharedMetalBuffer>,
+        scratch: Option<GraphBuffer<'b>>,
         scratch_offset: usize,
         batch: usize,
         rec: &mut PassRecorder<'b>,
@@ -139,11 +141,11 @@ impl<S: MetalScalar> TorusRfftBackend<S> {
     #[allow(clippy::too_many_arguments)]
     fn encode_inverse_at<'b>(
         &'b self,
-        spectrum_work: &'b SharedMetalBuffer,
+        spectrum_work: GraphBuffer<'b>,
         spec_offset: usize,
-        real_out: &'b SharedMetalBuffer,
+        real_out: GraphBuffer<'b>,
         real_offset: usize,
-        scratch: Option<&'b SharedMetalBuffer>,
+        scratch: Option<GraphBuffer<'b>>,
         scratch_offset: usize,
         batch: usize,
         scale: [f32; 2],
@@ -220,21 +222,14 @@ impl<S: MetalScalar> TorusCore<S> {
 
     fn encode_ifft_shared<'b>(
         &'b self,
-        spec: &'b SharedMetalBuffer,
-        real_out: &'b SharedMetalBuffer,
-        scratch: &'b SharedMetalBuffer,
+        spec: GraphBuffer<'b>,
+        real_out: GraphBuffer<'b>,
+        scratch: GraphScratch<'b>,
         batch: usize,
         graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         if batch == 0 {
             return Ok(());
-        }
-
-        if std::ptr::eq(spec, scratch) || std::ptr::eq(real_out, scratch) {
-            return Err(MetalError::InvalidArgument {
-                message: "MetalTorusPlan scratch buffer must be distinct from IO buffers".into(),
-            }
-            .into());
         }
 
         let total_tones = batch
@@ -277,12 +272,9 @@ impl<S: MetalScalar> TorusCore<S> {
             .into());
         }
 
-        if scratch.logical_bytes() < need_scratch {
-            return Err(MetalError::InvalidArgument {
-                message: "SharedMetalBuffer too small for MetalTorusPlan scratch".into(),
-            }
-            .into());
-        }
+        let scratch_buf = graph
+            .resolve_scratch(scratch, need_scratch, &[spec, real_out], "MetalTorusPlan")?
+            .expect("MetalTorusPlan requires scratch for batch > 0");
 
         let half_raw = total_spec
             .checked_mul(S::COMPLEX_BYTES)
@@ -290,7 +282,7 @@ impl<S: MetalScalar> TorusCore<S> {
         let half_bytes =
             checked_align_up(half_raw, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
         let rfft_sb = self.backend.checked_scratch_bytes(batch)?;
-        let inner_buf = (rfft_sb > 0).then_some(scratch);
+        let inner_buf = (rfft_sb > 0).then_some(scratch_buf);
 
         let params = TorusParams {
             num_tones: num_tones_u32,
@@ -307,7 +299,7 @@ impl<S: MetalScalar> TorusCore<S> {
 
         rec.push_1d(
             S::pipe_zero_complex(self.kernels),
-            &[MetalBufferBinding::with_offset(0, scratch, 0)],
+            &[PassBufferBinding::with_offset(0, scratch_buf, 0)],
             1,
             ParamBox::Torus(params),
             total_spec,
@@ -316,9 +308,9 @@ impl<S: MetalScalar> TorusCore<S> {
         rec.push_1d(
             S::pipe_torus_scatter(self.kernels),
             &[
-                MetalBufferBinding::new(0, spec),
-                MetalBufferBinding::with_offset(1, scratch, 0),
-                MetalBufferBinding::new(2, &self.mapping_buf),
+                PassBufferBinding::new(0, spec),
+                PassBufferBinding::with_offset(1, scratch_buf, 0),
+                PassBufferBinding::new(2, &self.mapping_buf),
             ],
             3,
             ParamBox::Torus(params),
@@ -326,7 +318,7 @@ impl<S: MetalScalar> TorusCore<S> {
         );
 
         self.backend.encode_inverse_at(
-            scratch,
+            scratch_buf,
             0,
             real_out,
             0,
@@ -340,21 +332,14 @@ impl<S: MetalScalar> TorusCore<S> {
 
     fn encode_fft_shared<'b>(
         &'b self,
-        samples_work: &'b SharedMetalBuffer,
-        spec_out: &'b SharedMetalBuffer,
-        scratch: &'b SharedMetalBuffer,
+        samples_work: GraphBuffer<'b>,
+        spec_out: GraphBuffer<'b>,
+        scratch: GraphScratch<'b>,
         batch: usize,
         graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         if batch == 0 {
             return Ok(());
-        }
-
-        if std::ptr::eq(samples_work, scratch) || std::ptr::eq(spec_out, scratch) {
-            return Err(MetalError::InvalidArgument {
-                message: "MetalTorusPlan scratch buffer must be distinct from IO buffers".into(),
-            }
-            .into());
         }
 
         let total_tones = batch
@@ -397,12 +382,14 @@ impl<S: MetalScalar> TorusCore<S> {
             .into());
         }
 
-        if scratch.logical_bytes() < need_scratch {
-            return Err(MetalError::InvalidArgument {
-                message: "SharedMetalBuffer too small for MetalTorusPlan scratch".into(),
-            }
-            .into());
-        }
+        let scratch_buf = graph
+            .resolve_scratch(
+                scratch,
+                need_scratch,
+                &[samples_work, spec_out],
+                "MetalTorusPlan",
+            )?
+            .expect("MetalTorusPlan requires scratch for batch > 0");
 
         let half_raw = total_spec
             .checked_mul(S::COMPLEX_BYTES)
@@ -410,7 +397,7 @@ impl<S: MetalScalar> TorusCore<S> {
         let half_bytes =
             checked_align_up(half_raw, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
         let rfft_sb = self.backend.checked_scratch_bytes(batch)?;
-        let inner_buf = (rfft_sb > 0).then_some(scratch);
+        let inner_buf = (rfft_sb > 0).then_some(scratch_buf);
 
         let params = TorusParams {
             num_tones: num_tones_u32,
@@ -428,7 +415,7 @@ impl<S: MetalScalar> TorusCore<S> {
         self.backend.encode_forward_at(
             samples_work,
             0,
-            scratch,
+            scratch_buf,
             0,
             inner_buf,
             half_bytes,
@@ -439,9 +426,9 @@ impl<S: MetalScalar> TorusCore<S> {
         rec.push_1d(
             S::pipe_torus_gather(self.kernels),
             &[
-                MetalBufferBinding::with_offset(0, scratch, 0),
-                MetalBufferBinding::new(1, spec_out),
-                MetalBufferBinding::new(2, &self.mapping_buf),
+                PassBufferBinding::with_offset(0, scratch_buf, 0),
+                PassBufferBinding::new(1, spec_out),
+                PassBufferBinding::new(2, &self.mapping_buf),
             ],
             3,
             ParamBox::Torus(params),
@@ -459,7 +446,13 @@ impl<S: MetalScalar> TorusCore<S> {
         batch: usize,
     ) -> Result<(), MetalFftError> {
         let mut graph = MetalFftGraph::with_context(self.ctx);
-        self.encode_ifft_shared(spec, real_out, scratch, batch, &mut graph)?;
+        self.encode_ifft_shared(
+            spec.into(),
+            (&*real_out).into(),
+            (&*scratch).into(),
+            batch,
+            &mut graph,
+        )?;
 
         // SAFETY: Output and scratch buffers are exclusively borrowed and bounds-checked above.
         unsafe { graph.execute() }
@@ -473,7 +466,13 @@ impl<S: MetalScalar> TorusCore<S> {
         batch: usize,
     ) -> Result<(), MetalFftError> {
         let mut graph = MetalFftGraph::with_context(self.ctx);
-        self.encode_fft_shared(samples_work, spec_out, scratch, batch, &mut graph)?;
+        self.encode_fft_shared(
+            (&*samples_work).into(),
+            (&*spec_out).into(),
+            (&*scratch).into(),
+            batch,
+            &mut graph,
+        )?;
 
         // SAFETY: All buffers are exclusively borrowed and bounds-checked above.
         unsafe { graph.execute() }
@@ -916,14 +915,14 @@ impl<S: MetalScalar> MetalTorusPlan<S> {
     /// Record batched real torus synthesis (`spec -> real_out`) into `graph`.
     pub fn encode_ifft_shared<'b>(
         &'b self,
-        spec: &'b SharedMetalBuffer,
-        real_out: &'b SharedMetalBuffer,
-        scratch: &'b SharedMetalBuffer,
+        spec: impl Into<GraphBuffer<'b>>,
+        real_out: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
         batch: usize,
         graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         self.core
-            .encode_ifft_shared(spec, real_out, scratch, batch, graph)
+            .encode_ifft_shared(spec.into(), real_out.into(), scratch.into(), batch, graph)
     }
 
     /// Record batched real torus analysis (`samples_work -> spec_out`) into `graph`.
@@ -931,14 +930,19 @@ impl<S: MetalScalar> MetalTorusPlan<S> {
     /// `samples_work` may be overwritten in place as working storage during the forward real FFT.
     pub fn encode_fft_shared<'b>(
         &'b self,
-        samples_work: &'b SharedMetalBuffer,
-        spec_out: &'b SharedMetalBuffer,
-        scratch: &'b SharedMetalBuffer,
+        samples_work: impl Into<GraphBuffer<'b>>,
+        spec_out: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
         batch: usize,
         graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
-        self.core
-            .encode_fft_shared(samples_work, spec_out, scratch, batch, graph)
+        self.core.encode_fft_shared(
+            samples_work.into(),
+            spec_out.into(),
+            scratch.into(),
+            batch,
+            graph,
+        )
     }
 
     /// Execute batched real torus synthesis directly on Unified-Memory [`SharedMetalBuffer`]s.
@@ -1407,14 +1411,14 @@ impl<S: MetalScalar> MetalTorusPlanNd<S> {
     /// Record batched real N-D torus synthesis (`spec -> real_out`) into `graph`.
     pub fn encode_ifft_shared<'b>(
         &'b self,
-        spec: &'b SharedMetalBuffer,
-        real_out: &'b SharedMetalBuffer,
-        scratch: &'b SharedMetalBuffer,
+        spec: impl Into<GraphBuffer<'b>>,
+        real_out: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
         batch: usize,
         graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         self.core
-            .encode_ifft_shared(spec, real_out, scratch, batch, graph)
+            .encode_ifft_shared(spec.into(), real_out.into(), scratch.into(), batch, graph)
     }
 
     /// Record batched real N-D torus analysis (`samples_work -> spec_out`) into `graph`.
@@ -1422,14 +1426,19 @@ impl<S: MetalScalar> MetalTorusPlanNd<S> {
     /// `samples_work` may be overwritten in place as working storage during the forward real FFT.
     pub fn encode_fft_shared<'b>(
         &'b self,
-        samples_work: &'b SharedMetalBuffer,
-        spec_out: &'b SharedMetalBuffer,
-        scratch: &'b SharedMetalBuffer,
+        samples_work: impl Into<GraphBuffer<'b>>,
+        spec_out: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
         batch: usize,
         graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
-        self.core
-            .encode_fft_shared(samples_work, spec_out, scratch, batch, graph)
+        self.core.encode_fft_shared(
+            samples_work.into(),
+            spec_out.into(),
+            scratch.into(),
+            batch,
+            graph,
+        )
     }
 
     /// Execute batched real N-D torus synthesis directly on Unified-Memory [`SharedMetalBuffer`]s.

@@ -58,6 +58,20 @@ struct TgRadix2DsParams {
     uint _pad2;
 };
 
+struct TgHighRadixParams {
+    uint n;
+    uint log2_n;
+    uint num_stages;
+    uint inverse;
+    float scale_hi;
+    float scale_lo;
+    uint _pad0;
+    uint _pad1;
+    uint radices[6];
+    uint _pad2;
+    uint _pad3;
+};
+
 struct TgMixedParams {
     uint n;
     uint num_stages;

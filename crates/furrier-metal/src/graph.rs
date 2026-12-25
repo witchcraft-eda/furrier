@@ -1,26 +1,232 @@
-//! Composable single-`MTLCommandBuffer` compute-graph encoder (`MetalFftGraph`) for chaining
-//! multiple GPU FFT, RFFT, 2D/3D, DCT/DST, convolution, spectral, and Harmonic Balance torus
-//! transforms with zero intermediate CPU synchronization stalls.
+//! Composable single-`MTLCommandBuffer` compute-graph encoder (`MetalFftGraph`) with
+//! liveness-interval transient buffer aliasing for chaining multiple GPU FFT, RFFT, 2D/3D,
+//! DCT/DST, convolution, spectral, and Harmonic Balance torus transforms with zero intermediate
+//! CPU synchronization stalls.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::fmt;
 
-use cauldrun_metal::{MetalContext, MetalError};
+use cauldrun_metal::{MetalContext, MetalError, SharedMetalBuffer};
 
 use crate::MetalFftError;
 use crate::plan1d::PassRecorder;
+use crate::workspace::MetalWorkspace;
+
+/// Opaque handle to a graph-managed transient GPU buffer allocated via
+/// [`MetalFftGraph::alloc_transient`].
+///
+/// Transient buffers do not allocate GPU memory immediately. Instead, [`MetalFftGraph`] tracks the
+/// `[first_pass, last_pass]` liveness interval of every transient buffer across all recorded
+/// passes and packs non-overlapping transients into a single 256-byte-aligned backing arena when
+/// executed via [`MetalFftGraph::execute_with_workspace`] or [`MetalFftGraph::execute_with_arena`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TransientBuffer {
+    pub(crate) graph_id: u64,
+    pub(crate) id: u32,
+    pub(crate) byte_len: usize,
+}
+
+impl TransientBuffer {
+    /// Logical byte size requested when this transient buffer was declared.
+    #[must_use]
+    #[inline]
+    pub const fn byte_len(self) -> usize {
+        self.byte_len
+    }
+}
+
+/// A buffer operand bound into a [`MetalFftGraph`]: either a caller-owned
+/// [`SharedMetalBuffer`] or a graph-managed [`TransientBuffer`] aliased inside the graph's
+/// transient arena.
+#[derive(Clone, Copy)]
+pub enum GraphBuffer<'b> {
+    /// Caller-owned Unified-Memory [`SharedMetalBuffer`].
+    External(&'b SharedMetalBuffer),
+    /// Graph-managed [`TransientBuffer`] allocated from the same [`MetalFftGraph`].
+    Transient(TransientBuffer),
+}
+
+impl fmt::Debug for GraphBuffer<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::External(buf) => f
+                .debug_tuple("External")
+                .field(&buf.logical_bytes())
+                .finish(),
+            Self::Transient(t) => f.debug_tuple("Transient").field(t).finish(),
+        }
+    }
+}
+
+impl<'b> GraphBuffer<'b> {
+    /// Logical byte capacity of this buffer operand.
+    #[must_use]
+    #[inline]
+    pub fn logical_bytes(self) -> usize {
+        match self {
+            Self::External(buf) => buf.logical_bytes(),
+            Self::Transient(t) => t.byte_len,
+        }
+    }
+
+    /// Returns `true` if `self` and `other` refer to the same underlying buffer allocation.
+    #[must_use]
+    #[inline]
+    pub fn same_backing(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::External(a), Self::External(b)) => std::ptr::eq(a, b),
+            (Self::Transient(a), Self::Transient(b)) => a.graph_id == b.graph_id && a.id == b.id,
+            _ => false,
+        }
+    }
+}
+
+impl<'b> From<&'b SharedMetalBuffer> for GraphBuffer<'b> {
+    #[inline]
+    fn from(buf: &'b SharedMetalBuffer) -> Self {
+        Self::External(buf)
+    }
+}
+
+impl<'b> From<&'b mut SharedMetalBuffer> for GraphBuffer<'b> {
+    #[inline]
+    fn from(buf: &'b mut SharedMetalBuffer) -> Self {
+        Self::External(buf)
+    }
+}
+
+impl From<TransientBuffer> for GraphBuffer<'_> {
+    #[inline]
+    fn from(buf: TransientBuffer) -> Self {
+        Self::Transient(buf)
+    }
+}
+
+/// Scratch buffer policy passed to `encode_*_shared` methods on `furrier-metal` plans.
+#[derive(Clone, Copy, Debug)]
+pub enum GraphScratch<'b> {
+    /// Automatically declare a graph-managed [`TransientBuffer`] when the operation requires
+    /// scratch, allowing [`MetalFftGraph`] to alias non-overlapping scratches across operations
+    /// inside a single arena buffer.
+    Auto,
+    /// Supply no scratch buffer (valid only when the operation requires `0` scratch bytes).
+    None,
+    /// Use an explicit external [`SharedMetalBuffer`] or [`TransientBuffer`] as scratch.
+    Buffer(GraphBuffer<'b>),
+}
+
+impl<'b> From<Option<&'b SharedMetalBuffer>> for GraphScratch<'b> {
+    #[inline]
+    fn from(buf: Option<&'b SharedMetalBuffer>) -> Self {
+        match buf {
+            Some(b) => Self::Buffer(GraphBuffer::External(b)),
+            None => Self::None,
+        }
+    }
+}
+
+impl<'b> From<&'b SharedMetalBuffer> for GraphScratch<'b> {
+    #[inline]
+    fn from(buf: &'b SharedMetalBuffer) -> Self {
+        Self::Buffer(GraphBuffer::External(buf))
+    }
+}
+
+impl<'b> From<&'b mut SharedMetalBuffer> for GraphScratch<'b> {
+    #[inline]
+    fn from(buf: &'b mut SharedMetalBuffer) -> Self {
+        Self::Buffer(GraphBuffer::External(buf))
+    }
+}
+
+impl From<TransientBuffer> for GraphScratch<'_> {
+    #[inline]
+    fn from(buf: TransientBuffer) -> Self {
+        Self::Buffer(GraphBuffer::Transient(buf))
+    }
+}
+
+impl<'b> From<GraphBuffer<'b>> for GraphScratch<'b> {
+    #[inline]
+    fn from(buf: GraphBuffer<'b>) -> Self {
+        Self::Buffer(buf)
+    }
+}
+
+/// Placement of a single live [`TransientBuffer`] inside a [`MetalFftGraph`]'s aliased arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransientAllocation {
+    /// Transient buffer handle.
+    pub buffer: TransientBuffer,
+    /// 256-byte-aligned byte offset inside the backing arena buffer.
+    pub offset: usize,
+    /// 256-byte-aligned size reserved for this transient buffer.
+    pub aligned_bytes: usize,
+    /// First compute pass index (inclusive) referencing this transient buffer.
+    pub first_pass: usize,
+    /// Last compute pass index (inclusive) referencing this transient buffer.
+    pub last_pass: usize,
+}
+
+/// Computed liveness-interval memory plan for all live transient buffers in a [`MetalFftGraph`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransientMemoryPlan {
+    pub(crate) peak_bytes: usize,
+    pub(crate) unaliased_bytes: usize,
+    pub(crate) allocations: Vec<TransientAllocation>,
+}
+
+impl TransientMemoryPlan {
+    /// Total arena size in bytes required after aliasing non-overlapping transients.
+    #[must_use]
+    #[inline]
+    pub fn peak_bytes(&self) -> usize {
+        self.peak_bytes
+    }
+
+    /// Sum of aligned byte sizes of all live transients if no aliasing were performed.
+    #[must_use]
+    #[inline]
+    pub fn unaliased_bytes(&self) -> usize {
+        self.unaliased_bytes
+    }
+
+    /// Bytes saved by liveness-interval aliasing (`unaliased_bytes() - peak_bytes()`).
+    #[must_use]
+    #[inline]
+    pub fn savings_bytes(&self) -> usize {
+        self.unaliased_bytes.saturating_sub(self.peak_bytes)
+    }
+
+    /// Per-transient arena offsets and liveness intervals.
+    #[must_use]
+    #[inline]
+    pub fn allocations(&self) -> &[TransientAllocation] {
+        &self.allocations
+    }
+
+    /// Look up the assigned arena byte offset for `buffer`, or `None` if unused in recorded passes.
+    #[must_use]
+    pub fn offset_of(&self, buffer: TransientBuffer) -> Option<usize> {
+        self.allocations
+            .iter()
+            .find(|a| a.buffer == buffer)
+            .map(|a| a.offset)
+    }
+}
 
 /// Composable async command-graph encoder that records compute passes from any number of
 /// `furrier-metal` plans and submits them in a single `MTLCommandBuffer`.
 ///
 /// Chaining transforms through `encode_*_shared` methods avoids intermediate CPU-GPU
-/// synchronization stalls and allows reusing a single scratch [`crate::SharedMetalBuffer`] across
-/// sequential passes (Metal executes compute passes in a command buffer strictly in recorded order
-/// with automatic memory coherence between passes).
+/// synchronization stalls and supports automatic liveness-interval transient buffer aliasing:
+/// declare intermediate tensors with [`Self::alloc_transient`] or pass [`GraphScratch::Auto`] for
+/// operation scratch, then execute via [`Self::execute_with_workspace`] so non-overlapping
+/// transients alias inside one Unified-Memory arena buffer.
 ///
-/// Because every recorded pass borrows its [`crate::SharedMetalBuffer`]s for lifetime `'b`, a
-/// recorded graph may also be replayed multiple times via [`Self::execute`] without re-encoding.
+/// Because every recorded pass borrows external [`SharedMetalBuffer`]s for lifetime `'b`, a
+/// recorded graph may also be replayed multiple times without re-encoding.
 ///
 /// ```rust
 /// use furrier_core::{Direction, Normalization};
@@ -53,6 +259,7 @@ impl fmt::Debug for MetalFftGraph<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MetalFftGraph")
             .field("pass_count", &self.rec.len())
+            .field("peak_transient_bytes", &self.peak_transient_bytes())
             .finish()
     }
 }
@@ -98,12 +305,48 @@ impl<'b> MetalFftGraph<'b> {
         self.rec.is_empty()
     }
 
-    /// Discard all recorded compute passes, retaining allocated pass storage for reuse.
+    /// Declare a logical transient GPU buffer of `bytes` bytes scoped to this graph.
+    ///
+    /// The returned [`TransientBuffer`] can be passed wherever a [`GraphBuffer`] or
+    /// [`GraphScratch`] is accepted. Its backing memory is aliased against all non-overlapping
+    /// transients when executed via [`Self::execute_with_workspace`] or
+    /// [`Self::execute_with_arena`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] (`SizeOverflow`) if 256-byte alignment overflows `usize`, or
+    /// [`MetalFftError::ExceedsGpuLimit`] if the transient count exceeds `u32::MAX`.
+    pub fn alloc_transient(&mut self, bytes: usize) -> Result<TransientBuffer, MetalFftError> {
+        self.rec.alloc_transient(bytes)
+    }
+
+    /// Compute the liveness-interval aliasing layout for all live transient buffers in this graph.
+    #[must_use]
+    pub fn transient_memory_plan(&self) -> TransientMemoryPlan {
+        self.rec.transient_memory_plan()
+    }
+
+    /// Minimum arena size in bytes needed for all live transient buffers after aliasing.
+    #[must_use]
+    pub fn peak_transient_bytes(&self) -> usize {
+        self.rec.transient_memory_plan().peak_bytes()
+    }
+
+    /// Sum of aligned byte sizes of all live transient buffers without aliasing.
+    #[must_use]
+    pub fn unaliased_transient_bytes(&self) -> usize {
+        self.rec.transient_memory_plan().unaliased_bytes()
+    }
+
+    /// Discard all recorded compute passes and transient declarations, retaining pass storage.
     pub fn clear(&mut self) {
         self.rec.clear();
     }
 
     /// Submit all recorded compute passes in a single `MTLCommandBuffer` and wait for completion.
+    ///
+    /// Requires that the graph uses no live transient buffers (`peak_transient_bytes() == 0`);
+    /// otherwise call [`Self::execute_with_workspace`] or [`Self::execute_with_arena`].
     ///
     /// The recorded passes are preserved after execution so the graph may be replayed; use
     /// [`Self::execute_and_clear`] for one-shot graphs.
@@ -111,13 +354,11 @@ impl<'b> MetalFftGraph<'b> {
     /// # Safety
     ///
     /// Caller must ensure no CPU thread concurrently reads from or writes to any
-    /// [`crate::SharedMetalBuffer`] bound into this graph while GPU execution is in progress.
+    /// [`SharedMetalBuffer`] bound into this graph while GPU execution is in progress.
     pub unsafe fn execute(&self) -> Result<(), MetalFftError> {
         // SAFETY: Buffer sizes and per-pass aliasing invariants were checked during `encode_*`;
         // exclusive CPU/GPU synchronization is upheld by the caller.
-        unsafe { self.rec.execute(self.ctx)? };
-
-        Ok(())
+        unsafe { self.rec.execute_with_arena(self.ctx, None) }
     }
 
     /// Submit all recorded compute passes in a single `MTLCommandBuffer`, wait for completion,
@@ -126,13 +367,126 @@ impl<'b> MetalFftGraph<'b> {
     /// # Safety
     ///
     /// Caller must ensure no CPU thread concurrently reads from or writes to any
-    /// [`crate::SharedMetalBuffer`] bound into this graph while GPU execution is in progress.
+    /// [`SharedMetalBuffer`] bound into this graph while GPU execution is in progress.
     pub unsafe fn execute_and_clear(&mut self) -> Result<(), MetalFftError> {
         // SAFETY: Upheld by caller.
         unsafe { self.execute()? };
         self.clear();
 
         Ok(())
+    }
+
+    /// Submit all recorded compute passes in a single `MTLCommandBuffer`, backing all live
+    /// transient buffers with a single aliased arena pooled inside `workspace`.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no CPU thread concurrently reads from or writes to any external
+    /// [`SharedMetalBuffer`] bound into this graph while GPU execution is in progress.
+    pub unsafe fn execute_with_workspace(
+        &self,
+        workspace: &mut MetalWorkspace,
+    ) -> Result<(), MetalFftError> {
+        let peak = self.peak_transient_bytes();
+        let arena = if peak > 0 {
+            Some(&*workspace.ensure_scratch(peak)?)
+        } else {
+            None
+        };
+
+        // SAFETY: `arena` is exclusively borrowed via `workspace` for the duration of this call,
+        // and caller upholds exclusive access to all external `SharedMetalBuffer` bindings.
+        unsafe { self.rec.execute_with_arena(self.ctx, arena) }
+    }
+
+    /// Submit all recorded compute passes using `workspace` for transient arena backing, wait for
+    /// completion, and clear the graph on success.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no CPU thread concurrently reads from or writes to any external
+    /// [`SharedMetalBuffer`] bound into this graph while GPU execution is in progress.
+    pub unsafe fn execute_with_workspace_and_clear(
+        &mut self,
+        workspace: &mut MetalWorkspace,
+    ) -> Result<(), MetalFftError> {
+        // SAFETY: Upheld by caller.
+        unsafe { self.execute_with_workspace(workspace)? };
+        self.clear();
+
+        Ok(())
+    }
+
+    /// Submit all recorded compute passes in a single `MTLCommandBuffer`, backing all live
+    /// transient buffers with caller-provided `arena` (must hold at least
+    /// [`Self::peak_transient_bytes`] bytes and be distinct from all external IO buffers).
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `arena` does not alias any external [`SharedMetalBuffer`] bound into
+    /// this graph, and no CPU thread concurrently accesses `arena` or any external buffer during
+    /// GPU execution.
+    pub unsafe fn execute_with_arena(
+        &self,
+        arena: &SharedMetalBuffer,
+    ) -> Result<(), MetalFftError> {
+        // SAFETY: Upheld by caller.
+        unsafe { self.rec.execute_with_arena(self.ctx, Some(arena)) }
+    }
+
+    #[inline]
+    pub(crate) fn validate_buffer(&self, buf: GraphBuffer<'b>) -> Result<(), MetalFftError> {
+        self.rec.validate_buffer(buf)
+    }
+
+    pub(crate) fn resolve_scratch(
+        &mut self,
+        scratch: GraphScratch<'b>,
+        need_bytes: usize,
+        distinct_from: &[GraphBuffer<'b>],
+        label: &str,
+    ) -> Result<Option<GraphBuffer<'b>>, MetalFftError> {
+        for &buf in distinct_from {
+            self.rec.validate_buffer(buf)?;
+        }
+
+        if need_bytes == 0 {
+            if let GraphScratch::Buffer(b) = scratch {
+                self.rec.validate_buffer(b)?;
+            }
+
+            return Ok(None);
+        }
+
+        match scratch {
+            GraphScratch::Auto => {
+                let t = self.rec.alloc_transient(need_bytes)?;
+                Ok(Some(GraphBuffer::Transient(t)))
+            }
+            GraphScratch::Buffer(b) => {
+                self.rec.validate_buffer(b)?;
+
+                if distinct_from.iter().any(|&other| other.same_backing(b)) {
+                    return Err(MetalError::InvalidArgument {
+                        message: format!("{label} scratch buffer must be distinct from IO buffers"),
+                    }
+                    .into());
+                }
+
+                if b.logical_bytes() < need_bytes {
+                    return Err(MetalError::InvalidArgument {
+                        message: format!("SharedMetalBuffer too small for {label} scratch"),
+                    }
+                    .into());
+                }
+
+                Ok(Some(b))
+            }
+            GraphScratch::None => Err(MetalError::InvalidArgument {
+                message: format!("{label} requires a scratch SharedMetalBuffer"),
+            }
+            .into()),
+        }
     }
 
     #[inline]

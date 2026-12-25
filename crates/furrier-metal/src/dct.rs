@@ -8,15 +8,15 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use broomstick_core::Float;
-use cauldrun_metal::{MetalBufferBinding, MetalContext, MetalError, SharedMetalBuffer};
+use cauldrun_metal::{MetalContext, MetalError, SharedMetalBuffer};
 use furrier_core::{DctNorm, DctType, DstType, FftError};
 
 use crate::MetalFftError;
-use crate::graph::MetalFftGraph;
+use crate::graph::{GraphBuffer, GraphScratch, MetalFftGraph};
 use crate::msl::{DctParams, MetalFftKernels};
 use crate::plan1d::{
-    MetalFftPlan, ParamBox, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up, encode_transpose,
-    to_u32,
+    MetalFftPlan, ParamBox, PassBufferBinding, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up,
+    encode_transpose, to_u32,
 };
 use crate::rfft::MetalRfftPlan;
 use crate::scalar::{MetalKernelsExt, MetalScalar};
@@ -282,11 +282,11 @@ impl<S: MetalScalar> MetalTrigCore<S> {
     #[allow(clippy::too_many_arguments)]
     fn encode_at<'b>(
         &'b self,
-        input: &'b SharedMetalBuffer,
+        input: GraphBuffer<'b>,
         in_offset: usize,
-        output: &'b SharedMetalBuffer,
+        output: GraphBuffer<'b>,
         out_offset: usize,
-        scratch: &'b SharedMetalBuffer,
+        scratch: GraphBuffer<'b>,
         scratch_offset: usize,
         batch: usize,
         rec: &mut PassRecorder<'b>,
@@ -362,8 +362,8 @@ impl<S: MetalScalar> MetalTrigCore<S> {
                     rec.push_1d(
                         S::pipe_dst1_reflect(self.kernels),
                         &[
-                            MetalBufferBinding::with_offset(0, input, in_offset),
-                            MetalBufferBinding::with_offset(1, scratch, work_off),
+                            PassBufferBinding::with_offset(0, input, in_offset),
+                            PassBufferBinding::with_offset(1, scratch, work_off),
                         ],
                         2,
                         ParamBox::Dct(params),
@@ -377,8 +377,8 @@ impl<S: MetalScalar> MetalTrigCore<S> {
                     rec.push_1d(
                         S::pipe_dst1_extract(self.kernels),
                         &[
-                            MetalBufferBinding::with_offset(0, scratch, spec_off),
-                            MetalBufferBinding::with_offset(1, output, out_offset),
+                            PassBufferBinding::with_offset(0, scratch, spec_off),
+                            PassBufferBinding::with_offset(1, output, out_offset),
                         ],
                         2,
                         ParamBox::Dct(params),
@@ -425,8 +425,8 @@ impl<S: MetalScalar> MetalTrigCore<S> {
                     rec.push_1d(
                         S::pipe_dct1_reflect(self.kernels),
                         &[
-                            MetalBufferBinding::with_offset(0, input, in_offset),
-                            MetalBufferBinding::with_offset(1, scratch, work_off),
+                            PassBufferBinding::with_offset(0, input, in_offset),
+                            PassBufferBinding::with_offset(1, scratch, work_off),
                         ],
                         2,
                         ParamBox::Dct(reflect_params),
@@ -440,8 +440,8 @@ impl<S: MetalScalar> MetalTrigCore<S> {
                     rec.push_1d(
                         S::pipe_dct1_extract(self.kernels),
                         &[
-                            MetalBufferBinding::with_offset(0, scratch, spec_off),
-                            MetalBufferBinding::with_offset(1, output, out_offset),
+                            PassBufferBinding::with_offset(0, scratch, spec_off),
+                            PassBufferBinding::with_offset(1, output, out_offset),
                         ],
                         2,
                         ParamBox::Dct(extract_params),
@@ -520,8 +520,8 @@ impl<S: MetalScalar> MetalTrigCore<S> {
                         rec.push_1d(
                             S::pipe_dct2_reorder(self.kernels),
                             &[
-                                MetalBufferBinding::with_offset(0, input, in_offset),
-                                MetalBufferBinding::with_offset(1, scratch, work_off),
+                                PassBufferBinding::with_offset(0, input, in_offset),
+                                PassBufferBinding::with_offset(1, scratch, work_off),
                             ],
                             2,
                             ParamBox::Dct(params),
@@ -535,9 +535,9 @@ impl<S: MetalScalar> MetalTrigCore<S> {
                         rec.push_1d(
                             S::pipe_dct2_post(self.kernels),
                             &[
-                                MetalBufferBinding::with_offset(0, scratch, spec_off),
-                                MetalBufferBinding::with_offset(1, output, out_offset),
-                                MetalBufferBinding::new(2, twiddles),
+                                PassBufferBinding::with_offset(0, scratch, spec_off),
+                                PassBufferBinding::with_offset(1, output, out_offset),
+                                PassBufferBinding::new(2, twiddles),
                             ],
                             3,
                             ParamBox::Dct(params),
@@ -549,9 +549,9 @@ impl<S: MetalScalar> MetalTrigCore<S> {
                         rec.push_1d(
                             S::pipe_dct3_pre(self.kernels),
                             &[
-                                MetalBufferBinding::with_offset(0, input, in_offset),
-                                MetalBufferBinding::with_offset(1, scratch, spec_off),
-                                MetalBufferBinding::new(2, twiddles),
+                                PassBufferBinding::with_offset(0, input, in_offset),
+                                PassBufferBinding::with_offset(1, scratch, spec_off),
+                                PassBufferBinding::new(2, twiddles),
                             ],
                             3,
                             ParamBox::Dct(params),
@@ -573,8 +573,8 @@ impl<S: MetalScalar> MetalTrigCore<S> {
                         rec.push_1d(
                             S::pipe_dct3_unreorder(self.kernels),
                             &[
-                                MetalBufferBinding::with_offset(0, scratch, work_off),
-                                MetalBufferBinding::with_offset(1, output, out_offset),
+                                PassBufferBinding::with_offset(0, scratch, work_off),
+                                PassBufferBinding::with_offset(1, output, out_offset),
                             ],
                             2,
                             ParamBox::Dct(params),
@@ -628,9 +628,9 @@ impl<S: MetalScalar> MetalTrigCore<S> {
                 rec.push_1d(
                     S::pipe_dct4_even_pre(self.kernels),
                     &[
-                        MetalBufferBinding::with_offset(0, input, in_offset),
-                        MetalBufferBinding::with_offset(1, scratch, c_off),
-                        MetalBufferBinding::new(2, pre_twiddles),
+                        PassBufferBinding::with_offset(0, input, in_offset),
+                        PassBufferBinding::with_offset(1, scratch, c_off),
+                        PassBufferBinding::new(2, pre_twiddles),
                     ],
                     3,
                     ParamBox::Dct(params),
@@ -651,9 +651,9 @@ impl<S: MetalScalar> MetalTrigCore<S> {
                 rec.push_1d(
                     S::pipe_dct4_even_post(self.kernels),
                     &[
-                        MetalBufferBinding::with_offset(0, scratch, c_off),
-                        MetalBufferBinding::with_offset(1, output, out_offset),
-                        MetalBufferBinding::new(2, post_twiddles),
+                        PassBufferBinding::with_offset(0, scratch, c_off),
+                        PassBufferBinding::with_offset(1, output, out_offset),
+                        PassBufferBinding::new(2, post_twiddles),
                     ],
                     3,
                     ParamBox::Dct(params),
@@ -703,9 +703,9 @@ impl<S: MetalScalar> MetalTrigCore<S> {
                 rec.push_1d(
                     S::pipe_dct4_odd_pre(self.kernels),
                     &[
-                        MetalBufferBinding::with_offset(0, input, in_offset),
-                        MetalBufferBinding::with_offset(1, scratch, c_off),
-                        MetalBufferBinding::new(2, pre_twiddles),
+                        PassBufferBinding::with_offset(0, input, in_offset),
+                        PassBufferBinding::with_offset(1, scratch, c_off),
+                        PassBufferBinding::new(2, pre_twiddles),
                     ],
                     3,
                     ParamBox::Dct(params),
@@ -726,9 +726,9 @@ impl<S: MetalScalar> MetalTrigCore<S> {
                 rec.push_1d(
                     S::pipe_dct4_odd_post(self.kernels),
                     &[
-                        MetalBufferBinding::with_offset(0, scratch, c_off),
-                        MetalBufferBinding::with_offset(1, output, out_offset),
-                        MetalBufferBinding::new(2, post_twiddles),
+                        PassBufferBinding::with_offset(0, scratch, c_off),
+                        PassBufferBinding::with_offset(1, output, out_offset),
+                        PassBufferBinding::new(2, post_twiddles),
                     ],
                     3,
                     ParamBox::Dct(params),
@@ -742,23 +742,14 @@ impl<S: MetalScalar> MetalTrigCore<S> {
 
     fn encode_shared<'b>(
         &'b self,
-        input: &'b SharedMetalBuffer,
-        output: &'b SharedMetalBuffer,
-        scratch: &'b SharedMetalBuffer,
+        input: GraphBuffer<'b>,
+        output: GraphBuffer<'b>,
+        scratch: GraphScratch<'b>,
         batch: usize,
         graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         if batch == 0 {
             return Ok(());
-        }
-
-        if std::ptr::eq(input, scratch) || std::ptr::eq(output, scratch) {
-            return Err(MetalError::InvalidArgument {
-                message:
-                    "MetalDctPlan/MetalDstPlan scratch buffer must be distinct from IO buffers"
-                        .into(),
-            }
-            .into());
         }
 
         let real_bytes_raw = batch
@@ -774,14 +765,25 @@ impl<S: MetalScalar> MetalTrigCore<S> {
             .into());
         }
 
-        if scratch.logical_bytes() < need_scratch {
-            return Err(MetalError::InvalidArgument {
-                message: "SharedMetalBuffer too small for MetalDctPlan/MetalDstPlan scratch".into(),
-            }
-            .into());
-        }
+        let scratch_buf = graph
+            .resolve_scratch(
+                scratch,
+                need_scratch,
+                &[input, output],
+                "MetalDctPlan/MetalDstPlan",
+            )?
+            .expect("MetalDctPlan/MetalDstPlan requires scratch for batch > 0");
 
-        self.encode_at(input, 0, output, 0, scratch, 0, batch, graph.recorder_mut())
+        self.encode_at(
+            input,
+            0,
+            output,
+            0,
+            scratch_buf,
+            0,
+            batch,
+            graph.recorder_mut(),
+        )
     }
 
     fn process_shared(
@@ -792,7 +794,13 @@ impl<S: MetalScalar> MetalTrigCore<S> {
         batch: usize,
     ) -> Result<(), MetalFftError> {
         let mut graph = MetalFftGraph::with_context(self.ctx);
-        self.encode_shared(input, output, scratch, batch, &mut graph)?;
+        self.encode_shared(
+            input.into(),
+            (&*output).into(),
+            (&*scratch).into(),
+            batch,
+            &mut graph,
+        )?;
 
         // SAFETY: All buffers are verified large enough and exclusively borrowed for `output`/`scratch`.
         unsafe { graph.execute() }
@@ -840,7 +848,16 @@ impl<S: MetalScalar> MetalTrigCore<S> {
         S::upload_real(input, in_buf);
 
         let mut rec = PassRecorder::new();
-        self.encode_at(in_buf, 0, out_buf, 0, scratch, 0, batch, &mut rec)?;
+        self.encode_at(
+            GraphBuffer::External(in_buf),
+            0,
+            GraphBuffer::External(out_buf),
+            0,
+            GraphBuffer::External(scratch),
+            0,
+            batch,
+            &mut rec,
+        )?;
 
         // SAFETY: All buffers are exclusively owned by `workspace` and bounds-checked above.
         unsafe { rec.execute(self.ctx)? };
@@ -953,14 +970,14 @@ impl<S: MetalScalar> MetalDctPlan<S> {
     /// `input` and `output` may alias for in-place chaining; `scratch` must be distinct from both.
     pub fn encode_shared<'b>(
         &'b self,
-        input: &'b SharedMetalBuffer,
-        output: &'b SharedMetalBuffer,
-        scratch: &'b SharedMetalBuffer,
+        input: impl Into<GraphBuffer<'b>>,
+        output: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
         batch: usize,
         graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         self.core
-            .encode_shared(input, output, scratch, batch, graph)
+            .encode_shared(input.into(), output.into(), scratch.into(), batch, graph)
     }
 
     /// Execute a batched GPU DCT directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s.
@@ -1089,14 +1106,14 @@ impl<S: MetalScalar> MetalDstPlan<S> {
     /// `input` and `output` may alias for in-place chaining; `scratch` must be distinct from both.
     pub fn encode_shared<'b>(
         &'b self,
-        input: &'b SharedMetalBuffer,
-        output: &'b SharedMetalBuffer,
-        scratch: &'b SharedMetalBuffer,
+        input: impl Into<GraphBuffer<'b>>,
+        output: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
         batch: usize,
         graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         self.core
-            .encode_shared(input, output, scratch, batch, graph)
+            .encode_shared(input.into(), output.into(), scratch.into(), batch, graph)
     }
 
     /// Execute a batched GPU DST directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s.
@@ -1205,9 +1222,9 @@ impl<S: MetalScalar> MetalTrigCore2D<S> {
 
     fn encode_2d<'b>(
         &'b self,
-        input: &'b SharedMetalBuffer,
-        output: &'b SharedMetalBuffer,
-        scratch: &'b SharedMetalBuffer,
+        input: GraphBuffer<'b>,
+        output: GraphBuffer<'b>,
+        scratch: GraphBuffer<'b>,
         batch: usize,
         rec: &mut PassRecorder<'b>,
     ) -> Result<(), MetalFftError> {
@@ -1260,23 +1277,14 @@ impl<S: MetalScalar> MetalTrigCore2D<S> {
 
     fn encode_shared<'b>(
         &'b self,
-        input: &'b SharedMetalBuffer,
-        output: &'b SharedMetalBuffer,
-        scratch: &'b SharedMetalBuffer,
+        input: GraphBuffer<'b>,
+        output: GraphBuffer<'b>,
+        scratch: GraphScratch<'b>,
         batch: usize,
         graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         if batch == 0 {
             return Ok(());
-        }
-
-        if std::ptr::eq(input, scratch) || std::ptr::eq(output, scratch) {
-            return Err(MetalError::InvalidArgument {
-                message:
-                    "MetalDctPlan2D/MetalDstPlan2D scratch buffer must be distinct from IO buffers"
-                        .into(),
-            }
-            .into());
         }
 
         let mat_raw = batch
@@ -1293,15 +1301,16 @@ impl<S: MetalScalar> MetalTrigCore2D<S> {
             .into());
         }
 
-        if scratch.logical_bytes() < need_scratch {
-            return Err(MetalError::InvalidArgument {
-                message: "SharedMetalBuffer too small for MetalDctPlan2D/MetalDstPlan2D scratch"
-                    .into(),
-            }
-            .into());
-        }
+        let scratch_buf = graph
+            .resolve_scratch(
+                scratch,
+                need_scratch,
+                &[input, output],
+                "MetalDctPlan2D/MetalDstPlan2D",
+            )?
+            .expect("MetalDctPlan2D/MetalDstPlan2D requires scratch for batch > 0");
 
-        self.encode_2d(input, output, scratch, batch, graph.recorder_mut())
+        self.encode_2d(input, output, scratch_buf, batch, graph.recorder_mut())
     }
 
     fn process_shared(
@@ -1312,7 +1321,13 @@ impl<S: MetalScalar> MetalTrigCore2D<S> {
         batch: usize,
     ) -> Result<(), MetalFftError> {
         let mut graph = MetalFftGraph::with_context(self.row_core.ctx);
-        self.encode_shared(input, output, scratch, batch, &mut graph)?;
+        self.encode_shared(
+            input.into(),
+            (&*output).into(),
+            (&*scratch).into(),
+            batch,
+            &mut graph,
+        )?;
 
         // SAFETY: All buffers are verified large enough and exclusively borrowed for `output`/`scratch`.
         unsafe { graph.execute() }
@@ -1360,7 +1375,13 @@ impl<S: MetalScalar> MetalTrigCore2D<S> {
         S::upload_real(input, in_buf);
 
         let mut rec = PassRecorder::new();
-        self.encode_2d(in_buf, out_buf, scratch, batch, &mut rec)?;
+        self.encode_2d(
+            GraphBuffer::External(in_buf),
+            GraphBuffer::External(out_buf),
+            GraphBuffer::External(scratch),
+            batch,
+            &mut rec,
+        )?;
 
         // SAFETY: All buffers are exclusively owned by `workspace` and bounds-checked above.
         unsafe { rec.execute(self.row_core.ctx)? };
@@ -1462,14 +1483,14 @@ impl<S: MetalScalar> MetalDctPlan2D<S> {
     /// `input` and `output` may alias for in-place chaining; `scratch` must be distinct from both.
     pub fn encode_shared<'b>(
         &'b self,
-        input: &'b SharedMetalBuffer,
-        output: &'b SharedMetalBuffer,
-        scratch: &'b SharedMetalBuffer,
+        input: impl Into<GraphBuffer<'b>>,
+        output: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
         batch: usize,
         graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         self.core
-            .encode_shared(input, output, scratch, batch, graph)
+            .encode_shared(input.into(), output.into(), scratch.into(), batch, graph)
     }
 
     /// Execute a batched 2D GPU DCT directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s.
@@ -1607,14 +1628,14 @@ impl<S: MetalScalar> MetalDstPlan2D<S> {
     /// `input` and `output` may alias for in-place chaining; `scratch` must be distinct from both.
     pub fn encode_shared<'b>(
         &'b self,
-        input: &'b SharedMetalBuffer,
-        output: &'b SharedMetalBuffer,
-        scratch: &'b SharedMetalBuffer,
+        input: impl Into<GraphBuffer<'b>>,
+        output: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
         batch: usize,
         graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         self.core
-            .encode_shared(input, output, scratch, batch, graph)
+            .encode_shared(input.into(), output.into(), scratch.into(), batch, graph)
     }
 
     /// Execute a batched 2D GPU DST directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s.

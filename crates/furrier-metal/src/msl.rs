@@ -45,6 +45,28 @@ pub(crate) struct TgRadix2DsParams {
 // SAFETY: `#[repr(C)]` struct of `u32` and `f32` with no padding bytes.
 unsafe impl MetalPod for TgRadix2DsParams {}
 
+/// Maximum stages in register-blocked radix-4/8 SRAM FFT (`N <= 4096` uses at most 4 stages).
+pub(crate) const MAX_TG_HIGH_RADIX_STAGES: usize = 6;
+
+/// Parameters for single-pass register-blocked radix-4/8 threadgroup-SRAM FFT and fused RFFT/IRFFT.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TgHighRadixParams {
+    pub n: u32,
+    pub log2_n: u32,
+    pub num_stages: u32,
+    pub inverse: u32,
+    pub scale_hi: f32,
+    pub scale_lo: f32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub radices: [u32; MAX_TG_HIGH_RADIX_STAGES],
+    pub _pad2: u32,
+    pub _pad3: u32,
+}
+// SAFETY: `#[repr(C)]` struct of `u32` and `f32` with no padding bytes.
+unsafe impl MetalPod for TgHighRadixParams {}
+
 /// Maximum Stockham stages supported by single-pass mixed-radix SRAM kernels.
 pub(crate) const MAX_TG_MIXED_STAGES: usize = 8;
 
@@ -235,6 +257,7 @@ unsafe impl MetalPod for TorusParams {}
 /// `OnceLock`-cached compiled Metal compute pipelines for `furrier-metal`.
 pub(crate) struct MetalFftKernels {
     pub fft_tg_radix2_f32: Arc<MetalPipeline>,
+    pub fft_tg_high_radix_f32: Arc<MetalPipeline>,
     pub fft_tg_mixed_f32: Arc<MetalPipeline>,
     pub stockham_r2_f32: Arc<MetalPipeline>,
     pub stockham_r3_f32: Arc<MetalPipeline>,
@@ -247,6 +270,8 @@ pub(crate) struct MetalFftKernels {
     pub bluestein_prep_f32: Arc<MetalPipeline>,
     pub bluestein_mul_f32: Arc<MetalPipeline>,
     pub bluestein_finish_f32: Arc<MetalPipeline>,
+    pub rfft_tg_even_f32: Arc<MetalPipeline>,
+    pub irfft_tg_even_f32: Arc<MetalPipeline>,
     pub rfft_unpack_even_f32: Arc<MetalPipeline>,
     pub irfft_pack_even_f32: Arc<MetalPipeline>,
     pub real_to_complex_f32: Arc<MetalPipeline>,
@@ -276,6 +301,7 @@ pub(crate) struct MetalFftKernels {
     pub torus_gather_f32: Arc<MetalPipeline>,
 
     pub fft_tg_radix2_ds: Arc<MetalPipeline>,
+    pub fft_tg_high_radix_ds: Arc<MetalPipeline>,
     pub fft_tg_mixed_ds: Arc<MetalPipeline>,
     pub stockham_r2_ds: Arc<MetalPipeline>,
     pub stockham_r3_ds: Arc<MetalPipeline>,
@@ -290,6 +316,8 @@ pub(crate) struct MetalFftKernels {
     pub bluestein_finish_ds: Arc<MetalPipeline>,
     pub transpose_2d_ds: Arc<MetalPipeline>,
     pub transpose_real_2d_ds: Arc<MetalPipeline>,
+    pub rfft_tg_even_ds: Arc<MetalPipeline>,
+    pub irfft_tg_even_ds: Arc<MetalPipeline>,
     pub rfft_unpack_even_ds: Arc<MetalPipeline>,
     pub irfft_pack_even_ds: Arc<MetalPipeline>,
     pub real_to_complex_ds: Arc<MetalPipeline>,
@@ -361,6 +389,7 @@ impl MetalFftKernels {
 
         let names = [
             "fft_tg_radix2_f32",
+            "fft_tg_high_radix_f32",
             "fft_tg_mixed_f32",
             "stockham_r2_f32",
             "stockham_r3_f32",
@@ -373,6 +402,8 @@ impl MetalFftKernels {
             "bluestein_prep_f32",
             "bluestein_mul_f32",
             "bluestein_finish_f32",
+            "rfft_tg_even_f32",
+            "irfft_tg_even_f32",
             "rfft_unpack_even_f32",
             "irfft_pack_even_f32",
             "real_to_complex_f32",
@@ -401,6 +432,7 @@ impl MetalFftKernels {
             "torus_scatter_f32",
             "torus_gather_f32",
             "fft_tg_radix2_ds",
+            "fft_tg_high_radix_ds",
             "fft_tg_mixed_ds",
             "stockham_r2_ds",
             "stockham_r3_ds",
@@ -415,6 +447,8 @@ impl MetalFftKernels {
             "bluestein_finish_ds",
             "transpose_2d_ds",
             "transpose_real_2d_ds",
+            "rfft_tg_even_ds",
+            "irfft_tg_even_ds",
             "rfft_unpack_even_ds",
             "irfft_pack_even_ds",
             "real_to_complex_ds",
@@ -450,6 +484,7 @@ impl MetalFftKernels {
 
         Ok(Self {
             fft_tg_radix2_f32: iter.next().unwrap(),
+            fft_tg_high_radix_f32: iter.next().unwrap(),
             fft_tg_mixed_f32: iter.next().unwrap(),
             stockham_r2_f32: iter.next().unwrap(),
             stockham_r3_f32: iter.next().unwrap(),
@@ -462,6 +497,8 @@ impl MetalFftKernels {
             bluestein_prep_f32: iter.next().unwrap(),
             bluestein_mul_f32: iter.next().unwrap(),
             bluestein_finish_f32: iter.next().unwrap(),
+            rfft_tg_even_f32: iter.next().unwrap(),
+            irfft_tg_even_f32: iter.next().unwrap(),
             rfft_unpack_even_f32: iter.next().unwrap(),
             irfft_pack_even_f32: iter.next().unwrap(),
             real_to_complex_f32: iter.next().unwrap(),
@@ -491,6 +528,7 @@ impl MetalFftKernels {
             torus_gather_f32: iter.next().unwrap(),
 
             fft_tg_radix2_ds: iter.next().unwrap(),
+            fft_tg_high_radix_ds: iter.next().unwrap(),
             fft_tg_mixed_ds: iter.next().unwrap(),
             stockham_r2_ds: iter.next().unwrap(),
             stockham_r3_ds: iter.next().unwrap(),
@@ -505,6 +543,8 @@ impl MetalFftKernels {
             bluestein_finish_ds: iter.next().unwrap(),
             transpose_2d_ds: iter.next().unwrap(),
             transpose_real_2d_ds: iter.next().unwrap(),
+            rfft_tg_even_ds: iter.next().unwrap(),
+            irfft_tg_even_ds: iter.next().unwrap(),
             rfft_unpack_even_ds: iter.next().unwrap(),
             irfft_pack_even_ds: iter.next().unwrap(),
             real_to_complex_ds: iter.next().unwrap(),

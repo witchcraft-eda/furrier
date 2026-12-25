@@ -6,6 +6,7 @@
 use std::fmt;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use broomstick_complex::{Complex, Complex64};
 use broomstick_core::Float;
@@ -16,11 +17,15 @@ use cauldrun_metal::{
 use furrier_core::{Direction, FftError, Normalization, next_fast_len};
 
 use crate::MetalFftError;
-use crate::graph::MetalFftGraph;
+use crate::graph::{
+    GraphBuffer, GraphScratch, MetalFftGraph, TransientAllocation, TransientBuffer,
+    TransientMemoryPlan,
+};
 use crate::msl::{
-    BluesteinParams, CmulBroadcastParams, DctParams, FourStepTwiddleParams, MAX_TG_MIXED_STAGES,
-    MetalFftKernels, RfftParams, ScaleCopyParams, StftFrameParams, StockhamParams, TgMixedParams,
-    TgRadix2DsParams, TgRadix2Params, TorusParams, TransposeParams, WelchAccumParams,
+    BluesteinParams, CmulBroadcastParams, DctParams, FourStepTwiddleParams,
+    MAX_TG_HIGH_RADIX_STAGES, MAX_TG_MIXED_STAGES, MetalFftKernels, RfftParams, ScaleCopyParams,
+    StftFrameParams, StockhamParams, TgHighRadixParams, TgMixedParams, TgRadix2DsParams,
+    TgRadix2Params, TorusParams, TransposeParams, WelchAccumParams,
 };
 use crate::scalar::{MetalKernelsExt, MetalScalar};
 use crate::workspace::MetalWorkspace;
@@ -41,6 +46,7 @@ pub(crate) fn to_u32(v: usize) -> Result<u32, MetalFftError> {
 pub(crate) enum ParamBox {
     TgRadix2(TgRadix2Params),
     TgRadix2Ds(TgRadix2DsParams),
+    TgHighRadix(TgHighRadixParams),
     TgMixed(TgMixedParams),
     Stockham(StockhamParams),
     FourStepTwiddle(FourStepTwiddleParams),
@@ -55,15 +61,43 @@ pub(crate) enum ParamBox {
     Torus(TorusParams),
 }
 
+/// Buffer binding recorded in a [`PassRecorder`] (resolved against an aliased arena on execute).
+#[derive(Clone, Copy)]
+pub(crate) struct PassBufferBinding<'b> {
+    pub index: usize,
+    pub buffer: GraphBuffer<'b>,
+    pub offset: usize,
+}
+
+impl<'b> PassBufferBinding<'b> {
+    #[inline]
+    pub fn new(index: usize, buffer: impl Into<GraphBuffer<'b>>) -> Self {
+        Self {
+            index,
+            buffer: buffer.into(),
+            offset: 0,
+        }
+    }
+
+    #[inline]
+    pub fn with_offset(index: usize, buffer: impl Into<GraphBuffer<'b>>, offset: usize) -> Self {
+        Self {
+            index,
+            buffer: buffer.into(),
+            offset,
+        }
+    }
+}
+
 /// Inline stack-stored buffer bindings (up to 4 per dispatch) eliminating per-pass `Vec` allocations.
 pub(crate) struct InlineBindings<'b> {
-    items: [MaybeUninit<MetalBufferBinding<'b>>; 4],
+    items: [MaybeUninit<PassBufferBinding<'b>>; 4],
     len: usize,
 }
 
 impl<'b> InlineBindings<'b> {
     #[inline]
-    pub fn from_slice(slice: &[MetalBufferBinding<'b>]) -> Self {
+    pub fn from_slice(slice: &[PassBufferBinding<'b>]) -> Self {
         assert!(slice.len() <= 4);
 
         let mut items = [const { MaybeUninit::uninit() }; 4];
@@ -78,11 +112,20 @@ impl<'b> InlineBindings<'b> {
     }
 
     #[inline]
-    pub fn as_slice(&self) -> &[MetalBufferBinding<'b>] {
+    pub fn as_slice(&self) -> &[PassBufferBinding<'b>] {
         // SAFETY: `0..self.len` were initialized in `from_slice` and `MaybeUninit<T>` matches `T`.
         unsafe { std::slice::from_raw_parts(self.items.as_ptr().cast(), self.len) }
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+struct TransientSlot {
+    byte_len: usize,
+    aligned_bytes: usize,
+    live: Option<(usize, usize)>,
+}
+
+static NEXT_GRAPH_ID: AtomicU64 = AtomicU64::new(1);
 
 struct RecordedPass<'b> {
     pipeline: &'static MetalPipeline,
@@ -98,13 +141,17 @@ struct RecordedPass<'b> {
 
 /// Collects compute passes across 1D/RFFT/2D/4-step/Bluestein stages for single-`MTLCommandBuffer` dispatch.
 pub(crate) struct PassRecorder<'b> {
+    graph_id: u64,
     passes: Vec<RecordedPass<'b>>,
+    transients: Vec<TransientSlot>,
 }
 
 impl<'b> PassRecorder<'b> {
     pub fn new() -> Self {
         Self {
+            graph_id: NEXT_GRAPH_ID.fetch_add(1, Ordering::Relaxed),
             passes: Vec::with_capacity(16),
+            transients: Vec::new(),
         }
     }
 
@@ -121,12 +168,138 @@ impl<'b> PassRecorder<'b> {
     #[inline]
     pub fn clear(&mut self) {
         self.passes.clear();
+        self.transients.clear();
+        self.graph_id = NEXT_GRAPH_ID.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn alloc_transient(&mut self, bytes: usize) -> Result<TransientBuffer, MetalFftError> {
+        let id = to_u32(self.transients.len())?;
+        let aligned_bytes = if bytes == 0 {
+            0
+        } else {
+            checked_align_up(bytes, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?
+        };
+
+        self.transients.push(TransientSlot {
+            byte_len: bytes,
+            aligned_bytes,
+            live: None,
+        });
+
+        Ok(TransientBuffer {
+            graph_id: self.graph_id,
+            id,
+            byte_len: bytes,
+        })
+    }
+
+    pub fn validate_buffer(&self, buf: GraphBuffer<'b>) -> Result<(), MetalFftError> {
+        if let GraphBuffer::Transient(t) = buf {
+            let valid = t.graph_id == self.graph_id
+                && self
+                    .transients
+                    .get(t.id as usize)
+                    .is_some_and(|slot| slot.byte_len == t.byte_len);
+
+            if !valid {
+                return Err(MetalError::InvalidArgument {
+                    message: "TransientBuffer does not belong to this MetalFftGraph".into(),
+                }
+                .into());
+            }
+        }
+
+        Ok(())
+    }
+
+    fn record_liveness(&mut self, pass_idx: usize, buffers: &[PassBufferBinding<'b>]) {
+        for b in buffers {
+            if let GraphBuffer::Transient(t) = b.buffer {
+                debug_assert_eq!(t.graph_id, self.graph_id);
+                let slot = &mut self.transients[t.id as usize];
+                slot.live = match slot.live {
+                    None => Some((pass_idx, pass_idx)),
+                    Some((first, _)) => Some((first, pass_idx)),
+                };
+            }
+        }
+    }
+
+    pub fn transient_memory_plan(&self) -> TransientMemoryPlan {
+        let mut live_items: Vec<(u32, usize, usize, usize, usize)> = self
+            .transients
+            .iter()
+            .enumerate()
+            .filter_map(|(id, slot)| {
+                let (first, last) = slot.live?;
+                if slot.aligned_bytes == 0 {
+                    return None;
+                }
+                Some((id as u32, slot.byte_len, slot.aligned_bytes, first, last))
+            })
+            .collect();
+
+        let unaliased_bytes: usize = live_items.iter().map(|item| item.2).sum();
+
+        // Linear-scan first-fit interval packing ordered by (first_pass asc, size desc).
+        live_items.sort_by(|a, b| {
+            a.3.cmp(&b.3)
+                .then_with(|| b.2.cmp(&a.2))
+                .then(a.0.cmp(&b.0))
+        });
+
+        let mut allocations: Vec<TransientAllocation> = Vec::with_capacity(live_items.len());
+        let mut overlaps: Vec<(usize, usize)> = Vec::new();
+        let mut peak_bytes = 0usize;
+
+        for (id, byte_len, aligned_bytes, first_pass, last_pass) in live_items {
+            overlaps.clear();
+
+            for prev in &allocations {
+                if prev.last_pass >= first_pass {
+                    overlaps.push((prev.offset, prev.offset + prev.aligned_bytes));
+                }
+            }
+
+            overlaps.sort_unstable_by_key(|&(start, _)| start);
+
+            let mut candidate = 0usize;
+            for &(ov_start, ov_end) in &overlaps {
+                if candidate + aligned_bytes <= ov_start {
+                    break;
+                }
+                if ov_end > candidate {
+                    candidate = ov_end;
+                }
+            }
+
+            peak_bytes = peak_bytes.max(candidate + aligned_bytes);
+            allocations.push(TransientAllocation {
+                buffer: TransientBuffer {
+                    graph_id: self.graph_id,
+                    id,
+                    byte_len,
+                },
+                offset: candidate,
+                aligned_bytes,
+                first_pass,
+                last_pass,
+            });
+        }
+
+        allocations.sort_unstable_by_key(|a| a.buffer.id);
+
+        TransientMemoryPlan {
+            peak_bytes,
+            unaliased_bytes,
+            allocations,
+        }
     }
 
     pub fn push_1d(
         &mut self,
         pipeline: &'static MetalPipeline,
-        buffers: &[MetalBufferBinding<'b>],
+        buffers: &[PassBufferBinding<'b>],
         param_index: usize,
         param: ParamBox,
         total_threads: usize,
@@ -134,6 +307,9 @@ impl<'b> PassRecorder<'b> {
         if total_threads == 0 {
             return;
         }
+
+        let pass_idx = self.passes.len();
+        self.record_liveness(pass_idx, buffers);
 
         let tg = pipeline.recommended_1d_threadgroup(total_threads);
 
@@ -154,13 +330,16 @@ impl<'b> PassRecorder<'b> {
     pub fn push_threadgroups(
         &mut self,
         pipeline: &'static MetalPipeline,
-        buffers: &[MetalBufferBinding<'b>],
+        buffers: &[PassBufferBinding<'b>],
         param_index: usize,
         param: ParamBox,
         tg_mem: Option<(usize, usize)>,
         grid: MtlSize,
         threadgroup: MtlSize,
     ) {
+        let pass_idx = self.passes.len();
+        self.record_liveness(pass_idx, buffers);
+
         let (tg_arr, tg_len) = match tg_mem {
             Some(entry) => ([entry], 1),
             None => ([(0, 0)], 0),
@@ -179,15 +358,94 @@ impl<'b> PassRecorder<'b> {
         });
     }
 
-    /// Execute all recorded passes in one Metal command buffer.
+    /// Execute all recorded passes in one Metal command buffer (for zero-transient recorders).
     ///
     /// # Safety
     ///
     /// Caller must ensure every recorded pass binds valid in-bounds buffers and that
     /// no live CPU slices alias GPU-written buffers during execution.
     pub unsafe fn execute(&self, ctx: &MetalContext) -> Result<(), MetalError> {
+        // SAFETY: Upheld by caller.
+        match unsafe { self.execute_with_arena(ctx, None) } {
+            Ok(()) => Ok(()),
+            Err(MetalFftError::Metal(e)) => Err(e),
+            Err(other) => Err(MetalError::InvalidArgument {
+                message: other.to_string(),
+            }),
+        }
+    }
+
+    /// Execute all recorded passes in one Metal command buffer, resolving any live transient
+    /// buffer bindings against `arena`.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `arena` does not alias any external [`SharedMetalBuffer`] bound into
+    /// this recorder, and no live CPU slices alias GPU-written buffers during execution.
+    pub unsafe fn execute_with_arena<'a>(
+        &'a self,
+        ctx: &MetalContext,
+        arena: Option<&'a SharedMetalBuffer>,
+    ) -> Result<(), MetalFftError>
+    where
+        'b: 'a,
+    {
         if self.passes.is_empty() {
             return Ok(());
+        }
+
+        let plan = self.transient_memory_plan();
+        let mut offsets = vec![0usize; self.transients.len()];
+
+        if plan.peak_bytes > 0 {
+            let Some(arena_buf) = arena else {
+                return Err(MetalError::InvalidArgument {
+                    message: "MetalFftGraph uses transient buffers; execute via execute_with_workspace or execute_with_arena".into(),
+                }
+                .into());
+            };
+
+            if arena_buf.logical_bytes() < plan.peak_bytes {
+                return Err(MetalError::InvalidArgument {
+                    message: format!(
+                        "transient arena too small: need {} bytes, got {}",
+                        plan.peak_bytes,
+                        arena_buf.logical_bytes()
+                    ),
+                }
+                .into());
+            }
+
+            for alloc in &plan.allocations {
+                offsets[alloc.buffer.id as usize] = alloc.offset;
+            }
+        }
+
+        let mut resolved_buffers: Vec<MetalBufferBinding<'a>> =
+            Vec::with_capacity(self.passes.len() * 4);
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(self.passes.len());
+
+        for pass in &self.passes {
+            let start = resolved_buffers.len();
+
+            for &b in pass.buffers.as_slice() {
+                match b.buffer {
+                    GraphBuffer::External(buf) => {
+                        resolved_buffers
+                            .push(MetalBufferBinding::with_offset(b.index, buf, b.offset));
+                    }
+                    GraphBuffer::Transient(t) => {
+                        let arena_buf = arena.expect("validated arena when peak_bytes > 0");
+                        let base = offsets[t.id as usize];
+                        let total_off = base.checked_add(b.offset).ok_or(FftError::SizeOverflow)?;
+                        resolved_buffers.push(MetalBufferBinding::with_offset(
+                            b.index, arena_buf, total_off,
+                        ));
+                    }
+                }
+            }
+
+            ranges.push((start, resolved_buffers.len()));
         }
 
         let bytes_list: Vec<[MetalBytesBinding<'_>; 1]> = self
@@ -197,6 +455,7 @@ impl<'b> PassRecorder<'b> {
                 let b = match &pass.param {
                     ParamBox::TgRadix2(p) => MetalBytesBinding::from_pod(pass.param_index, p),
                     ParamBox::TgRadix2Ds(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+                    ParamBox::TgHighRadix(p) => MetalBytesBinding::from_pod(pass.param_index, p),
                     ParamBox::TgMixed(p) => MetalBytesBinding::from_pod(pass.param_index, p),
                     ParamBox::Stockham(p) => MetalBytesBinding::from_pod(pass.param_index, p),
                     ParamBox::FourStepTwiddle(p) => {
@@ -219,10 +478,11 @@ impl<'b> PassRecorder<'b> {
         let specs: Vec<MetalDispatchSpec<'_>> = self
             .passes
             .iter()
+            .zip(ranges.iter())
             .zip(bytes_list.iter())
-            .map(|(pass, bytes)| MetalDispatchSpec {
+            .map(|((pass, &(start, end)), bytes)| MetalDispatchSpec {
                 pipeline: pass.pipeline,
-                buffers: pass.buffers.as_slice(),
+                buffers: &resolved_buffers[start..end],
                 bytes,
                 threadgroup_mem: &pass.tg_mem[..pass.tg_mem_len],
                 dispatch_by_threadgroups: pass.dispatch_by_tg,
@@ -232,16 +492,18 @@ impl<'b> PassRecorder<'b> {
             .collect();
 
         // SAFETY: Upheld by caller.
-        unsafe { ctx.execute_batch(&specs) }
+        unsafe { ctx.execute_batch(&specs)? };
+
+        Ok(())
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_transpose<'b>(
     pipeline: &'static MetalPipeline,
-    src: &'b SharedMetalBuffer,
+    src: GraphBuffer<'b>,
     src_offset: usize,
-    dst: &'b SharedMetalBuffer,
+    dst: GraphBuffer<'b>,
     dst_offset: usize,
     rows: usize,
     cols: usize,
@@ -263,8 +525,8 @@ pub(crate) fn encode_transpose<'b>(
     rec.push_threadgroups(
         pipeline,
         &[
-            MetalBufferBinding::with_offset(0, src, src_offset),
-            MetalBufferBinding::with_offset(1, dst, dst_offset),
+            PassBufferBinding::with_offset(0, src, src_offset),
+            PassBufferBinding::with_offset(1, dst, dst_offset),
         ],
         2,
         ParamBox::Transpose(TransposeParams {
@@ -399,10 +661,45 @@ fn split_composite(n: usize) -> Option<(usize, usize)> {
 }
 
 #[inline]
-fn twiddle_f64(k: usize, m: usize) -> (f64, f64) {
+pub(crate) fn twiddle_f64(k: usize, m: usize) -> (f64, f64) {
     let angle_pi = (2.0 * ((k % m) as f64)) / (m as f64);
     let (s, c) = angle_pi.sin_cos_pi();
     (c, -s)
+}
+
+/// Decompose a power-of-two length `16 <= len <= 4096` into register-blocked radix-4/radix-8 stages.
+pub(crate) fn factor_high_radix_pow2(
+    len: usize,
+) -> Option<(u32, [u32; MAX_TG_HIGH_RADIX_STAGES], usize)> {
+    if !len.is_power_of_two() || len < 16 {
+        return None;
+    }
+
+    let log2_n = len.trailing_zeros();
+    let stages: &[u32] = match log2_n {
+        4 => &[4, 4],
+        5 => &[8, 4],
+        6 => &[4, 4, 4],
+        7 => &[8, 4, 4],
+        8 => &[8, 8, 4],
+        9 => &[8, 8, 8],
+        10 => &[8, 8, 4, 4],
+        11 => &[8, 8, 8, 4],
+        12 => &[8, 8, 8, 8],
+        _ => return None,
+    };
+
+    let mut radices = [0u32; MAX_TG_HIGH_RADIX_STAGES];
+    radices[..stages.len()].copy_from_slice(stages);
+
+    Some((log2_n, radices, stages.len()))
+}
+
+/// Choose threadgroup size for register-blocked radix-4/radix-8 SRAM kernels (`4` or `8` elems/thread).
+#[inline]
+pub(crate) fn high_radix_tg_size(n: usize, pipe: &MetalPipeline) -> usize {
+    let desired = if n >= 256 { n / 8 } else { n / 4 };
+    desired.min(pipe.max_threads_per_threadgroup()).max(1)
 }
 
 #[inline]
@@ -417,9 +714,18 @@ fn bluestein_chirp_f64(n: usize, len: usize) -> (f64, f64) {
 enum PlanKind<S: MetalScalar> {
     Trivial,
 
-    /// Power-of-two `2 <= N <= 1024`: single-pass bank-conflict-padded SRAM radix-2.
+    /// Power-of-two `2 <= N <= 8`: single-pass bank-conflict-padded SRAM radix-2.
     TgRadix2 {
         log2_n: u32,
+        twiddles: SharedMetalBuffer,
+    },
+
+    /// Power-of-two `16 <= N <= 4096` (`f32`) / `<= 2048` (`f64` DS): single-pass register-blocked
+    /// radix-4/radix-8 XOR-swizzled SRAM FFT (zero global scratch).
+    TgHighRadix {
+        log2_n: u32,
+        radices: [u32; MAX_TG_HIGH_RADIX_STAGES],
+        num_stages: usize,
         twiddles: SharedMetalBuffer,
     },
 
@@ -491,6 +797,7 @@ impl<S: MetalScalar> fmt::Debug for MetalFftPlan<S> {
         let strategy = match &self.kind {
             PlanKind::Trivial => "Trivial",
             PlanKind::TgRadix2 { .. } => "TgRadix2",
+            PlanKind::TgHighRadix { .. } => "TgHighRadix",
             PlanKind::TgMixed { .. } => "TgMixed",
             PlanKind::Stockham { .. } => "Stockham",
             PlanKind::FourStep { .. } => "FourStep",
@@ -526,7 +833,30 @@ impl<S: MetalScalar> MetalFftPlan<S> {
             });
         }
 
-        // Fast single-pass bank-conflict-padded SRAM kernel for power-of-two lengths <= 1024.
+        // Single-pass register-blocked radix-4/8 XOR-swizzled SRAM kernel for power-of-two
+        // `128 <= N <= 4096` (FP32) / `<= 2048` (double-single), keeping >= 32 threads/TG
+        // (full Apple Silicon SIMDgroup occupancy) with zero global scratch.
+        if (128..=S::TG_HIGH_RADIX_MAX_LEN).contains(&len)
+            && let Some((log2_n, radices, num_stages)) = factor_high_radix_pow2(len)
+        {
+            let host_tw: Vec<(f64, f64)> = (0..len).map(|k| twiddle_f64(k, len)).collect();
+            let twiddles = S::alloc_complex_table(ctx, &host_tw)?;
+
+            return Ok(Self {
+                len,
+                ctx,
+                kernels,
+                kind: PlanKind::TgHighRadix {
+                    log2_n,
+                    radices,
+                    num_stages,
+                    twiddles,
+                },
+                _scalar: PhantomData,
+            });
+        }
+
+        // Fast single-pass bank-conflict-padded SRAM kernel for tiny power-of-two lengths (2, 4, 8).
         let tg_r2_pipe = S::pipe_tg_radix2(kernels);
         if len.is_power_of_two()
             && len <= 1024
@@ -704,7 +1034,10 @@ impl<S: MetalScalar> MetalFftPlan<S> {
         }
 
         match &self.kind {
-            PlanKind::Trivial | PlanKind::TgRadix2 { .. } | PlanKind::TgMixed { .. } => Ok(0),
+            PlanKind::Trivial
+            | PlanKind::TgRadix2 { .. }
+            | PlanKind::TgHighRadix { .. }
+            | PlanKind::TgMixed { .. } => Ok(0),
 
             PlanKind::Stockham { .. } => {
                 let raw = batch
@@ -767,9 +1100,9 @@ impl<S: MetalScalar> MetalFftPlan<S> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_passes<'b>(
         &'b self,
-        data_buf: &'b SharedMetalBuffer,
+        data_buf: GraphBuffer<'b>,
         data_offset: usize,
-        scratch_buf: Option<&'b SharedMetalBuffer>,
+        scratch_buf: Option<GraphBuffer<'b>>,
         scratch_offset: usize,
         batch: usize,
         inverse: bool,
@@ -793,8 +1126,8 @@ impl<S: MetalScalar> MetalFftPlan<S> {
                     rec.push_1d(
                         S::pipe_scale_copy(self.kernels),
                         &[
-                            MetalBufferBinding::with_offset(0, data_buf, data_offset),
-                            MetalBufferBinding::with_offset(1, data_buf, data_offset),
+                            PassBufferBinding::with_offset(0, data_buf, data_offset),
+                            PassBufferBinding::with_offset(1, data_buf, data_offset),
                         ],
                         2,
                         ParamBox::ScaleCopy(ScaleCopyParams {
@@ -814,14 +1147,50 @@ impl<S: MetalScalar> MetalFftPlan<S> {
                 rec.push_threadgroups(
                     S::pipe_tg_radix2(self.kernels),
                     &[
-                        MetalBufferBinding::with_offset(0, data_buf, data_offset),
-                        MetalBufferBinding::new(1, twiddles),
+                        PassBufferBinding::with_offset(0, data_buf, data_offset),
+                        PassBufferBinding::new(1, twiddles),
                     ],
                     2,
                     S::tg_radix2_param(n_u32, *log2_n, inv_u32, scale),
                     Some((0, shared_bytes)),
                     MtlSize::new_1d(batch),
                     MtlSize::new_1d(self.len / 2),
+                );
+            }
+
+            PlanKind::TgHighRadix {
+                log2_n,
+                radices,
+                num_stages,
+                twiddles,
+            } => {
+                let pipe = S::pipe_tg_high_radix(self.kernels);
+                let shared_bytes = S::tg_high_radix_sram_bytes(self.len);
+                let tg_size = high_radix_tg_size(self.len, pipe);
+
+                rec.push_threadgroups(
+                    pipe,
+                    &[
+                        PassBufferBinding::with_offset(0, data_buf, data_offset),
+                        PassBufferBinding::new(1, twiddles),
+                    ],
+                    2,
+                    ParamBox::TgHighRadix(TgHighRadixParams {
+                        n: n_u32,
+                        log2_n: *log2_n,
+                        num_stages: *num_stages as u32,
+                        inverse: inv_u32,
+                        scale_hi: scale[0],
+                        scale_lo: scale[1],
+                        _pad0: 0,
+                        _pad1: 0,
+                        radices: *radices,
+                        _pad2: 0,
+                        _pad3: 0,
+                    }),
+                    Some((0, shared_bytes)),
+                    MtlSize::new_1d(batch),
+                    MtlSize::new_1d(tg_size),
                 );
             }
 
@@ -848,8 +1217,8 @@ impl<S: MetalScalar> MetalFftPlan<S> {
                 rec.push_threadgroups(
                     pipe,
                     &[
-                        MetalBufferBinding::with_offset(0, data_buf, data_offset),
-                        MetalBufferBinding::new(1, twiddles),
+                        PassBufferBinding::with_offset(0, data_buf, data_offset),
+                        PassBufferBinding::new(1, twiddles),
                     ],
                     2,
                     ParamBox::TgMixed(TgMixedParams {
@@ -891,9 +1260,9 @@ impl<S: MetalScalar> MetalFftPlan<S> {
                     rec.push_1d(
                         pipe,
                         &[
-                            MetalBufferBinding::with_offset(0, src_b, src_off),
-                            MetalBufferBinding::with_offset(1, dst_b, dst_off),
-                            MetalBufferBinding::new(2, twiddles),
+                            PassBufferBinding::with_offset(0, src_b, src_off),
+                            PassBufferBinding::with_offset(1, dst_b, dst_off),
+                            PassBufferBinding::new(2, twiddles),
                         ],
                         3,
                         ParamBox::Stockham(StockhamParams {
@@ -922,8 +1291,8 @@ impl<S: MetalScalar> MetalFftPlan<S> {
                     rec.push_1d(
                         S::pipe_scale_copy(self.kernels),
                         &[
-                            MetalBufferBinding::with_offset(0, src_b, src_off),
-                            MetalBufferBinding::with_offset(1, data_buf, data_offset),
+                            PassBufferBinding::with_offset(0, src_b, src_off),
+                            PassBufferBinding::with_offset(1, data_buf, data_offset),
                         ],
                         2,
                         ParamBox::ScaleCopy(ScaleCopyParams {
@@ -993,8 +1362,8 @@ impl<S: MetalScalar> MetalFftPlan<S> {
                 rec.push_1d(
                     S::pipe_four_step_twiddle(self.kernels),
                     &[
-                        MetalBufferBinding::with_offset(0, scratch, scratch_offset),
-                        MetalBufferBinding::new(1, twiddles),
+                        PassBufferBinding::with_offset(0, scratch, scratch_offset),
+                        PassBufferBinding::new(1, twiddles),
                     ],
                     2,
                     ParamBox::FourStepTwiddle(FourStepTwiddleParams {
@@ -1047,8 +1416,8 @@ impl<S: MetalScalar> MetalFftPlan<S> {
                 rec.push_1d(
                     S::pipe_scale_copy(self.kernels),
                     &[
-                        MetalBufferBinding::with_offset(0, scratch, scratch_offset),
-                        MetalBufferBinding::with_offset(1, data_buf, data_offset),
+                        PassBufferBinding::with_offset(0, scratch, scratch_offset),
+                        PassBufferBinding::with_offset(1, data_buf, data_offset),
                     ],
                     2,
                     ParamBox::ScaleCopy(ScaleCopyParams {
@@ -1087,9 +1456,9 @@ impl<S: MetalScalar> MetalFftPlan<S> {
                 rec.push_1d(
                     S::pipe_bluestein_prep(self.kernels),
                     &[
-                        MetalBufferBinding::with_offset(0, data_buf, data_offset),
-                        MetalBufferBinding::with_offset(1, scratch, scratch_offset),
-                        MetalBufferBinding::new(2, chirp),
+                        PassBufferBinding::with_offset(0, data_buf, data_offset),
+                        PassBufferBinding::with_offset(1, scratch, scratch_offset),
+                        PassBufferBinding::new(2, chirp),
                     ],
                     3,
                     ParamBox::Bluestein(BluesteinParams {
@@ -1119,8 +1488,8 @@ impl<S: MetalScalar> MetalFftPlan<S> {
                 rec.push_1d(
                     S::pipe_bluestein_mul(self.kernels),
                     &[
-                        MetalBufferBinding::with_offset(0, scratch, scratch_offset),
-                        MetalBufferBinding::new(1, kernel_fft_scaled),
+                        PassBufferBinding::with_offset(0, scratch, scratch_offset),
+                        PassBufferBinding::new(1, kernel_fft_scaled),
                     ],
                     2,
                     ParamBox::Bluestein(BluesteinParams {
@@ -1150,9 +1519,9 @@ impl<S: MetalScalar> MetalFftPlan<S> {
                 rec.push_1d(
                     S::pipe_bluestein_finish(self.kernels),
                     &[
-                        MetalBufferBinding::with_offset(0, scratch, scratch_offset),
-                        MetalBufferBinding::with_offset(1, data_buf, data_offset),
-                        MetalBufferBinding::new(2, chirp),
+                        PassBufferBinding::with_offset(0, scratch, scratch_offset),
+                        PassBufferBinding::with_offset(1, data_buf, data_offset),
+                        PassBufferBinding::new(2, chirp),
                     ],
                     3,
                     ParamBox::Bluestein(BluesteinParams {
@@ -1176,14 +1545,15 @@ impl<S: MetalScalar> MetalFftPlan<S> {
     /// Record an in-place batched 1D GPU FFT into `graph` for deferred single-command-buffer
     /// execution.
     ///
-    /// `data` must hold at least `batch * self.len()` GPU complex elements (`[f32; 2]` for `f32`,
-    /// `[f32; 4]` packed `(re_hi, re_lo, im_hi, im_lo)` for `f64`).
-    /// `scratch` must be distinct from `data` and hold at least `self.scratch_bytes(batch)` bytes
-    /// (may be `None` when `0`).
+    /// `data` may be either an external `&SharedMetalBuffer` or a [`TransientBuffer`] holding at
+    /// least `batch * self.len()` GPU complex elements (`[f32; 2]` for `f32`, `[f32; 4]` packed
+    /// `(re_hi, re_lo, im_hi, im_lo)` for `f64`).
+    /// `scratch` may be `None`, `Some(&buf)`, a [`TransientBuffer`], or [`GraphScratch::Auto`]
+    /// for automatic graph-aliased transient scratch.
     pub fn encode_shared<'b>(
         &'b self,
-        data: &'b SharedMetalBuffer,
-        scratch: Option<&'b SharedMetalBuffer>,
+        data: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
         batch: usize,
         direction: Direction,
         normalization: Normalization,
@@ -1193,12 +1563,13 @@ impl<S: MetalScalar> MetalFftPlan<S> {
             return Ok(());
         }
 
+        let data_buf = data.into();
         let need_data = batch
             .checked_mul(self.len)
             .and_then(|v| v.checked_mul(S::COMPLEX_BYTES))
             .ok_or(FftError::SizeOverflow)?;
 
-        if data.logical_bytes() < need_data {
+        if data_buf.logical_bytes() < need_data {
             return Err(MetalError::InvalidArgument {
                 message: "SharedMetalBuffer too small for MetalFftPlan data".into(),
             }
@@ -1206,32 +1577,8 @@ impl<S: MetalScalar> MetalFftPlan<S> {
         }
 
         let need_scratch = self.checked_scratch_bytes(batch)?;
-        let scratch_ref = match scratch {
-            Some(s) => {
-                if need_scratch > 0 && std::ptr::eq(data, s) {
-                    return Err(MetalError::InvalidArgument {
-                        message: "MetalFftPlan data and scratch buffers must be distinct".into(),
-                    }
-                    .into());
-                }
-
-                if s.logical_bytes() < need_scratch {
-                    return Err(MetalError::InvalidArgument {
-                        message: "SharedMetalBuffer too small for MetalFftPlan scratch".into(),
-                    }
-                    .into());
-                }
-
-                (need_scratch > 0).then_some(s)
-            }
-            None if need_scratch == 0 => None,
-            None => {
-                return Err(MetalError::InvalidArgument {
-                    message: "MetalFftPlan requires a scratch SharedMetalBuffer".into(),
-                }
-                .into());
-            }
-        };
+        let scratch_ref =
+            graph.resolve_scratch(scratch.into(), need_scratch, &[data_buf], "MetalFftPlan")?;
 
         let inverse = direction == Direction::Inverse;
         let scale = if inverse && normalization == Normalization::Normalized {
@@ -1241,7 +1588,7 @@ impl<S: MetalScalar> MetalFftPlan<S> {
         };
 
         self.encode_passes(
-            data,
+            data_buf,
             0,
             scratch_ref,
             0,
