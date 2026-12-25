@@ -1525,6 +1525,111 @@ fn lomb_scargle_multitaper_cepstrum_resample_and_phase_noise() {
     assert!(pn_rep.rms_jitter_s.is_some());
 }
 
+#[test]
+fn lomb_scargle_fast_matches_exact_across_modes_and_scales_to_large_n() {
+    use furrier_spectral::{
+        LombScargleNorm, lomb_scargle, lomb_scargle_fast, lomb_scargle_fast_grid,
+    };
+
+    // Uneven timestamps with large DC offset + multi-tone content (non-zero t_min!)
+    let times: Vec<f64> = (0..180)
+        .map(|i| 10.0 + (i as f64) * 0.005 + 0.0014 * ((i as f64) * 1.93).sin())
+        .collect();
+    let values: Vec<f64> = times
+        .iter()
+        .map(|&t| {
+            3.25 + 1.8 * (TAU * 17.5 * t + 0.6).cos()
+                + 0.7 * (TAU * 43.2 * t - 0.9).sin()
+                + 0.15 * (TAU * 71.0 * t).cos()
+        })
+        .collect();
+
+    for fit_mean in [true, false] {
+        for norm in [
+            LombScargleNorm::Standard,
+            LombScargleNorm::Psd,
+            LombScargleNorm::Amplitude,
+        ] {
+            let fast = lomb_scargle_fast(&times, &values, 90.0, 4, fit_mean, norm).unwrap();
+            let exact = lomb_scargle(&times, &values, &fast.freqs, fit_mean, norm).unwrap();
+
+            assert_eq!(fast.freqs.len(), exact.freqs.len());
+            assert!(fast.freqs.len() > 200);
+
+            let max_ref = exact.power.iter().copied().fold(1.0_f64, f64::max);
+
+            for (k, (&got, &want)) in fast.power.iter().zip(exact.power.iter()).enumerate() {
+                let err = (got - want).abs() / max_ref;
+                assert!(
+                    err < 5e-5,
+                    "lomb_scargle_fast mismatch (fit_mean={fit_mean}, norm={norm:?}, k={k}, f={}): got={got}, want={want}, rel_err={err:e}",
+                    fast.freqs[k]
+                );
+            }
+        }
+    }
+
+    // Explicit uniform grid including wrapped phases (`oversample = 1`, `df * span > 1`)
+    let fast_grid =
+        lomb_scargle_fast_grid(&times, &values, 1.5, 64, true, LombScargleNorm::Standard).unwrap();
+    let exact_grid = lomb_scargle(
+        &times,
+        &values,
+        &fast_grid.freqs,
+        true,
+        LombScargleNorm::Standard,
+    )
+    .unwrap();
+
+    for (k, (&got, &want)) in fast_grid
+        .power
+        .iter()
+        .zip(exact_grid.power.iter())
+        .enumerate()
+    {
+        assert!(
+            (got - want).abs() < 5e-5,
+            "lomb_scargle_fast_grid wrap mismatch k={k}: got={got}, want={want}"
+        );
+    }
+
+    // Large-N smoke test: 20,000 unevenly sampled points (would be ~10^9 ops in O(NM))
+    let n_big = 20_000usize;
+    let t_big: Vec<f64> = (0..n_big)
+        .map(|i| (i as f64) * 0.0005 + 0.00012 * ((i as f64) * 2.17).sin())
+        .collect();
+    let y_big: Vec<f64> = t_big
+        .iter()
+        .map(|&t| -2.0 + 2.5 * (TAU * 137.4 * t + 0.2).cos())
+        .collect();
+
+    let rep_big =
+        lomb_scargle_fast(&t_big, &y_big, 250.0, 4, true, LombScargleNorm::Amplitude).unwrap();
+    let (peak_idx, &peak_amp) = rep_big
+        .power
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap();
+
+    assert!((rep_big.freqs[peak_idx] - 137.4).abs() < 0.05);
+    assert!((peak_amp - 2.5).abs() < 0.03, "peak_amp={peak_amp}");
+
+    let exact_peak = lomb_scargle(
+        &t_big,
+        &y_big,
+        &[rep_big.freqs[peak_idx]],
+        true,
+        LombScargleNorm::Amplitude,
+    )
+    .unwrap();
+    assert!(
+        (peak_amp - exact_peak.power[0]).abs() < 1e-4,
+        "fast={peak_amp} exact={}",
+        exact_peak.power[0]
+    );
+}
+
 fn mt_rep_for_pn() -> PsdReport<f64> {
     let freqs: Vec<f64> = (0..=512).map(|k| (k as f64) * 2.0).collect();
     let values: Vec<f64> = freqs

@@ -29,7 +29,9 @@ pub use conv::{
     convolve_fft_2d, convolve_fft_complex, convolve_overlap_add, correlate_fft,
     correlate_fft_complex, hilbert, hilbert_padded,
 };
-pub use lomb::{LombScargleNorm, LombScargleReport, lomb_scargle};
+pub use lomb::{
+    LombScargleNorm, LombScargleReport, lomb_scargle, lomb_scargle_fast, lomb_scargle_fast_grid,
+};
 pub use metrics::{
     HarmonicDistortionReport, PeakEstimate, PeakScale, PhaseNoiseReport, ToneMetrics,
     ToneMetricsOptions, TwoToneIp3Report, analyze_tone_spectrum, estimate_flicker_corner_hz,

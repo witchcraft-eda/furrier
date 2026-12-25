@@ -97,11 +97,11 @@ pub mod prelude {
         goertzel, goertzel_freq, group_delay, group_delay_deg_hz, group_delay_from_response,
         group_delay_hz, harmonic_distortion_from_phasors, harmonic_distortion_from_series, hilbert,
         hilbert_padded, integrate_ssb_rms_jitter_band_s, integrate_ssb_rms_jitter_s,
-        log_band_slope_db_per_decade, lomb_scargle, minimum_phase_from_magnitude, multitaper_psd,
-        periodogram, periodogram_complex, real_cepstrum, refine_peak_jacobsen,
-        refine_peak_parabolic, resample_fft, resample_fft_complex, resample_uniform,
-        ssb_phase_noise_from_psd, tfestimate, two_tone_ip3, unwrap_phase, unwrap_phase_deg, welch,
-        welch_complex,
+        log_band_slope_db_per_decade, lomb_scargle, lomb_scargle_fast, lomb_scargle_fast_grid,
+        minimum_phase_from_magnitude, multitaper_psd, periodogram, periodogram_complex,
+        real_cepstrum, refine_peak_jacobsen, refine_peak_parabolic, resample_fft,
+        resample_fft_complex, resample_uniform, ssb_phase_noise_from_psd, tfestimate, two_tone_ip3,
+        unwrap_phase, unwrap_phase_deg, welch, welch_complex,
     };
 
     #[cfg(feature = "parallel")]
