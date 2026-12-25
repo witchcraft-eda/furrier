@@ -6,8 +6,8 @@
 use std::fmt;
 use std::marker::PhantomData;
 
+use cauldrun_metal::{MetalBufferBinding, MetalContext, MetalError, SharedMetalBuffer};
 use furrier_core::{FftError, next_fast_len};
-use gemmstone_metal::{MetalBufferBinding, MetalContext, MetalError, SharedMetalBuffer};
 
 use crate::MetalFftError;
 use crate::graph::MetalFftGraph;

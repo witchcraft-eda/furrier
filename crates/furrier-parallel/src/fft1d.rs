@@ -1,10 +1,10 @@
 use broomstick_complex::Complex;
 use broomstick_core::Float;
+use cauldrun_scheduler::{DispatchOptions, WorkScheduler};
 use furrier_core::{
     Direction, FftError, FftPlan, FftWorkspace, MemBuffer, MemStack, StackReq, cmul_slice_dir,
     padded_trans_stride, scale_slice,
 };
-use gemmstone_scheduler::{DispatchOptions, WorkScheduler};
 
 use crate::disjoint::{
     SendConstPtr, SendMutPtr, par_copy_from_uninit, par_transpose_strided_from_uninit,

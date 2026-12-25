@@ -1,10 +1,10 @@
 use broomstick_complex::Complex;
 use broomstick_core::Float;
+use cauldrun_scheduler::{DispatchOptions, WorkScheduler};
 use furrier_core::{
     DctPlan, DctPlan2D, Direction, DstPlan, DstPlan2D, FftError, FftPlan, FftPlan2D, FftPlan3D,
     FftPlanNd, FftWorkspace, Normalization, RfftPlan, RfftPlan2D, RfftPlan3D, RfftPlanNd,
 };
-use gemmstone_scheduler::{DispatchOptions, WorkScheduler};
 
 use crate::ParallelFftError;
 use crate::batch::{

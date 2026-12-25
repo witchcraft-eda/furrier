@@ -15,7 +15,7 @@ mod spectral;
 mod torus;
 mod workspace;
 
-pub use gemmstone_metal::{
+pub use cauldrun_metal::{
     METAL_PAGE_ALIGN, MetalContext, MetalError, SharedMetalBuffer, ds_to_f64, f64_to_ds,
     metal_disabled_by_env,
 };

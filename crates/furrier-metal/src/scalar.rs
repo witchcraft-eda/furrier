@@ -4,7 +4,7 @@
 
 use broomstick_complex::{Complex, Complex32, Complex64};
 use broomstick_core::Float;
-use gemmstone_metal::{
+use cauldrun_metal::{
     MetalContext, MetalError, MetalPipeline, SharedMetalBuffer, ds_to_f64, f64_to_ds,
 };
 

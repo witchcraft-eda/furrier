@@ -9,11 +9,11 @@ use std::mem::MaybeUninit;
 
 use broomstick_complex::{Complex, Complex64};
 use broomstick_core::Float;
-use furrier_core::{Direction, FftError, Normalization, next_fast_len};
-use gemmstone_metal::{
+use cauldrun_metal::{
     MetalBufferBinding, MetalBytesBinding, MetalContext, MetalDispatchSpec, MetalError,
     MetalPipeline, MtlSize, SharedMetalBuffer,
 };
+use furrier_core::{Direction, FftError, Normalization, next_fast_len};
 
 use crate::MetalFftError;
 use crate::graph::MetalFftGraph;

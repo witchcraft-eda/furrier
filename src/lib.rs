@@ -40,7 +40,7 @@ pub mod spectral {
     pub use furrier_spectral::*;
 }
 
-/// Parallel 1D 4-step, batched 1D, 2D, 3D, DCT/DST, Welch, and STFT transforms via `gemmstone-scheduler`.
+/// Parallel 1D 4-step, batched 1D, 2D, 3D, DCT/DST, Welch, and STFT transforms via `cauldrun-scheduler`.
 #[cfg(feature = "parallel")]
 pub mod parallel {
     #[doc(inline)]

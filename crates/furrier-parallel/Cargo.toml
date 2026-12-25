@@ -8,7 +8,7 @@ license.workspace = true
 categories.workspace = true
 readme = "README.md"
 keywords = ["fft", "parallel", "multithreaded", "dsp", "spectral"]
-description = "Parallel 1D, batched, 2D, 3D, and Welch FFT transforms with FftExecutor on gemmstone-scheduler"
+description = "Parallel 1D, batched, 2D, 3D, and Welch FFT transforms with FftExecutor on cauldrun-scheduler"
 
 [package.metadata.docs.rs]
 all-features = true
@@ -23,5 +23,5 @@ broomstick-complex.workspace = true
 broomstick-sum = { workspace = true, optional = true, features = ["std"] }
 furrier-core = { workspace = true, features = ["std"] }
 furrier-spectral = { workspace = true, optional = true, features = ["std"] }
-gemmstone-scheduler.workspace = true
+cauldrun-scheduler.workspace = true
 thiserror = { workspace = true, features = ["std"] }

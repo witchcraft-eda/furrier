@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use broomstick_sum::{Accumulator, Neumaier};
+use cauldrun_scheduler::{DispatchOptions, WorkScheduler};
 use furrier_core::{FftError, MemBuffer, MemStack, StackReq};
 use furrier_spectral::psd::{
     build_psd_freqs, compute_segment_power, segment_power_scratch_req, transform_real_segment,
@@ -11,7 +12,6 @@ use furrier_spectral::{
     CoherenceReport, CsdReport, PsdReport, RealTorusPlan, RealTorusPlanNd, SpectralError,
     SpectrumScaling, SpectrumSides, StftPlan, StftReport, TransferFunctionReport, WelchPlan,
 };
-use gemmstone_scheduler::{DispatchOptions, WorkScheduler};
 
 use crate::{PAR_1D_SERIAL_THRESHOLD, ParallelFftError, check_cancelled};
 

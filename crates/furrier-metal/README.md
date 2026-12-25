@@ -17,4 +17,4 @@ Knuth/Dekker double-single precision):
   Harmonic Balance torus transforms (`MetalTorusPlan<S>`, `MetalTorusPlanNd<S>`), composable
   multi-op single-`MTLCommandBuffer` fusion (`MetalFftGraph`), and reusable [`MetalWorkspace`]
   buffer pooling
-- Built directly on `gemmstone-metal` (honoring `HardwareArbiter` interactive GPU time-slicing)
+- Built directly on `cauldrun-metal` (honoring `HardwareArbiter` interactive GPU time-slicing)

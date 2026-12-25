@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use gemmstone_metal::{DS_FLOAT2_MSL_HEADER, MetalContext, MetalError, MetalPipeline, MetalPod};
+use cauldrun_metal::{DS_FLOAT2_MSL_HEADER, MetalContext, MetalError, MetalPipeline, MetalPod};
 
 const SHADER_COMMON: &str = include_str!("../shaders/common.metal");
 const SHADER_STOCKHAM_F32: &str = include_str!("../shaders/stockham_f32.metal");

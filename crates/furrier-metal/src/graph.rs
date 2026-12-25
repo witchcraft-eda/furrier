@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use gemmstone_metal::{MetalContext, MetalError};
+use cauldrun_metal::{MetalContext, MetalError};
 
 use crate::MetalFftError;
 use crate::plan1d::PassRecorder;

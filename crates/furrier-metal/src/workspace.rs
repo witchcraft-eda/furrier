@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use gemmstone_metal::{MetalContext, MetalError, SharedMetalBuffer};
+use cauldrun_metal::{MetalContext, MetalError, SharedMetalBuffer};
 
 use crate::MetalFftError;
 

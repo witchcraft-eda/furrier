@@ -14,7 +14,7 @@ mod spectral;
 
 use furrier_core::{FftError, MemStack, StackReq};
 
-pub use gemmstone_scheduler::{
+pub use cauldrun_scheduler::{
     CancelToken, Cancelled, Dispatch, DispatchOptions, JobPriority, WorkScheduler,
 };
 
@@ -67,7 +67,7 @@ pub(crate) const PAR_2D_SERIAL_THRESHOLD: usize = 4096;
 
 #[inline]
 pub(crate) fn check_cancelled(opts: &DispatchOptions) -> Result<(), ParallelFftError> {
-    if opts.cancel.is_cancelled() || gemmstone_scheduler::is_ambient_cancelled() {
+    if opts.cancel.is_cancelled() || cauldrun_scheduler::is_ambient_cancelled() {
         Err(ParallelFftError::Cancelled(Cancelled))
     } else {
         Ok(())

@@ -3,8 +3,8 @@ use std::mem::MaybeUninit;
 
 use broomstick_complex::Complex;
 use broomstick_core::Float;
+use cauldrun_scheduler::{DispatchOptions, WorkScheduler};
 use furrier_core::{DctPlan, DstPlan, FftPlan, scale_slice};
-use gemmstone_scheduler::{DispatchOptions, WorkScheduler};
 
 use crate::ParallelFftError;
 

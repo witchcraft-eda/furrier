@@ -1,9 +1,9 @@
 use broomstick_complex::Complex;
 use broomstick_core::Float;
+use cauldrun_scheduler::{DispatchOptions, WorkScheduler};
 use furrier_core::{
     DctPlan, Direction, DstPlan, FftError, FftPlan, MemBuffer, MemStack, Normalization, RfftPlan,
 };
-use gemmstone_scheduler::{DispatchOptions, WorkScheduler};
 
 use crate::{PAR_1D_SERIAL_THRESHOLD, ParallelFftError, check_cancelled};
 

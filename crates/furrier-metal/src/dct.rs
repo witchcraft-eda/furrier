@@ -8,8 +8,8 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use broomstick_core::Float;
+use cauldrun_metal::{MetalBufferBinding, MetalContext, MetalError, SharedMetalBuffer};
 use furrier_core::{DctNorm, DctType, DstType, FftError};
-use gemmstone_metal::{MetalBufferBinding, MetalContext, MetalError, SharedMetalBuffer};
 
 use crate::MetalFftError;
 use crate::graph::MetalFftGraph;

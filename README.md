@@ -16,7 +16,7 @@ Default features enable `std`, `simd`, and `spectral`. Disable default features 
 | `std` | Thread-safe plan cache (`Planner`), `std` error/threading integration (disable for `no_std + alloc`) |
 | `simd` | AArch64 NEON, x86-64 AVX2, and WebAssembly `simd128` kernels |
 | `spectral` | Windows, Welch/CSD/coherence/tfestimate, STFT/ISTFT, streaming Welch/STFT, UPOLS partitioned convolution, exact & fast $O((N+M)\log M)$ Lomb–Scargle, DPSS multitaper PSD, cepstrum, minimum-phase, FFT resampling, IEEE-1241 tone metrics, SSB phase-noise jitter, and N-tone harmonic-balance tori |
-| `parallel` | Multi-threaded 1D/2D/3D/ND FFT/RFFT, 2D DCT/DST, batched transforms, parallel batched HB tori, and parallel Welch/CSD/coherence/STFT via `gemmstone-scheduler` (`FftExecutor`) |
+| `parallel` | Multi-threaded 1D/2D/3D/ND FFT/RFFT, 2D DCT/DST, batched transforms, parallel batched HB tori, and parallel Welch/CSD/coherence/STFT via `cauldrun-scheduler` (`FftExecutor`) |
 | `metal` | Apple Silicon Metal GPU 1D/2D/3D FFT & RFFT, 1D/2D DCT/DST I–IV, batched `MetalConvolver`, GPU `MetalStftPlan` / `MetalWelchPlan`, batched 1–3 tone Harmonic Balance `MetalTorusPlan` / `MetalTorusPlanNd`, and single-command-buffer `MetalFftGraph` fusion in native FP32 and ~48-bit double-single (`f64`) |
 | `serde` | Serialization for window/spectral configuration and report types |
 
@@ -63,7 +63,7 @@ Measured on Apple Silicon (`aarch64-apple-darwin`, `--release`) via [`benchmarks
 
 ## Development
 
-For a local checkout, place [broomstick](https://github.com/witchcraft-eda/broomstick) and [gemmstone](https://github.com/witchcraft-eda/gemmstone) beside `furrier`.
+For a local checkout, place [broomstick](https://github.com/witchcraft-eda/broomstick) and [cauldrun](https://github.com/witchcraft-eda/cauldrun) beside `furrier`.
 
 Run `cargo test --workspace --all-features` from this directory.
 

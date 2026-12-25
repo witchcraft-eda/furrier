@@ -17,5 +17,5 @@ all-features = true
 broomstick-core = { workspace = true, features = ["std"] }
 broomstick-complex.workspace = true
 furrier-core = { workspace = true, features = ["std"] }
-gemmstone-metal.workspace = true
+cauldrun-metal.workspace = true
 thiserror = { workspace = true, features = ["std"] }
