@@ -7,8 +7,11 @@ extern crate alloc;
 
 use alloc::string::String;
 
+pub mod cepstrum;
 pub mod conv;
+pub mod lomb;
 pub mod metrics;
+pub mod multitaper;
 pub mod phase;
 pub mod psd;
 pub mod stft;
@@ -17,16 +20,24 @@ pub mod tone;
 pub mod torus;
 pub mod window;
 
+pub use cepstrum::{
+    complex_cepstrum, fractional_delay, minimum_phase_from_magnitude, real_cepstrum, resample_fft,
+    resample_fft_complex,
+};
 pub use conv::{
     ConvolveMode, FftConvolver, autocorrelate_fft, autocorrelate_fft_complex, convolve_fft,
     convolve_fft_2d, convolve_fft_complex, convolve_overlap_add, correlate_fft,
     correlate_fft_complex, hilbert, hilbert_padded,
 };
+pub use lomb::{LombScargleNorm, LombScargleReport, lomb_scargle};
 pub use metrics::{
-    HarmonicDistortionReport, PeakEstimate, PeakScale, ToneMetrics, ToneMetricsOptions,
-    TwoToneIp3Report, analyze_tone_spectrum, harmonic_distortion_from_phasors,
-    harmonic_distortion_from_series, refine_peak_jacobsen, refine_peak_parabolic, two_tone_ip3,
+    HarmonicDistortionReport, PeakEstimate, PeakScale, PhaseNoiseReport, ToneMetrics,
+    ToneMetricsOptions, TwoToneIp3Report, analyze_tone_spectrum, estimate_flicker_corner_hz,
+    harmonic_distortion_from_phasors, harmonic_distortion_from_series,
+    integrate_ssb_rms_jitter_band_s, integrate_ssb_rms_jitter_s, refine_peak_jacobsen,
+    refine_peak_parabolic, ssb_phase_noise_from_psd, two_tone_ip3,
 };
+pub use multitaper::{DpssResult, MultitaperOptions, dpss, multitaper_psd};
 pub use phase::{
     group_delay, group_delay_deg_hz, group_delay_from_response, group_delay_hz, unwrap_phase,
     unwrap_phase_deg, unwrap_phase_deg_in_place, unwrap_phase_in_place,

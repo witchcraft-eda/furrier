@@ -1,7 +1,7 @@
 use broomstick_complex::{Complex64, Float, Magnitude};
 use furrier_core::{FftPlan, FftPlan2D, RfftPlan};
 use furrier_spectral::{
-    ConvolveMode, Detrend, FftConvolver, FilonHarmonicPlan, PeakScale, RealTorusPlan,
+    ConvolveMode, Detrend, FftConvolver, FilonHarmonicPlan, PeakScale, PsdReport, RealTorusPlan,
     SpectrumScaling, SpectrumSides, StftOptions, StftPlan, ToneMetricsOptions, TorusConfig,
     TorusTruncation, WelchOptions, WelchPlan, Window, WindowCoefficients, WindowSymmetry,
     analyze_tone_spectrum, autocorrelate_fft, autocorrelate_fft_complex, bessel_i0, bessel_i0e,
@@ -1316,5 +1316,233 @@ fn streaming_welch_stft_and_upols_convolver_match_offline_oracles() {
                 "UPOLS mismatch (B={block_size}) at sample {i}: {g} vs {w}"
             );
         }
+    }
+}
+
+#[test]
+fn lomb_scargle_multitaper_cepstrum_resample_and_phase_noise() {
+    use furrier_spectral::{
+        LombScargleNorm, MultitaperOptions, complex_cepstrum, dpss, estimate_flicker_corner_hz,
+        fractional_delay, integrate_ssb_rms_jitter_band_s, integrate_ssb_rms_jitter_s,
+        lomb_scargle, minimum_phase_from_magnitude, multitaper_psd, real_cepstrum, resample_fft,
+        resample_fft_complex, ssb_phase_noise_from_psd,
+    };
+
+    // 1. Lomb–Scargle on an unevenly sampled sinusoid recovers exact amplitude and Standard peak == 1
+    let n_ls = 200usize;
+    let times: Vec<f64> = (0..n_ls)
+        .map(|i| (i as f64) * 0.002 + 0.00045 * ((i as f64) * 1.73).sin())
+        .collect();
+    let f_tone = 37.5_f64;
+    let amp = 2.4_f64;
+    let vals: Vec<f64> = times
+        .iter()
+        .map(|&t| 0.8 + amp * (std::f64::consts::TAU * f_tone * t - 0.6).cos())
+        .collect();
+    let query = [10.0_f64, 25.0, f_tone, 50.0, 80.0];
+
+    let rep_std = lomb_scargle(&times, &vals, &query, true, LombScargleNorm::Standard).unwrap();
+    assert!((rep_std.power[2] - 1.0).abs() < 1e-12);
+    assert!(rep_std.power[0] < 0.05 && rep_std.power[4] < 0.05);
+
+    let rep_amp = lomb_scargle(&times, &vals, &query, true, LombScargleNorm::Amplitude).unwrap();
+    assert!((rep_amp.power[2] - amp).abs() / amp < 0.05);
+
+    // 2. DPSS Slepian tapers: exact orthonormality, parity, monotone concentration ratios
+    let slepian = dpss::<f64>(128, 3.5, 6).unwrap();
+    assert_eq!(slepian.num_tapers, 6);
+    assert!(slepian.concentrations[0] > 0.99999);
+    for k in 1..6 {
+        assert!(slepian.concentrations[k - 1] >= slepian.concentrations[k] - 1e-12);
+    }
+
+    for j in 0..6 {
+        let vj = slepian.taper(j);
+        for k in 0..6 {
+            let vk = slepian.taper(k);
+            let dot: f64 = vj.iter().zip(vk.iter()).map(|(a, b)| a * b).sum();
+            let want = if j == k { 1.0 } else { 0.0 };
+            assert!(
+                (dot - want).abs() < 1e-11,
+                "DPSS orthogonality ({j},{k}): dot={dot}"
+            );
+        }
+    }
+
+    // Multitaper PSD Parseval & tone peak recovery (adaptive and fixed-weight)
+    let fs = 2048.0_f64;
+    let mt_sig: Vec<f64> = (0..256)
+        .map(|i| {
+            let t = (i as f64) / fs;
+            1.5 * (std::f64::consts::TAU * 256.0 * t).cos()
+                + 0.4 * (std::f64::consts::TAU * 640.0 * t).sin()
+        })
+        .collect();
+    let expected_var: f64 = mt_sig.iter().map(|v| v * v).sum::<f64>() / (mt_sig.len() as f64);
+
+    for adaptive in [true, false] {
+        let mt_rep = multitaper_psd(
+            &mt_sig,
+            fs,
+            MultitaperOptions::new(3.5)
+                .with_detrend(Detrend::None)
+                .with_adaptive(adaptive),
+        )
+        .unwrap();
+        let bp = mt_rep.band_power(0.0, 0.5 * fs).unwrap();
+        assert!(
+            (bp - expected_var).abs() / expected_var < 0.05,
+            "multitaper Parseval (adaptive={adaptive}): got={bp}, expected={expected_var}"
+        );
+        let min_ratio = if adaptive { 1e4 } else { 1e2 };
+        assert!(
+            mt_rep.values[32] > mt_rep.values[10] * min_ratio,
+            "multitaper dynamic range (adaptive={adaptive}): peak={}, floor={}",
+            mt_rep.values[32],
+            mt_rep.values[10]
+        );
+    }
+
+    // 3. Cepstrum & minimum-phase causal impulse response reconstruction
+    let n_mp = 128usize;
+    let target_mag: Vec<f64> = (0..=n_mp / 2)
+        .map(|k| {
+            let w = (k as f64) / 10.0;
+            1.0 / (1.0 + w * w * w * w).sqrt()
+        })
+        .collect();
+    let h_min = minimum_phase_from_magnitude(&target_mag, n_mp).unwrap();
+    let got_spec = furrier_core::rfft(&h_min).unwrap();
+    for (k, (&want_m, z)) in target_mag.iter().zip(got_spec.iter()).enumerate() {
+        let rel = (z.norm() - want_m).abs() / want_m.max(1e-6);
+        assert!(
+            rel < 1e-4,
+            "minimum-phase magnitude mismatch at bin {k}: {rel:e}"
+        );
+    }
+
+    // Minimum-phase energy is strongly front-loaded near n = 0
+    let early_e: f64 = h_min[..16].iter().map(|v| v * v).sum();
+    let total_e: f64 = h_min.iter().map(|v| v * v).sum();
+    assert!(early_e / total_e > 0.99);
+
+    // Real cepstrum echo peak & complex cepstrum delay estimation
+    let mut echo = vec![0.0_f64; 128];
+    echo[0] = 1.0;
+    echo[12] = 0.4;
+    let rc = real_cepstrum(&echo).unwrap();
+    assert!((rc[12] - 0.2).abs() < 1e-11, "rc[12]={}", rc[12]);
+    assert!((rc[128 - 12] - 0.2).abs() < 1e-11);
+    assert!(rc[5].abs() < 1e-11);
+
+    let mut delayed = vec![0.0_f64; 64];
+    delayed[3] = 1.0;
+    delayed[4] = 0.5;
+    let (cc, ndelay) = complex_cepstrum(&delayed).unwrap();
+    assert_eq!(ndelay, 3);
+    assert!((cc[1] - 0.5).abs() < 1e-10);
+
+    // 4. Bandlimited FFT resampling (real & complex) and fractional delay
+    let n_orig = 64usize;
+    let sig_band: Vec<f64> = (0..n_orig)
+        .map(|i| {
+            let x = (i as f64) / (n_orig as f64);
+            (std::f64::consts::TAU * 3.0 * x).cos() + 0.5 * (std::f64::consts::TAU * 7.0 * x).sin()
+        })
+        .collect();
+    let up = resample_fft(&sig_band, 192).unwrap();
+    for (i, &got) in up.iter().enumerate() {
+        let x = (i as f64) / 192.0;
+        let want =
+            (std::f64::consts::TAU * 3.0 * x).cos() + 0.5 * (std::f64::consts::TAU * 7.0 * x).sin();
+        assert!((got - want).abs() < 1e-12, "resample_fft up i={i}");
+    }
+
+    let down = resample_fft(&up, 64).unwrap();
+    for (g, w) in down.iter().zip(sig_band.iter()) {
+        assert!((g - w).abs() < 1e-12);
+    }
+
+    let sig_c: Vec<Complex64> = (0..32)
+        .map(|i| {
+            let ph = std::f64::consts::TAU * 5.0 * (i as f64) / 32.0;
+            Complex64::new(ph.cos(), ph.sin())
+        })
+        .collect();
+    let up_c = resample_fft_complex(&sig_c, 96).unwrap();
+    for (i, &got) in up_c.iter().enumerate() {
+        let ph = std::f64::consts::TAU * 5.0 * (i as f64) / 96.0;
+        let want = Complex64::new(ph.cos(), ph.sin());
+        assert!((got - want).norm() < 1e-12);
+    }
+
+    let delay = 2.37_f64;
+    let shifted = fractional_delay(&sig_band, delay).unwrap();
+    for (i, &got) in shifted.iter().enumerate() {
+        let x = ((i as f64) - delay) / (n_orig as f64);
+        let want =
+            (std::f64::consts::TAU * 3.0 * x).cos() + 0.5 * (std::f64::consts::TAU * 7.0 * x).sin();
+        assert!((got - want).abs() < 1e-12, "fractional_delay i={i}");
+    }
+
+    // 5. Phase noise & integrated RMS jitter + flicker corner detection + PSD extraction
+    let f_car = 1.0e9_f64;
+    let offsets = [1e3_f64, 1e4, 1e5, 1e6, 1e7];
+    // Pure 1/f (-10 dB/dec): S(f) = 1e-10 * (1e3 / f) => integral = 1e-7 * ln(1e7 / 1e3)
+    let l_flicker: Vec<f64> = offsets
+        .iter()
+        .map(|&f| 10.0 * (1e-10 * (1e3 / f)).log10())
+        .collect();
+    let j_full = integrate_ssb_rms_jitter_s(&offsets, &l_flicker, f_car).unwrap();
+    let j_want = (2.0 * 1e-7 * (1e7_f64 / 1e3_f64).ln()).sqrt() / (std::f64::consts::TAU * f_car);
+    assert!((j_full - j_want).abs() / j_want < 1e-10);
+
+    let j_band = integrate_ssb_rms_jitter_band_s(&offsets, &l_flicker, f_car, 1e4, 1e6).unwrap();
+    let j_band_want =
+        (2.0 * 1e-7 * (1e6_f64 / 1e4_f64).ln()).sqrt() / (std::f64::consts::TAU * f_car);
+    assert!((j_band - j_band_want).abs() / j_band_want < 1e-10);
+
+    // Leeson 1/f^3 + 1/f^2 curve with flicker corner at 100 kHz
+    let fc_true = 1.0e5_f64;
+    let pn_offsets: Vec<f64> = (0..=40)
+        .map(|k| 10.0_f64.powf(3.0 + (k as f64) * 0.1))
+        .collect();
+    let pn_dbc: Vec<f64> = pn_offsets
+        .iter()
+        .map(|&df| {
+            let l_lin = 1e-12 * (1.0e6 / df).powi(2) * (1.0 + fc_true / df);
+            10.0 * l_lin.log10()
+        })
+        .collect();
+    let fc_est = estimate_flicker_corner_hz(&pn_offsets, &pn_dbc).unwrap();
+    assert!(
+        (fc_est / fc_true - 1.0).abs() < 0.35,
+        "flicker corner estimate {fc_est} too far from {fc_true}"
+    );
+
+    let pn_rep = ssb_phase_noise_from_psd(&mt_rep_for_pn(), 256.0, 1.0, 16.0, 200.0).unwrap();
+    assert!(!pn_rep.offset_hz.is_empty());
+    assert!(pn_rep.rms_jitter_s.is_some());
+}
+
+fn mt_rep_for_pn() -> PsdReport<f64> {
+    let freqs: Vec<f64> = (0..=512).map(|k| (k as f64) * 2.0).collect();
+    let values: Vec<f64> = freqs
+        .iter()
+        .map(|&f| {
+            let df = (f - 256.0).abs().max(1.0);
+            1e-8 / (df * df)
+        })
+        .collect();
+
+    PsdReport {
+        freqs,
+        values,
+        df: 2.0,
+        enbw_hz: 2.0,
+        segments: 1,
+        nfft: 1024,
+        scaling: SpectrumScaling::Density,
+        sides: SpectrumSides::OneSided,
     }
 }

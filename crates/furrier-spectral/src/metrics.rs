@@ -12,7 +12,7 @@ use dyn_stack::{MemBuffer, MemStack};
 use furrier_core::RfftPlan;
 
 use crate::SpectralError;
-use crate::psd::{Detrend, segment_detrend_params};
+use crate::psd::{Detrend, PsdReport, SpectrumScaling, segment_detrend_params};
 use crate::window::{Window, WindowCoefficients, WindowSymmetry};
 
 /// Amplitude scale used by [`refine_peak_parabolic`].
@@ -857,4 +857,315 @@ pub fn two_tone_ip3(
         oip3_dbm: pout_dbm + 0.5 * delta,
         iip3_dbm: pin_dbm + 0.5 * delta,
     }
+}
+
+// ============================================================================
+// Single-Sideband Phase Noise & Integrated RMS Jitter (IEEE / RF Oscillator)
+// ============================================================================
+
+/// Single-sideband (`SSB`) oscillator / PLL phase-noise profile extracted from a PSD.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PhaseNoiseReport<F> {
+    /// Positive offset frequencies `df = f - f_carrier` in Hz.
+    pub offset_hz: Vec<F>,
+    /// Single-sideband phase noise `L(df)` in `dBc/Hz`.
+    pub phase_noise_dbc_hz: Vec<F>,
+    /// Integrated RMS timing jitter in seconds across `[offset_hz.first, offset_hz.last]`.
+    pub rms_jitter_s: Option<F>,
+    /// Estimated `1/f^3 -> 1/f^2` flicker corner offset frequency in Hz, if detected.
+    pub flicker_corner_hz: Option<F>,
+}
+
+/// Integrate a single power-law segment of `S(f) = 10^(L(f)/10)` over `[f1, f2]` where `0 < f1 < f2`.
+#[inline]
+fn integrate_power_law_segment(f1: f64, l1_db: f64, f2: f64, l2_db: f64) -> f64 {
+    let s1 = 10.0_f64.powf(l1_db / 10.0);
+    let s2 = 10.0_f64.powf(l2_db / 10.0);
+    let ln_ratio = (f2 / f1).ln();
+
+    if ln_ratio <= 0.0 || !ln_ratio.is_finite() {
+        return 0.0;
+    }
+
+    let alpha = (s2 / s1.max(1e-300)).ln() / ln_ratio;
+    let seg = if (alpha + 1.0).abs() < 1e-4 {
+        s1 * f1 * ln_ratio
+    } else {
+        (s2 * f2 - s1 * f1) / (alpha + 1.0)
+    };
+
+    if seg.is_finite() && seg > 0.0 {
+        seg
+    } else {
+        0.0
+    }
+}
+
+/// Integrate single-sideband phase noise `L(df)` (in `dBc/Hz`) over `[offset_hz.first, offset_hz.last]`
+/// using exact piecewise log-log power-law quadrature to obtain RMS timing jitter in seconds:
+///
+/// `sigma_t = (1 / (2 * pi * f_carrier)) * sqrt(2 * integral_{df_min}^{df_max} 10^(L(f)/10) df)`.
+///
+/// ```rust
+/// use furrier_spectral::integrate_ssb_rms_jitter_s;
+///
+/// // Flat -120 dBc/Hz white phase-noise floor from 10 kHz to 10 MHz at 1 GHz carrier.
+/// let offsets = [10e3_f64, 100e3, 1e6, 10e6];
+/// let l_dbc = [-120.0_f64; 4];
+/// let jitter = integrate_ssb_rms_jitter_s(&offsets, &l_dbc, 1e9).unwrap();
+/// let expected = (2.0_f64 * 1e-12 * (10e6 - 10e3)).sqrt() / (core::f64::consts::TAU * 1e9);
+/// assert!((jitter - expected).abs() / expected < 1e-10);
+/// ```
+///
+/// # Errors
+///
+/// Returns [`SpectralError::LengthMismatch`] if `offset_hz.len() != phase_noise_dbc_hz.len()`,
+/// or [`SpectralError::InvalidParameter`] if fewer than 2 points are given, `carrier_hz <= 0`,
+/// or the integrated area is non-positive.
+pub fn integrate_ssb_rms_jitter_s<F: Float>(
+    offset_hz: &[F],
+    phase_noise_dbc_hz: &[F],
+    carrier_hz: F,
+) -> Result<F, SpectralError> {
+    if offset_hz.len() != phase_noise_dbc_hz.len() {
+        return Err(SpectralError::LengthMismatch {
+            expected: offset_hz.len(),
+            actual: phase_noise_dbc_hz.len(),
+        });
+    }
+
+    let f0 = carrier_hz.to_f64();
+    if offset_hz.len() < 2 || !f0.is_finite() || f0 <= 0.0 {
+        return Err(SpectralError::InvalidParameter {
+            message: "integrate_ssb_rms_jitter_s requires >= 2 offset points and carrier_hz > 0"
+                .into(),
+        });
+    }
+
+    let mut area = Accumulator::<f64, Neumaier>::new();
+    for i in 0..(offset_hz.len() - 1) {
+        let f1 = offset_hz[i].to_f64();
+        let f2 = offset_hz[i + 1].to_f64();
+        if f1 <= 0.0 || f2 <= f1 || !f1.is_finite() || !f2.is_finite() {
+            continue;
+        }
+
+        let seg = integrate_power_law_segment(
+            f1,
+            phase_noise_dbc_hz[i].to_f64(),
+            f2,
+            phase_noise_dbc_hz[i + 1].to_f64(),
+        );
+        area.add(seg);
+    }
+
+    let total = area.total();
+    if total <= 0.0 {
+        return Err(SpectralError::InvalidParameter {
+            message: "phase-noise integral over offset_hz is zero or invalid".into(),
+        });
+    }
+
+    let sigma_phi = (2.0 * total).sqrt();
+    Ok(F::from_f64(sigma_phi / (core::f64::consts::TAU * f0)))
+}
+
+/// Integrate SSB phase noise `L(df)` (in `dBc/Hz`) over an explicit sub-band `[f_lo_hz, f_hi_hz]`
+/// using log-linear interpolation at the integration endpoints and exact power-law quadrature.
+///
+/// # Errors
+///
+/// Rejects mismatched lengths, invalid bounds (`f_lo_hz <= 0` or `f_hi_hz <= f_lo_hz`),
+/// `carrier_hz <= 0`, or sub-bands with zero overlap with `offset_hz`.
+pub fn integrate_ssb_rms_jitter_band_s<F: Float>(
+    offset_hz: &[F],
+    phase_noise_dbc_hz: &[F],
+    carrier_hz: F,
+    f_lo_hz: F,
+    f_hi_hz: F,
+) -> Result<F, SpectralError> {
+    if offset_hz.len() != phase_noise_dbc_hz.len() {
+        return Err(SpectralError::LengthMismatch {
+            expected: offset_hz.len(),
+            actual: phase_noise_dbc_hz.len(),
+        });
+    }
+
+    let f0 = carrier_hz.to_f64();
+    let lo = f_lo_hz.to_f64();
+    let hi = f_hi_hz.to_f64();
+
+    if offset_hz.len() < 2
+        || !f0.is_finite()
+        || f0 <= 0.0
+        || !lo.is_finite()
+        || !hi.is_finite()
+        || lo <= 0.0
+        || hi <= lo
+    {
+        return Err(SpectralError::InvalidParameter {
+            message: "integrate_ssb_rms_jitter_band_s requires valid positive band and carrier_hz"
+                .into(),
+        });
+    }
+
+    let mut area = Accumulator::<f64, Neumaier>::new();
+
+    for i in 0..(offset_hz.len() - 1) {
+        let f1 = offset_hz[i].to_f64();
+        let f2 = offset_hz[i + 1].to_f64();
+        if f1 <= 0.0 || f2 <= f1 || f2 <= lo || f1 >= hi {
+            continue;
+        }
+
+        let l1 = phase_noise_dbc_hz[i].to_f64();
+        let l2 = phase_noise_dbc_hz[i + 1].to_f64();
+        let ln_span = (f2 / f1).ln();
+
+        let a = f1.max(lo);
+        let b = f2.min(hi);
+        let la = l1 + (l2 - l1) * ((a / f1).ln() / ln_span);
+        let lb = l1 + (l2 - l1) * ((b / f1).ln() / ln_span);
+
+        area.add(integrate_power_law_segment(a, la, b, lb));
+    }
+
+    let total = area.total();
+    if total <= 0.0 {
+        return Err(SpectralError::InvalidParameter {
+            message: "phase-noise integral over requested sub-band is zero".into(),
+        });
+    }
+
+    let sigma_phi = (2.0 * total).sqrt();
+    Ok(F::from_f64(sigma_phi / (core::f64::consts::TAU * f0)))
+}
+
+/// Estimate the `1/f^3 -> 1/f^2` flicker phase-noise corner frequency (Hz) where the local
+/// log-log slope of `phase_noise_dbc_hz` transitions upward across `-25 dB/decade`.
+///
+/// Returns `None` if fewer than 3 valid points exist or no `-30 dB/dec -> -20 dB/dec`
+/// transition is present in the curve.
+#[must_use]
+pub fn estimate_flicker_corner_hz<F: Float>(
+    offset_hz: &[F],
+    phase_noise_dbc_hz: &[F],
+) -> Option<F> {
+    if offset_hz.len() < 3 || offset_hz.len() != phase_noise_dbc_hz.len() {
+        return None;
+    }
+
+    for i in 0..(offset_hz.len() - 1) {
+        let f1 = offset_hz[i].to_f64();
+        let f2 = offset_hz[i + 1].to_f64();
+        if f1 <= 0.0 || f2 <= f1 || !f1.is_finite() || !f2.is_finite() {
+            continue;
+        }
+
+        let slope = (phase_noise_dbc_hz[i + 1].to_f64() - phase_noise_dbc_hz[i].to_f64())
+            / (f2 / f1).log10();
+
+        if slope > -25.0 && i > 0 {
+            let f0 = offset_hz[i - 1].to_f64();
+            if f0 > 0.0 && f1 > f0 {
+                let prev_slope = (phase_noise_dbc_hz[i].to_f64()
+                    - phase_noise_dbc_hz[i - 1].to_f64())
+                    / (f1 / f0).log10();
+                if prev_slope <= -25.0 {
+                    return Some(F::from_f64((f0 * f2).sqrt()));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Extract single-sideband phase noise `L(df)` (in `dBc/Hz`) from a carrier PSD (`PsdReport`)
+/// across offset range `[min_offset_hz, max_offset_hz]` above `carrier_hz`.
+///
+/// When `psd.scaling == SpectrumScaling::Power`, each bin power is divided by `psd.df` to
+/// convert to spectral density (`unit^2 / Hz`) before normalizing by `carrier_power`.
+///
+/// # Errors
+///
+/// Rejects non-positive `carrier_hz`, `carrier_power`, invalid offset bounds, or PSD reports
+/// with no bins falling inside `[carrier_hz + min_offset_hz, carrier_hz + max_offset_hz]`.
+pub fn ssb_phase_noise_from_psd<F: Float>(
+    psd: &PsdReport<F>,
+    carrier_hz: F,
+    carrier_power: F,
+    min_offset_hz: F,
+    max_offset_hz: F,
+) -> Result<PhaseNoiseReport<F>, SpectralError> {
+    if psd.freqs.len() != psd.values.len() {
+        return Err(SpectralError::LengthMismatch {
+            expected: psd.freqs.len(),
+            actual: psd.values.len(),
+        });
+    }
+
+    let f0 = carrier_hz.to_f64();
+    let p_car = carrier_power.to_f64();
+    let df_min = min_offset_hz.to_f64();
+    let df_max = max_offset_hz.to_f64();
+
+    if !f0.is_finite()
+        || f0 <= 0.0
+        || !p_car.is_finite()
+        || p_car <= 0.0
+        || !df_min.is_finite()
+        || !df_max.is_finite()
+        || df_min <= 0.0
+        || df_max <= df_min
+    {
+        return Err(SpectralError::InvalidParameter {
+            message: "ssb_phase_noise_from_psd requires positive carrier_hz, carrier_power, and offset range".into(),
+        });
+    }
+
+    let df_bin = psd.df.to_f64();
+    let density_scale = match psd.scaling {
+        SpectrumScaling::Density => 1.0,
+        SpectrumScaling::Power => {
+            if !df_bin.is_finite() || df_bin <= 0.0 {
+                return Err(SpectralError::InvalidParameter {
+                    message: "PsdReport::df must be positive to convert Power scaling to dBc/Hz"
+                        .into(),
+                });
+            }
+            1.0 / df_bin
+        }
+    };
+
+    let mut offset_hz = Vec::new();
+    let mut phase_noise_dbc_hz = Vec::new();
+
+    for (&f, &v) in psd.freqs.iter().zip(psd.values.iter()) {
+        let off = f.to_f64() - f0;
+        if off >= df_min && off <= df_max {
+            let dens = (v.to_f64() * density_scale / p_car).max(1e-30);
+            offset_hz.push(F::from_f64(off));
+            phase_noise_dbc_hz.push(F::from_f64(10.0 * dens.log10()));
+        }
+    }
+
+    if offset_hz.is_empty() {
+        return Err(SpectralError::InvalidParameter {
+            message:
+                "no PSD bins fell within [carrier_hz + min_offset_hz, carrier_hz + max_offset_hz]"
+                    .into(),
+        });
+    }
+
+    let rms_jitter_s = integrate_ssb_rms_jitter_s(&offset_hz, &phase_noise_dbc_hz, carrier_hz).ok();
+    let flicker_corner_hz = estimate_flicker_corner_hz(&offset_hz, &phase_noise_dbc_hz);
+
+    Ok(PhaseNoiseReport {
+        offset_hz,
+        phase_noise_dbc_hz,
+        rms_jitter_s,
+        flicker_corner_hz,
+    })
 }
