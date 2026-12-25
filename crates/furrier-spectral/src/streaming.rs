@@ -1,0 +1,875 @@
+//! Stateful streaming spectral estimators and real-time partitioned convolution:
+//!
+//! - [`StreamingWelch`]: incremental chunk-by-chunk Welch PSD accumulator matching [`WelchPlan`].
+//! - [`StreamingStft`] & [`StreamingIstft`]: incremental STFT analysis and overlap-add synthesis.
+//! - [`PartitionedConvolver`]: uniform-partitioned overlap-save (`UPOLS`) real-time block convolver
+//!   delivering fixed `block_size`-sample latency for arbitrarily long impulse responses.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use broomstick_complex::Complex;
+use broomstick_core::Float;
+use broomstick_sum::{Accumulator, Neumaier};
+use dyn_stack::StackReq;
+use furrier_core::{FftWorkspace, RfftPlan, next_fast_len};
+
+use crate::SpectralError;
+use crate::psd::{
+    PsdReport, SpectrumScaling, WelchOptions, WelchPlan, build_psd_freqs, compute_segment_power,
+    segment_power_scratch_req,
+};
+use crate::stft::{StftOptions, StftPlan};
+
+// ============================================================================
+// Streaming Welch PSD
+// ============================================================================
+
+/// Incremental chunk-by-chunk Welch PSD accumulator.
+///
+/// Feed arbitrarily sized sample chunks via [`Self::push`], inspect intermediate PSDs via
+/// [`Self::snapshot`], or finalize via [`Self::finish`]. Produces results matching offline
+/// [`WelchPlan::welch`] regardless of how the input stream is chunked.
+///
+/// ```rust
+/// use furrier_spectral::{StreamingWelch, WelchOptions};
+///
+/// let mut sw = StreamingWelch::<f64>::new(WelchOptions::new(64)).unwrap();
+/// let signal: Vec<f64> = (0..256).map(|i| (i as f64 * 0.25).sin()).collect();
+/// for chunk in signal.chunks(37) {
+///     sw.push(chunk).unwrap();
+/// }
+/// let psd = sw.finish(1024.0).unwrap();
+/// assert_eq!(psd.segments, 7);
+/// ```
+#[derive(Clone, Debug)]
+pub struct StreamingWelch<F: Float> {
+    plan: WelchPlan<F>,
+    pending: Vec<F>,
+    seg_scratch: Vec<F>,
+    seg_power: Vec<f64>,
+    accum: Vec<Accumulator<f64, Neumaier>>,
+    segments: usize,
+}
+
+impl<F: Float> StreamingWelch<F> {
+    /// Construct a streaming Welch estimator from `opts`.
+    pub fn new(opts: WelchOptions) -> Result<Self, SpectralError> {
+        Ok(Self::from_plan(WelchPlan::new(opts)?))
+    }
+
+    /// Construct a streaming Welch estimator reusing an existing [`WelchPlan`].
+    #[must_use]
+    pub fn from_plan(plan: WelchPlan<F>) -> Self {
+        let bins = plan.bins();
+        let n_seg = plan.options().segment_len;
+
+        Self {
+            plan,
+            pending: Vec::with_capacity(n_seg),
+            seg_scratch: vec![F::ZERO; n_seg],
+            seg_power: vec![0.0_f64; bins],
+            accum: vec![Accumulator::new(); bins],
+            segments: 0,
+        }
+    }
+
+    /// Borrow the underlying [`WelchPlan`].
+    #[must_use]
+    #[inline]
+    pub fn plan(&self) -> &WelchPlan<F> {
+        &self.plan
+    }
+
+    /// Number of complete overlapping segments accumulated so far.
+    #[must_use]
+    #[inline]
+    pub fn segments(&self) -> usize {
+        self.segments
+    }
+
+    /// Number of unconsumed samples currently buffered waiting for the next segment.
+    #[must_use]
+    #[inline]
+    pub fn buffered_samples(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Clear all accumulated segments and buffered samples while keeping allocated storage.
+    pub fn reset(&mut self) {
+        self.pending.clear();
+        for acc in &mut self.accum {
+            *acc = Accumulator::new();
+        }
+        self.segments = 0;
+    }
+
+    fn process_segment(&mut self, seg: &[F], ws: &mut FftWorkspace) -> Result<(), SpectralError> {
+        let opts = self.plan.options();
+        let seg_plan = self.plan.segment_plan();
+        let req = segment_power_scratch_req(seg_plan);
+        let stack = ws.stack_for(req);
+
+        compute_segment_power(
+            seg,
+            self.plan.window(),
+            opts.detrend,
+            seg_plan,
+            stack,
+            &mut self.seg_power,
+        )?;
+
+        for (acc, &p) in self.accum.iter_mut().zip(self.seg_power.iter()) {
+            acc.add(p);
+        }
+
+        self.segments += 1;
+        Ok(())
+    }
+
+    /// Ingest a chunk of samples, accumulating every newly completed segment and returning
+    /// the number of segments processed during this call.
+    pub fn push(&mut self, samples: &[F]) -> Result<usize, SpectralError> {
+        if samples.is_empty() {
+            return Ok(0);
+        }
+
+        let opts = self.plan.options();
+        let n_seg = opts.segment_len;
+        let step = n_seg - opts.overlap;
+        let seg_plan = self.plan.segment_plan();
+        let req = segment_power_scratch_req(seg_plan);
+
+        // Reuse workspace capacity across all segments processed in this push.
+        let mut ws = FftWorkspace::with_req(req);
+
+        let mut processed = 0usize;
+        let mut pos = 0usize;
+
+        // Drain any carry-over buffer first until `pending` is empty or `samples` is exhausted.
+        if !self.pending.is_empty() {
+            while pos < samples.len() {
+                let need = n_seg.saturating_sub(self.pending.len());
+                let take = need.min(samples.len() - pos);
+                self.pending.extend_from_slice(&samples[pos..pos + take]);
+                pos += take;
+
+                if self.pending.len() < n_seg {
+                    return Ok(processed);
+                }
+
+                // Process segment from `pending`, then shift by `step`.
+                let mut seg = core::mem::take(&mut self.seg_scratch);
+                seg.copy_from_slice(&self.pending[..n_seg]);
+                let res = self.process_segment(&seg, &mut ws);
+                self.seg_scratch = seg;
+                res?;
+                processed += 1;
+
+                self.pending.drain(..step);
+
+                // If overlap == 0, `pending` is now empty and we can process directly from `samples`.
+                if self.pending.is_empty() {
+                    break;
+                }
+            }
+        }
+
+        // Fast zero-copy path directly across the incoming slice.
+        while pos + n_seg <= samples.len() {
+            self.process_segment(&samples[pos..pos + n_seg], &mut ws)?;
+            processed += 1;
+            pos += step;
+        }
+
+        // Keep any remaining tail (< n_seg) in `pending` for the next chunk.
+        if pos < samples.len() {
+            self.pending.extend_from_slice(&samples[pos..]);
+        }
+
+        Ok(processed)
+    }
+
+    /// Compute a non-destructive [`PsdReport`] from the segments accumulated so far.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::InvalidParameter`] if `sample_rate_hz <= 0`, non-finite, or
+    /// zero complete segments have been accumulated yet.
+    pub fn snapshot(&self, sample_rate_hz: F) -> Result<PsdReport<F>, SpectralError> {
+        if !sample_rate_hz.is_finite() || sample_rate_hz <= F::ZERO {
+            return Err(SpectralError::InvalidParameter {
+                message: "sample_rate_hz must be positive and finite".into(),
+            });
+        }
+
+        if self.segments == 0 {
+            return Err(SpectralError::InvalidParameter {
+                message: "StreamingWelch has not accumulated any complete segments yet".into(),
+            });
+        }
+
+        let opts = self.plan.options();
+        let n_seg = opts.segment_len;
+        let nfft = self.plan.nfft();
+        let fs = sample_rate_hz.to_f64();
+        let win = self.plan.window();
+
+        let denom = match opts.scaling {
+            SpectrumScaling::Density => fs * win.power_sum(),
+            SpectrumScaling::Power => {
+                let s = win.sum();
+                s * s
+            }
+        };
+
+        let inv_scale = 1.0 / (denom * (self.segments as f64));
+        let values: Vec<F> = self
+            .accum
+            .iter()
+            .map(|a| F::from_f64(a.total() * inv_scale))
+            .collect();
+
+        let freqs = build_psd_freqs(nfft, sample_rate_hz, opts.sides);
+        let df = F::from_f64(fs / (nfft as f64));
+        let enbw_hz = F::from_f64(win.enbw() * fs / (n_seg as f64));
+
+        Ok(PsdReport {
+            freqs,
+            values,
+            df,
+            enbw_hz,
+            segments: self.segments,
+            nfft,
+            scaling: opts.scaling,
+            sides: opts.sides,
+        })
+    }
+
+    /// Consume the accumulator and return the final [`PsdReport`].
+    pub fn finish(self, sample_rate_hz: F) -> Result<PsdReport<F>, SpectralError> {
+        self.snapshot(sample_rate_hz)
+    }
+}
+
+// ============================================================================
+// Streaming STFT & ISTFT
+// ============================================================================
+
+/// Incremental chunk-by-chunk Short-Time Fourier Transform (`STFT`) analyzer.
+///
+/// Mirrors [`StftPlan::stft`] framing (including optional centered zero-padding when
+/// `opts.center == true`). Call [`Self::push_with`] or [`Self::push`] as chunks arrive,
+/// and [`Self::flush_with`] / [`Self::flush`] at end-of-stream.
+#[derive(Clone, Debug)]
+pub struct StreamingStft<F: Float> {
+    plan: StftPlan<F>,
+    pending: Vec<F>,
+    frame_buf: Vec<F>,
+    spec_buf: Vec<Complex<F>>,
+    frames_emitted: usize,
+    total_samples: usize,
+}
+
+impl<F: Float> StreamingStft<F> {
+    /// Construct a streaming STFT analyzer from `opts`.
+    pub fn new(opts: StftOptions) -> Result<Self, SpectralError> {
+        Ok(Self::from_plan(StftPlan::new(opts)?))
+    }
+
+    /// Construct a streaming STFT analyzer from an existing [`StftPlan`].
+    #[must_use]
+    pub fn from_plan(plan: StftPlan<F>) -> Self {
+        let opts = plan.options();
+        let pad = if opts.center { opts.window_len / 2 } else { 0 };
+        let mut pending = Vec::with_capacity(opts.window_len + pad);
+        pending.resize(pad, F::ZERO);
+
+        Self {
+            frame_buf: vec![F::ZERO; plan.nfft()],
+            spec_buf: vec![Complex::new(F::ZERO, F::ZERO); plan.freq_bins()],
+            plan,
+            pending,
+            frames_emitted: 0,
+            total_samples: 0,
+        }
+    }
+
+    /// Borrow the underlying [`StftPlan`].
+    #[must_use]
+    #[inline]
+    pub fn plan(&self) -> &StftPlan<F> {
+        &self.plan
+    }
+
+    /// Number of STFT frames emitted so far.
+    #[must_use]
+    #[inline]
+    pub fn frames_emitted(&self) -> usize {
+        self.frames_emitted
+    }
+
+    /// Total number of real input samples ingested so far.
+    #[must_use]
+    #[inline]
+    pub fn total_samples(&self) -> usize {
+        self.total_samples
+    }
+
+    /// Reset stream state back to the beginning (restoring leading center padding if enabled).
+    pub fn reset(&mut self) {
+        let opts = self.plan.options();
+        let pad = if opts.center { opts.window_len / 2 } else { 0 };
+
+        self.pending.clear();
+        self.pending.resize(pad, F::ZERO);
+        self.frames_emitted = 0;
+        self.total_samples = 0;
+    }
+
+    fn emit_ready_frames<G>(
+        &mut self,
+        ws: &mut FftWorkspace,
+        on_frame: &mut G,
+    ) -> Result<usize, SpectralError>
+    where
+        G: FnMut(&[Complex<F>]),
+    {
+        let opts = self.plan.options();
+        let win_len = opts.window_len;
+        let hop = opts.hop_len;
+        let w = self.plan.window().as_slice();
+        let mut emitted = 0usize;
+
+        while self.pending.len() >= win_len {
+            for (dst, (&x, &wi)) in self.frame_buf[..win_len]
+                .iter_mut()
+                .zip(self.pending[..win_len].iter().zip(w.iter()))
+            {
+                *dst = x * wi;
+            }
+
+            for slot in &mut self.frame_buf[win_len..] {
+                *slot = F::ZERO;
+            }
+
+            self.plan
+                .rfft()
+                .forward_with(&self.frame_buf, &mut self.spec_buf, ws)?;
+            on_frame(&self.spec_buf);
+
+            self.pending.drain(..hop);
+            self.frames_emitted += 1;
+            emitted += 1;
+        }
+
+        Ok(emitted)
+    }
+
+    /// Ingest `samples` and invoke `on_frame` for each newly completed STFT frame.
+    /// Returns the number of frames emitted during this call.
+    pub fn push_with<G>(&mut self, samples: &[F], mut on_frame: G) -> Result<usize, SpectralError>
+    where
+        G: FnMut(&[Complex<F>]),
+    {
+        if samples.is_empty() {
+            return Ok(0);
+        }
+
+        self.total_samples += samples.len();
+        self.pending.extend_from_slice(samples);
+
+        let mut ws = FftWorkspace::with_req(self.plan.rfft().forward_scratch_req());
+        self.emit_ready_frames(&mut ws, &mut on_frame)
+    }
+
+    /// Ingest `samples` and return all newly completed frames as owned vectors.
+    pub fn push(&mut self, samples: &[F]) -> Result<Vec<Vec<Complex<F>>>, SpectralError> {
+        let mut out = Vec::new();
+        self.push_with(samples, |frame| out.push(frame.to_vec()))?;
+        Ok(out)
+    }
+
+    /// Flush end-of-stream boundary frames so total emitted frames match [`StftPlan::frame_count`].
+    pub fn flush_with<G>(&mut self, mut on_frame: G) -> Result<usize, SpectralError>
+    where
+        G: FnMut(&[Complex<F>]),
+    {
+        let opts = self.plan.options();
+        let win_len = opts.window_len;
+        let hop = opts.hop_len;
+        let pad = if opts.center { win_len / 2 } else { 0 };
+
+        if pad > 0 {
+            self.pending.resize(self.pending.len() + pad, F::ZERO);
+        }
+
+        let target_frames = self.plan.frame_count(self.total_samples);
+        let remaining_frames = target_frames.saturating_sub(self.frames_emitted);
+
+        if remaining_frames > 0 {
+            let needed_len = (remaining_frames - 1) * hop + win_len;
+            if self.pending.len() < needed_len {
+                self.pending.resize(needed_len, F::ZERO);
+            }
+        }
+
+        let mut ws = FftWorkspace::with_req(self.plan.rfft().forward_scratch_req());
+        let mut emitted = 0usize;
+
+        while self.frames_emitted < target_frames {
+            let n = self.emit_ready_frames(&mut ws, &mut on_frame)?;
+            if n == 0 {
+                break;
+            }
+            emitted += n;
+        }
+
+        self.reset();
+        Ok(emitted)
+    }
+
+    /// Flush end-of-stream frames and return them as owned vectors.
+    pub fn flush(&mut self) -> Result<Vec<Vec<Complex<F>>>, SpectralError> {
+        let mut out = Vec::new();
+        self.flush_with(|frame| out.push(frame.to_vec()))?;
+        Ok(out)
+    }
+}
+
+/// Incremental weighted overlap-add Inverse STFT (`ISTFT`) synthesizer.
+///
+/// Consumes frequency frames via [`Self::push_frame`] and emits reconstructed real-domain
+/// samples hop-by-hop, automatically handling NOLA normalization and centered boundary trimming.
+#[derive(Clone, Debug)]
+pub struct StreamingIstft<F: Float> {
+    plan: StftPlan<F>,
+    ola_signal: Vec<f64>,
+    ola_weight: Vec<f64>,
+    time_buf: Vec<F>,
+    trim_remaining: usize,
+    frames_pushed: usize,
+}
+
+impl<F: Float> StreamingIstft<F> {
+    /// Construct a streaming ISTFT synthesizer from `opts`.
+    pub fn new(opts: StftOptions) -> Result<Self, SpectralError> {
+        Ok(Self::from_plan(StftPlan::new(opts)?))
+    }
+
+    /// Construct a streaming ISTFT synthesizer from an existing [`StftPlan`].
+    #[must_use]
+    pub fn from_plan(plan: StftPlan<F>) -> Self {
+        let opts = plan.options();
+        let win_len = opts.window_len;
+        let pad = if opts.center { win_len / 2 } else { 0 };
+
+        Self {
+            ola_signal: vec![0.0_f64; win_len],
+            ola_weight: vec![0.0_f64; win_len],
+            time_buf: vec![F::ZERO; plan.nfft()],
+            plan,
+            trim_remaining: pad,
+            frames_pushed: 0,
+        }
+    }
+
+    /// Borrow the underlying [`StftPlan`].
+    #[must_use]
+    #[inline]
+    pub fn plan(&self) -> &StftPlan<F> {
+        &self.plan
+    }
+
+    /// Reset internal overlap-add state for a fresh stream.
+    pub fn reset(&mut self) {
+        let opts = self.plan.options();
+        self.ola_signal.fill(0.0);
+        self.ola_weight.fill(0.0);
+        self.trim_remaining = if opts.center { opts.window_len / 2 } else { 0 };
+        self.frames_pushed = 0;
+    }
+
+    /// Feed one frequency frame (length [`StftPlan::freq_bins`]) and append newly finalized
+    /// time-domain samples to `out`.
+    pub fn push_frame(
+        &mut self,
+        frame: &[Complex<F>],
+        out: &mut Vec<F>,
+    ) -> Result<(), SpectralError> {
+        let expected = self.plan.freq_bins();
+        if frame.len() != expected {
+            return Err(SpectralError::LengthMismatch {
+                expected,
+                actual: frame.len(),
+            });
+        }
+
+        let opts = self.plan.options();
+        let win_len = opts.window_len;
+        let hop = opts.hop_len;
+        let w = self.plan.window().as_slice();
+
+        let mut ws = FftWorkspace::with_req(self.plan.rfft().inverse_scratch_req());
+        self.plan
+            .rfft()
+            .inverse_normalized_with(frame, &mut self.time_buf, &mut ws)?;
+
+        for i in 0..win_len {
+            let wi = w[i].to_f64();
+            let yi = self.time_buf[i].to_f64();
+            self.ola_signal[i] += yi * wi;
+            self.ola_weight[i] += wi * wi;
+        }
+
+        for i in 0..hop {
+            if self.trim_remaining > 0 {
+                self.trim_remaining -= 1;
+            } else {
+                let wt = self.ola_weight[i];
+                let sample = if wt > 1e-18 {
+                    self.ola_signal[i] / wt
+                } else {
+                    0.0
+                };
+                out.push(F::from_f64(sample));
+            }
+        }
+
+        let keep = win_len - hop;
+        self.ola_signal.copy_within(hop..win_len, 0);
+        self.ola_weight.copy_within(hop..win_len, 0);
+        self.ola_signal[keep..].fill(0.0);
+        self.ola_weight[keep..].fill(0.0);
+
+        self.frames_pushed += 1;
+        Ok(())
+    }
+
+    /// Flush the remaining overlap-add tail into `out` (trimming trailing center padding when
+    /// `opts.center == true`) and reset internal state.
+    pub fn flush(&mut self, out: &mut Vec<F>) {
+        let opts = self.plan.options();
+        let win_len = opts.window_len;
+        let hop = opts.hop_len;
+        let keep = win_len - hop;
+
+        for i in 0..keep {
+            if self.trim_remaining > 0 {
+                self.trim_remaining -= 1;
+            } else {
+                let wt = self.ola_weight[i];
+                let sample = if wt > 1e-18 {
+                    self.ola_signal[i] / wt
+                } else {
+                    0.0
+                };
+                out.push(F::from_f64(sample));
+            }
+        }
+
+        if opts.center {
+            let trail_pad = win_len / 2;
+            let new_len = out.len().saturating_sub(trail_pad);
+            out.truncate(new_len);
+        }
+
+        self.reset();
+    }
+}
+
+// ============================================================================
+// Uniformly Partitioned Overlap-Save (UPOLS) Real-Time Convolver
+// ============================================================================
+
+/// Real-time Uniformly Partitioned Overlap-Save (`UPOLS`) streaming FIR convolver.
+///
+/// Splits an arbitrarily long impulse response `kernel` of length `L` into
+/// `P = ceil(L / block_size)` frequency-domain partitions and convolves incoming audio or
+/// waveform blocks with fixed `block_size`-sample algorithmic latency and zero per-block
+/// heap allocations in [`Self::process_block`].
+///
+/// ```rust
+/// use furrier_spectral::PartitionedConvolver;
+///
+/// let kernel = vec![0.25_f64, 0.5, 0.25, -0.1, 0.05];
+/// let mut conv = PartitionedConvolver::new(&kernel, 4).unwrap();
+/// let mut out = vec![0.0_f64; 4];
+/// conv.process_block(&[1.0, 0.0, 0.0, 0.0], &mut out).unwrap();
+/// assert!((out[0] - 0.25).abs() < 1e-12);
+/// assert!((out[1] - 0.5).abs() < 1e-12);
+/// ```
+#[derive(Clone, Debug)]
+pub struct PartitionedConvolver<F: Float> {
+    block_size: usize,
+    fft_len: usize,
+    spec_len: usize,
+    kernel_len: usize,
+    num_partitions: usize,
+    rfft: RfftPlan<F>,
+    /// Precomputed, `1 / fft_len`-scaled partition spectra (`num_partitions * spec_len`).
+    kernel_fdl: Vec<Complex<F>>,
+    /// Circular frequency-domain delay line of past input spectra (`num_partitions * spec_len`).
+    input_fdl: Vec<Complex<F>>,
+    fdl_head: usize,
+    /// Overlap-save input window (`[prev_block (B), curr_block (B), zero_pad]`, length `fft_len`).
+    time_in: Vec<F>,
+    /// Accumulator spectrum (length `spec_len`).
+    acc_spec: Vec<Complex<F>>,
+    /// Inverse FFT time-domain output scratch (length `fft_len`).
+    time_out: Vec<F>,
+    /// Buffered partial input samples for [`Self::process_slice`].
+    partial_in: Vec<F>,
+}
+
+impl<F: Float> PartitionedConvolver<F> {
+    /// Construct a UPOLS partitioned convolver for impulse response `kernel` and fixed
+    /// processing block size `block_size >= 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::InvalidParameter`] if `kernel.is_empty()` or `block_size == 0`.
+    pub fn new(kernel: &[F], block_size: usize) -> Result<Self, SpectralError> {
+        if kernel.is_empty() {
+            return Err(SpectralError::InvalidParameter {
+                message: "PartitionedConvolver requires a non-empty kernel".into(),
+            });
+        }
+
+        if block_size == 0 {
+            return Err(SpectralError::InvalidParameter {
+                message: "PartitionedConvolver block_size must be at least 1".into(),
+            });
+        }
+
+        let min_fft = block_size
+            .checked_mul(2)
+            .ok_or_else(|| SpectralError::InvalidParameter {
+                message: "PartitionedConvolver block_size overflow".into(),
+            })?;
+        let fft_len = next_fast_len(min_fft);
+        let rfft = RfftPlan::<F>::new(fft_len)?;
+        let spec_len = rfft.spectrum_len();
+        let num_partitions = kernel.len().div_ceil(block_size);
+
+        let mut kernel_fdl = vec![Complex::new(F::ZERO, F::ZERO); num_partitions * spec_len];
+        let mut part_time = vec![F::ZERO; fft_len];
+        let mut ws = FftWorkspace::with_req(rfft.forward_scratch_req());
+        let inv_n = F::from_f64(1.0 / (fft_len as f64));
+
+        for p in 0..num_partitions {
+            let start = p * block_size;
+            let end = (start + block_size).min(kernel.len());
+            let len = end - start;
+
+            part_time.fill(F::ZERO);
+            part_time[..len].copy_from_slice(&kernel[start..end]);
+
+            let dst = &mut kernel_fdl[p * spec_len..(p + 1) * spec_len];
+            rfft.forward_with(&part_time, dst, &mut ws)?;
+
+            for slot in dst.iter_mut() {
+                *slot = Complex::new(slot.re * inv_n, slot.im * inv_n);
+            }
+        }
+
+        Ok(Self {
+            block_size,
+            fft_len,
+            spec_len,
+            kernel_len: kernel.len(),
+            num_partitions,
+            rfft,
+            kernel_fdl,
+            input_fdl: vec![Complex::new(F::ZERO, F::ZERO); num_partitions * spec_len],
+            fdl_head: 0,
+            time_in: vec![F::ZERO; fft_len],
+            acc_spec: vec![Complex::new(F::ZERO, F::ZERO); spec_len],
+            time_out: vec![F::ZERO; fft_len],
+            partial_in: Vec::with_capacity(block_size),
+        })
+    }
+
+    /// Processing block size `B` (samples per [`Self::process_block`] call).
+    #[must_use]
+    #[inline]
+    pub fn block_size(&self) -> usize {
+        self.block_size
+    }
+
+    /// Number of uniform frequency-domain partitions `ceil(kernel_len / block_size)`.
+    #[must_use]
+    #[inline]
+    pub fn num_partitions(&self) -> usize {
+        self.num_partitions
+    }
+
+    /// Original impulse response length in samples.
+    #[must_use]
+    #[inline]
+    pub fn kernel_len(&self) -> usize {
+        self.kernel_len
+    }
+
+    /// Scratch requirement for [`Self::process_block_with`].
+    #[must_use]
+    pub fn scratch_req(&self) -> StackReq {
+        self.rfft
+            .forward_scratch_req()
+            .or(self.rfft.inverse_scratch_req())
+    }
+
+    /// Clear delay-line history and partial input buffers for reuse on a new signal.
+    pub fn reset(&mut self) {
+        self.input_fdl.fill(Complex::new(F::ZERO, F::ZERO));
+        self.fdl_head = 0;
+        self.time_in.fill(F::ZERO);
+        self.acc_spec.fill(Complex::new(F::ZERO, F::ZERO));
+        self.time_out.fill(F::ZERO);
+        self.partial_in.clear();
+    }
+
+    /// Process exactly one block of length `self.block_size()` with zero heap allocations
+    /// using caller-provided `workspace`.
+    pub fn process_block_with(
+        &mut self,
+        input: &[F],
+        output: &mut [F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), SpectralError> {
+        let b = self.block_size;
+        if input.len() != b {
+            return Err(SpectralError::LengthMismatch {
+                expected: b,
+                actual: input.len(),
+            });
+        }
+
+        if output.len() != b {
+            return Err(SpectralError::LengthMismatch {
+                expected: b,
+                actual: output.len(),
+            });
+        }
+
+        // Shift previous block into `time_in[0..b]` and copy new block into `time_in[b..2*b]`.
+        self.time_in.copy_within(b..2 * b, 0);
+        self.time_in[b..2 * b].copy_from_slice(input);
+        self.time_in[2 * b..self.fft_len].fill(F::ZERO);
+
+        // Advance circular FDL head backward by 1 so slot `fdl_head` holds the newest input block.
+        self.fdl_head = if self.fdl_head == 0 {
+            self.num_partitions - 1
+        } else {
+            self.fdl_head - 1
+        };
+
+        let head_off = self.fdl_head * self.spec_len;
+        self.rfft.forward_with(
+            &self.time_in,
+            &mut self.input_fdl[head_off..head_off + self.spec_len],
+            workspace,
+        )?;
+
+        self.acc_spec.fill(Complex::new(F::ZERO, F::ZERO));
+
+        for p in 0..self.num_partitions {
+            let fdl_slot = (self.fdl_head + p) % self.num_partitions;
+            let x_spec = &self.input_fdl[fdl_slot * self.spec_len..(fdl_slot + 1) * self.spec_len];
+            let h_spec = &self.kernel_fdl[p * self.spec_len..(p + 1) * self.spec_len];
+
+            for ((acc, &x), &h) in self
+                .acc_spec
+                .iter_mut()
+                .zip(x_spec.iter())
+                .zip(h_spec.iter())
+            {
+                *acc += x * h;
+            }
+        }
+
+        self.rfft
+            .inverse_with(&self.acc_spec, &mut self.time_out, workspace)?;
+
+        output.copy_from_slice(&self.time_out[b..2 * b]);
+        Ok(())
+    }
+
+    /// Process exactly one block of length `self.block_size()`.
+    pub fn process_block(&mut self, input: &[F], output: &mut [F]) -> Result<(), SpectralError> {
+        let mut ws = FftWorkspace::with_req(self.scratch_req());
+        self.process_block_with(input, output, &mut ws)
+    }
+
+    /// Process an arbitrarily sized input chunk, emitting every newly completed block of
+    /// convolved output samples (buffering any remainder `< block_size` for the next call).
+    pub fn process_slice(&mut self, input: &[F]) -> Result<Vec<F>, SpectralError> {
+        let b = self.block_size;
+        let mut out = Vec::new();
+        let mut block_out = vec![F::ZERO; b];
+        let mut ws = FftWorkspace::with_req(self.scratch_req());
+        let mut pos = 0usize;
+
+        if !self.partial_in.is_empty() {
+            let need = b - self.partial_in.len();
+            let take = need.min(input.len());
+            self.partial_in.extend_from_slice(&input[..take]);
+            pos += take;
+
+            if self.partial_in.len() == b {
+                let mut block = vec![F::ZERO; b];
+                block.copy_from_slice(&self.partial_in);
+                self.partial_in.clear();
+                self.process_block_with(&block, &mut block_out, &mut ws)?;
+                out.extend_from_slice(&block_out);
+            }
+        }
+
+        while pos + b <= input.len() {
+            self.process_block_with(&input[pos..pos + b], &mut block_out, &mut ws)?;
+            out.extend_from_slice(&block_out);
+            pos += b;
+        }
+
+        if pos < input.len() {
+            self.partial_in.extend_from_slice(&input[pos..]);
+        }
+
+        Ok(out)
+    }
+
+    /// Flush any buffered partial input plus the remaining `kernel_len - 1` impulse-response
+    /// tail samples, then reset the convolver state.
+    pub fn flush(&mut self) -> Result<Vec<F>, SpectralError> {
+        let b = self.block_size;
+        let buffered = self.partial_in.len();
+        let tail_needed = buffered + self.kernel_len.saturating_sub(1);
+
+        if tail_needed == 0 {
+            self.reset();
+            return Ok(Vec::new());
+        }
+
+        let mut out = Vec::with_capacity(tail_needed);
+        let mut block_in = vec![F::ZERO; b];
+        let mut block_out = vec![F::ZERO; b];
+        let mut ws = FftWorkspace::with_req(self.scratch_req());
+
+        if buffered > 0 {
+            block_in[..buffered].copy_from_slice(&self.partial_in);
+            self.partial_in.clear();
+            self.process_block_with(&block_in, &mut block_out, &mut ws)?;
+            out.extend_from_slice(&block_out);
+            block_in.fill(F::ZERO);
+        }
+
+        while out.len() < tail_needed {
+            self.process_block_with(&block_in, &mut block_out, &mut ws)?;
+            out.extend_from_slice(&block_out);
+        }
+
+        out.truncate(tail_needed);
+        self.reset();
+        Ok(out)
+    }
+}

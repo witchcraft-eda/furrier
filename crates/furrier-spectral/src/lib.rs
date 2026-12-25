@@ -12,6 +12,7 @@ pub mod metrics;
 pub mod phase;
 pub mod psd;
 pub mod stft;
+pub mod streaming;
 pub mod tone;
 pub mod torus;
 pub mod window;
@@ -40,6 +41,7 @@ pub use psd::{
 pub use psd::{SegmentPlan, build_psd_freqs, compute_segment_power, segment_power_scratch_req};
 
 pub use stft::{StftOptions, StftPlan, StftReport};
+pub use streaming::{PartitionedConvolver, StreamingIstft, StreamingStft, StreamingWelch};
 pub use tone::{
     FilonHarmonicPlan, fourier_tone, fourier_tone_steady_tail, goertzel, goertzel_freq,
     resample_uniform,

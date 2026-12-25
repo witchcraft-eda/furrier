@@ -1185,3 +1185,136 @@ fn welch_plan_complex_psd_band_power_2d_conv_and_real_torus_plan() {
         );
     }
 }
+
+#[test]
+fn streaming_welch_stft_and_upols_convolver_match_offline_oracles() {
+    use furrier_spectral::{PartitionedConvolver, StreamingIstft, StreamingStft, StreamingWelch};
+
+    // 1. StreamingWelch across arbitrary irregular chunk sizes matches offline WelchPlan bit-closely
+    let fs = 4096.0_f64;
+    let sig: Vec<f64> = (0..1000)
+        .map(|i| {
+            let t = (i as f64) / fs;
+            1.1 * (std::f64::consts::TAU * 320.0 * t).sin()
+                + 0.45 * (std::f64::consts::TAU * 910.0 * t + 0.4).cos()
+        })
+        .collect();
+
+    for &(overlap, sides) in &[
+        (0usize, SpectrumSides::OneSided),
+        (64, SpectrumSides::OneSided),
+        (96, SpectrumSides::TwoSided),
+    ] {
+        let opts = WelchOptions::new(128)
+            .with_overlap(overlap)
+            .with_nfft(256)
+            .with_detrend(Detrend::Linear)
+            .with_window(Window::Hann)
+            .with_sides(sides);
+
+        let offline = WelchPlan::<f64>::new(opts)
+            .unwrap()
+            .welch(&sig, fs)
+            .unwrap();
+        let mut stream = StreamingWelch::<f64>::new(opts).unwrap();
+
+        let chunk_sizes = [1usize, 7, 19, 130, 3, 41, 200, 17, 500];
+        let mut pos = 0usize;
+        let mut ci = 0usize;
+        while pos < sig.len() {
+            let len = chunk_sizes[ci % chunk_sizes.len()].min(sig.len() - pos);
+            stream.push(&sig[pos..pos + len]).unwrap();
+            pos += len;
+            ci += 1;
+        }
+
+        let got = stream.finish(fs).unwrap();
+        assert_eq!(got.segments, offline.segments);
+        assert_eq!(got.freqs.len(), offline.freqs.len());
+
+        for (a, b) in got.values.iter().zip(offline.values.iter()) {
+            assert!(
+                (a - b).abs() < 1e-12,
+                "StreamingWelch mismatch (overlap={overlap}, sides={sides:?}): {a} vs {b}"
+            );
+        }
+    }
+
+    // 2. StreamingStft matches offline StftPlan frames and StreamingIstft reconstructs exactly
+    for center in [true, false] {
+        let stft_opts = StftOptions::new(64, 32)
+            .with_window(Window::Hann)
+            .with_center(center);
+        let offline_plan = StftPlan::<f64>::new(stft_opts).unwrap();
+        let offline_rep = offline_plan.stft(&sig, fs).unwrap();
+
+        let mut s_stft = StreamingStft::<f64>::new(stft_opts).unwrap();
+        let mut s_istft = StreamingIstft::<f64>::new(stft_opts).unwrap();
+        let mut frames = Vec::new();
+        let mut recon = Vec::new();
+
+        for chunk in sig.chunks(29) {
+            s_stft
+                .push_with(chunk, |frame| {
+                    frames.push(frame.to_vec());
+                    s_istft.push_frame(frame, &mut recon).unwrap();
+                })
+                .unwrap();
+        }
+
+        s_stft
+            .flush_with(|frame| {
+                frames.push(frame.to_vec());
+                s_istft.push_frame(frame, &mut recon).unwrap();
+            })
+            .unwrap();
+        s_istft.flush(&mut recon);
+
+        assert_eq!(frames.len(), offline_rep.num_frames);
+        for (idx, frame) in frames.iter().enumerate() {
+            let want = offline_rep.frame(idx);
+            for (g, w) in frame.iter().zip(want.iter()) {
+                assert!(
+                    (*g - *w).norm() < 1e-12,
+                    "StreamingStft mismatch frame={idx} center={center}"
+                );
+            }
+        }
+
+        if center {
+            assert!(recon.len() >= sig.len());
+            for (i, (&g, &w)) in recon[..sig.len()].iter().zip(sig.iter()).enumerate() {
+                assert!(
+                    (g - w).abs() < 1e-12,
+                    "StreamingIstft mismatch at sample {i}: {g} vs {w}"
+                );
+            }
+        }
+    }
+
+    // 3. PartitionedConvolver (UPOLS) across multi-partition kernels & irregular chunks vs convolve_fft
+    let kernel: Vec<f64> = (0..137)
+        .map(|i| ((-0.02 * (i as f64)).exp()) * ((i as f64) * 0.43).cos())
+        .collect();
+    let expected = convolve_fft(&sig, &kernel, ConvolveMode::Full).unwrap();
+
+    for &block_size in &[16usize, 32, 45, 64] {
+        let mut conv = PartitionedConvolver::<f64>::new(&kernel, block_size).unwrap();
+        assert_eq!(conv.block_size(), block_size);
+        assert_eq!(conv.num_partitions(), kernel.len().div_ceil(block_size));
+
+        let mut got = Vec::new();
+        for chunk in sig.chunks(23) {
+            got.extend(conv.process_slice(chunk).unwrap());
+        }
+        got.extend(conv.flush().unwrap());
+
+        assert_eq!(got.len(), expected.len());
+        for (i, (&g, &w)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (g - w).abs() < 1e-11,
+                "UPOLS mismatch (B={block_size}) at sample {i}: {g} vs {w}"
+            );
+        }
+    }
+}
