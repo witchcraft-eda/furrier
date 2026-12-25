@@ -1,4 +1,5 @@
 #![doc = include_str!("../README.md")]
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
@@ -52,24 +53,30 @@ pub mod metal {
     pub use furrier_metal::*;
 }
 
+#[cfg(feature = "std")]
+pub use furrier_core::Planner;
+
 pub use furrier_core::{
     Complex, Complex32, Complex64, CztPlan, DctNorm, DctPlan, DctPlan2D, DctType, Direction,
     DstPlan, DstPlan2D, DstType, FftError, FftPlan, FftPlan2D, FftPlan3D, FftPlanNd, FftWorkspace,
-    Float, MemBuffer, MemStack, Normalization, Planner, RfftPlan, RfftPlan2D, RfftPlan3D,
-    RfftPlanNd, StackReq, czt, dct, dst, fft, fftfreq, fftfreq_hz, fftshift, fftshift_2d,
-    fftshift_2d_view, fftshift_3d, ifft, ifft_normalized, ifftshift, ifftshift_2d,
-    ifftshift_2d_view, ifftshift_3d, irfft, irfft_normalized, next_fast_len, rfft, rfftfreq,
-    rfftfreq_hz, zoom_fft, zoom_fft_freqs, zoom_fft_real,
+    Float, MemBuffer, MemStack, Normalization, RfftPlan, RfftPlan2D, RfftPlan3D, RfftPlanNd,
+    StackReq, czt, dct, dst, fft, fftfreq, fftfreq_hz, fftshift, fftshift_2d, fftshift_2d_view,
+    fftshift_3d, ifft, ifft_normalized, ifftshift, ifftshift_2d, ifftshift_2d_view, ifftshift_3d,
+    irfft, irfft_normalized, next_fast_len, rfft, rfftfreq, rfftfreq_hz, zoom_fft, zoom_fft_freqs,
+    zoom_fft_real,
 };
 
 /// Convenient glob re-exports for enabled `furrier` features.
 pub mod prelude {
+    #[cfg(feature = "std")]
+    pub use crate::core::Planner;
+
     pub use crate::core::{
         Complex, Complex32, Complex64, CztPlan, DctNorm, DctPlan, DctPlan2D, DctType, Direction,
         DstPlan, DstPlan2D, DstType, FftError, FftPlan, FftPlan2D, FftPlan3D, FftPlanNd,
-        FftWorkspace, Float, MemBuffer, MemStack, Normalization, Planner, RfftPlan, RfftPlan2D,
-        RfftPlan3D, RfftPlanNd, StackReq, czt, dct, dst, fft, fftfreq, fftfreq_hz, fftshift,
-        fftshift_2d, fftshift_2d_view, fftshift_3d, ifft, ifft_normalized, ifftshift, ifftshift_2d,
+        FftWorkspace, Float, MemBuffer, MemStack, Normalization, RfftPlan, RfftPlan2D, RfftPlan3D,
+        RfftPlanNd, StackReq, czt, dct, dst, fft, fftfreq, fftfreq_hz, fftshift, fftshift_2d,
+        fftshift_2d_view, fftshift_3d, ifft, ifft_normalized, ifftshift, ifftshift_2d,
         ifftshift_2d_view, ifftshift_3d, irfft, irfft_normalized, next_fast_len, rfft, rfftfreq,
         rfftfreq_hz, zoom_fft, zoom_fft_freqs, zoom_fft_real,
     };

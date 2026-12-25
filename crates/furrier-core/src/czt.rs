@@ -11,6 +11,9 @@
 //! setting `M = N`, `A = 1`, and `W = exp(-i * 2 * pi / N)` reproduces the standard
 //! forward discrete Fourier transform identically.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use dyn_stack::{MemBuffer, MemStack, StackReq};

@@ -1,5 +1,8 @@
 //! Window functions with coherent gain and equivalent noise bandwidth (ENBW).
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use broomstick_sum::{Accumulator, Neumaier};
@@ -103,7 +106,7 @@ pub fn bessel_i0e(x: f64) -> f64 {
             }
         }
 
-        sum / (std::f64::consts::TAU * ax).sqrt()
+        sum / (core::f64::consts::TAU * ax).sqrt()
     }
 }
 

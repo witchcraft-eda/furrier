@@ -1,6 +1,10 @@
 //! Single-tone DFT evaluation: Reinsch-stabilized Goertzel, exact piecewise-linear Filon
 //! Fourier quadrature, reusable harmonic Filon plans, and uniform waveform resampling.
 
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
+
 use broomstick_complex::{Complex, Complex64};
 use broomstick_core::Float;
 use broomstick_sum::{Accumulator, Neumaier};
@@ -134,7 +138,7 @@ fn filon_segment_weights(t0: f64, t1: f64, t_ref: f64, freq_hz: f64) -> (Complex
         return (Complex64::new(0.0, 0.0), Complex64::new(0.0, 0.0));
     }
 
-    let theta = std::f64::consts::TAU * freq_hz * dt;
+    let theta = core::f64::consts::TAU * freq_hz * dt;
     let w1_basis = filon_w1(theta);
     let (s0, c0) = (-2.0 * freq_hz * (t0 - t_ref)).sin_cos_pi();
     let (s1, c1) = (-2.0 * freq_hz * (t1 - t_ref)).sin_cos_pi();

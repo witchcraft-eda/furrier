@@ -3,11 +3,12 @@
 //!
 //! - `aarch64`: mandatory NEON (`f64x2`, `f32x4`), bit-identical to [`super::portable`].
 //! - `x86_64`: runtime-dispatched AVX2 + FMA (`f64x4`, `f32x8`), bit-identical to [`super::portable`].
+//! - `wasm32` (`+simd128`): 128-bit WebAssembly SIMD (`f64x2`, `f32x4`).
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use std::any::TypeId;
-use std::mem::MaybeUninit;
+use core::any::TypeId;
+use core::mem::MaybeUninit;
 
 use broomstick_complex::Complex;
 use broomstick_core::Float;
@@ -52,13 +53,13 @@ pub(crate) trait SimdVec: Copy {
 
 #[cfg(target_arch = "aarch64")]
 mod arch_neon {
-    use std::arch::aarch64::{
+    use core::arch::aarch64::{
         float32x4_t, float32x4x2_t, float64x2_t, float64x2x2_t, vaddq_f32, vaddq_f64, vcombine_f32,
         vdupq_n_f32, vdupq_n_f64, vextq_f32, vextq_f64, vfmaq_f32, vfmaq_f64, vld1_f32, vld1q_f64,
         vld2q_f32, vld2q_f64, vmulq_f32, vmulq_f64, vnegq_f32, vnegq_f64, vrev64q_f32, vst2q_f32,
         vst2q_f64, vsubq_f32, vsubq_f64, vtrn1q_f64, vtrn2q_f64, vuzp1q_f32, vuzp2q_f32,
     };
-    use std::mem::MaybeUninit;
+    use core::mem::MaybeUninit;
 
     use broomstick_complex::Complex;
 
@@ -235,7 +236,7 @@ mod arch_neon {
 
 #[cfg(target_arch = "x86_64")]
 mod arch_avx2 {
-    use std::arch::x86_64::{
+    use core::arch::x86_64::{
         __m256, __m256d, _mm256_add_pd, _mm256_add_ps, _mm256_castpd_ps, _mm256_castps_pd,
         _mm256_fmadd_pd, _mm256_fmadd_ps, _mm256_loadu_pd, _mm256_loadu_ps, _mm256_mul_pd,
         _mm256_mul_ps, _mm256_permute4x64_pd, _mm256_permutevar8x32_ps, _mm256_set1_pd,
@@ -243,7 +244,7 @@ mod arch_avx2 {
         _mm256_sub_pd, _mm256_sub_ps, _mm256_unpackhi_pd, _mm256_unpackhi_ps, _mm256_unpacklo_pd,
         _mm256_unpacklo_ps, _mm256_xor_pd, _mm256_xor_ps,
     };
-    use std::mem::MaybeUninit;
+    use core::mem::MaybeUninit;
 
     use broomstick_complex::Complex;
 
@@ -473,6 +474,202 @@ mod arch_avx2 {
     }
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod arch_wasm {
+    use core::arch::wasm32::{
+        f32x4_add, f32x4_mul, f32x4_neg, f32x4_splat, f32x4_sub, f64x2_add, f64x2_mul, f64x2_neg,
+        f64x2_splat, f64x2_sub, u32x4_shuffle, u64x2_shuffle, v128, v128_load, v128_store,
+    };
+    use core::mem::MaybeUninit;
+
+    use broomstick_complex::Complex;
+
+    use super::SimdVec;
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct WasmF64x2(v128);
+
+    impl SimdVec for WasmF64x2 {
+        type Scalar = f64;
+        const LANES: usize = 2;
+
+        #[inline(always)]
+        unsafe fn splat(v: f64) -> Self {
+            Self(f64x2_splat(v))
+        }
+
+        #[inline(always)]
+        unsafe fn add(self, rhs: Self) -> Self {
+            Self(f64x2_add(self.0, rhs.0))
+        }
+
+        #[inline(always)]
+        unsafe fn sub(self, rhs: Self) -> Self {
+            Self(f64x2_sub(self.0, rhs.0))
+        }
+
+        #[inline(always)]
+        unsafe fn mul(self, rhs: Self) -> Self {
+            Self(f64x2_mul(self.0, rhs.0))
+        }
+
+        #[inline(always)]
+        unsafe fn neg(self) -> Self {
+            Self(f64x2_neg(self.0))
+        }
+
+        #[inline(always)]
+        unsafe fn fmadd(self, b: Self, c: Self) -> Self {
+            Self(f64x2_add(f64x2_mul(self.0, b.0), c.0))
+        }
+
+        #[inline(always)]
+        unsafe fn load_complex(ptr: *const Complex<f64>) -> (Self, Self) {
+            unsafe {
+                let a = v128_load(ptr.cast::<v128>());
+                let b = v128_load(ptr.add(1).cast::<v128>());
+                (
+                    Self(u64x2_shuffle::<0, 2>(a, b)),
+                    Self(u64x2_shuffle::<1, 3>(a, b)),
+                )
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn store_complex(ptr: *mut MaybeUninit<Complex<f64>>, re: Self, im: Self) {
+            unsafe {
+                let a = u64x2_shuffle::<0, 2>(re.0, im.0);
+                let b = u64x2_shuffle::<1, 3>(re.0, im.0);
+                v128_store(ptr.cast::<v128>(), a);
+                v128_store(ptr.add(1).cast::<v128>(), b);
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_complex_rev(ptr: *const Complex<f64>) -> (Self, Self) {
+            let (re, im) = unsafe { Self::load_complex(ptr) };
+            (
+                Self(u64x2_shuffle::<1, 0>(re.0, re.0)),
+                Self(u64x2_shuffle::<1, 0>(im.0, im.0)),
+            )
+        }
+
+        #[inline(always)]
+        unsafe fn store_complex_rev(ptr: *mut MaybeUninit<Complex<f64>>, re: Self, im: Self) {
+            let r = Self(u64x2_shuffle::<1, 0>(re.0, re.0));
+            let i = Self(u64x2_shuffle::<1, 0>(im.0, im.0));
+            unsafe { Self::store_complex(ptr, r, i) };
+        }
+
+        #[inline(always)]
+        unsafe fn gather_complex<const STRIDE: usize>(ptr: *const Complex<f64>) -> (Self, Self) {
+            unsafe {
+                let a = v128_load(ptr.cast::<v128>());
+                let b = v128_load(ptr.add(STRIDE).cast::<v128>());
+                (
+                    Self(u64x2_shuffle::<0, 2>(a, b)),
+                    Self(u64x2_shuffle::<1, 3>(a, b)),
+                )
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct WasmF32x4(v128);
+
+    impl SimdVec for WasmF32x4 {
+        type Scalar = f32;
+        const LANES: usize = 4;
+
+        #[inline(always)]
+        unsafe fn splat(v: f32) -> Self {
+            Self(f32x4_splat(v))
+        }
+
+        #[inline(always)]
+        unsafe fn add(self, rhs: Self) -> Self {
+            Self(f32x4_add(self.0, rhs.0))
+        }
+
+        #[inline(always)]
+        unsafe fn sub(self, rhs: Self) -> Self {
+            Self(f32x4_sub(self.0, rhs.0))
+        }
+
+        #[inline(always)]
+        unsafe fn mul(self, rhs: Self) -> Self {
+            Self(f32x4_mul(self.0, rhs.0))
+        }
+
+        #[inline(always)]
+        unsafe fn neg(self) -> Self {
+            Self(f32x4_neg(self.0))
+        }
+
+        #[inline(always)]
+        unsafe fn fmadd(self, b: Self, c: Self) -> Self {
+            Self(f32x4_add(f32x4_mul(self.0, b.0), c.0))
+        }
+
+        #[inline(always)]
+        unsafe fn load_complex(ptr: *const Complex<f32>) -> (Self, Self) {
+            unsafe {
+                let a = v128_load(ptr.cast::<v128>());
+                let b = v128_load(ptr.add(2).cast::<v128>());
+                (
+                    Self(u32x4_shuffle::<0, 2, 4, 6>(a, b)),
+                    Self(u32x4_shuffle::<1, 3, 5, 7>(a, b)),
+                )
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn store_complex(ptr: *mut MaybeUninit<Complex<f32>>, re: Self, im: Self) {
+            unsafe {
+                let a = u32x4_shuffle::<0, 4, 1, 5>(re.0, im.0);
+                let b = u32x4_shuffle::<2, 6, 3, 7>(re.0, im.0);
+                v128_store(ptr.cast::<v128>(), a);
+                v128_store(ptr.add(2).cast::<v128>(), b);
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn load_complex_rev(ptr: *const Complex<f32>) -> (Self, Self) {
+            let (re, im) = unsafe { Self::load_complex(ptr) };
+            (
+                Self(u32x4_shuffle::<3, 2, 1, 0>(re.0, re.0)),
+                Self(u32x4_shuffle::<3, 2, 1, 0>(im.0, im.0)),
+            )
+        }
+
+        #[inline(always)]
+        unsafe fn store_complex_rev(ptr: *mut MaybeUninit<Complex<f32>>, re: Self, im: Self) {
+            let r = Self(u32x4_shuffle::<3, 2, 1, 0>(re.0, re.0));
+            let i = Self(u32x4_shuffle::<3, 2, 1, 0>(im.0, im.0));
+            unsafe { Self::store_complex(ptr, r, i) };
+        }
+
+        #[inline(always)]
+        unsafe fn gather_complex<const STRIDE: usize>(ptr: *const Complex<f32>) -> (Self, Self) {
+            let mut re = [0.0_f32; 4];
+            let mut im = [0.0_f32; 4];
+
+            for k in 0..4 {
+                let z = unsafe { *ptr.add(k * STRIDE) };
+                re[k] = z.re;
+                im[k] = z.im;
+            }
+
+            unsafe {
+                (
+                    Self(v128_load(re.as_ptr().cast::<v128>())),
+                    Self(v128_load(im.as_ptr().cast::<v128>())),
+                )
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Macro-Instantiated Stockham + RFFT + Pointwise Kernels
 // ============================================================================
@@ -482,7 +679,7 @@ mod arch_avx2 {
 macro_rules! define_simd_backend {
     ($mod_name:ident, $vec:ident, $scalar:ty $(, #[target_feature(enable = $feat:literal)])?) => {
         mod $mod_name {
-            use std::mem::MaybeUninit;
+            use core::mem::MaybeUninit;
 
             use broomstick_complex::Complex;
             use broomstick_core::{Float, Zero};
@@ -1450,7 +1647,7 @@ macro_rules! define_simd_backend {
                 let dp = dst.as_mut_ptr();
                 let tp = twiddles.as_ptr();
 
-                let c_s = S::from_f64(std::f64::consts::FRAC_1_SQRT_2);
+                let c_s = S::from_f64(core::f64::consts::FRAC_1_SQRT_2);
                 let neg_c_s = -c_s;
 
                 unsafe {
@@ -1794,16 +1991,31 @@ define_simd_backend!(backend_f64, Avx2F64x4, f64, #[target_feature(enable = "avx
 #[cfg(target_arch = "x86_64")]
 define_simd_backend!(backend_f32, Avx2F32x8, f32, #[target_feature(enable = "avx2,fma")]);
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use arch_wasm::{WasmF32x4, WasmF64x2};
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+define_simd_backend!(backend_f64, WasmF64x2, f64);
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+define_simd_backend!(backend_f32, WasmF32x4, f32);
+
 #[inline(always)]
 fn simd_available() -> bool {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
     {
         true
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
     {
         std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(feature = "std")))]
+    {
+        cfg!(all(target_feature = "avx2", target_feature = "fma"))
     }
 }
 
@@ -1826,12 +2038,12 @@ macro_rules! dispatch_stage {
                 // SAFETY: `TypeId` proves `F == f64` and `simd_available()` verified ISA support.
                 unsafe {
                     let src =
-                        std::slice::from_raw_parts(src.as_ptr().cast::<Complex<f64>>(), src.len());
-                    let dst = std::slice::from_raw_parts_mut(
+                        core::slice::from_raw_parts(src.as_ptr().cast::<Complex<f64>>(), src.len());
+                    let dst = core::slice::from_raw_parts_mut(
                         dst.as_mut_ptr().cast::<MaybeUninit<Complex<f64>>>(),
                         dst.len(),
                     );
-                    let tw = std::slice::from_raw_parts(
+                    let tw = core::slice::from_raw_parts(
                         twiddles.as_ptr().cast::<Complex<f64>>(),
                         twiddles.len(),
                     );
@@ -1845,12 +2057,12 @@ macro_rules! dispatch_stage {
                 // SAFETY: `TypeId` proves `F == f32` and `simd_available()` verified ISA support.
                 unsafe {
                     let src =
-                        std::slice::from_raw_parts(src.as_ptr().cast::<Complex<f32>>(), src.len());
-                    let dst = std::slice::from_raw_parts_mut(
+                        core::slice::from_raw_parts(src.as_ptr().cast::<Complex<f32>>(), src.len());
+                    let dst = core::slice::from_raw_parts_mut(
                         dst.as_mut_ptr().cast::<MaybeUninit<Complex<f32>>>(),
                         dst.len(),
                     );
-                    let tw = std::slice::from_raw_parts(
+                    let tw = core::slice::from_raw_parts(
                         twiddles.as_ptr().cast::<Complex<f32>>(),
                         twiddles.len(),
                     );
@@ -1884,11 +2096,11 @@ pub(crate) fn try_rfft_unpack_even_in_place<F: Float>(
     if TypeId::of::<F>() == TypeId::of::<f64>() {
         // SAFETY: `TypeId` proves `F == f64` and `simd_available()` verified ISA support.
         unsafe {
-            let d = std::slice::from_raw_parts_mut(
+            let d = core::slice::from_raw_parts_mut(
                 data.as_mut_ptr().cast::<Complex<f64>>(),
                 data.len(),
             );
-            let tw = std::slice::from_raw_parts(
+            let tw = core::slice::from_raw_parts(
                 twiddles_fwd.as_ptr().cast::<Complex<f64>>(),
                 twiddles_fwd.len(),
             );
@@ -1901,11 +2113,11 @@ pub(crate) fn try_rfft_unpack_even_in_place<F: Float>(
     if TypeId::of::<F>() == TypeId::of::<f32>() {
         // SAFETY: `TypeId` proves `F == f32` and `simd_available()` verified ISA support.
         unsafe {
-            let d = std::slice::from_raw_parts_mut(
+            let d = core::slice::from_raw_parts_mut(
                 data.as_mut_ptr().cast::<Complex<f32>>(),
                 data.len(),
             );
-            let tw = std::slice::from_raw_parts(
+            let tw = core::slice::from_raw_parts(
                 twiddles_fwd.as_ptr().cast::<Complex<f32>>(),
                 twiddles_fwd.len(),
             );
@@ -1931,15 +2143,15 @@ pub(crate) fn try_rfft_pack_even<F: Float>(
     if TypeId::of::<F>() == TypeId::of::<f64>() {
         // SAFETY: `TypeId` proves `F == f64` and `simd_available()` verified ISA support.
         unsafe {
-            let s = std::slice::from_raw_parts(
+            let s = core::slice::from_raw_parts(
                 spectrum.as_ptr().cast::<Complex<f64>>(),
                 spectrum.len(),
             );
-            let tw = std::slice::from_raw_parts(
+            let tw = core::slice::from_raw_parts(
                 twiddles_fwd.as_ptr().cast::<Complex<f64>>(),
                 twiddles_fwd.len(),
             );
-            let b = std::slice::from_raw_parts_mut(
+            let b = core::slice::from_raw_parts_mut(
                 buf.as_mut_ptr().cast::<MaybeUninit<Complex<f64>>>(),
                 buf.len(),
             );
@@ -1952,15 +2164,15 @@ pub(crate) fn try_rfft_pack_even<F: Float>(
     if TypeId::of::<F>() == TypeId::of::<f32>() {
         // SAFETY: `TypeId` proves `F == f32` and `simd_available()` verified ISA support.
         unsafe {
-            let s = std::slice::from_raw_parts(
+            let s = core::slice::from_raw_parts(
                 spectrum.as_ptr().cast::<Complex<f32>>(),
                 spectrum.len(),
             );
-            let tw = std::slice::from_raw_parts(
+            let tw = core::slice::from_raw_parts(
                 twiddles_fwd.as_ptr().cast::<Complex<f32>>(),
                 twiddles_fwd.len(),
             );
-            let b = std::slice::from_raw_parts_mut(
+            let b = core::slice::from_raw_parts_mut(
                 buf.as_mut_ptr().cast::<MaybeUninit<Complex<f32>>>(),
                 buf.len(),
             );
@@ -1986,11 +2198,11 @@ pub(crate) fn try_cmul_slice_dir<F: Float>(
     if TypeId::of::<F>() == TypeId::of::<f64>() {
         // SAFETY: `TypeId` proves `F == f64` and `simd_available()` verified ISA support.
         unsafe {
-            let d = std::slice::from_raw_parts_mut(
+            let d = core::slice::from_raw_parts_mut(
                 data.as_mut_ptr().cast::<Complex<f64>>(),
                 data.len(),
             );
-            let tw = std::slice::from_raw_parts(
+            let tw = core::slice::from_raw_parts(
                 twiddles.as_ptr().cast::<Complex<f64>>(),
                 twiddles.len(),
             );
@@ -2003,11 +2215,11 @@ pub(crate) fn try_cmul_slice_dir<F: Float>(
     if TypeId::of::<F>() == TypeId::of::<f32>() {
         // SAFETY: `TypeId` proves `F == f32` and `simd_available()` verified ISA support.
         unsafe {
-            let d = std::slice::from_raw_parts_mut(
+            let d = core::slice::from_raw_parts_mut(
                 data.as_mut_ptr().cast::<Complex<f32>>(),
                 data.len(),
             );
-            let tw = std::slice::from_raw_parts(
+            let tw = core::slice::from_raw_parts(
                 twiddles.as_ptr().cast::<Complex<f32>>(),
                 twiddles.len(),
             );
@@ -2029,7 +2241,7 @@ pub(crate) fn try_scale_slice<F: Float>(data: &mut [Complex<F>], scale: F) -> bo
     if TypeId::of::<F>() == TypeId::of::<f64>() {
         // SAFETY: `TypeId` proves `F == f64` and `simd_available()` verified ISA support.
         unsafe {
-            let d = std::slice::from_raw_parts_mut(
+            let d = core::slice::from_raw_parts_mut(
                 data.as_mut_ptr().cast::<Complex<f64>>(),
                 data.len(),
             );
@@ -2042,7 +2254,7 @@ pub(crate) fn try_scale_slice<F: Float>(data: &mut [Complex<F>], scale: F) -> bo
     if TypeId::of::<F>() == TypeId::of::<f32>() {
         // SAFETY: `TypeId` proves `F == f32` and `simd_available()` verified ISA support.
         unsafe {
-            let d = std::slice::from_raw_parts_mut(
+            let d = core::slice::from_raw_parts_mut(
                 data.as_mut_ptr().cast::<Complex<f32>>(),
                 data.len(),
             );

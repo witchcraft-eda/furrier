@@ -1,6 +1,6 @@
 //! Portable Stockham mixed-radix `(2, 3, 4, 5, 7, 8)` butterfly stages.
 
-use std::mem::MaybeUninit;
+use core::mem::MaybeUninit;
 
 use broomstick_complex::Complex;
 use broomstick_core::Float;
@@ -715,7 +715,7 @@ pub(crate) fn stage_radix8<F: Float>(
     twiddles: &[Complex<F>],
     inverse: bool,
 ) {
-    let c = F::from_f64(std::f64::consts::FRAC_1_SQRT_2);
+    let c = F::from_f64(core::f64::consts::FRAC_1_SQRT_2);
     let neg_c = -c;
 
     let stride_src = 8 * q;

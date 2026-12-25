@@ -12,9 +12,9 @@ repository = "https://github.com/witchcraft-eda/furrier"
 categories = ["algorithms", "mathematics", "science"]
 
 [workspace.dependencies]
-broomstick-core = { path = "../broomstick/crates/broomstick-core", version = "0.2.0" }
+broomstick-core = { path = "../broomstick/crates/broomstick-core", version = "0.2.0", default-features = false, features = ["alloc"] }
 broomstick-complex = { path = "../broomstick/crates/broomstick-complex", version = "0.2.0" }
-broomstick-sum = { path = "../broomstick/crates/broomstick-sum", version = "0.2.0" }
+broomstick-sum = { path = "../broomstick/crates/broomstick-sum", version = "0.2.0", default-features = false }
 broomstick-views = { path = "../broomstick/crates/broomstick-views", version = "0.2.0" }
 gemmstone-scheduler = { path = "../gemmstone/crates/gemmstone-scheduler", version = "0.2.0" }
 gemmstone-metal = { path = "../gemmstone/crates/gemmstone-metal", version = "0.2.0" }
@@ -22,10 +22,10 @@ furrier-core = { path = "crates/furrier-core", version = "0.1.0", default-featur
 furrier-spectral = { path = "crates/furrier-spectral", version = "0.1.0", default-features = false }
 furrier-parallel = { path = "crates/furrier-parallel", version = "0.1.0", default-features = false }
 furrier-metal = { path = "crates/furrier-metal", version = "0.1.0", default-features = false }
-dyn-stack = "0.13.2"
-serde = { version = "1", features = ["derive"] }
+dyn-stack = { version = "0.13.2", default-features = false, features = ["alloc"] }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = "1"
-thiserror = "2"
+thiserror = { version = "2", default-features = false }
 
 [package]
 repository.workspace = true
@@ -44,13 +44,14 @@ description = "Fast Fourier transforms, spectral analysis, and Apple Metal GPU D
 all-features = true
 
 [features]
-default = ["simd", "spectral"]
+default = ["std", "simd", "spectral"]
+std = ["furrier-core/std", "furrier-spectral?/std"]
 simd = ["furrier-core/simd"]
 spectral = ["dep:furrier-spectral", "furrier-parallel?/spectral"]
-parallel = ["dep:furrier-parallel"]
-metal = ["dep:furrier-metal"]
+parallel = ["std", "dep:furrier-parallel"]
+metal = ["std", "dep:furrier-metal"]
 serde = ["furrier-core/serde", "furrier-spectral?/serde"]
-full = ["simd", "spectral", "parallel", "metal"]
+full = ["std", "simd", "spectral", "parallel", "metal"]
 
 [dependencies]
 furrier-core.workspace = true

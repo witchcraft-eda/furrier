@@ -1,5 +1,7 @@
 //! Zero-frequency centering (`fftshift` / `ifftshift`) for 1D, 2D, and 3D arrays.
 
+use alloc::vec::Vec;
+
 use broomstick_views::MatrixViewMut;
 
 use crate::FftError;

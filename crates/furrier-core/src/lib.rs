@@ -1,6 +1,11 @@
 #![doc = include_str!("../README.md")]
+#![cfg_attr(not(feature = "std"), no_std)]
 #![deny(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
+
+extern crate alloc;
+
+use alloc::string::String;
 
 mod czt;
 mod dct;
@@ -26,9 +31,12 @@ pub use plan_nd::{FftPlanNd, RfftPlanNd};
 pub use plan1d::FftPlan;
 pub use plan2d::{FftPlan2D, RfftPlan2D, transpose_tiled};
 pub use plan3d::{FftPlan3D, RfftPlan3D};
+#[cfg(feature = "std")]
+pub use planner::Planner;
+
 pub use planner::{
-    Planner, czt, dct, dst, fft, fftfreq, fftfreq_hz, ifft, ifft_normalized, irfft,
-    irfft_normalized, next_fast_len, rfft, rfftfreq, rfftfreq_hz, zoom_fft, zoom_fft_real,
+    czt, dct, dst, fft, fftfreq, fftfreq_hz, ifft, ifft_normalized, irfft, irfft_normalized,
+    next_fast_len, rfft, rfftfreq, rfftfreq_hz, zoom_fft, zoom_fft_real,
 };
 pub use rfft::RfftPlan;
 pub use shift::{

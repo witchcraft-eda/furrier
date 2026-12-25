@@ -156,7 +156,7 @@ fn bfly8<F: Float>(
 ) -> [Complex<F>; 8] {
     let [e0, e1, e2, e3] = bfly4(x0, x2, x4, x6, inverse);
     let [o0, o1, o2, o3] = bfly4(x1, x3, x5, x7, inverse);
-    let c = F::from_f64(std::f64::consts::FRAC_1_SQRT_2);
+    let c = F::from_f64(core::f64::consts::FRAC_1_SQRT_2);
 
     let (t1, t2, t3) = if inverse {
         (
@@ -208,7 +208,7 @@ fn fft_16_portable<F: Float>(buf: &mut [Complex<F>], inverse: bool) {
     // 4x4 Cooley-Tukey: n = 4*n1 + n2, k = k1 + 4*k2
     let c8 = F::from_f64(0.923_879_532_511_286_7); // cos(pi/8)
     let s8 = F::from_f64(0.382_683_432_365_089_8); // sin(pi/8)
-    let sq = F::from_f64(std::f64::consts::FRAC_1_SQRT_2);
+    let sq = F::from_f64(core::f64::consts::FRAC_1_SQRT_2);
 
     let (w1, w2, w3) = if inverse {
         (
@@ -391,8 +391,8 @@ fn fft_64_portable<F: Float>(buf: &mut [Complex<F>], twiddles: &[Complex<F>; 56]
 mod neon_codelets {
     #![deny(unsafe_op_in_unsafe_fn)]
 
-    use std::any::TypeId;
-    use std::arch::aarch64::{
+    use core::any::TypeId;
+    use core::arch::aarch64::{
         float32x4_t, float32x4x2_t, float64x2_t, float64x2x2_t, vaddq_f32, vaddq_f64, vdupq_n_f32,
         vdupq_n_f64, vfmaq_f32, vfmaq_f64, vld1q_f32, vld2q_f32, vld2q_f64, vmulq_f32, vmulq_f64,
         vnegq_f32, vnegq_f64, vreinterpretq_f32_f64, vreinterpretq_f64_f32, vst2q_f32, vst2q_f64,
@@ -538,7 +538,7 @@ mod neon_codelets {
                 x[1].0, x[1].1, x[3].0, x[3].1, x[5].0, x[5].1, x[7].0, x[7].1, inverse,
             );
 
-            let c = vdupq_n_f64(std::f64::consts::FRAC_1_SQRT_2);
+            let c = vdupq_n_f64(core::f64::consts::FRAC_1_SQRT_2);
             let (t1, t2, t3) = if inverse {
                 (
                     (
@@ -592,7 +592,7 @@ mod neon_codelets {
                 x[1].0, x[1].1, x[3].0, x[3].1, x[5].0, x[5].1, x[7].0, x[7].1, inverse,
             );
 
-            let c = vdupq_n_f32(std::f64::consts::FRAC_1_SQRT_2 as f32);
+            let c = vdupq_n_f32(core::f64::consts::FRAC_1_SQRT_2 as f32);
             let (t1, t2, t3) = if inverse {
                 (
                     (
@@ -661,7 +661,8 @@ mod neon_codelets {
 
         if TypeId::of::<F>() == TypeId::of::<f64>() {
             unsafe {
-                let s = std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<Complex<f64>>(), 16);
+                let s =
+                    core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<Complex<f64>>(), 16);
                 fft_16_f64(s, inverse);
             }
             return true;
@@ -669,7 +670,8 @@ mod neon_codelets {
 
         if TypeId::of::<F>() == TypeId::of::<f32>() {
             unsafe {
-                let s = std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<Complex<f32>>(), 16);
+                let s =
+                    core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<Complex<f32>>(), 16);
                 fft_16_f32(s, inverse);
             }
             return true;
@@ -683,7 +685,7 @@ mod neon_codelets {
         let ptr = buf.as_mut_ptr().cast::<f64>();
         let c8 = 0.923_879_532_511_286_7_f64;
         let s8 = 0.382_683_432_365_089_8_f64;
-        let sq = std::f64::consts::FRAC_1_SQRT_2;
+        let sq = core::f64::consts::FRAC_1_SQRT_2;
         let sgn = if inverse { 1.0_f64 } else { -1.0_f64 };
 
         // SAFETY: `buf.len() == 16`, NEON is mandatory on `aarch64`.
@@ -721,45 +723,45 @@ mod neon_codelets {
             ya[1] = cmul_dir_f64x2(
                 ya[1].0,
                 ya[1].1,
-                std::arch::aarch64::vld1q_f64(w1a_r.as_ptr()),
-                std::arch::aarch64::vld1q_f64(w1a_i.as_ptr()),
+                core::arch::aarch64::vld1q_f64(w1a_r.as_ptr()),
+                core::arch::aarch64::vld1q_f64(w1a_i.as_ptr()),
                 false,
             );
             yb[1] = cmul_dir_f64x2(
                 yb[1].0,
                 yb[1].1,
-                std::arch::aarch64::vld1q_f64(w1b_r.as_ptr()),
-                std::arch::aarch64::vld1q_f64(w1b_i.as_ptr()),
+                core::arch::aarch64::vld1q_f64(w1b_r.as_ptr()),
+                core::arch::aarch64::vld1q_f64(w1b_i.as_ptr()),
                 false,
             );
 
             ya[2] = cmul_dir_f64x2(
                 ya[2].0,
                 ya[2].1,
-                std::arch::aarch64::vld1q_f64(w2a_r.as_ptr()),
-                std::arch::aarch64::vld1q_f64(w2a_i.as_ptr()),
+                core::arch::aarch64::vld1q_f64(w2a_r.as_ptr()),
+                core::arch::aarch64::vld1q_f64(w2a_i.as_ptr()),
                 false,
             );
             yb[2] = cmul_dir_f64x2(
                 yb[2].0,
                 yb[2].1,
-                std::arch::aarch64::vld1q_f64(w2b_r.as_ptr()),
-                std::arch::aarch64::vld1q_f64(w2b_i.as_ptr()),
+                core::arch::aarch64::vld1q_f64(w2b_r.as_ptr()),
+                core::arch::aarch64::vld1q_f64(w2b_i.as_ptr()),
                 false,
             );
 
             ya[3] = cmul_dir_f64x2(
                 ya[3].0,
                 ya[3].1,
-                std::arch::aarch64::vld1q_f64(w3a_r.as_ptr()),
-                std::arch::aarch64::vld1q_f64(w3a_i.as_ptr()),
+                core::arch::aarch64::vld1q_f64(w3a_r.as_ptr()),
+                core::arch::aarch64::vld1q_f64(w3a_i.as_ptr()),
                 false,
             );
             yb[3] = cmul_dir_f64x2(
                 yb[3].0,
                 yb[3].1,
-                std::arch::aarch64::vld1q_f64(w3b_r.as_ptr()),
-                std::arch::aarch64::vld1q_f64(w3b_i.as_ptr()),
+                core::arch::aarch64::vld1q_f64(w3b_r.as_ptr()),
+                core::arch::aarch64::vld1q_f64(w3b_i.as_ptr()),
                 false,
             );
 
@@ -808,7 +810,7 @@ mod neon_codelets {
         let ptr = buf.as_mut_ptr().cast::<f32>();
         let c8 = 0.923_879_532_511_286_7_f64 as f32;
         let s8 = 0.382_683_432_365_089_8_f64 as f32;
-        let sq = std::f64::consts::FRAC_1_SQRT_2 as f32;
+        let sq = core::f64::consts::FRAC_1_SQRT_2 as f32;
         let sgn = if inverse { 1.0_f32 } else { -1.0_f32 };
 
         // SAFETY: `buf.len() == 16`, NEON is mandatory on `aarch64`.
@@ -875,7 +877,8 @@ mod neon_codelets {
 
         if TypeId::of::<F>() == TypeId::of::<f64>() {
             unsafe {
-                let s = std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<Complex<f64>>(), 32);
+                let s =
+                    core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<Complex<f64>>(), 32);
                 let tw = &*(twiddles.as_ptr().cast::<[Complex<f64>; 24]>());
                 fft_32_f64(s, tw, inverse);
             }
@@ -884,7 +887,8 @@ mod neon_codelets {
 
         if TypeId::of::<F>() == TypeId::of::<f32>() {
             unsafe {
-                let s = std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<Complex<f32>>(), 32);
+                let s =
+                    core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<Complex<f32>>(), 32);
                 let tw = &*(twiddles.as_ptr().cast::<[Complex<f32>; 24]>());
                 fft_32_f32(s, tw, inverse);
             }
@@ -1010,7 +1014,8 @@ mod neon_codelets {
 
         if TypeId::of::<F>() == TypeId::of::<f64>() {
             unsafe {
-                let s = std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<Complex<f64>>(), 64);
+                let s =
+                    core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<Complex<f64>>(), 64);
                 let tw = &*(twiddles.as_ptr().cast::<[Complex<f64>; 56]>());
                 fft_64_f64(s, tw, inverse);
             }
@@ -1019,7 +1024,8 @@ mod neon_codelets {
 
         if TypeId::of::<F>() == TypeId::of::<f32>() {
             unsafe {
-                let s = std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<Complex<f32>>(), 64);
+                let s =
+                    core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<Complex<f32>>(), 64);
                 let tw = &*(twiddles.as_ptr().cast::<[Complex<f32>; 56]>());
                 fft_64_f32(s, tw, inverse);
             }

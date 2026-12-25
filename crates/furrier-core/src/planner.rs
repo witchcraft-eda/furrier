@@ -1,22 +1,29 @@
 //! Thread-safe, byte-budgeted LRU plan cache (`Planner`), frequency grids, fast-length helpers,
 //! and one-shot convenience transform functions.
 
+use alloc::vec::Vec;
+#[cfg(feature = "std")]
 use std::collections::HashMap;
+#[cfg(feature = "std")]
 use std::hash::Hash;
+#[cfg(feature = "std")]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "std")]
 use std::sync::{Arc, RwLock};
 
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 
-use crate::{
-    CztPlan, DctNorm, DctPlan, DctPlan2D, DctType, DstPlan, DstPlan2D, DstType, FftError, FftPlan,
-    FftPlan2D, FftPlan3D, RfftPlan, RfftPlan2D, RfftPlan3D,
-};
+use crate::{CztPlan, DctNorm, DctPlan, DctType, DstPlan, DstType, FftError, FftPlan, RfftPlan};
+#[cfg(feature = "std")]
+use crate::{DctPlan2D, DstPlan2D, FftPlan2D, FftPlan3D, RfftPlan2D, RfftPlan3D};
 
+#[cfg(feature = "std")]
 const DEFAULT_MAX_CACHED_PLANS: usize = 256;
+#[cfg(feature = "std")]
 const DEFAULT_MAX_CACHED_BYTES: usize = 64 * 1024 * 1024;
 
+#[cfg(feature = "std")]
 #[derive(Debug)]
 struct CacheInner<K, V> {
     map: HashMap<K, (Arc<V>, usize, AtomicU64)>,
@@ -24,6 +31,7 @@ struct CacheInner<K, V> {
 }
 
 /// Bounded, byte-budgeted, poison-resilient, thread-safe LRU cache for `Arc<V>` plans.
+#[cfg(feature = "std")]
 #[derive(Debug)]
 struct LruPlanCache<K, V> {
     max_entries: usize,
@@ -32,6 +40,7 @@ struct LruPlanCache<K, V> {
     inner: RwLock<CacheInner<K, V>>,
 }
 
+#[cfg(feature = "std")]
 impl<K: Eq + Hash + Copy, V> LruPlanCache<K, V> {
     fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
@@ -326,6 +335,7 @@ pub fn rfftfreq_hz<F: Float>(n: usize, sample_rate_hz: F) -> Result<Vec<F>, FftE
 /// Automatically shares cached 1D `Arc` subplans across 2D, 3D, and RFFT plans to avoid
 /// redundant twiddle computation and memory duplication, and enforces both entry-count and
 /// memory-byte ceilings per transform family.
+#[cfg(feature = "std")]
 #[derive(Debug)]
 pub struct Planner<F: Float> {
     fft_1d: LruPlanCache<usize, FftPlan<F>>,
@@ -340,12 +350,14 @@ pub struct Planner<F: Float> {
     dst_2d: LruPlanCache<(usize, usize, DstType, DctNorm), DstPlan2D<F>>,
 }
 
+#[cfg(feature = "std")]
 impl<F: Float> Default for Planner<F> {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(feature = "std")]
 impl<F: Float> Planner<F> {
     /// Create a unified planner with default cache limits (256 plans and 64 MiB per family).
     #[must_use]

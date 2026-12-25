@@ -4,7 +4,9 @@
 //! All unnormalized and orthonormal definitions match `scipy.fft.dct` / `scipy.fft.dst`
 //! and FFTW3 (`REDFT00`/`10`/`01`/`11`, `RODFT00`/`10`/`01`/`11`).
 
-use std::sync::Arc;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use broomstick_complex::Complex;
 use broomstick_core::Float;
@@ -413,7 +415,7 @@ impl<F: Float> DctPlan<F> {
                         if ortho {
                             input[0]
                         } else {
-                            F::from_f64(std::f64::consts::SQRT_2) * input[0]
+                            F::from_f64(core::f64::consts::SQRT_2) * input[0]
                         }
                     }
                 };
@@ -425,7 +427,7 @@ impl<F: Float> DctPlan<F> {
                 let (u_uninit, rest) = stack.make_uninit::<F>(m2);
                 let (spec_uninit, rest) = rest.make_uninit::<Complex<F>>(spec_len);
 
-                let sqrt2 = F::from_f64(std::f64::consts::SQRT_2);
+                let sqrt2 = F::from_f64(core::f64::consts::SQRT_2);
                 let end_in_scale = if ortho { sqrt2 } else { F::ONE };
                 u_uninit[0].write(input[0] * end_in_scale);
                 u_uninit[n - 1].write(input[n - 1] * end_in_scale);
@@ -523,7 +525,7 @@ impl<F: Float> DctPlan<F> {
                 let (u_uninit, rest) = rest.make_uninit::<F>(n);
 
                 let dc = if ortho {
-                    input[0] * F::from_f64(std::f64::consts::SQRT_2)
+                    input[0] * F::from_f64(core::f64::consts::SQRT_2)
                 } else {
                     input[0]
                 };
@@ -538,7 +540,7 @@ impl<F: Float> DctPlan<F> {
                 if n.is_multiple_of(2) {
                     let mid = n / 2;
                     spec_uninit[mid].write(Complex::new(
-                        input[mid] * F::from_f64(std::f64::consts::SQRT_2),
+                        input[mid] * F::from_f64(core::f64::consts::SQRT_2),
                         F::ZERO,
                     ));
                 }

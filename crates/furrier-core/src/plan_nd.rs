@@ -1,6 +1,10 @@
 //! Arbitrary-rank N-dimensional complex (`FftPlanNd`) and real-to-complex (`RfftPlanNd`)
 //! row-major FFT plans with optional axis-selective execution.
 
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
+
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use dyn_stack::{MemBuffer, MemStack, StackReq};

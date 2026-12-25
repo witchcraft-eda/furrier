@@ -18,10 +18,10 @@ default = ["spectral"]
 spectral = ["dep:furrier-spectral", "dep:broomstick-sum"]
 
 [dependencies]
-broomstick-core.workspace = true
+broomstick-core = { workspace = true, features = ["std"] }
 broomstick-complex.workspace = true
-broomstick-sum = { workspace = true, optional = true }
-furrier-core.workspace = true
-furrier-spectral = { workspace = true, optional = true }
+broomstick-sum = { workspace = true, optional = true, features = ["std"] }
+furrier-core = { workspace = true, features = ["std"] }
+furrier-spectral = { workspace = true, optional = true, features = ["std"] }
 gemmstone-scheduler.workspace = true
-thiserror.workspace = true
+thiserror = { workspace = true, features = ["std"] }

@@ -1,12 +1,19 @@
-//! Butterfly stage dispatch (portable baseline + unified NEON / AVX2 SIMD kernels).
+//! Butterfly stage dispatch (portable baseline + unified NEON / AVX2 / WASM SIMD kernels).
 
 pub(crate) mod codelets;
 pub(crate) mod portable;
 
-#[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[cfg(all(
+    feature = "simd",
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128"),
+    )
+))]
 pub(crate) mod simd;
 
-use std::mem::MaybeUninit;
+use core::mem::MaybeUninit;
 
 use broomstick_complex::Complex;
 use broomstick_core::Float;
@@ -19,7 +26,7 @@ use broomstick_core::Float;
 pub(crate) unsafe fn as_uninit_slice_mut<T: Copy>(slice: &mut [T]) -> &mut [MaybeUninit<T>] {
     // SAFETY: `MaybeUninit<T>` has identical size and alignment to `T`.
     unsafe {
-        std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<MaybeUninit<T>>(), slice.len())
+        core::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<MaybeUninit<T>>(), slice.len())
     }
 }
 
@@ -30,7 +37,7 @@ pub(crate) unsafe fn as_uninit_slice_mut<T: Copy>(slice: &mut [T]) -> &mut [Mayb
 #[inline]
 pub(crate) unsafe fn assume_init_slice_mut<T>(slice: &mut [MaybeUninit<T>]) -> &mut [T] {
     // SAFETY: caller guarantees every element is initialized and layout matches `T`.
-    unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<T>(), slice.len()) }
+    unsafe { core::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<T>(), slice.len()) }
 }
 
 macro_rules! forward_stage_dispatch {
@@ -44,7 +51,14 @@ macro_rules! forward_stage_dispatch {
             twiddles: &[Complex<F>],
             inverse: bool,
         ) {
-            #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+            #[cfg(all(
+                feature = "simd",
+                any(
+                    target_arch = "aarch64",
+                    target_arch = "x86_64",
+                    all(target_arch = "wasm32", target_feature = "simd128"),
+                )
+            ))]
             {
                 if simd::$try_simd(src, dst, m, q, twiddles, inverse) {
                     return;
@@ -68,7 +82,14 @@ pub(crate) fn rfft_unpack_even_in_place<F: Float>(
     data: &mut [Complex<F>],
     twiddles_fwd: &[Complex<F>],
 ) {
-    #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(all(
+        feature = "simd",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        )
+    ))]
     {
         if simd::try_rfft_unpack_even_in_place(data, twiddles_fwd) {
             return;
@@ -84,7 +105,14 @@ pub(crate) fn rfft_pack_even<'a, F: Float>(
     twiddles_fwd: &[Complex<F>],
     buf: &'a mut [MaybeUninit<Complex<F>>],
 ) -> &'a mut [Complex<F>] {
-    #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(all(
+        feature = "simd",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        )
+    ))]
     {
         if simd::try_rfft_pack_even(spectrum, twiddles_fwd, buf) {
             // SAFETY: `rfft_pack_even` initializes every element `0..buf.len()`.
@@ -101,7 +129,14 @@ pub(crate) fn rfft_pack_even<'a, F: Float>(
 /// Multiply `data[i]` by `twiddles[i]` (conjugated when `inverse` is `true`) using SIMD when available.
 #[inline]
 pub fn cmul_slice_dir<F: Float>(data: &mut [Complex<F>], twiddles: &[Complex<F>], inverse: bool) {
-    #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(all(
+        feature = "simd",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        )
+    ))]
     {
         if simd::try_cmul_slice_dir(data, twiddles, inverse) {
             return;
@@ -114,7 +149,14 @@ pub fn cmul_slice_dir<F: Float>(data: &mut [Complex<F>], twiddles: &[Complex<F>]
 /// Scale every element of `data` by `scale` using SIMD when available.
 #[inline]
 pub fn scale_slice<F: Float>(data: &mut [Complex<F>], scale: F) {
-    #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(all(
+        feature = "simd",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        )
+    ))]
     {
         if simd::try_scale_slice(data, scale) {
             return;

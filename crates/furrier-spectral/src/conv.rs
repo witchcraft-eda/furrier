@@ -1,6 +1,10 @@
 //! FFT-accelerated 1D/2D linear convolution, reusable overlap-add [`FftConvolver`],
 //! real/complex cross- and autocorrelation, and analytic-signal Hilbert transform.
 
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
+
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use dyn_stack::{MemBuffer, MemStack, StackReq};

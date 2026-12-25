@@ -5,6 +5,9 @@
 //! to pack/unpack Hermitian conjugate-symmetric spectra in half the memory and roughly
 //! twice the throughput of a full complex torus transform.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use dyn_stack::{MemBuffer, MemStack, StackReq};
@@ -228,7 +231,7 @@ impl<F: Float> RealTorusPlan<F> {
         for (f, k1, k2) in raw_tones {
             tones.push((k1, k2));
             freqs_hz.push(f);
-            omegas.push(std::f64::consts::TAU * f);
+            omegas.push(core::f64::consts::TAU * f);
         }
 
         let min_s1 = config
@@ -697,7 +700,7 @@ impl<F: Float> RealTorusPlanNd<F> {
         for (f, kvec) in &raw_tones {
             tones_flat.extend_from_slice(kvec);
             freqs_hz.push(*f);
-            omegas.push(std::f64::consts::TAU * *f);
+            omegas.push(core::f64::consts::TAU * *f);
         }
 
         let mut grid_shape = Vec::with_capacity(num_dims);

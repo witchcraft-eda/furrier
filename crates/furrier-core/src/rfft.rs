@@ -1,6 +1,8 @@
 //! 1D real-to-complex (`RFFT`) and complex-to-real (`IRFFT`) plans.
 
-use std::sync::Arc;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use broomstick_complex::Complex;
 use broomstick_core::Float;

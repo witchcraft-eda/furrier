@@ -1,8 +1,10 @@
 //! 2D complex-to-complex and real-to-complex FFT plans over row-major slices
 //! and [`broomstick_views::MatrixViewMut`].
 
-use std::mem::MaybeUninit;
-use std::sync::Arc;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 
 use broomstick_complex::Complex;
 use broomstick_core::Float;

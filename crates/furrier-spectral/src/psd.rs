@@ -2,6 +2,9 @@
 //! coherence (`coherence`), empirical transfer function (`tfestimate`), reusable
 //! [`WelchPlan`], and complex I/Q PSD estimators.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use broomstick_sum::{Accumulator, Neumaier};

@@ -1,6 +1,9 @@
 //! Short-Time Fourier Transform (`STFT`) and weighted overlap-add inverse (`ISTFT`)
 //! with both Constant Overlap-Add (`COLA`) and Non-zero Overlap-Add (`NOLA`) verification.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use broomstick_views::MatrixView;

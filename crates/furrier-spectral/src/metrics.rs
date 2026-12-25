@@ -1,6 +1,10 @@
 //! IEEE-1241 RF / ADC spectral tone metrics (`SNR`, `THD`, `SINAD`, `SFDR`, `ENOB`),
 //! sub-bin peak frequency/amplitude interpolation, and pure-phasor harmonic / IP3 distortion helpers.
 
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
+
 use broomstick_complex::{Complex, Complex64};
 use broomstick_core::Float;
 use broomstick_sum::{Accumulator, Neumaier};
@@ -135,7 +139,7 @@ pub fn refine_peak_jacobsen<F: Float>(
     // Dirichlet sinc amplitude correction for rectangular/unwindowed peak, falling back to |X[k]|.
     let mag0 = (x0.re.to_f64().powi(2) + x0.im.to_f64().powi(2)).sqrt();
     let mag = if delta.abs() > 1e-9 {
-        let pi_d = std::f64::consts::PI * delta;
+        let pi_d = core::f64::consts::PI * delta;
         mag0 * (pi_d / pi_d.sin()).abs()
     } else {
         mag0

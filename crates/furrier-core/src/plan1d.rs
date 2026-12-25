@@ -1,7 +1,10 @@
 //! 1D complex-to-complex FFT plans (mixed-radix Stockham `(8, 4, 2, 3, 5, 7)`,
 //! Cooley–Tukey composite factorization, Rader small primes, and 7-smooth Bluestein).
 
-use std::mem::MaybeUninit;
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 
 use broomstick_complex::Complex;
 use broomstick_core::Float;

@@ -14,7 +14,15 @@ description = "Window functions, Welch PSD, STFT, tone metrics, coherence, Hilbe
 all-features = true
 
 [features]
-default = []
+default = ["std"]
+std = [
+    "furrier-core/std",
+    "broomstick-core/std",
+    "broomstick-sum/std",
+    "dyn-stack/std",
+    "thiserror/std",
+    "serde?/std",
+]
 serde = ["dep:serde", "furrier-core/serde"]
 
 [dependencies]

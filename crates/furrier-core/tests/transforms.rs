@@ -1,10 +1,12 @@
 use broomstick_core::Magnitude;
 use broomstick_views::{MatrixView, MatrixViewMut};
+#[cfg(feature = "std")]
+use furrier_core::Planner;
 use furrier_core::{
     Complex, Complex32, Complex64, DctNorm, DctPlan, DctPlan2D, DctType, Direction, DstPlan,
     DstPlan2D, DstType, FftError, FftPlan, FftPlan2D, Float, MemBuffer, MemStack, Normalization,
-    Planner, RfftPlan, RfftPlan2D, StackReq, dct, dst, fft, fftfreq, fftfreq_hz, fftshift,
-    fftshift_2d, fftshift_2d_view, fftshift_3d, ifft, ifft_normalized, ifftshift, ifftshift_2d,
+    RfftPlan, RfftPlan2D, StackReq, dct, dst, fft, fftfreq, fftfreq_hz, fftshift, fftshift_2d,
+    fftshift_2d_view, fftshift_3d, ifft, ifft_normalized, ifftshift, ifftshift_2d,
     ifftshift_2d_view, ifftshift_3d, irfft, irfft_normalized, rfft, rfftfreq, rfftfreq_hz,
     transpose_tiled,
 };
@@ -404,38 +406,41 @@ fn errors_batch_and_shifts_behave_as_documented() {
     ));
 
     // LRU eviction: cap = 2 keeps 64 (MRU) and 256, evicts 128 (LRU)
-    let planner = Planner::<f64>::with_max_entries(2);
-    let p1 = planner.plan_fft_1d(64).unwrap();
-    let p2 = planner.plan_fft_1d(64).unwrap();
-    assert!(std::sync::Arc::ptr_eq(&p1, &p2));
-    assert_eq!(planner.cached_fft_1d(), 1);
+    #[cfg(feature = "std")]
+    {
+        let planner = Planner::<f64>::with_max_entries(2);
+        let p1 = planner.plan_fft_1d(64).unwrap();
+        let p2 = planner.plan_fft_1d(64).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&p1, &p2));
+        assert_eq!(planner.cached_fft_1d(), 1);
 
-    let p128 = planner.plan_fft_1d(128).unwrap();
-    let _ = planner.plan_fft_1d(64).unwrap(); // touch 64 so 128 is LRU
-    let _ = planner.plan_fft_1d(256).unwrap(); // evicts 128, retains 64 and 256
-    assert_eq!(planner.cached_fft_1d(), 2);
+        let p128 = planner.plan_fft_1d(128).unwrap();
+        let _ = planner.plan_fft_1d(64).unwrap(); // touch 64 so 128 is LRU
+        let _ = planner.plan_fft_1d(256).unwrap(); // evicts 128, retains 64 and 256
+        assert_eq!(planner.cached_fft_1d(), 2);
 
-    let p64_again = planner.plan_fft_1d(64).unwrap();
-    assert!(std::sync::Arc::ptr_eq(&p1, &p64_again));
-    let p128_new = planner.plan_fft_1d(128).unwrap();
-    assert!(!std::sync::Arc::ptr_eq(&p128, &p128_new));
+        let p64_again = planner.plan_fft_1d(64).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&p1, &p64_again));
+        let p128_new = planner.plan_fft_1d(128).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&p128, &p128_new));
 
-    let p2d = planner.plan_fft_2d(8, 16).unwrap();
-    assert_eq!(p2d.shape(), (8, 16));
+        let p2d = planner.plan_fft_2d(8, 16).unwrap();
+        assert_eq!(p2d.shape(), (8, 16));
 
-    // Byte-budgeted Planner eviction & oversized-plan bypass
-    let tiny_budget = Planner::<f64>::with_limits(64, 4096);
-    let small_p = tiny_budget.plan_fft_1d(64).unwrap();
-    let before_bytes = tiny_budget.estimated_cached_bytes();
-    assert!(before_bytes > 0 && before_bytes <= 4096);
+        // Byte-budgeted Planner eviction & oversized-plan bypass
+        let tiny_budget = Planner::<f64>::with_limits(64, 4096);
+        let small_p = tiny_budget.plan_fft_1d(64).unwrap();
+        let before_bytes = tiny_budget.estimated_cached_bytes();
+        assert!(before_bytes > 0 && before_bytes <= 4096);
 
-    // An oversized plan (N=16384 uses 4-step twiddles > 256 KiB) must not evict hot small plans
-    let _big_p = tiny_budget.plan_fft_1d(16384).unwrap();
-    assert!(std::sync::Arc::ptr_eq(
-        &small_p,
-        &tiny_budget.plan_fft_1d(64).unwrap()
-    ));
-    assert!(tiny_budget.estimated_cached_bytes() <= 4096);
+        // An oversized plan (N=16384 uses 4-step twiddles > 256 KiB) must not evict hot small plans
+        let _big_p = tiny_budget.plan_fft_1d(16384).unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            &small_p,
+            &tiny_budget.plan_fft_1d(64).unwrap()
+        ));
+        assert!(tiny_budget.estimated_cached_bytes() <= 4096);
+    }
 
     // FftWorkspace reuse across varying sizes (including cache-blocked 4-step N = 16384)
     let mut ws = FftWorkspace::new();
@@ -471,31 +476,34 @@ fn errors_batch_and_shifts_behave_as_documented() {
     assert_eq!(ws.capacity_bytes(), 0);
 
     // Unified Planner shares 1D subplans across 1D/2D/3D/RFFT/DCT/DST
-    let unified = Planner::<f64>::new();
-    let up1 = unified.plan_fft_1d(16).unwrap();
-    let up2 = unified.plan_fft_2d(16, 8).unwrap();
-    assert_eq!(up2.shape(), (16, 8));
-    assert!(std::sync::Arc::ptr_eq(
-        &up1,
-        &unified.plan_fft_1d(16).unwrap()
-    ));
+    #[cfg(feature = "std")]
+    {
+        let unified = Planner::<f64>::new();
+        let up1 = unified.plan_fft_1d(16).unwrap();
+        let up2 = unified.plan_fft_2d(16, 8).unwrap();
+        assert_eq!(up2.shape(), (16, 8));
+        assert!(std::sync::Arc::ptr_eq(
+            &up1,
+            &unified.plan_fft_1d(16).unwrap()
+        ));
 
-    let _ = unified.plan_fft_3d(4, 8, 16).unwrap();
-    let _ = unified.plan_rfft_1d(16).unwrap();
-    let _ = unified.plan_rfft_2d(4, 16).unwrap();
-    let _ = unified.plan_rfft_3d(2, 4, 16).unwrap();
-    let _ = unified
-        .plan_dct_1d(8, DctType::Type2, DctNorm::Ortho)
-        .unwrap();
-    let _ = unified
-        .plan_dct_2d(4, 8, DctType::Type2, DctNorm::Ortho)
-        .unwrap();
-    let _ = unified
-        .plan_dst_1d(8, DstType::Type2, DctNorm::Ortho)
-        .unwrap();
-    let _ = unified
-        .plan_dst_2d(4, 8, DstType::Type2, DctNorm::Ortho)
-        .unwrap();
+        let _ = unified.plan_fft_3d(4, 8, 16).unwrap();
+        let _ = unified.plan_rfft_1d(16).unwrap();
+        let _ = unified.plan_rfft_2d(4, 16).unwrap();
+        let _ = unified.plan_rfft_3d(2, 4, 16).unwrap();
+        let _ = unified
+            .plan_dct_1d(8, DctType::Type2, DctNorm::Ortho)
+            .unwrap();
+        let _ = unified
+            .plan_dct_2d(4, 8, DctType::Type2, DctNorm::Ortho)
+            .unwrap();
+        let _ = unified
+            .plan_dst_1d(8, DstType::Type2, DctNorm::Ortho)
+            .unwrap();
+        let _ = unified
+            .plan_dst_2d(4, 8, DstType::Type2, DctNorm::Ortho)
+            .unwrap();
+    }
 
     // One-shot helpers
     let sample_c = deterministic_complex::<f64>(14);
@@ -534,13 +542,18 @@ fn errors_batch_and_shifts_behave_as_documented() {
         Err(FftError::LengthMismatch { .. })
     ));
 
-    let rp1 = unified.plan_rfft_1d(128).unwrap();
-    let rp2 = unified.plan_rfft_1d(128).unwrap();
-    assert!(std::sync::Arc::ptr_eq(&rp1, &rp2));
+    #[cfg(feature = "std")]
+    {
+        let unified = Planner::<f64>::new();
+        let rp1 = unified.plan_rfft_1d(128).unwrap();
+        let rp2 = unified.plan_rfft_1d(128).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&rp1, &rp2));
+    }
 
+    let p64 = FftPlan::<f64>::new(64).unwrap();
     let x = deterministic_complex::<f64>(64);
-    let fwd = p1.forward(&x).unwrap();
-    let back = p1.inverse_normalized(&fwd).unwrap();
+    let fwd = p64.forward(&x).unwrap();
+    let back = p64.inverse_normalized(&fwd).unwrap();
     for (a, b) in x.iter().zip(back.iter()) {
         assert!((a.re - b.re).abs() < 1e-12 && (a.im - b.im).abs() < 1e-12);
     }
@@ -696,7 +709,6 @@ fn strided_batch_and_3d_fft_and_rfft_match_separable_oracles() {
     }
 
     // 2. 3D Complex & Real FFT across trivial axes, odd/prime dims, and smooth dims
-    let planner = Planner::<f64>::new();
     for &(d0, d1, d2) in &[
         (1, 4, 5),
         (4, 1, 5),
@@ -705,7 +717,7 @@ fn strided_batch_and_3d_fft_and_rfft_match_separable_oracles() {
         (4, 8, 6),
         (6, 9, 10),
     ] {
-        let p3d = planner.plan_fft_3d(d0, d1, d2).unwrap();
+        let p3d = FftPlan3D::<f64>::new(d0, d1, d2).unwrap();
         assert_eq!(p3d.shape(), (d0, d1, d2));
         let total = d0 * d1 * d2;
         let orig = deterministic_complex::<f64>(total);
@@ -759,7 +771,7 @@ fn strided_batch_and_3d_fft_and_rfft_match_separable_oracles() {
         let full_real_in: Vec<Complex64> = real.iter().map(|&v| Complex64::new(v, 0.0)).collect();
         let full_spec = p3d.forward(&full_real_in).unwrap();
 
-        let rp3d = planner.plan_rfft_3d(d0, d1, d2).unwrap();
+        let rp3d = RfftPlan3D::<f64>::new(d0, d1, d2).unwrap();
         let rspec = rp3d.forward(&real).unwrap();
         let sc = d2 / 2 + 1;
 

@@ -1,5 +1,7 @@
 //! Phase unwrapping (radians & degrees) and group delay computation.
 
+use alloc::vec::Vec;
+
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 
@@ -44,7 +46,7 @@ fn unwrap_with_period<F: Float>(phase: &mut [F], period_f64: f64) {
 /// Unwrap a radian phase sequence in place by adding multiples of `2 * pi`
 /// whenever adjacent steps jump by more than `pi`.
 pub fn unwrap_phase_in_place<F: Float>(phase_rad: &mut [F]) {
-    unwrap_with_period(phase_rad, std::f64::consts::TAU);
+    unwrap_with_period(phase_rad, core::f64::consts::TAU);
 }
 
 /// Return an unwrapped copy of a radian phase sequence.
@@ -140,7 +142,7 @@ pub fn group_delay_hz<F: Float>(
     unwrapped_phase_rad: &[F],
 ) -> Result<Vec<F>, SpectralError> {
     let mut tau = group_delay(freqs_hz, unwrapped_phase_rad)?;
-    let inv_tau = F::from_f64(1.0 / std::f64::consts::TAU);
+    let inv_tau = F::from_f64(1.0 / core::f64::consts::TAU);
 
     for t in &mut tau {
         *t *= inv_tau;

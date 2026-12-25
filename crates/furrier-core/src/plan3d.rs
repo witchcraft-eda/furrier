@@ -1,6 +1,8 @@
 //! 3D complex-to-complex and real-to-complex FFT plans over row-major `(d0, d1, d2)` volumes.
 
-use std::sync::Arc;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use broomstick_complex::Complex;
 use broomstick_core::Float;

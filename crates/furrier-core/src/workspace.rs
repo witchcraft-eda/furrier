@@ -1,6 +1,6 @@
 //! Reusable, monotonically growing scratch workspace for zero-allocation FFT execution.
 
-use std::fmt;
+use core::fmt;
 
 use dyn_stack::{MemBuffer, MemStack, StackReq};
 

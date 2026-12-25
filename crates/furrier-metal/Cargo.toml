@@ -14,8 +14,8 @@ description = "Apple Silicon Metal GPU FP32 and double-single (f64) 1D, batched,
 all-features = true
 
 [dependencies]
-broomstick-core.workspace = true
+broomstick-core = { workspace = true, features = ["std"] }
 broomstick-complex.workspace = true
-furrier-core.workspace = true
+furrier-core = { workspace = true, features = ["std"] }
 gemmstone-metal.workspace = true
-thiserror.workspace = true
+thiserror = { workspace = true, features = ["std"] }

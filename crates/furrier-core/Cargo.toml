@@ -14,7 +14,8 @@ description = "Core 1D/2D/3D complex, real, and DCT/DST FFT plans with mixed-rad
 all-features = true
 
 [features]
-default = ["simd"]
+default = ["std", "simd"]
+std = ["broomstick-core/std", "dyn-stack/std", "thiserror/std", "serde?/std"]
 simd = []
 serde = ["dep:serde", "broomstick-complex/serde"]
 
