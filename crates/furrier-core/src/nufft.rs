@@ -699,6 +699,42 @@ impl<F: Float> NufftPlan1D<F> {
         }
     }
 
+    /// Internal single-point SIMD spread onto two disjoint periodic halves
+    /// (`first` covering `[first_offset .. nf]` and `second` covering `[0 .. second.len()]`).
+    ///
+    /// Used by `furrier-parallel` for 100% safe lock-free two-color stripe spreading.
+    #[doc(hidden)]
+    #[inline]
+    pub fn spread_point_into_pair(
+        &self,
+        first: &mut [Complex<F>],
+        first_offset: usize,
+        second: &mut [Complex<F>],
+        x: F,
+        c: Complex<F>,
+    ) {
+        let nf = self.grid_len;
+        let w = self.kernel_width;
+        let half_w = 0.5 * (w as f64);
+        let inv_half_w = 2.0 / (w as f64);
+        let inv_h = (nf as f64) / TAU;
+
+        let mut weights = [F::ZERO; MAX_ES_WIDTH];
+        let u = fold_to_grid_finite(x.to_f64(), nf, inv_h);
+        let start = eval_axis_support(u, nf, w, half_w, inv_half_w, self.beta, &mut weights);
+
+        debug_assert!(start >= first_offset);
+        let local = start - first_offset;
+
+        if local + w <= first.len() {
+            spread_complex_row(&mut first[local..local + w], c, &weights[..w]);
+        } else {
+            let n1 = first.len() - local;
+            spread_complex_row(&mut first[local..], c, &weights[..n1]);
+            spread_complex_row(&mut second[..w - n1], c, &weights[n1..w]);
+        }
+    }
+
     /// Internal single-point SIMD spread onto `grid` (for `furrier-parallel`).
     #[doc(hidden)]
     #[inline]
@@ -1276,6 +1312,63 @@ impl<F: Float> NufftPlan2D<F> {
             (i0 + (self.nf0 as isize)) as usize
         } else {
             i0 as usize
+        }
+    }
+
+    /// Internal single-point 2D SIMD spread onto two disjoint row-slab halves
+    /// (`first` covering rows `[first_row_offset .. first_row_offset + first_rows]` and
+    /// `second` covering wrapped rows `[0 .. second_rows]`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn spread_point_into_pair(
+        &self,
+        first: &mut [Complex<F>],
+        first_row_offset: usize,
+        second: &mut [Complex<F>],
+        x: F,
+        y: F,
+        c: Complex<F>,
+    ) {
+        let w = self.kernel_width;
+        let half_w = 0.5 * (w as f64);
+        let inv_half_w = 2.0 / (w as f64);
+        let inv_h0 = (self.nf0 as f64) / TAU;
+        let inv_h1 = (self.nf1 as f64) / TAU;
+
+        let mut w0 = [F::ZERO; MAX_ES_WIDTH];
+        let mut w1 = [F::ZERO; MAX_ES_WIDTH];
+
+        let u0 = fold_to_grid_finite(x.to_f64(), self.nf0, inv_h0);
+        let u1 = fold_to_grid_finite(y.to_f64(), self.nf1, inv_h1);
+
+        let mut r = eval_axis_support(u0, self.nf0, w, half_w, inv_half_w, self.beta, &mut w0);
+        let start1 = eval_axis_support(u1, self.nf1, w, half_w, inv_half_w, self.beta, &mut w1);
+
+        for &wt0 in &w0[..w] {
+            let c_row = Complex::new(c.re * wt0, c.im * wt0);
+
+            if r >= first_row_offset {
+                let row_base = (r - first_row_offset) * self.nf1;
+                spread_row_periodic(
+                    &mut first[row_base..row_base + self.nf1],
+                    start1,
+                    c_row,
+                    &w1[..w],
+                );
+            } else {
+                let row_base = r * self.nf1;
+                spread_row_periodic(
+                    &mut second[row_base..row_base + self.nf1],
+                    start1,
+                    c_row,
+                    &w1[..w],
+                );
+            }
+
+            r += 1;
+            if r == self.nf0 {
+                r = 0;
+            }
         }
     }
 
@@ -1954,6 +2047,76 @@ impl<F: Float> NufftPlan3D<F> {
             (i0 + (self.nf0 as isize)) as usize
         } else {
             i0 as usize
+        }
+    }
+
+    /// Internal single-point 3D SIMD spread onto two disjoint plane-slab halves
+    /// (`first` covering planes `[first_plane_offset ..]` and `second` covering wrapped planes `[0 ..]`).
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn spread_point_into_pair(
+        &self,
+        first: &mut [Complex<F>],
+        first_plane_offset: usize,
+        second: &mut [Complex<F>],
+        x: F,
+        y: F,
+        z: F,
+        c: Complex<F>,
+    ) {
+        let w = self.kernel_width;
+        let half_w = 0.5 * (w as f64);
+        let inv_half_w = 2.0 / (w as f64);
+        let inv_h0 = (self.nf0 as f64) / TAU;
+        let inv_h1 = (self.nf1 as f64) / TAU;
+        let inv_h2 = (self.nf2 as f64) / TAU;
+        let plane_stride = self.nf1 * self.nf2;
+
+        let mut w0 = [F::ZERO; MAX_ES_WIDTH];
+        let mut w1 = [F::ZERO; MAX_ES_WIDTH];
+        let mut w2 = [F::ZERO; MAX_ES_WIDTH];
+
+        let u0 = fold_to_grid_finite(x.to_f64(), self.nf0, inv_h0);
+        let u1 = fold_to_grid_finite(y.to_f64(), self.nf1, inv_h1);
+        let u2 = fold_to_grid_finite(z.to_f64(), self.nf2, inv_h2);
+
+        let mut d = eval_axis_support(u0, self.nf0, w, half_w, inv_half_w, self.beta, &mut w0);
+        let start1 = eval_axis_support(u1, self.nf1, w, half_w, inv_half_w, self.beta, &mut w1);
+        let start2 = eval_axis_support(u2, self.nf2, w, half_w, inv_half_w, self.beta, &mut w2);
+
+        for &wt0 in &w0[..w] {
+            let c0 = Complex::new(c.re * wt0, c.im * wt0);
+            let plane = if d >= first_plane_offset {
+                let base = (d - first_plane_offset) * plane_stride;
+                &mut first[base..base + plane_stride]
+            } else {
+                let base = d * plane_stride;
+                &mut second[base..base + plane_stride]
+            };
+
+            let mut r = start1;
+            for &wt1 in &w1[..w] {
+                let c01 = Complex::new(c0.re * wt1, c0.im * wt1);
+                let row_base = r * self.nf2;
+
+                spread_row_periodic(
+                    &mut plane[row_base..row_base + self.nf2],
+                    start2,
+                    c01,
+                    &w2[..w],
+                );
+
+                r += 1;
+                if r == self.nf1 {
+                    r = 0;
+                }
+            }
+
+            d += 1;
+            if d == self.nf0 {
+                d = 0;
+            }
         }
     }
 

@@ -9,10 +9,10 @@ use broomstick_complex::Complex;
 use broomstick_core::Float;
 use broomstick_sum::{Accumulator, Neumaier};
 use dyn_stack::{MemBuffer, MemStack, StackReq};
-use furrier_core::{FftPlan, RfftPlan};
+use furrier_core::{FftPlan, FftWorkspace, RfftPlan};
 
-use crate::SpectralError;
 use crate::window::{Window, WindowCoefficients, WindowSymmetry};
+use crate::{SpectralError, check_stack};
 
 /// Spectral normalization convention.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -830,18 +830,59 @@ impl<F: Float> WelchPlan<F> {
         SegmentPlan::new(&self.rfft, self.opts.sides)
     }
 
-    /// Compute Welch's averaged modified periodogram for real-valued `samples`.
-    pub fn welch(&self, samples: &[F], sample_rate_hz: F) -> Result<PsdReport<F>, SpectralError> {
+    /// Scratch requirement for [`Self::welch_into_with_stack`].
+    #[must_use]
+    pub fn welch_scratch_req(&self) -> StackReq {
+        let seg_plan = self.segment_plan();
+        let bins = seg_plan.bins();
+
+        StackReq::new::<f64>(bins)
+            .and(StackReq::new::<Accumulator<f64, Neumaier>>(bins))
+            .and(segment_power_scratch_req(seg_plan))
+    }
+
+    /// Scratch requirement for [`Self::csd_into_with_stack`], [`Self::coherence_into_with_stack`],
+    /// and [`Self::tfestimate_into_with_stack`].
+    #[must_use]
+    pub fn cross_scratch_req(&self) -> StackReq {
+        let spec_len = self.rfft.spectrum_len();
+
+        StackReq::new::<Complex<F>>(spec_len)
+            .and(StackReq::new::<Complex<F>>(spec_len))
+            .and(StackReq::new::<Accumulator<f64, Neumaier>>(spec_len))
+            .and(StackReq::new::<Accumulator<f64, Neumaier>>(spec_len))
+            .and(StackReq::new::<Accumulator<f64, Neumaier>>(spec_len))
+            .and(StackReq::new::<Accumulator<f64, Neumaier>>(spec_len))
+            .and(StackReq::new::<F>(self.nfft))
+            .and(self.rfft.forward_scratch_req())
+    }
+
+    /// Compute Welch's PSD values directly into `out_values` (length [`Self::bins`]) using
+    /// caller-owned scratch with zero heap allocations, returning the number of averaged segments.
+    pub fn welch_into_with_stack(
+        &self,
+        samples: &[F],
+        sample_rate_hz: F,
+        out_values: &mut [F],
+        stack: &mut MemStack,
+    ) -> Result<usize, SpectralError> {
         let (n_seg, _, _, n_segments) =
             validate_welch_input(samples.len(), sample_rate_hz, self.opts)?;
 
         let seg_plan = self.segment_plan();
         let bins = seg_plan.bins();
-        let req = segment_power_scratch_req(seg_plan);
-        let mut mem = MemBuffer::new(req);
-        let mut seg_buf = vec![0.0_f64; bins];
-        let mut accum: Vec<Accumulator<f64, Neumaier>> =
-            (0..bins).map(|_| Accumulator::new()).collect();
+
+        if out_values.len() != bins {
+            return Err(SpectralError::LengthMismatch {
+                expected: bins,
+                actual: out_values.len(),
+            });
+        }
+
+        check_stack(stack, self.welch_scratch_req())?;
+
+        let (mut seg_buf, rest) = stack.make_with(bins, |_| 0.0_f64);
+        let (mut accum, rest) = rest.make_with(bins, |_| Accumulator::<f64, Neumaier>::new());
 
         for s in 0..n_segments {
             let start = s * self.step;
@@ -850,7 +891,7 @@ impl<F: Float> WelchPlan<F> {
                 &self.window,
                 self.opts.detrend,
                 seg_plan,
-                MemStack::new(&mut mem),
+                rest,
                 &mut seg_buf,
             )?;
 
@@ -866,13 +907,43 @@ impl<F: Float> WelchPlan<F> {
         };
         let inv_scale = 1.0 / (norm * (n_segments as f64));
 
-        let values: Vec<F> = accum
-            .into_iter()
-            .map(|acc| F::from_f64(acc.total() * inv_scale))
-            .collect();
+        for (dst, acc) in out_values.iter_mut().zip(accum.iter()) {
+            *dst = F::from_f64(acc.total() * inv_scale);
+        }
+
+        Ok(n_segments)
+    }
+
+    /// Compute Welch's PSD values directly into `out_values` reusing a growable [`FftWorkspace`]
+    /// with zero warm heap allocations.
+    #[inline]
+    pub fn welch_into_with(
+        &self,
+        samples: &[F],
+        sample_rate_hz: F,
+        out_values: &mut [F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<usize, SpectralError> {
+        let stack = workspace.stack_for(self.welch_scratch_req());
+        self.welch_into_with_stack(samples, sample_rate_hz, out_values, stack)
+    }
+
+    /// Compute Welch's averaged modified periodogram for real-valued `samples`.
+    pub fn welch(&self, samples: &[F], sample_rate_hz: F) -> Result<PsdReport<F>, SpectralError> {
+        let bins = self.bins();
+        let mut values = vec![F::ZERO; bins];
+        let mut mem = MemBuffer::new(self.welch_scratch_req());
+        let n_segments = self.welch_into_with_stack(
+            samples,
+            sample_rate_hz,
+            &mut values,
+            MemStack::new(&mut mem),
+        )?;
+
+        let fs = sample_rate_hz.to_f64();
         let freqs = build_psd_freqs(self.nfft, sample_rate_hz, self.opts.sides);
         let df = fs / (self.nfft as f64);
-        let df_win = fs / (n_seg as f64);
+        let df_win = fs / (self.opts.segment_len as f64);
 
         Ok(PsdReport {
             freqs,
@@ -886,13 +957,22 @@ impl<F: Float> WelchPlan<F> {
         })
     }
 
-    #[allow(clippy::type_complexity)]
-    fn accumulate_cross(
+    /// Accumulate one-sided `P_xx`, `P_yy`, `Re(P_xy)`, `Im(P_xy)` on `stack` with zero heap
+    /// allocations and pass the accumulated slices to `finish`.
+    fn with_cross_accum_on_stack<R>(
         &self,
         x: &[F],
         y: &[F],
         sample_rate_hz: F,
-    ) -> Result<(Vec<f64>, Vec<f64>, Vec<(f64, f64)>, usize), SpectralError> {
+        stack: &mut MemStack,
+        finish: impl FnOnce(
+            &[Accumulator<f64, Neumaier>],
+            &[Accumulator<f64, Neumaier>],
+            &[Accumulator<f64, Neumaier>],
+            &[Accumulator<f64, Neumaier>],
+            usize,
+        ) -> R,
+    ) -> Result<R, SpectralError> {
         if x.len() != y.len() {
             return Err(SpectralError::LengthMismatch {
                 expected: x.len(),
@@ -901,22 +981,17 @@ impl<F: Float> WelchPlan<F> {
         }
 
         let (n_seg, _, _, n_segments) = validate_welch_input(x.len(), sample_rate_hz, self.opts)?;
+        check_stack(stack, self.cross_scratch_req())?;
 
         let spec_len = self.rfft.spectrum_len();
-        let bins = self.bins();
-        let inner_req = StackReq::new::<F>(self.nfft).and(self.rfft.forward_scratch_req());
-        let mut mem = MemBuffer::new(inner_req);
-        let mut sx = vec![Complex::new(F::ZERO, F::ZERO); spec_len];
-        let mut sy = vec![Complex::new(F::ZERO, F::ZERO); spec_len];
-
-        let mut pxx_acc: Vec<Accumulator<f64, Neumaier>> =
-            (0..spec_len).map(|_| Accumulator::new()).collect();
-        let mut pyy_acc: Vec<Accumulator<f64, Neumaier>> =
-            (0..spec_len).map(|_| Accumulator::new()).collect();
-        let mut pxy_re_acc: Vec<Accumulator<f64, Neumaier>> =
-            (0..spec_len).map(|_| Accumulator::new()).collect();
-        let mut pxy_im_acc: Vec<Accumulator<f64, Neumaier>> =
-            (0..spec_len).map(|_| Accumulator::new()).collect();
+        let (mut sx, rest) = stack.make_with(spec_len, |_| Complex::new(F::ZERO, F::ZERO));
+        let (mut sy, rest) = rest.make_with(spec_len, |_| Complex::new(F::ZERO, F::ZERO));
+        let (mut pxx_acc, rest) = rest.make_with(spec_len, |_| Accumulator::<f64, Neumaier>::new());
+        let (mut pyy_acc, rest) = rest.make_with(spec_len, |_| Accumulator::<f64, Neumaier>::new());
+        let (mut pxy_re_acc, rest) =
+            rest.make_with(spec_len, |_| Accumulator::<f64, Neumaier>::new());
+        let (mut pxy_im_acc, rest) =
+            rest.make_with(spec_len, |_| Accumulator::<f64, Neumaier>::new());
 
         let one_sided = self.opts.sides == SpectrumSides::OneSided;
         let even = self.nfft.is_multiple_of(2);
@@ -928,7 +1003,7 @@ impl<F: Float> WelchPlan<F> {
                 &self.window,
                 self.opts.detrend,
                 &self.rfft,
-                MemStack::new(&mut mem),
+                rest,
                 &mut sx,
             )?;
             transform_real_segment(
@@ -936,7 +1011,7 @@ impl<F: Float> WelchPlan<F> {
                 &self.window,
                 self.opts.detrend,
                 &self.rfft,
-                MemStack::new(&mut mem),
+                rest,
                 &mut sy,
             )?;
 
@@ -960,50 +1035,85 @@ impl<F: Float> WelchPlan<F> {
             }
         }
 
-        let mut pxx: Vec<f64> = Vec::with_capacity(bins);
-        pxx.extend(pxx_acc.into_iter().map(Accumulator::total));
-        let mut pyy: Vec<f64> = Vec::with_capacity(bins);
-        pyy.extend(pyy_acc.into_iter().map(Accumulator::total));
-        let mut pxy: Vec<(f64, f64)> = Vec::with_capacity(bins);
-        pxy.extend(
-            pxy_re_acc
-                .into_iter()
-                .zip(pxy_im_acc)
-                .map(|(r, i)| (r.total(), i.total())),
-        );
-
-        if !one_sided {
-            pxx.resize(bins, 0.0);
-            pyy.resize(bins, 0.0);
-            pxy.resize(bins, (0.0, 0.0));
-
-            let mirror_end = self.nfft.div_ceil(2);
-            for k in 1..mirror_end {
-                let m = self.nfft - k;
-                pxx[m] = pxx[k];
-                pyy[m] = pyy[k];
-                pxy[m] = (pxy[k].0, -pxy[k].1);
-            }
-        }
-
-        Ok((pxx, pyy, pxy, n_segments))
+        Ok(finish(
+            &pxx_acc,
+            &pyy_acc,
+            &pxy_re_acc,
+            &pxy_im_acc,
+            n_segments,
+        ))
     }
 
-    /// Estimate cross-spectral density `P_xy(f) = E[conj(X(f)) * Y(f)]`.
-    pub fn csd(&self, x: &[F], y: &[F], sample_rate_hz: F) -> Result<CsdReport<F>, SpectralError> {
-        let (_, _, pxy, n_segments) = self.accumulate_cross(x, y, sample_rate_hz)?;
+    /// Estimate cross-spectral density `P_xy(f)` directly into `out_values` (length [`Self::bins`])
+    /// using caller scratch with zero heap allocations, returning the number of segments averaged.
+    pub fn csd_into_with_stack(
+        &self,
+        x: &[F],
+        y: &[F],
+        sample_rate_hz: F,
+        out_values: &mut [Complex<F>],
+        stack: &mut MemStack,
+    ) -> Result<usize, SpectralError> {
+        let bins = self.bins();
+        if out_values.len() != bins {
+            return Err(SpectralError::LengthMismatch {
+                expected: bins,
+                actual: out_values.len(),
+            });
+        }
 
+        let spec_len = self.rfft.spectrum_len();
+        let one_sided = self.opts.sides == SpectrumSides::OneSided;
         let fs = sample_rate_hz.to_f64();
         let norm = match self.opts.scaling {
             SpectrumScaling::Density => fs * self.window.power_sum(),
             SpectrumScaling::Power => self.window.sum() * self.window.sum(),
         };
-        let inv_scale = 1.0 / (norm * (n_segments as f64));
 
-        let values: Vec<Complex<F>> = pxy
-            .into_iter()
-            .map(|(re, im)| Complex::new(F::from_f64(re * inv_scale), F::from_f64(im * inv_scale)))
-            .collect();
+        self.with_cross_accum_on_stack(x, y, sample_rate_hz, stack, |_, _, re, im, n_segments| {
+            let inv_scale = 1.0 / (norm * (n_segments as f64));
+
+            for k in 0..spec_len {
+                out_values[k] = Complex::new(
+                    F::from_f64(re[k].total() * inv_scale),
+                    F::from_f64(im[k].total() * inv_scale),
+                );
+            }
+
+            if !one_sided {
+                let mirror_end = self.nfft.div_ceil(2);
+                for k in 1..mirror_end {
+                    let v = out_values[k];
+                    out_values[self.nfft - k] = Complex::new(v.re, -v.im);
+                }
+            }
+
+            n_segments
+        })
+    }
+
+    /// Estimate cross-spectral density `P_xy(f)` directly into `out_values` reusing [`FftWorkspace`].
+    #[inline]
+    pub fn csd_into_with(
+        &self,
+        x: &[F],
+        y: &[F],
+        sample_rate_hz: F,
+        out_values: &mut [Complex<F>],
+        workspace: &mut FftWorkspace,
+    ) -> Result<usize, SpectralError> {
+        let stack = workspace.stack_for(self.cross_scratch_req());
+        self.csd_into_with_stack(x, y, sample_rate_hz, out_values, stack)
+    }
+
+    /// Estimate cross-spectral density `P_xy(f) = E[conj(X(f)) * Y(f)]`.
+    pub fn csd(&self, x: &[F], y: &[F], sample_rate_hz: F) -> Result<CsdReport<F>, SpectralError> {
+        let mut values = vec![Complex::new(F::ZERO, F::ZERO); self.bins()];
+        let mut mem = MemBuffer::new(self.cross_scratch_req());
+        let n_segments =
+            self.csd_into_with_stack(x, y, sample_rate_hz, &mut values, MemStack::new(&mut mem))?;
+
+        let fs = sample_rate_hz.to_f64();
         let freqs = build_psd_freqs(self.nfft, sample_rate_hz, self.opts.sides);
         let df = fs / (self.nfft as f64);
         let df_win = fs / (self.opts.segment_len as f64);
@@ -1017,6 +1127,73 @@ impl<F: Float> WelchPlan<F> {
         })
     }
 
+    /// Estimate magnitude-squared coherence `C_xy(f)` directly into `out_values` (length
+    /// [`Self::bins`]) using caller scratch with zero heap allocations.
+    pub fn coherence_into_with_stack(
+        &self,
+        x: &[F],
+        y: &[F],
+        sample_rate_hz: F,
+        out_values: &mut [F],
+        stack: &mut MemStack,
+    ) -> Result<usize, SpectralError> {
+        let bins = self.bins();
+        if out_values.len() != bins {
+            return Err(SpectralError::LengthMismatch {
+                expected: bins,
+                actual: out_values.len(),
+            });
+        }
+
+        let spec_len = self.rfft.spectrum_len();
+        let one_sided = self.opts.sides == SpectrumSides::OneSided;
+
+        self.with_cross_accum_on_stack(
+            x,
+            y,
+            sample_rate_hz,
+            stack,
+            |pxx, pyy, re, im, n_segments| {
+                for k in 0..spec_len {
+                    let xx = pxx[k].total();
+                    let yy = pyy[k].total();
+                    let r = re[k].total();
+                    let i = im[k].total();
+                    let denom = xx * yy;
+
+                    out_values[k] = if denom > 0.0 {
+                        F::from_f64(((r * r + i * i) / denom).clamp(0.0, 1.0))
+                    } else {
+                        F::ZERO
+                    };
+                }
+
+                if !one_sided {
+                    let mirror_end = self.nfft.div_ceil(2);
+                    for k in 1..mirror_end {
+                        out_values[self.nfft - k] = out_values[k];
+                    }
+                }
+
+                n_segments
+            },
+        )
+    }
+
+    /// Estimate magnitude-squared coherence directly into `out_values` reusing [`FftWorkspace`].
+    #[inline]
+    pub fn coherence_into_with(
+        &self,
+        x: &[F],
+        y: &[F],
+        sample_rate_hz: F,
+        out_values: &mut [F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<usize, SpectralError> {
+        let stack = workspace.stack_for(self.cross_scratch_req());
+        self.coherence_into_with_stack(x, y, sample_rate_hz, out_values, stack)
+    }
+
     /// Estimate magnitude-squared coherence `C_xy(f) = |P_xy(f)|^2 / (P_xx(f) * P_yy(f))` in `[0, 1]`.
     pub fn coherence(
         &self,
@@ -1024,22 +1201,15 @@ impl<F: Float> WelchPlan<F> {
         y: &[F],
         sample_rate_hz: F,
     ) -> Result<CoherenceReport<F>, SpectralError> {
-        let (pxx, pyy, pxy, n_segments) = self.accumulate_cross(x, y, sample_rate_hz)?;
-
-        let values: Vec<F> = pxx
-            .iter()
-            .zip(pyy.iter())
-            .zip(pxy.iter())
-            .map(|((&xx, &yy), &(re, im))| {
-                let denom = xx * yy;
-                if denom > 0.0 {
-                    let c = ((re * re + im * im) / denom).clamp(0.0, 1.0);
-                    F::from_f64(c)
-                } else {
-                    F::ZERO
-                }
-            })
-            .collect();
+        let mut values = vec![F::ZERO; self.bins()];
+        let mut mem = MemBuffer::new(self.cross_scratch_req());
+        let n_segments = self.coherence_into_with_stack(
+            x,
+            y,
+            sample_rate_hz,
+            &mut values,
+            MemStack::new(&mut mem),
+        )?;
 
         let freqs = build_psd_freqs(self.nfft, sample_rate_hz, self.opts.sides);
         let df = sample_rate_hz.to_f64() / (self.nfft as f64);
@@ -1052,6 +1222,91 @@ impl<F: Float> WelchPlan<F> {
         })
     }
 
+    /// Estimate empirical transfer function `H(f) = P_xy(f) / P_xx(f)` and coherence directly
+    /// into caller-owned slices with zero heap allocations.
+    pub fn tfestimate_into_with_stack(
+        &self,
+        x: &[F],
+        y: &[F],
+        sample_rate_hz: F,
+        out_response: &mut [Complex<F>],
+        out_coherence: &mut [F],
+        stack: &mut MemStack,
+    ) -> Result<usize, SpectralError> {
+        let bins = self.bins();
+        if out_response.len() != bins {
+            return Err(SpectralError::LengthMismatch {
+                expected: bins,
+                actual: out_response.len(),
+            });
+        }
+
+        if out_coherence.len() != bins {
+            return Err(SpectralError::LengthMismatch {
+                expected: bins,
+                actual: out_coherence.len(),
+            });
+        }
+
+        let spec_len = self.rfft.spectrum_len();
+        let one_sided = self.opts.sides == SpectrumSides::OneSided;
+
+        self.with_cross_accum_on_stack(
+            x,
+            y,
+            sample_rate_hz,
+            stack,
+            |pxx, pyy, re, im, n_segments| {
+                for k in 0..spec_len {
+                    let xx = pxx[k].total();
+                    let yy = pyy[k].total();
+                    let r = re[k].total();
+                    let i = im[k].total();
+
+                    out_response[k] = if xx > 0.0 {
+                        Complex::new(F::from_f64(r / xx), F::from_f64(i / xx))
+                    } else {
+                        Complex::new(F::ZERO, F::ZERO)
+                    };
+
+                    let denom = xx * yy;
+                    out_coherence[k] = if denom > 0.0 {
+                        F::from_f64(((r * r + i * i) / denom).clamp(0.0, 1.0))
+                    } else {
+                        F::ZERO
+                    };
+                }
+
+                if !one_sided {
+                    let mirror_end = self.nfft.div_ceil(2);
+                    for k in 1..mirror_end {
+                        let h = out_response[k];
+                        out_response[self.nfft - k] = Complex::new(h.re, -h.im);
+                        out_coherence[self.nfft - k] = out_coherence[k];
+                    }
+                }
+
+                n_segments
+            },
+        )
+    }
+
+    /// Estimate empirical transfer function and coherence directly into caller slices reusing
+    /// [`FftWorkspace`].
+    #[inline]
+    pub fn tfestimate_into_with(
+        &self,
+        x: &[F],
+        y: &[F],
+        sample_rate_hz: F,
+        out_response: &mut [Complex<F>],
+        out_coherence: &mut [F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<usize, SpectralError> {
+        let stack = workspace.stack_for(self.cross_scratch_req());
+        self.tfestimate_into_with_stack(x, y, sample_rate_hz, out_response, out_coherence, stack)
+    }
+
     /// Estimate empirical transfer function `H(f) = P_xy(f) / P_xx(f)` together with
     /// companion magnitude-squared coherence `C_xy(f)`.
     pub fn tfestimate(
@@ -1060,25 +1315,18 @@ impl<F: Float> WelchPlan<F> {
         y: &[F],
         sample_rate_hz: F,
     ) -> Result<TransferFunctionReport<F>, SpectralError> {
-        let (pxx, pyy, pxy, n_segments) = self.accumulate_cross(x, y, sample_rate_hz)?;
-
-        let mut response = Vec::with_capacity(pxx.len());
-        let mut coh = Vec::with_capacity(pxx.len());
-
-        for ((&xx, &yy), &(re, im)) in pxx.iter().zip(pyy.iter()).zip(pxy.iter()) {
-            if xx > 0.0 {
-                response.push(Complex::new(F::from_f64(re / xx), F::from_f64(im / xx)));
-            } else {
-                response.push(Complex::new(F::ZERO, F::ZERO));
-            }
-
-            let denom = xx * yy;
-            if denom > 0.0 {
-                coh.push(F::from_f64(((re * re + im * im) / denom).clamp(0.0, 1.0)));
-            } else {
-                coh.push(F::ZERO);
-            }
-        }
+        let bins = self.bins();
+        let mut response = vec![Complex::new(F::ZERO, F::ZERO); bins];
+        let mut coh = vec![F::ZERO; bins];
+        let mut mem = MemBuffer::new(self.cross_scratch_req());
+        let n_segments = self.tfestimate_into_with_stack(
+            x,
+            y,
+            sample_rate_hz,
+            &mut response,
+            &mut coh,
+            MemStack::new(&mut mem),
+        )?;
 
         let freqs = build_psd_freqs(self.nfft, sample_rate_hz, self.opts.sides);
         let df = sample_rate_hz.to_f64() / (self.nfft as f64);

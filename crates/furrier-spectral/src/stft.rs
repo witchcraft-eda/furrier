@@ -7,11 +7,11 @@ use alloc::vec::Vec;
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use broomstick_views::MatrixView;
-use dyn_stack::{MemBuffer, MemStack};
-use furrier_core::RfftPlan;
+use dyn_stack::{MemBuffer, MemStack, StackReq};
+use furrier_core::{FftWorkspace, RfftPlan};
 
-use crate::SpectralError;
 use crate::window::{Window, WindowCoefficients, WindowSymmetry};
+use crate::{SpectralError, check_stack};
 
 /// Configuration for [`StftPlan`] (`STFT` / `ISTFT`).
 #[non_exhaustive]
@@ -302,6 +302,80 @@ impl<F: Float> StftPlan<F> {
         self.nola_ratio() > 1e-10
     }
 
+    /// Scratch requirement for [`Self::stft_into_with_stack`].
+    #[must_use]
+    pub fn stft_scratch_req(&self) -> StackReq {
+        StackReq::new::<F>(self.nfft).and(self.rfft.forward_scratch_req())
+    }
+
+    /// Compute the forward STFT spectrogram directly into row-major `out_frames`
+    /// (length `self.frame_count(signal.len()) * self.freq_bins()`) using caller-owned scratch
+    /// with zero heap allocations, returning `num_frames`.
+    pub fn stft_into_with_stack(
+        &self,
+        signal: &[F],
+        out_frames: &mut [Complex<F>],
+        stack: &mut MemStack,
+    ) -> Result<usize, SpectralError> {
+        if signal.is_empty() {
+            return Err(SpectralError::InvalidParameter {
+                message: "STFT input signal must be non-empty".into(),
+            });
+        }
+
+        let num_frames = self.frame_count(signal.len());
+        let freq_bins = self.freq_bins();
+        let expected_len = num_frames * freq_bins;
+
+        if out_frames.len() != expected_len {
+            return Err(SpectralError::LengthMismatch {
+                expected: expected_len,
+                actual: out_frames.len(),
+            });
+        }
+
+        check_stack(stack, self.stft_scratch_req())?;
+
+        let win_len = self.opts.window_len;
+        let hop = self.opts.hop_len;
+        let pad = if self.opts.center { win_len / 2 } else { 0 };
+        let w = self.window.as_slice();
+        let (mut frame_buf, rest) = stack.make_with(self.nfft, |_| F::ZERO);
+
+        for f in 0..num_frames {
+            let start = f * hop;
+            frame_buf.fill(F::ZERO);
+
+            for i in 0..win_len {
+                let p_idx = start + i;
+                let sample = if p_idx >= pad && (p_idx - pad) < signal.len() {
+                    signal[p_idx - pad]
+                } else {
+                    F::ZERO
+                };
+                frame_buf[i] = sample * w[i];
+            }
+
+            let out = &mut out_frames[f * freq_bins..(f + 1) * freq_bins];
+            self.rfft.forward_with_stack(&frame_buf, out, rest)?;
+        }
+
+        Ok(num_frames)
+    }
+
+    /// Compute the forward STFT spectrogram into `out_frames` reusing a growable [`FftWorkspace`]
+    /// with zero warm heap allocations.
+    #[inline]
+    pub fn stft_into_with(
+        &self,
+        signal: &[F],
+        out_frames: &mut [Complex<F>],
+        workspace: &mut FftWorkspace,
+    ) -> Result<usize, SpectralError> {
+        let stack = workspace.stack_for(self.stft_scratch_req());
+        self.stft_into_with_stack(signal, out_frames, stack)
+    }
+
     /// Compute the forward Short-Time Fourier Transform of `signal`.
     pub fn stft(&self, signal: &[F], sample_rate_hz: F) -> Result<StftReport<F>, SpectralError> {
         if !sample_rate_hz.is_finite() || sample_rate_hz <= F::ZERO {
@@ -320,36 +394,19 @@ impl<F: Float> StftPlan<F> {
         let hop = self.opts.hop_len;
         let pad = if self.opts.center { win_len / 2 } else { 0 };
         let num_frames = self.frame_count(signal.len());
-
         let freq_bins = self.freq_bins();
+
         let mut frames = vec![Complex::new(F::ZERO, F::ZERO); num_frames * freq_bins];
-        let mut frame_buf = vec![F::ZERO; self.nfft];
-        let mut mem = MemBuffer::new(self.rfft.forward_scratch_req());
-        let w = self.window.as_slice();
-        let mut times = Vec::with_capacity(num_frames);
+        let mut mem = MemBuffer::new(self.stft_scratch_req());
+        self.stft_into_with_stack(signal, &mut frames, MemStack::new(&mut mem))?;
+
         let fs = sample_rate_hz.to_f64();
-
-        for f in 0..num_frames {
-            let start = f * hop;
-            frame_buf.fill(F::ZERO);
-
-            for i in 0..win_len {
-                let p_idx = start + i;
-                let sample = if p_idx >= pad && (p_idx - pad) < signal.len() {
-                    signal[p_idx - pad]
-                } else {
-                    F::ZERO
-                };
-                frame_buf[i] = sample * w[i];
-            }
-
-            let out = &mut frames[f * freq_bins..(f + 1) * freq_bins];
-            self.rfft
-                .forward_with_stack(&frame_buf, out, MemStack::new(&mut mem))?;
-
-            let center_sample = (start as f64) + 0.5 * (win_len as f64) - (pad as f64);
-            times.push(F::from_f64(center_sample / fs));
-        }
+        let times: Vec<F> = (0..num_frames)
+            .map(|f| {
+                let center_sample = ((f * hop) as f64) + 0.5 * (win_len as f64) - (pad as f64);
+                F::from_f64(center_sample / fs)
+            })
+            .collect();
 
         let df = fs / (self.nfft as f64);
         let freqs: Vec<F> = (0..freq_bins)
@@ -364,6 +421,118 @@ impl<F: Float> StftPlan<F> {
             freq_bins,
             signal_len: signal.len(),
         })
+    }
+
+    /// Scratch requirement for [`Self::istft_into_with_stack`] given `num_frames` spectrogram frames.
+    #[must_use]
+    pub fn istft_scratch_req(&self, num_frames: usize) -> StackReq {
+        if num_frames == 0 {
+            return StackReq::EMPTY;
+        }
+
+        let total_padded = (num_frames - 1) * self.opts.hop_len + self.opts.window_len;
+
+        StackReq::new::<f64>(total_padded)
+            .and(StackReq::new::<f64>(total_padded))
+            .and(StackReq::new::<F>(self.nfft))
+            .and(self.rfft.inverse_scratch_req())
+    }
+
+    /// Reconstruct a time-domain signal directly into `out_signal` from row-major `frames`
+    /// (`num_frames * self.freq_bins()`) using caller scratch with zero heap allocations.
+    pub fn istft_into_with_stack(
+        &self,
+        frames: &[Complex<F>],
+        num_frames: usize,
+        out_signal: &mut [F],
+        stack: &mut MemStack,
+    ) -> Result<(), SpectralError> {
+        let freq_bins = self.freq_bins();
+        let expected_frames_len = num_frames * freq_bins;
+
+        if frames.len() != expected_frames_len {
+            return Err(SpectralError::LengthMismatch {
+                expected: expected_frames_len,
+                actual: frames.len(),
+            });
+        }
+
+        if num_frames == 0 {
+            out_signal.fill(F::ZERO);
+            return Ok(());
+        }
+
+        if !self.check_nola() {
+            return Err(SpectralError::InvalidParameter {
+                message: "STFT window and hop_len violate NOLA (zero squared overlap-add envelope)"
+                    .into(),
+            });
+        }
+
+        check_stack(stack, self.istft_scratch_req(num_frames))?;
+
+        let win_len = self.opts.window_len;
+        let hop = self.opts.hop_len;
+        let pad = if self.opts.center { win_len / 2 } else { 0 };
+        let total_padded = (num_frames - 1) * hop + win_len;
+
+        let (mut acc, rest) = stack.make_with(total_padded, |_| 0.0_f64);
+        let (mut norm, rest) = rest.make_with(total_padded, |_| 0.0_f64);
+        let (mut frame_time, fft_stack) = rest.make_with(self.nfft, |_| F::ZERO);
+        let w = self.window.as_slice();
+
+        for f in 0..num_frames {
+            let spec = &frames[f * freq_bins..(f + 1) * freq_bins];
+            self.rfft
+                .inverse_normalized_with_stack(spec, &mut frame_time, fft_stack)?;
+
+            let start = f * hop;
+            for i in 0..win_len {
+                let wi = w[i].to_f64();
+                acc[start + i] += frame_time[i].to_f64() * wi;
+                norm[start + i] += wi * wi;
+            }
+        }
+
+        let max_norm = norm.iter().copied().fold(0.0_f64, f64::max);
+        let floor = max_norm * 1e-12;
+
+        for (a, &n) in acc.iter_mut().zip(norm.iter()) {
+            if n > floor {
+                *a /= n;
+            } else {
+                *a = 0.0;
+            }
+        }
+
+        let target_len = out_signal.len();
+        let end = (pad + target_len).min(total_padded);
+        let copy_start = pad.min(end);
+        let copy_len = end - copy_start;
+
+        for (dst, &v) in out_signal[..copy_len]
+            .iter_mut()
+            .zip(acc[copy_start..end].iter())
+        {
+            *dst = F::from_f64(v);
+        }
+
+        out_signal[copy_len..].fill(F::ZERO);
+        Ok(())
+    }
+
+    /// Reconstruct a time-domain signal directly into `out_signal` reusing a growable
+    /// [`FftWorkspace`] with zero warm heap allocations.
+    #[inline]
+    pub fn istft_into_with(
+        &self,
+        frames: &[Complex<F>],
+        num_frames: usize,
+        out_signal: &mut [F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), SpectralError> {
+        let stack = workspace.stack_for(self.istft_scratch_req(num_frames));
+        self.istft_into_with_stack(frames, num_frames, out_signal, stack)
     }
 
     /// Reconstruct a time-domain signal from `report` via weighted overlap-add (`ISTFT`).
@@ -397,62 +566,15 @@ impl<F: Float> StftPlan<F> {
             return Ok(Vec::new());
         }
 
-        if !self.check_nola() {
-            return Err(SpectralError::InvalidParameter {
-                message: "STFT window and hop_len violate NOLA (zero squared overlap-add envelope)"
-                    .into(),
-            });
-        }
-
-        let win_len = self.opts.window_len;
-        let hop = self.opts.hop_len;
-        let pad = if self.opts.center { win_len / 2 } else { 0 };
-        let total_padded = (report.num_frames - 1) * hop + win_len;
-
-        let mut acc = vec![0.0_f64; total_padded];
-        let mut norm = vec![0.0_f64; total_padded];
-        let mut frame_time = vec![F::ZERO; self.nfft];
-        let mut mem = MemBuffer::new(self.rfft.inverse_scratch_req());
-        let w = self.window.as_slice();
-
-        for f in 0..report.num_frames {
-            let spec = report.frame(f);
-            self.rfft.inverse_normalized_with_stack(
-                spec,
-                &mut frame_time,
-                MemStack::new(&mut mem),
-            )?;
-
-            let start = f * hop;
-            for i in 0..win_len {
-                let wi = w[i].to_f64();
-                acc[start + i] += frame_time[i].to_f64() * wi;
-                norm[start + i] += wi * wi;
-            }
-        }
-
-        let max_norm = norm.iter().copied().fold(0.0_f64, f64::max);
-        let floor = max_norm * 1e-12;
-
-        for (a, &n) in acc.iter_mut().zip(norm.iter()) {
-            if n > floor {
-                *a /= n;
-            } else {
-                *a = 0.0;
-            }
-        }
-
         let target_len = expected_len.unwrap_or(report.signal_len);
-        let end = (pad + target_len).min(total_padded);
-        let mut out = Vec::with_capacity(target_len);
-
-        for &v in &acc[pad.min(end)..end] {
-            out.push(F::from_f64(v));
-        }
-
-        while out.len() < target_len {
-            out.push(F::ZERO);
-        }
+        let mut out = vec![F::ZERO; target_len];
+        let mut mem = MemBuffer::new(self.istft_scratch_req(report.num_frames));
+        self.istft_into_with_stack(
+            &report.frames,
+            report.num_frames,
+            &mut out,
+            MemStack::new(&mut mem),
+        )?;
 
         Ok(out)
     }

@@ -11,15 +11,15 @@ use alloc::vec::Vec;
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use broomstick_sum::{Accumulator, Neumaier};
-use dyn_stack::StackReq;
+use dyn_stack::{MemStack, StackReq};
 use furrier_core::{FftWorkspace, RfftPlan, next_fast_len};
 
-use crate::SpectralError;
 use crate::psd::{
     PsdReport, SpectrumScaling, WelchOptions, WelchPlan, build_psd_freqs, compute_segment_power,
     segment_power_scratch_req,
 };
 use crate::stft::{StftOptions, StftPlan};
+use crate::{SpectralError, check_stack};
 
 // ============================================================================
 // Streaming Welch PSD
@@ -127,9 +127,13 @@ impl<F: Float> StreamingWelch<F> {
         Ok(())
     }
 
-    /// Ingest a chunk of samples, accumulating every newly completed segment and returning
-    /// the number of segments processed during this call.
-    pub fn push(&mut self, samples: &[F]) -> Result<usize, SpectralError> {
+    /// Ingest a chunk of samples using caller-owned `workspace` (zero warm scratch allocations),
+    /// returning the number of segments processed during this call.
+    pub fn push_with_workspace(
+        &mut self,
+        samples: &[F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<usize, SpectralError> {
         if samples.is_empty() {
             return Ok(0);
         }
@@ -137,11 +141,6 @@ impl<F: Float> StreamingWelch<F> {
         let opts = self.plan.options();
         let n_seg = opts.segment_len;
         let step = n_seg - opts.overlap;
-        let seg_plan = self.plan.segment_plan();
-        let req = segment_power_scratch_req(seg_plan);
-
-        // Reuse workspace capacity across all segments processed in this push.
-        let mut ws = FftWorkspace::with_req(req);
 
         let mut processed = 0usize;
         let mut pos = 0usize;
@@ -161,7 +160,7 @@ impl<F: Float> StreamingWelch<F> {
                 // Process segment from `pending`, then shift by `step`.
                 let mut seg = core::mem::take(&mut self.seg_scratch);
                 seg.copy_from_slice(&self.pending[..n_seg]);
-                let res = self.process_segment(&seg, &mut ws);
+                let res = self.process_segment(&seg, workspace);
                 self.seg_scratch = seg;
                 res?;
                 processed += 1;
@@ -177,7 +176,7 @@ impl<F: Float> StreamingWelch<F> {
 
         // Fast zero-copy path directly across the incoming slice.
         while pos + n_seg <= samples.len() {
-            self.process_segment(&samples[pos..pos + n_seg], &mut ws)?;
+            self.process_segment(&samples[pos..pos + n_seg], workspace)?;
             processed += 1;
             pos += step;
         }
@@ -188,6 +187,19 @@ impl<F: Float> StreamingWelch<F> {
         }
 
         Ok(processed)
+    }
+
+    /// Ingest a chunk of samples, accumulating every newly completed segment and returning
+    /// the number of segments processed during this call.
+    pub fn push(&mut self, samples: &[F]) -> Result<usize, SpectralError> {
+        if samples.is_empty() {
+            return Ok(0);
+        }
+
+        let seg_plan = self.plan.segment_plan();
+        let mut ws = FftWorkspace::with_req(segment_power_scratch_req(seg_plan));
+
+        self.push_with_workspace(samples, &mut ws)
     }
 
     /// Compute a non-destructive [`PsdReport`] from the segments accumulated so far.
@@ -516,12 +528,13 @@ impl<F: Float> StreamingIstft<F> {
         self.frames_pushed = 0;
     }
 
-    /// Feed one frequency frame (length [`StftPlan::freq_bins`]) and append newly finalized
-    /// time-domain samples to `out`.
-    pub fn push_frame(
+    /// Feed one frequency frame (length [`StftPlan::freq_bins`]) reusing caller-owned `workspace`
+    /// with zero per-frame FFT scratch allocations, appending newly finalized samples to `out`.
+    pub fn push_frame_with_workspace(
         &mut self,
         frame: &[Complex<F>],
         out: &mut Vec<F>,
+        workspace: &mut FftWorkspace,
     ) -> Result<(), SpectralError> {
         let expected = self.plan.freq_bins();
         if frame.len() != expected {
@@ -536,10 +549,9 @@ impl<F: Float> StreamingIstft<F> {
         let hop = opts.hop_len;
         let w = self.plan.window().as_slice();
 
-        let mut ws = FftWorkspace::with_req(self.plan.rfft().inverse_scratch_req());
         self.plan
             .rfft()
-            .inverse_normalized_with(frame, &mut self.time_buf, &mut ws)?;
+            .inverse_normalized_with(frame, &mut self.time_buf, workspace)?;
 
         for i in 0..win_len {
             let wi = w[i].to_f64();
@@ -570,6 +582,17 @@ impl<F: Float> StreamingIstft<F> {
 
         self.frames_pushed += 1;
         Ok(())
+    }
+
+    /// Feed one frequency frame (length [`StftPlan::freq_bins`]) and append newly finalized
+    /// time-domain samples to `out`.
+    pub fn push_frame(
+        &mut self,
+        frame: &[Complex<F>],
+        out: &mut Vec<F>,
+    ) -> Result<(), SpectralError> {
+        let mut ws = FftWorkspace::with_req(self.plan.rfft().inverse_scratch_req());
+        self.push_frame_with_workspace(frame, out, &mut ws)
     }
 
     /// Flush the remaining overlap-add tail into `out` (trimming trailing center padding when
@@ -756,12 +779,12 @@ impl<F: Float> PartitionedConvolver<F> {
     }
 
     /// Process exactly one block of length `self.block_size()` with zero heap allocations
-    /// using caller-provided `workspace`.
-    pub fn process_block_with(
+    /// using caller-provided [`MemStack`].
+    pub fn process_block_with_stack(
         &mut self,
         input: &[F],
         output: &mut [F],
-        workspace: &mut FftWorkspace,
+        stack: &mut MemStack,
     ) -> Result<(), SpectralError> {
         let b = self.block_size;
         if input.len() != b {
@@ -778,6 +801,8 @@ impl<F: Float> PartitionedConvolver<F> {
             });
         }
 
+        check_stack(stack, self.scratch_req())?;
+
         // Shift previous block into `time_in[0..b]` and copy new block into `time_in[b..2*b]`.
         self.time_in.copy_within(b..2 * b, 0);
         self.time_in[b..2 * b].copy_from_slice(input);
@@ -791,10 +816,10 @@ impl<F: Float> PartitionedConvolver<F> {
         };
 
         let head_off = self.fdl_head * self.spec_len;
-        self.rfft.forward_with(
+        self.rfft.forward_with_stack(
             &self.time_in,
             &mut self.input_fdl[head_off..head_off + self.spec_len],
-            workspace,
+            stack,
         )?;
 
         self.acc_spec.fill(Complex::new(F::ZERO, F::ZERO));
@@ -815,10 +840,23 @@ impl<F: Float> PartitionedConvolver<F> {
         }
 
         self.rfft
-            .inverse_with(&self.acc_spec, &mut self.time_out, workspace)?;
+            .inverse_with_stack(&self.acc_spec, &mut self.time_out, stack)?;
 
         output.copy_from_slice(&self.time_out[b..2 * b]);
         Ok(())
+    }
+
+    /// Process exactly one block of length `self.block_size()` with zero warm heap allocations
+    /// using caller-provided [`FftWorkspace`].
+    #[inline]
+    pub fn process_block_with(
+        &mut self,
+        input: &[F],
+        output: &mut [F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), SpectralError> {
+        let stack = workspace.stack_for(self.scratch_req());
+        self.process_block_with_stack(input, output, stack)
     }
 
     /// Process exactly one block of length `self.block_size()`.

@@ -85,3 +85,23 @@ pub enum SpectralError {
         message: String,
     },
 }
+
+/// Verify that `stack` can satisfy `req`, returning [`furrier_core::FftError::ScratchTooSmall`]
+/// wrapped in [`SpectralError::Fft`] instead of panicking on undersized caller scratch.
+#[inline]
+pub(crate) fn check_stack(
+    stack: &dyn_stack::MemStack,
+    req: dyn_stack::StackReq,
+) -> Result<(), SpectralError> {
+    if stack.can_hold(req) {
+        Ok(())
+    } else {
+        let padding = stack.as_ptr().align_offset(req.align_bytes());
+
+        Err(furrier_core::FftError::ScratchTooSmall {
+            required_bytes: req.size_bytes().saturating_add(padding),
+            available_bytes: stack.len_bytes(),
+        }
+        .into())
+    }
+}

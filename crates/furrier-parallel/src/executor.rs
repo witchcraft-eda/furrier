@@ -2,14 +2,15 @@ use broomstick_complex::Complex;
 use broomstick_core::Float;
 use cauldrun_scheduler::{DispatchOptions, WorkScheduler};
 use furrier_core::{
-    DctPlan, DctPlan2D, Direction, DstPlan, DstPlan2D, FftError, FftPlan, FftPlan2D, FftPlan3D,
-    FftPlanNd, FftWorkspace, Normalization, RfftPlan, RfftPlan2D, RfftPlan3D, RfftPlanNd,
+    CztPlan, DctPlan, DctPlan2D, Direction, DstPlan, DstPlan2D, FftError, FftPlan, FftPlan2D,
+    FftPlan3D, FftPlanNd, FftWorkspace, Normalization, NufftPlan1D, NufftPlan2D, NufftPlan3D,
+    RfftPlan, RfftPlan2D, RfftPlan3D, RfftPlanNd,
 };
 
 use crate::ParallelFftError;
 use crate::batch::{
-    par_dct_batch, par_dst_batch, par_fft_batch, par_ifft_normalized_batch, par_irfft_batch,
-    par_rfft_batch,
+    par_czt_batch, par_czt_real_batch, par_dct_batch, par_dst_batch, par_fft_batch,
+    par_ifft_normalized_batch, par_irfft_batch, par_rfft_batch,
 };
 use crate::fft1d::{
     par_fft_1d, par_fft_1d_with, par_ifft_1d_normalized, par_ifft_1d_normalized_with,
@@ -27,6 +28,10 @@ use crate::grid2d::{
 use crate::grid3d::{
     par_fft_3d, par_fft_3d_with, par_ifft_3d_normalized, par_ifft_3d_normalized_with, par_irfft_3d,
     par_irfft_3d_with, par_rfft_3d, par_rfft_3d_with,
+};
+use crate::nufft::{
+    par_nufft_1d_type1_with, par_nufft_1d_type2_with, par_nufft_2d_type1_with,
+    par_nufft_2d_type2_with, par_nufft_3d_type1_with, par_nufft_3d_type2_with,
 };
 
 /// Unified serial-or-parallel FFT execution strategy.
@@ -1351,6 +1356,328 @@ impl<'a> FftExecutor<'a> {
                 plan,
                 samples,
                 out_specs,
+                options.clone(),
+            ),
+        }
+    }
+
+    /// Execute a contiguous batch of complex Chirp-Z Transforms.
+    pub fn czt_batch<F: Float>(
+        &self,
+        plan: &CztPlan<F>,
+        input: &[Complex<F>],
+        output: &mut [Complex<F>],
+    ) -> Result<(), ParallelFftError> {
+        let mut ws = FftWorkspace::new();
+        self.czt_batch_with(plan, input, output, &mut ws)
+    }
+
+    /// Execute a contiguous batch of complex Chirp-Z Transforms reusing `workspace` in sequential mode.
+    pub fn czt_batch_with<F: Float>(
+        &self,
+        plan: &CztPlan<F>,
+        input: &[Complex<F>],
+        output: &mut [Complex<F>],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                let n = plan.input_len();
+                let m = plan.output_len();
+
+                if !input.len().is_multiple_of(n) {
+                    return Err(FftError::BatchLengthMismatch {
+                        stride: n,
+                        actual: input.len(),
+                    }
+                    .into());
+                }
+
+                let expected = (input.len() / n)
+                    .checked_mul(m)
+                    .ok_or(FftError::SizeOverflow)?;
+                if output.len() != expected {
+                    return Err(FftError::LengthMismatch {
+                        expected,
+                        actual: output.len(),
+                    }
+                    .into());
+                }
+
+                let req = plan.scratch_req();
+                for (inp, out) in input.chunks_exact(n).zip(output.chunks_exact_mut(m)) {
+                    plan.process_with_stack(inp, out, workspace.stack_for(req))?;
+                }
+
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => {
+                par_czt_batch(scheduler, plan, input, output, options.clone())
+            }
+        }
+    }
+
+    /// Execute a contiguous batch of real-input Chirp-Z Transforms.
+    pub fn czt_real_batch<F: Float>(
+        &self,
+        plan: &CztPlan<F>,
+        input: &[F],
+        output: &mut [Complex<F>],
+    ) -> Result<(), ParallelFftError> {
+        let mut ws = FftWorkspace::new();
+        self.czt_real_batch_with(plan, input, output, &mut ws)
+    }
+
+    /// Execute a contiguous batch of real-input Chirp-Z Transforms reusing `workspace` in sequential mode.
+    pub fn czt_real_batch_with<F: Float>(
+        &self,
+        plan: &CztPlan<F>,
+        input: &[F],
+        output: &mut [Complex<F>],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                let n = plan.input_len();
+                let m = plan.output_len();
+
+                if !input.len().is_multiple_of(n) {
+                    return Err(FftError::BatchLengthMismatch {
+                        stride: n,
+                        actual: input.len(),
+                    }
+                    .into());
+                }
+
+                let expected = (input.len() / n)
+                    .checked_mul(m)
+                    .ok_or(FftError::SizeOverflow)?;
+                if output.len() != expected {
+                    return Err(FftError::LengthMismatch {
+                        expected,
+                        actual: output.len(),
+                    }
+                    .into());
+                }
+
+                let req = plan.scratch_req();
+                for (inp, out) in input.chunks_exact(n).zip(output.chunks_exact_mut(m)) {
+                    plan.process_real_with_stack(inp, out, workspace.stack_for(req))?;
+                }
+
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => {
+                par_czt_real_batch(scheduler, plan, input, output, options.clone())
+            }
+        }
+    }
+
+    /// Execute a 1D Type-1 NUFFT reusing `workspace`.
+    pub fn nufft_1d_type1_with<F: Float>(
+        &self,
+        plan: &NufftPlan1D<F>,
+        x: &[F],
+        strengths: &[Complex<F>],
+        output: &mut [Complex<F>],
+        direction: Direction,
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                plan.type1_with(x, strengths, output, direction, workspace)?;
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => par_nufft_1d_type1_with(
+                scheduler,
+                plan,
+                x,
+                strengths,
+                output,
+                direction,
+                workspace,
+                options.clone(),
+            ),
+        }
+    }
+
+    /// Execute a 1D Type-2 NUFFT reusing `workspace`.
+    pub fn nufft_1d_type2_with<F: Float>(
+        &self,
+        plan: &NufftPlan1D<F>,
+        x: &[F],
+        modes: &[Complex<F>],
+        output: &mut [Complex<F>],
+        direction: Direction,
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                plan.type2_with(x, modes, output, direction, workspace)?;
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => par_nufft_1d_type2_with(
+                scheduler,
+                plan,
+                x,
+                modes,
+                output,
+                direction,
+                workspace,
+                options.clone(),
+            ),
+        }
+    }
+
+    /// Execute a 2D Type-1 NUFFT reusing `workspace`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nufft_2d_type1_with<F: Float>(
+        &self,
+        plan: &NufftPlan2D<F>,
+        x: &[F],
+        y: &[F],
+        strengths: &[Complex<F>],
+        output: &mut [Complex<F>],
+        direction: Direction,
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                plan.type1_with(x, y, strengths, output, direction, workspace)?;
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => par_nufft_2d_type1_with(
+                scheduler,
+                plan,
+                x,
+                y,
+                strengths,
+                output,
+                direction,
+                workspace,
+                options.clone(),
+            ),
+        }
+    }
+
+    /// Execute a 2D Type-2 NUFFT reusing `workspace`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nufft_2d_type2_with<F: Float>(
+        &self,
+        plan: &NufftPlan2D<F>,
+        x: &[F],
+        y: &[F],
+        modes: &[Complex<F>],
+        output: &mut [Complex<F>],
+        direction: Direction,
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                plan.type2_with(x, y, modes, output, direction, workspace)?;
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => par_nufft_2d_type2_with(
+                scheduler,
+                plan,
+                x,
+                y,
+                modes,
+                output,
+                direction,
+                workspace,
+                options.clone(),
+            ),
+        }
+    }
+
+    /// Execute a 3D Type-1 NUFFT reusing `workspace`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nufft_3d_type1_with<F: Float>(
+        &self,
+        plan: &NufftPlan3D<F>,
+        x: &[F],
+        y: &[F],
+        z: &[F],
+        strengths: &[Complex<F>],
+        output: &mut [Complex<F>],
+        direction: Direction,
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                plan.type1_with(x, y, z, strengths, output, direction, workspace)?;
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => par_nufft_3d_type1_with(
+                scheduler,
+                plan,
+                x,
+                y,
+                z,
+                strengths,
+                output,
+                direction,
+                workspace,
+                options.clone(),
+            ),
+        }
+    }
+
+    /// Execute a 3D Type-2 NUFFT reusing `workspace`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nufft_3d_type2_with<F: Float>(
+        &self,
+        plan: &NufftPlan3D<F>,
+        x: &[F],
+        y: &[F],
+        z: &[F],
+        modes: &[Complex<F>],
+        output: &mut [Complex<F>],
+        direction: Direction,
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), ParallelFftError> {
+        match self {
+            Self::Seq => {
+                plan.type2_with(x, y, z, modes, output, direction, workspace)?;
+                Ok(())
+            }
+            Self::Parallel { scheduler, options } => par_nufft_3d_type2_with(
+                scheduler,
+                plan,
+                x,
+                y,
+                z,
+                modes,
+                output,
+                direction,
+                workspace,
+                options.clone(),
+            ),
+        }
+    }
+
+    /// Execute a 2D linear FFT convolution either sequentially or in parallel.
+    #[cfg(feature = "spectral")]
+    pub fn convolve_fft_2d<F: Float>(
+        &self,
+        a: &[F],
+        a_shape: (usize, usize),
+        b: &[F],
+        b_shape: (usize, usize),
+        mode: furrier_spectral::ConvolveMode,
+    ) -> Result<(Vec<F>, (usize, usize)), ParallelFftError> {
+        match self {
+            Self::Seq => Ok(furrier_spectral::convolve_fft_2d(
+                a, a_shape, b, b_shape, mode,
+            )?),
+            Self::Parallel { scheduler, options } => crate::spectral::par_convolve_fft_2d(
+                scheduler,
+                a,
+                a_shape,
+                b,
+                b_shape,
+                mode,
                 options.clone(),
             ),
         }

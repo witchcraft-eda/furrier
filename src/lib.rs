@@ -114,15 +114,15 @@ pub mod prelude {
 
     #[cfg(feature = "parallel")]
     pub use crate::parallel::{
-        DispatchOptions, FftExecutor, WorkScheduler, par_dct_2d, par_dct_2d_in_place,
-        par_dct_2d_in_place_with, par_dct_2d_in_place_with_stack, par_dct_2d_scratch_req,
-        par_dct_2d_with, par_dct_2d_with_stack, par_dct_batch, par_dst_2d, par_dst_2d_in_place,
-        par_dst_2d_in_place_with, par_dst_2d_in_place_with_stack, par_dst_2d_scratch_req,
-        par_dst_2d_with, par_dst_2d_with_stack, par_dst_batch, par_fft_1d, par_fft_1d_scratch_req,
-        par_fft_1d_with, par_fft_1d_with_stack, par_fft_2d, par_fft_2d_scratch_req,
-        par_fft_2d_with, par_fft_2d_with_stack, par_fft_3d, par_fft_3d_scratch_req,
-        par_fft_3d_with, par_fft_3d_with_stack, par_fft_batch, par_fft_nd, par_fft_nd_scratch_req,
-        par_fft_nd_with, par_fft_nd_with_stack, par_ifft_1d_normalized,
+        DispatchOptions, FftExecutor, WorkScheduler, par_czt_batch, par_czt_real_batch, par_dct_2d,
+        par_dct_2d_in_place, par_dct_2d_in_place_with, par_dct_2d_in_place_with_stack,
+        par_dct_2d_scratch_req, par_dct_2d_with, par_dct_2d_with_stack, par_dct_batch, par_dst_2d,
+        par_dst_2d_in_place, par_dst_2d_in_place_with, par_dst_2d_in_place_with_stack,
+        par_dst_2d_scratch_req, par_dst_2d_with, par_dst_2d_with_stack, par_dst_batch, par_fft_1d,
+        par_fft_1d_scratch_req, par_fft_1d_with, par_fft_1d_with_stack, par_fft_2d,
+        par_fft_2d_scratch_req, par_fft_2d_with, par_fft_2d_with_stack, par_fft_3d,
+        par_fft_3d_scratch_req, par_fft_3d_with, par_fft_3d_with_stack, par_fft_batch, par_fft_nd,
+        par_fft_nd_scratch_req, par_fft_nd_with, par_fft_nd_with_stack, par_ifft_1d_normalized,
         par_ifft_1d_normalized_with, par_ifft_1d_normalized_with_stack, par_ifft_2d_normalized,
         par_ifft_2d_normalized_with, par_ifft_2d_normalized_with_stack, par_ifft_3d_normalized,
         par_ifft_3d_normalized_with, par_ifft_3d_normalized_with_stack, par_ifft_nd_normalized,
@@ -130,7 +130,10 @@ pub mod prelude {
         par_irfft_2d, par_irfft_2d_scratch_req, par_irfft_2d_with, par_irfft_2d_with_stack,
         par_irfft_3d, par_irfft_3d_scratch_req, par_irfft_3d_with, par_irfft_3d_with_stack,
         par_irfft_batch, par_irfft_nd, par_irfft_nd_scratch_req, par_irfft_nd_with,
-        par_irfft_nd_with_stack, par_rfft_2d, par_rfft_2d_scratch_req, par_rfft_2d_with,
+        par_irfft_nd_with_stack, par_nufft_1d_type1, par_nufft_1d_type1_with, par_nufft_1d_type2,
+        par_nufft_1d_type2_with, par_nufft_2d_type1, par_nufft_2d_type1_with, par_nufft_2d_type2,
+        par_nufft_2d_type2_with, par_nufft_3d_type1, par_nufft_3d_type1_with, par_nufft_3d_type2,
+        par_nufft_3d_type2_with, par_rfft_2d, par_rfft_2d_scratch_req, par_rfft_2d_with,
         par_rfft_2d_with_stack, par_rfft_3d, par_rfft_3d_scratch_req, par_rfft_3d_with,
         par_rfft_3d_with_stack, par_rfft_batch, par_rfft_nd, par_rfft_nd_scratch_req,
         par_rfft_nd_with, par_rfft_nd_with_stack,
@@ -138,7 +141,7 @@ pub mod prelude {
 
     #[cfg(all(feature = "parallel", feature = "spectral"))]
     pub use crate::parallel::{
-        par_coherence, par_csd, par_stft, par_tfestimate, par_torus_fft_batch,
+        par_coherence, par_convolve_fft_2d, par_csd, par_stft, par_tfestimate, par_torus_fft_batch,
         par_torus_ifft_batch, par_torus_nd_fft_batch, par_torus_nd_ifft_batch, par_welch,
     };
 

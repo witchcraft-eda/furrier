@@ -719,3 +719,304 @@ fn parallel_batched_torus_and_nd_torus_match_serial() {
         assert!((a.re - c.re).abs() < 1e-13 && (a.im - c.im).abs() < 1e-13);
     }
 }
+
+#[test]
+fn parallel_nufft_1d_2d_3d_and_czt_batch_match_serial() {
+    use furrier_core::{CztPlan, NufftOptions, NufftPlan1D, NufftPlan2D, NufftPlan3D};
+    use furrier_parallel::{
+        par_czt_batch, par_czt_real_batch, par_nufft_1d_type1, par_nufft_1d_type2,
+        par_nufft_2d_type1, par_nufft_2d_type2, par_nufft_3d_type1, par_nufft_3d_type2,
+    };
+
+    let sched = WorkScheduler::global();
+    let opts = DispatchOptions::interactive();
+    let par_exec = FftExecutor::parallel(sched, opts.clone());
+    let seq_exec = FftExecutor::seq();
+
+    let make_coords = |m: usize, seed: f64| -> Vec<f64> {
+        (0..m)
+            .map(|j| {
+                let u = (((j as f64) + 1.0) * 0.618_033_988_749_894_9 + seed).fract();
+                (u - 0.5) * 4.0 * std::f64::consts::PI
+            })
+            .collect()
+    };
+    let make_complex = |m: usize, seed: f64| -> Vec<Complex64> {
+        (0..m)
+            .map(|j| {
+                let t = (j as f64) + 1.0 + seed;
+                Complex64::new((t * 0.71).sin(), (t * 0.53).cos())
+            })
+            .collect()
+    };
+    let rel_err = |a: &[Complex64], b: &[Complex64]| -> f64 {
+        let num = a
+            .iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x.re - y.re).powi(2) + (x.im - y.im).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let den = b
+            .iter()
+            .map(|y| y.re * y.re + y.im * y.im)
+            .sum::<f64>()
+            .sqrt()
+            .max(1e-30);
+        num / den
+    };
+
+    // 1. Parallel 1D NUFFT (M = 4096, N = 256 -> nf >= 512 >= 4 * w, exercises two-color stripes!)
+    let m1 = 4096usize;
+    let x1 = make_coords(m1, 0.13);
+    let c1 = make_complex(m1, 0.21);
+    let p1 = NufftPlan1D::<f64>::new(256, NufftOptions::new(1e-12)).unwrap();
+
+    let ser_1t1 = p1.type1(&x1, &c1, Direction::Forward).unwrap();
+    let mut par_1t1 = vec![Complex64::new(0.0, 0.0); p1.num_modes()];
+    par_nufft_1d_type1(
+        sched,
+        &p1,
+        &x1,
+        &c1,
+        &mut par_1t1,
+        Direction::Forward,
+        opts.clone(),
+    )
+    .unwrap();
+    assert!(rel_err(&par_1t1, &ser_1t1) < 1e-13);
+
+    let ser_1t2 = p1.type2(&x1, &ser_1t1, Direction::Inverse).unwrap();
+    let mut par_1t2 = vec![Complex64::new(0.0, 0.0); m1];
+    par_nufft_1d_type2(
+        sched,
+        &p1,
+        &x1,
+        &ser_1t1,
+        &mut par_1t2,
+        Direction::Inverse,
+        opts.clone(),
+    )
+    .unwrap();
+    assert!(rel_err(&par_1t2, &ser_1t2) < 1e-13);
+
+    // 2. Parallel 2D NUFFT (M = 2048, 36x32 -> nf0 >= 72 >= 4 * w, exercises two-color stripes!)
+    let m2 = 2048usize;
+    let x2 = make_coords(m2, 0.31);
+    let y2 = make_coords(m2, 0.67);
+    let c2 = make_complex(m2, 0.43);
+    let p2 = NufftPlan2D::<f64>::new(36, 32, NufftOptions::new(1e-9)).unwrap();
+
+    let ser_2t1 = p2.type1(&x2, &y2, &c2, Direction::Forward).unwrap();
+    let mut par_2t1 = vec![Complex64::new(0.0, 0.0); p2.num_modes()];
+    par_nufft_2d_type1(
+        sched,
+        &p2,
+        &x2,
+        &y2,
+        &c2,
+        &mut par_2t1,
+        Direction::Forward,
+        opts.clone(),
+    )
+    .unwrap();
+    assert!(rel_err(&par_2t1, &ser_2t1) < 1e-13);
+
+    let ser_2t2 = p2.type2(&x2, &y2, &ser_2t1, Direction::Inverse).unwrap();
+    let mut par_2t2 = vec![Complex64::new(0.0, 0.0); m2];
+    par_nufft_2d_type2(
+        sched,
+        &p2,
+        &x2,
+        &y2,
+        &ser_2t1,
+        &mut par_2t2,
+        Direction::Inverse,
+        opts.clone(),
+    )
+    .unwrap();
+    assert!(rel_err(&par_2t2, &ser_2t2) < 1e-13);
+
+    // 3. Parallel 3D NUFFT (M = 1024, 16x10x10 -> nf0 >= 36 >= 4 * w for tol=1e-6!)
+    let m3 = 1024usize;
+    let x3 = make_coords(m3, 0.19);
+    let y3 = make_coords(m3, 0.47);
+    let z3 = make_coords(m3, 0.83);
+    let c3 = make_complex(m3, 0.91);
+    let p3 = NufftPlan3D::<f64>::new(16, 10, 10, NufftOptions::new(1e-6)).unwrap();
+
+    let ser_3t1 = p3.type1(&x3, &y3, &z3, &c3, Direction::Forward).unwrap();
+    let mut par_3t1 = vec![Complex64::new(0.0, 0.0); p3.num_modes()];
+    par_nufft_3d_type1(
+        sched,
+        &p3,
+        &x3,
+        &y3,
+        &z3,
+        &c3,
+        &mut par_3t1,
+        Direction::Forward,
+        opts.clone(),
+    )
+    .unwrap();
+    assert!(rel_err(&par_3t1, &ser_3t1) < 1e-13);
+
+    let ser_3t2 = p3
+        .type2(&x3, &y3, &z3, &ser_3t1, Direction::Inverse)
+        .unwrap();
+    let mut par_3t2 = vec![Complex64::new(0.0, 0.0); m3];
+    par_nufft_3d_type2(
+        sched,
+        &p3,
+        &x3,
+        &y3,
+        &z3,
+        &ser_3t1,
+        &mut par_3t2,
+        Direction::Inverse,
+        opts.clone(),
+    )
+    .unwrap();
+    assert!(rel_err(&par_3t2, &ser_3t2) < 1e-13);
+
+    // Verify FftExecutor NUFFT methods (Seq vs Parallel)
+    let mut ws = FftWorkspace::new();
+    let mut exec_t1 = vec![Complex64::new(0.0, 0.0); p2.num_modes()];
+    let mut exec_t2 = vec![Complex64::new(0.0, 0.0); m2];
+    par_exec
+        .nufft_2d_type1_with(
+            &p2,
+            &x2,
+            &y2,
+            &c2,
+            &mut exec_t1,
+            Direction::Forward,
+            &mut ws,
+        )
+        .unwrap();
+    seq_exec
+        .nufft_2d_type2_with(
+            &p2,
+            &x2,
+            &y2,
+            &exec_t1,
+            &mut exec_t2,
+            Direction::Inverse,
+            &mut ws,
+        )
+        .unwrap();
+    assert!(rel_err(&exec_t1, &ser_2t1) < 1e-13);
+    assert!(rel_err(&exec_t2, &ser_2t2) < 1e-13);
+
+    // 4. Parallel CZT batch (complex & real)
+    let czt_plan = CztPlan::<f64>::zoom_fft_hz(128, 64, 50.0, 200.0, 1024.0, true).unwrap();
+    let batch = 32usize;
+    let czt_in = make_complex(batch * 128, 1.5);
+    let czt_real_in: Vec<f64> = czt_in.iter().map(|z| z.re).collect();
+
+    let mut czt_par = vec![Complex64::new(0.0, 0.0); batch * 64];
+    let mut czt_seq = vec![Complex64::new(0.0, 0.0); batch * 64];
+    par_czt_batch(sched, &czt_plan, &czt_in, &mut czt_par, opts.clone()).unwrap();
+    seq_exec
+        .czt_batch(&czt_plan, &czt_in, &mut czt_seq)
+        .unwrap();
+    assert!(rel_err(&czt_par, &czt_seq) < 1e-13);
+
+    let mut czt_r_par = vec![Complex64::new(0.0, 0.0); batch * 64];
+    let mut czt_r_exec = vec![Complex64::new(0.0, 0.0); batch * 64];
+    par_czt_real_batch(sched, &czt_plan, &czt_real_in, &mut czt_r_par, opts.clone()).unwrap();
+    par_exec
+        .czt_real_batch(&czt_plan, &czt_real_in, &mut czt_r_exec)
+        .unwrap();
+    assert_eq!(czt_r_par, czt_r_exec);
+
+    // Verify cancellation honored on NUFFT and CZT batch
+    let cancel_opts = DispatchOptions::interactive()
+        .with_cancel(CancelToken::flag(Arc::new(AtomicBool::new(true))));
+    assert_eq!(
+        par_nufft_1d_type1(
+            sched,
+            &p1,
+            &x1,
+            &c1,
+            &mut par_1t1,
+            Direction::Forward,
+            cancel_opts.clone()
+        ),
+        Err(ParallelFftError::Cancelled(Cancelled))
+    );
+    assert_eq!(
+        par_czt_batch(sched, &czt_plan, &czt_in, &mut czt_par, cancel_opts),
+        Err(ParallelFftError::Cancelled(Cancelled))
+    );
+}
+
+#[cfg(feature = "spectral")]
+#[test]
+fn parallel_convolve_fft_2d_matches_serial_across_modes() {
+    use furrier_parallel::par_convolve_fft_2d;
+    use furrier_spectral::{ConvolveMode, convolve_fft_2d};
+
+    let sched = WorkScheduler::global();
+    let opts = DispatchOptions::interactive();
+    let par_exec = FftExecutor::parallel(sched, opts.clone());
+    let seq_exec = FftExecutor::seq();
+
+    let a_shape = (64usize, 72usize);
+    let b_shape = (17usize, 19usize);
+    let a: Vec<f64> = (0..a_shape.0 * a_shape.1)
+        .map(|i| ((i as f64) * 0.23).sin() + 0.4 * ((i as f64) * 0.61).cos())
+        .collect();
+    let b: Vec<f64> = (0..b_shape.0 * b_shape.1)
+        .map(|i| ((i as f64) * 0.37).cos() * 0.25)
+        .collect();
+
+    for mode in [ConvolveMode::Full, ConvolveMode::Same, ConvolveMode::Valid] {
+        let (ser, ser_shape) = convolve_fft_2d(&a, a_shape, &b, b_shape, mode).unwrap();
+        let (par, par_shape) =
+            par_convolve_fft_2d(sched, &a, a_shape, &b, b_shape, mode, opts.clone()).unwrap();
+        let (ex_par, ex_shape) = par_exec
+            .convolve_fft_2d(&a, a_shape, &b, b_shape, mode)
+            .unwrap();
+        let (ex_seq, _) = seq_exec
+            .convolve_fft_2d(&a, a_shape, &b, b_shape, mode)
+            .unwrap();
+
+        assert_eq!(par_shape, ser_shape);
+        assert_eq!(ex_shape, ser_shape);
+        assert_eq!(ex_seq, ser);
+
+        let max_err = par
+            .iter()
+            .zip(ser.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0_f64, f64::max);
+        let max_ref = ser.iter().map(|y| y.abs()).fold(1.0_f64, f64::max);
+        assert!(
+            max_err / max_ref < 1e-13,
+            "par_convolve_fft_2d {mode:?}: rel_err={:e}",
+            max_err / max_ref
+        );
+
+        let max_ex = ex_par
+            .iter()
+            .zip(ser.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_ex / max_ref < 1e-13);
+    }
+
+    let cancel_opts = DispatchOptions::interactive()
+        .with_cancel(CancelToken::flag(Arc::new(AtomicBool::new(true))));
+    assert_eq!(
+        par_convolve_fft_2d(
+            sched,
+            &a,
+            a_shape,
+            &b,
+            b_shape,
+            ConvolveMode::Full,
+            cancel_opts
+        ),
+        Err(ParallelFftError::Cancelled(Cancelled))
+    );
+}

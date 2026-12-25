@@ -8,9 +8,9 @@ use alloc::vec::Vec;
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use dyn_stack::{MemBuffer, MemStack, StackReq};
-use furrier_core::{FftPlan, RfftPlan, RfftPlan2D, next_fast_len};
+use furrier_core::{FftPlan, FftWorkspace, RfftPlan, RfftPlan2D, next_fast_len};
 
-use crate::SpectralError;
+use crate::{SpectralError, check_stack};
 
 /// Output slicing convention for linear convolution and correlation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -189,6 +189,8 @@ impl<F: Float> FftConvolver<F> {
             });
         }
 
+        check_stack(stack, self.scratch_req())?;
+
         let spec_len = self.rfft.spectrum_len();
         let (mut work_time, rest) = stack.make_with(self.fft_len, |_| F::ZERO);
         let (mut block_spec, fft_stack) =
@@ -227,6 +229,19 @@ impl<F: Float> FftConvolver<F> {
         }
 
         Ok(())
+    }
+
+    /// Convolve `signal` into `out` (length `signal.len() + kernel_len - 1`) reusing a growable
+    /// [`FftWorkspace`] with zero warm heap allocations.
+    #[inline]
+    pub fn convolve_full_into_with(
+        &self,
+        signal: &[F],
+        out: &mut [F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), SpectralError> {
+        let stack = workspace.stack_for(self.scratch_req());
+        self.convolve_full_into_with_stack(signal, out, stack)
     }
 
     /// Convolve `signal` with the pre-transformed kernel under `mode`.

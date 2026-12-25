@@ -1,0 +1,320 @@
+//! Allocation-counting verification that every repeated-execution hot path in `furrier-spectral`
+//! performs strictly ZERO warm heap allocations when backed by `MemStack` / `FftWorkspace`.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use furrier_core::{Complex64, FftError, FftWorkspace, MemBuffer, MemStack, StackReq};
+use furrier_spectral::{
+    ConvolveMode, Detrend, FftConvolver, PartitionedConvolver, RealTorusPlan, RealTorusPlanNd,
+    SpectralError, SpectrumScaling, SpectrumSides, StftOptions, StftPlan, StreamingIstft,
+    StreamingStft, StreamingWelch, TorusConfig, TorusConfigNd, TorusTruncation, WelchOptions,
+    WelchPlan, Window,
+};
+
+struct CountingAllocator;
+
+static TRACKING: AtomicBool = AtomicBool::new(false);
+static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+// SAFETY: Delegates directly to the system allocator and increments an atomic counter.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if TRACKING.load(Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // SAFETY: forwarded to `System::alloc`.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: forwarded to `System::dealloc`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if TRACKING.load(Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // SAFETY: forwarded to `System::realloc`.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAllocator = CountingAllocator;
+
+fn assert_zero_allocs(label: &str, f: impl FnOnce()) {
+    ALLOCS.store(0, Ordering::SeqCst);
+    TRACKING.store(true, Ordering::SeqCst);
+    f();
+    TRACKING.store(false, Ordering::SeqCst);
+    let count = ALLOCS.load(Ordering::SeqCst);
+    assert_eq!(
+        count, 0,
+        "{label} performed {count} unexpected heap allocations"
+    );
+}
+
+#[test]
+fn spectral_hot_paths_perform_zero_warm_heap_allocations() {
+    let fs = 4096.0_f64;
+    let sig_a: Vec<f64> = (0..1024)
+        .map(|i| {
+            let t = (i as f64) / fs;
+            (std::f64::consts::TAU * 256.0 * t).sin()
+                + 0.4 * (std::f64::consts::TAU * 712.0 * t).cos()
+        })
+        .collect();
+    let sig_b: Vec<f64> = (0..1024)
+        .map(|i| {
+            let t = (i as f64) / fs;
+            0.7 * (std::f64::consts::TAU * 256.0 * t + 0.5).sin()
+                - 0.25 * (std::f64::consts::TAU * 712.0 * t).sin()
+        })
+        .collect();
+
+    let mut ws = FftWorkspace::new();
+
+    // 1. WelchPlan: welch / csd / coherence / tfestimate (OneSided & TwoSided)
+    for sides in [SpectrumSides::OneSided, SpectrumSides::TwoSided] {
+        let w_plan = WelchPlan::<f64>::new(
+            WelchOptions::new(128)
+                .with_overlap(64)
+                .with_nfft(256)
+                .with_window(Window::Hann)
+                .with_detrend(Detrend::Linear)
+                .with_scaling(SpectrumScaling::Density)
+                .with_sides(sides),
+        )
+        .unwrap();
+
+        let ref_psd = w_plan.welch(&sig_a, fs).unwrap();
+        let ref_csd = w_plan.csd(&sig_a, &sig_b, fs).unwrap();
+        let ref_coh = w_plan.coherence(&sig_a, &sig_b, fs).unwrap();
+        let ref_tf = w_plan.tfestimate(&sig_a, &sig_b, fs).unwrap();
+
+        let bins = w_plan.bins();
+        let mut out_psd = vec![0.0_f64; bins];
+        let mut out_csd = vec![Complex64::new(0.0, 0.0); bins];
+        let mut out_coh = vec![0.0_f64; bins];
+        let mut out_tf = vec![Complex64::new(0.0, 0.0); bins];
+        let mut out_tf_coh = vec![0.0_f64; bins];
+
+        // Warm up workspace
+        let _ = w_plan
+            .welch_into_with(&sig_a, fs, &mut out_psd, &mut ws)
+            .unwrap();
+        let _ = w_plan
+            .csd_into_with(&sig_a, &sig_b, fs, &mut out_csd, &mut ws)
+            .unwrap();
+
+        assert_zero_allocs("WelchPlan::welch_into_with", || {
+            for _ in 0..3 {
+                let segs = w_plan
+                    .welch_into_with(&sig_a, fs, &mut out_psd, &mut ws)
+                    .unwrap();
+                assert_eq!(segs, ref_psd.segments);
+            }
+        });
+
+        assert_zero_allocs("WelchPlan::csd/coherence/tfestimate_into_with", || {
+            let _ = w_plan
+                .csd_into_with(&sig_a, &sig_b, fs, &mut out_csd, &mut ws)
+                .unwrap();
+            let _ = w_plan
+                .coherence_into_with(&sig_a, &sig_b, fs, &mut out_coh, &mut ws)
+                .unwrap();
+            let _ = w_plan
+                .tfestimate_into_with(&sig_a, &sig_b, fs, &mut out_tf, &mut out_tf_coh, &mut ws)
+                .unwrap();
+        });
+
+        assert_eq!(out_psd, ref_psd.values);
+        assert_eq!(out_csd, ref_csd.values);
+        assert_eq!(out_coh, ref_coh.values);
+        assert_eq!(out_tf, ref_tf.response);
+        assert_eq!(out_tf_coh, ref_tf.coherence);
+
+        // Verify exact MemStack scratch_req rejects undersized stacks cleanly
+        let mut tiny = MemBuffer::new(StackReq::new::<u8>(1));
+        assert!(matches!(
+            w_plan.welch_into_with_stack(&sig_a, fs, &mut out_psd, MemStack::new(&mut tiny)),
+            Err(SpectralError::Fft(FftError::ScratchTooSmall { .. }))
+        ));
+    }
+
+    // 2. StftPlan: stft_into_with & istft_into_with
+    let stft_plan = StftPlan::<f64>::new(
+        StftOptions::new(128, 64)
+            .with_nfft(256)
+            .with_window(Window::Hann)
+            .with_center(true),
+    )
+    .unwrap();
+    let ref_stft = stft_plan.stft(&sig_a, fs).unwrap();
+    let ref_istft = stft_plan.istft(&ref_stft, None).unwrap();
+
+    let num_frames = stft_plan.frame_count(sig_a.len());
+    let mut frames_buf = vec![Complex64::new(0.0, 0.0); num_frames * stft_plan.freq_bins()];
+    let mut recon_buf = vec![0.0_f64; sig_a.len()];
+
+    let _ = stft_plan
+        .stft_into_with(&sig_a, &mut frames_buf, &mut ws)
+        .unwrap();
+    stft_plan
+        .istft_into_with(&frames_buf, num_frames, &mut recon_buf, &mut ws)
+        .unwrap();
+
+    assert_zero_allocs("StftPlan::stft_into_with & istft_into_with", || {
+        for _ in 0..3 {
+            let nf = stft_plan
+                .stft_into_with(&sig_a, &mut frames_buf, &mut ws)
+                .unwrap();
+            assert_eq!(nf, num_frames);
+            stft_plan
+                .istft_into_with(&frames_buf, nf, &mut recon_buf, &mut ws)
+                .unwrap();
+        }
+    });
+
+    assert_eq!(frames_buf, ref_stft.frames);
+    assert_eq!(recon_buf, ref_istft);
+
+    // 3. FftConvolver: convolve_full_into_with
+    let kernel: Vec<f64> = (0..45).map(|i| ((i as f64) * 0.2).cos() * 0.1).collect();
+    let conv = FftConvolver::<f64>::new(&kernel, Some(64)).unwrap();
+    let ref_conv = conv.convolve(&sig_a, ConvolveMode::Full).unwrap();
+    let mut conv_out = vec![0.0_f64; sig_a.len() + kernel.len() - 1];
+
+    conv.convolve_full_into_with(&sig_a, &mut conv_out, &mut ws)
+        .unwrap();
+
+    assert_zero_allocs("FftConvolver::convolve_full_into_with", || {
+        for _ in 0..3 {
+            conv.convolve_full_into_with(&sig_a, &mut conv_out, &mut ws)
+                .unwrap();
+        }
+    });
+    assert_eq!(conv_out, ref_conv);
+
+    // 4. PartitionedConvolver: process_block_with & process_block_with_stack
+    let mut upols = PartitionedConvolver::<f64>::new(&kernel, 64).unwrap();
+    let mut block_out = vec![0.0_f64; 64];
+    upols
+        .process_block_with(&sig_a[..64], &mut block_out, &mut ws)
+        .unwrap();
+    upols.reset();
+
+    assert_zero_allocs("PartitionedConvolver::process_block_with", || {
+        for chunk in sig_a.as_chunks::<64>().0 {
+            upols
+                .process_block_with(chunk, &mut block_out, &mut ws)
+                .unwrap();
+        }
+    });
+
+    let mut upols_mem = MemBuffer::new(upols.scratch_req());
+    upols.reset();
+    assert_zero_allocs("PartitionedConvolver::process_block_with_stack", || {
+        for chunk in sig_a.as_chunks::<64>().0 {
+            upols
+                .process_block_with_stack(chunk, &mut block_out, MemStack::new(&mut upols_mem))
+                .unwrap();
+        }
+    });
+
+    // 5. StreamingWelch, StreamingStft, StreamingIstft with warm workspace & reserved output
+    let mut sw = StreamingWelch::<f64>::new(WelchOptions::new(128).with_overlap(64)).unwrap();
+    sw.push_with_workspace(&sig_a[..128], &mut ws).unwrap();
+    sw.reset();
+    assert_zero_allocs("StreamingWelch::push_with_workspace", || {
+        for chunk in sig_a.chunks(64) {
+            sw.push_with_workspace(chunk, &mut ws).unwrap();
+        }
+    });
+
+    let mut sstft = StreamingStft::<f64>::new(StftOptions::new(128, 64)).unwrap();
+    let mut sistft = StreamingIstft::<f64>::new(StftOptions::new(128, 64)).unwrap();
+    let mut synth_out = Vec::with_capacity(sig_a.len() + 256);
+
+    // Warm up workspace and pending capacity
+    let _ = ws.stack_for(
+        sstft
+            .plan()
+            .rfft()
+            .forward_scratch_req()
+            .or(sstft.plan().rfft().inverse_scratch_req()),
+    );
+    sstft
+        .push_with_workspace(&sig_a[..64], &mut ws, |_| {})
+        .unwrap();
+    sstft.reset();
+    sistft.reset();
+
+    let mut istft_ws = FftWorkspace::with_req(sistft.plan().rfft().inverse_scratch_req());
+    assert_zero_allocs("StreamingStft + StreamingIstft hot loop", || {
+        for chunk in sig_a.chunks(64) {
+            sstft
+                .push_with_workspace(chunk, &mut ws, |frame| {
+                    sistft
+                        .push_frame_with_workspace(frame, &mut synth_out, &mut istft_ws)
+                        .unwrap();
+                })
+                .unwrap();
+        }
+    });
+
+    // 6. RealTorusPlan (1-tone & 2-tone) and RealTorusPlanNd (3-tone)
+    let torus2 = RealTorusPlan::<f64>::new(TorusConfig::two_tone(
+        1.0e9,
+        3,
+        1.01e9,
+        3,
+        TorusTruncation::Diamond,
+    ))
+    .unwrap();
+    let spec2: Vec<Complex64> = (0..torus2.num_tones())
+        .map(|i| Complex64::new((i as f64) * 0.1, if i == 0 { 0.0 } else { -0.05 }))
+        .collect();
+    let mut samp2 = vec![0.0_f64; torus2.num_samples()];
+    let mut back2 = vec![Complex64::new(0.0, 0.0); torus2.num_tones()];
+
+    torus2.ifft_real_with(&spec2, &mut samp2, &mut ws).unwrap();
+    torus2.fft_real_with(&samp2, &mut back2, &mut ws).unwrap();
+
+    assert_zero_allocs("RealTorusPlan::ifft_real_with & fft_real_with", || {
+        for _ in 0..5 {
+            torus2.ifft_real_with(&spec2, &mut samp2, &mut ws).unwrap();
+            torus2.fft_real_with(&samp2, &mut back2, &mut ws).unwrap();
+        }
+    });
+
+    let torus3 = RealTorusPlanNd::<f64>::new(TorusConfigNd::new(
+        vec![1.0e9, 1.01e9, 1.023e9],
+        vec![2, 2, 2],
+        TorusTruncation::Diamond,
+    ))
+    .unwrap();
+    let spec3: Vec<Complex64> = (0..torus3.num_tones())
+        .map(|i| Complex64::new((i as f64) * 0.05, if i == 0 { 0.0 } else { 0.02 }))
+        .collect();
+    let mut samp3 = vec![0.0_f64; torus3.num_samples()];
+    let mut back3 = vec![Complex64::new(0.0, 0.0); torus3.num_tones()];
+
+    torus3.ifft_real_with(&spec3, &mut samp3, &mut ws).unwrap();
+    torus3.fft_real_with(&samp3, &mut back3, &mut ws).unwrap();
+
+    assert_zero_allocs("RealTorusPlanNd::ifft_real_with & fft_real_with", || {
+        for _ in 0..5 {
+            torus3.ifft_real_with(&spec3, &mut samp3, &mut ws).unwrap();
+            torus3.fft_real_with(&samp3, &mut back3, &mut ws).unwrap();
+        }
+    });
+
+    for (a, b) in spec3.iter().zip(back3.iter()) {
+        assert!((a.re - b.re).abs() < 1e-12 && (a.im - b.im).abs() < 1e-12);
+    }
+}

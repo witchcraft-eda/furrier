@@ -9,6 +9,7 @@ mod fft1d;
 mod grid2d;
 mod grid3d;
 mod grid_nd;
+mod nufft;
 #[cfg(feature = "spectral")]
 mod spectral;
 
@@ -19,8 +20,8 @@ pub use cauldrun_scheduler::{
 };
 
 pub use batch::{
-    par_dct_batch, par_dst_batch, par_fft_batch, par_ifft_normalized_batch, par_irfft_batch,
-    par_rfft_batch,
+    par_czt_batch, par_czt_real_batch, par_dct_batch, par_dst_batch, par_fft_batch,
+    par_ifft_normalized_batch, par_irfft_batch, par_rfft_batch,
 };
 pub use executor::FftExecutor;
 pub use fft1d::{
@@ -49,10 +50,15 @@ pub use grid3d::{
     par_irfft_3d, par_irfft_3d_scratch_req, par_irfft_3d_with, par_irfft_3d_with_stack,
     par_rfft_3d, par_rfft_3d_scratch_req, par_rfft_3d_with, par_rfft_3d_with_stack,
 };
+pub use nufft::{
+    par_nufft_1d_type1, par_nufft_1d_type1_with, par_nufft_1d_type2, par_nufft_1d_type2_with,
+    par_nufft_2d_type1, par_nufft_2d_type1_with, par_nufft_2d_type2, par_nufft_2d_type2_with,
+    par_nufft_3d_type1, par_nufft_3d_type1_with, par_nufft_3d_type2, par_nufft_3d_type2_with,
+};
 #[cfg(feature = "spectral")]
 pub use spectral::{
-    par_coherence, par_csd, par_stft, par_tfestimate, par_torus_fft_batch, par_torus_ifft_batch,
-    par_torus_nd_fft_batch, par_torus_nd_ifft_batch, par_welch,
+    par_coherence, par_convolve_fft_2d, par_csd, par_stft, par_tfestimate, par_torus_fft_batch,
+    par_torus_ifft_batch, par_torus_nd_fft_batch, par_torus_nd_ifft_batch, par_welch,
 };
 
 /// Minimum single 1D FFT length to execute via multi-threaded Bailey 4-step / Bluestein.

@@ -11,9 +11,9 @@ use alloc::vec::Vec;
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use dyn_stack::{MemBuffer, MemStack, StackReq};
-use furrier_core::{RfftPlan, RfftPlan2D, RfftPlanNd, next_fast_len};
+use furrier_core::{FftWorkspace, RfftPlan, RfftPlan2D, RfftPlanNd, next_fast_len};
 
-use crate::SpectralError;
+use crate::{SpectralError, check_stack};
 
 /// Multi-tone harmonic index truncation rule for 2-tone quasi-periodic grids.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -394,6 +394,8 @@ impl<F: Float> RealTorusPlan<F> {
             });
         }
 
+        check_stack(stack, self.scratch_req())?;
+
         let (mut half, rest) =
             stack.make_with(self.spec_buf_len, |_| Complex::new(F::ZERO, F::ZERO));
         half[0] = Complex::new(spec[0].re, F::ZERO);
@@ -447,6 +449,8 @@ impl<F: Float> RealTorusPlan<F> {
             });
         }
 
+        check_stack(stack, self.scratch_req())?;
+
         let (mut half, rest) =
             stack.make_with(self.spec_buf_len, |_| Complex::new(F::ZERO, F::ZERO));
 
@@ -476,6 +480,32 @@ impl<F: Float> RealTorusPlan<F> {
         }
 
         Ok(())
+    }
+
+    /// Synthesize real torus samples into `out_samples` reusing a growable [`FftWorkspace`]
+    /// with zero warm heap allocations.
+    #[inline]
+    pub fn ifft_real_with(
+        &self,
+        spec: &[Complex<F>],
+        out_samples: &mut [F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), SpectralError> {
+        let stack = workspace.stack_for(self.scratch_req());
+        self.ifft_real_with_stack(spec, out_samples, stack)
+    }
+
+    /// Analyze real torus samples into `spec_out` reusing a growable [`FftWorkspace`]
+    /// with zero warm heap allocations.
+    #[inline]
+    pub fn fft_real_with(
+        &self,
+        samples: &[F],
+        spec_out: &mut [Complex<F>],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), SpectralError> {
+        let stack = workspace.stack_for(self.scratch_req());
+        self.fft_real_with_stack(samples, spec_out, stack)
     }
 
     /// Convenience allocating inverse torus transform (`spec -> real samples`).
@@ -854,6 +884,8 @@ impl<F: Float> RealTorusPlanNd<F> {
             });
         }
 
+        check_stack(stack, self.scratch_req())?;
+
         let (mut half, rest) =
             stack.make_with(self.spec_buf_len, |_| Complex::new(F::ZERO, F::ZERO));
         half[0] = Complex::new(spec[0].re, F::ZERO);
@@ -898,6 +930,8 @@ impl<F: Float> RealTorusPlanNd<F> {
             });
         }
 
+        check_stack(stack, self.scratch_req())?;
+
         let (mut half, rest) =
             stack.make_with(self.spec_buf_len, |_| Complex::new(F::ZERO, F::ZERO));
 
@@ -920,6 +954,32 @@ impl<F: Float> RealTorusPlanNd<F> {
         }
 
         Ok(())
+    }
+
+    /// Synthesize real N-D torus samples into `out_samples` reusing a growable [`FftWorkspace`]
+    /// with zero warm heap allocations.
+    #[inline]
+    pub fn ifft_real_with(
+        &self,
+        spec: &[Complex<F>],
+        out_samples: &mut [F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), SpectralError> {
+        let stack = workspace.stack_for(self.scratch_req());
+        self.ifft_real_with_stack(spec, out_samples, stack)
+    }
+
+    /// Analyze real N-D torus samples into `spec_out` reusing a growable [`FftWorkspace`]
+    /// with zero warm heap allocations.
+    #[inline]
+    pub fn fft_real_with(
+        &self,
+        samples: &[F],
+        spec_out: &mut [Complex<F>],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), SpectralError> {
+        let stack = workspace.stack_for(self.scratch_req());
+        self.fft_real_with_stack(samples, spec_out, stack)
     }
 
     /// Convenience allocating inverse N-D torus transform (`spec -> real samples`).

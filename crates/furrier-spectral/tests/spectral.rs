@@ -1651,3 +1651,62 @@ fn mt_rep_for_pn() -> PsdReport<f64> {
         sides: SpectrumSides::OneSided,
     }
 }
+
+#[test]
+fn bessel_i0_and_i0e_within_two_ulp_across_zero_to_700() {
+    use furrier_spectral::{bessel_i0, bessel_i0e};
+
+    fn ulp_diff(a: f64, b: f64) -> u64 {
+        assert!(a.is_finite() && b.is_finite() && a.signum() == b.signum());
+        a.to_bits().abs_diff(b.to_bits())
+    }
+
+    // 60-digit exact reference values across [0, 712] including the x = 25 series/asymptotic boundary.
+    let cases: &[(f64, f64, f64)] = &[
+        (0.0, 1.0, 1.0),
+        (0.5, 1.063_483_370_741_323_6, 6.450_352_704_491_501e-1),
+        (1.0, 1.266_065_877_752_008_4, 4.657_596_075_936_404_4e-1),
+        (3.75, 9.118_945_860_844_567, 2.144_570_512_300_487e-1),
+        (10.0, 2.815_716_628_466_254_4e3, 1.278_333_371_634_286e-1),
+        (20.0, 4.355_828_255_955_353e7, 8.978_031_188_482_602e-2),
+        (24.99, 5.718_258_462_193_342e9, 8.021_298_506_517_069e-2),
+        (25.0, 5.774_560_606_466_310_5e9, 8.019_677_354_743_67e-2),
+        (25.01, 5.831_417_579_795_650_5e9, 8.018_057_185_729_624e-2),
+        (50.0, 2.932_553_783_849_336e20, 5.656_162_664_745_419e-2),
+        (100.0, 1.073_751_707_131_073_8e42, 3.994_437_929_909_668e-2),
+        (250.0, 9.457_538_559_849_55e106, 2.524_396_938_705_475_4e-2),
+        (500.0, 2.504_809_476_570_078e215, 1.784_570_650_015_317e-2),
+        (
+            700.0,
+            1.529_593_347_671_873_7e302,
+            1.508_129_565_153_135_8e-2,
+        ),
+        (709.0, 1.231_547_706_701_654e306, 1.498_523_542_988_994e-2),
+        (
+            712.0,
+            2.468_411_057_762_752_3e307,
+            1.495_362_096_217_763_4e-2,
+        ),
+    ];
+
+    for &(x, want_i0, want_i0e) in cases {
+        let got_i0 = bessel_i0(x);
+        let got_i0e = bessel_i0e(x);
+
+        let u_i0 = ulp_diff(got_i0, want_i0);
+        let u_i0e = ulp_diff(got_i0e, want_i0e);
+
+        assert!(
+            u_i0 <= 2,
+            "bessel_i0({x}): got={got_i0:.17e} want={want_i0:.17e} ulps={u_i0}"
+        );
+        assert!(
+            u_i0e <= 2,
+            "bessel_i0e({x}): got={got_i0e:.17e} want={want_i0e:.17e} ulps={u_i0e}"
+        );
+
+        // Even symmetry: I_0(-x) == I_0(x), I_0e(-x) == I_0e(x)
+        assert_eq!(bessel_i0(-x).to_bits(), got_i0.to_bits());
+        assert_eq!(bessel_i0e(-x).to_bits(), got_i0e.to_bits());
+    }
+}
