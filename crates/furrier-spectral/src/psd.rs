@@ -380,6 +380,12 @@ impl<F: Float> PsdReport<F> {
     }
 
     /// Compute integrated RMS noise `sqrt(band_power(f_lo, f_hi))` over `[f_lo, f_hi]` (Hz).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `self.freqs` and `self.values` differ in
+    /// length, or [`SpectralError::InvalidParameter`] if `f_lo` or `f_hi` is non-finite,
+    /// `f_lo > f_hi`, or the bin spacing `df` is non-positive or non-finite.
     pub fn integrated_rms(&self, f_lo: F, f_hi: F) -> Result<F, SpectralError> {
         let p = self.band_power(f_lo, f_hi)?.to_f64();
         Ok(F::from_f64(p.max(0.0).sqrt()))
@@ -612,6 +618,11 @@ fn complex_detrend_params<F: Float>(
 
 /// Transform one detrended, windowed, and optionally zero-padded real segment into its
 /// Hermitian half-spectrum `out_half` (length `nfft / 2 + 1`).
+///
+/// # Errors
+///
+/// Returns [`SpectralError::Fft`] if `out_half.len() != rfft.spectrum_len()` or the underlying
+/// forward real FFT fails (including undersized scratch in `stack`).
 pub fn transform_real_segment<F: Float>(
     segment: &[F],
     win: &WindowCoefficients<F>,
@@ -859,6 +870,13 @@ impl<F: Float> WelchPlan<F> {
 
     /// Compute Welch's PSD values directly into `out_values` (length [`Self::bins`]) using
     /// caller-owned scratch with zero heap allocations, returning the number of averaged segments.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::InvalidParameter`] if `sample_rate_hz` is non-positive or
+    /// non-finite, or `samples.len() < self.options().segment_len`; [`SpectralError::LengthMismatch`]
+    /// if `out_values.len() != self.bins()`; or [`SpectralError::Fft`] if `stack` is smaller than
+    /// [`Self::welch_scratch_req`] (`FftError::ScratchTooSmall`) or an underlying FFT fails.
     pub fn welch_into_with_stack(
         &self,
         samples: &[F],
@@ -916,6 +934,12 @@ impl<F: Float> WelchPlan<F> {
 
     /// Compute Welch's PSD values directly into `out_values` reusing a growable [`FftWorkspace`]
     /// with zero warm heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::InvalidParameter`] if `sample_rate_hz` is non-positive or
+    /// non-finite, or `samples.len() < self.options().segment_len`; [`SpectralError::LengthMismatch`]
+    /// if `out_values.len() != self.bins()`; or [`SpectralError::Fft`] if an underlying FFT fails.
     #[inline]
     pub fn welch_into_with(
         &self,
@@ -929,6 +953,12 @@ impl<F: Float> WelchPlan<F> {
     }
 
     /// Compute Welch's averaged modified periodogram for real-valued `samples`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::InvalidParameter`] if `sample_rate_hz` is non-positive or
+    /// non-finite, or `samples.len() < self.options().segment_len`, or [`SpectralError::Fft`] if
+    /// an underlying FFT fails.
     pub fn welch(&self, samples: &[F], sample_rate_hz: F) -> Result<PsdReport<F>, SpectralError> {
         let bins = self.bins();
         let mut values = vec![F::ZERO; bins];
@@ -1046,6 +1076,14 @@ impl<F: Float> WelchPlan<F> {
 
     /// Estimate cross-spectral density `P_xy(f)` directly into `out_values` (length [`Self::bins`])
     /// using caller scratch with zero heap allocations, returning the number of segments averaged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `x.len() != y.len()` or
+    /// `out_values.len() != self.bins()`; [`SpectralError::InvalidParameter`] if `sample_rate_hz`
+    /// is non-positive or non-finite, or `x.len() < self.options().segment_len`; or
+    /// [`SpectralError::Fft`] if `stack` is smaller than [`Self::cross_scratch_req`]
+    /// (`FftError::ScratchTooSmall`) or an underlying FFT fails.
     pub fn csd_into_with_stack(
         &self,
         x: &[F],
@@ -1093,6 +1131,13 @@ impl<F: Float> WelchPlan<F> {
     }
 
     /// Estimate cross-spectral density `P_xy(f)` directly into `out_values` reusing [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `x.len() != y.len()` or
+    /// `out_values.len() != self.bins()`; [`SpectralError::InvalidParameter`] if `sample_rate_hz`
+    /// is non-positive or non-finite, or `x.len() < self.options().segment_len`; or
+    /// [`SpectralError::Fft`] if an underlying FFT fails.
     #[inline]
     pub fn csd_into_with(
         &self,
@@ -1107,6 +1152,13 @@ impl<F: Float> WelchPlan<F> {
     }
 
     /// Estimate cross-spectral density `P_xy(f) = E[conj(X(f)) * Y(f)]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `x.len() != y.len()`,
+    /// [`SpectralError::InvalidParameter`] if `sample_rate_hz` is non-positive or non-finite, or
+    /// `x.len() < self.options().segment_len`, or [`SpectralError::Fft`] if an underlying FFT
+    /// fails.
     pub fn csd(&self, x: &[F], y: &[F], sample_rate_hz: F) -> Result<CsdReport<F>, SpectralError> {
         let mut values = vec![Complex::new(F::ZERO, F::ZERO); self.bins()];
         let mut mem = MemBuffer::new(self.cross_scratch_req());
@@ -1129,6 +1181,14 @@ impl<F: Float> WelchPlan<F> {
 
     /// Estimate magnitude-squared coherence `C_xy(f)` directly into `out_values` (length
     /// [`Self::bins`]) using caller scratch with zero heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `x.len() != y.len()` or
+    /// `out_values.len() != self.bins()`; [`SpectralError::InvalidParameter`] if `sample_rate_hz`
+    /// is non-positive or non-finite, or `x.len() < self.options().segment_len`; or
+    /// [`SpectralError::Fft`] if `stack` is smaller than [`Self::cross_scratch_req`]
+    /// (`FftError::ScratchTooSmall`) or an underlying FFT fails.
     pub fn coherence_into_with_stack(
         &self,
         x: &[F],
@@ -1181,6 +1241,13 @@ impl<F: Float> WelchPlan<F> {
     }
 
     /// Estimate magnitude-squared coherence directly into `out_values` reusing [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `x.len() != y.len()` or
+    /// `out_values.len() != self.bins()`; [`SpectralError::InvalidParameter`] if `sample_rate_hz`
+    /// is non-positive or non-finite, or `x.len() < self.options().segment_len`; or
+    /// [`SpectralError::Fft`] if an underlying FFT fails.
     #[inline]
     pub fn coherence_into_with(
         &self,
@@ -1195,6 +1262,13 @@ impl<F: Float> WelchPlan<F> {
     }
 
     /// Estimate magnitude-squared coherence `C_xy(f) = |P_xy(f)|^2 / (P_xx(f) * P_yy(f))` in `[0, 1]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `x.len() != y.len()`,
+    /// [`SpectralError::InvalidParameter`] if `sample_rate_hz` is non-positive or non-finite, or
+    /// `x.len() < self.options().segment_len`, or [`SpectralError::Fft`] if an underlying FFT
+    /// fails.
     pub fn coherence(
         &self,
         x: &[F],
@@ -1224,6 +1298,14 @@ impl<F: Float> WelchPlan<F> {
 
     /// Estimate empirical transfer function `H(f) = P_xy(f) / P_xx(f)` and coherence directly
     /// into caller-owned slices with zero heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `x.len() != y.len()`,
+    /// `out_response.len() != self.bins()`, or `out_coherence.len() != self.bins()`;
+    /// [`SpectralError::InvalidParameter`] if `sample_rate_hz` is non-positive or non-finite, or
+    /// `x.len() < self.options().segment_len`; or [`SpectralError::Fft`] if `stack` is smaller
+    /// than [`Self::cross_scratch_req`] (`FftError::ScratchTooSmall`) or an underlying FFT fails.
     pub fn tfestimate_into_with_stack(
         &self,
         x: &[F],
@@ -1293,6 +1375,14 @@ impl<F: Float> WelchPlan<F> {
 
     /// Estimate empirical transfer function and coherence directly into caller slices reusing
     /// [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `x.len() != y.len()`,
+    /// `out_response.len() != self.bins()`, or `out_coherence.len() != self.bins()`;
+    /// [`SpectralError::InvalidParameter`] if `sample_rate_hz` is non-positive or non-finite, or
+    /// `x.len() < self.options().segment_len`; or [`SpectralError::Fft`] if an underlying FFT
+    /// fails.
     #[inline]
     pub fn tfestimate_into_with(
         &self,
@@ -1309,6 +1399,13 @@ impl<F: Float> WelchPlan<F> {
 
     /// Estimate empirical transfer function `H(f) = P_xy(f) / P_xx(f)` together with
     /// companion magnitude-squared coherence `C_xy(f)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `x.len() != y.len()`,
+    /// [`SpectralError::InvalidParameter`] if `sample_rate_hz` is non-positive or non-finite, or
+    /// `x.len() < self.options().segment_len`, or [`SpectralError::Fft`] if an underlying FFT
+    /// fails.
     pub fn tfestimate(
         &self,
         x: &[F],
@@ -1342,6 +1439,12 @@ impl<F: Float> WelchPlan<F> {
 }
 
 /// Compute a single-segment periodogram for real-valued `samples`.
+///
+/// # Errors
+///
+/// Returns [`SpectralError::InvalidParameter`] if `samples` is empty, `sample_rate_hz` is
+/// non-positive or non-finite, or `window` parameters are invalid, or [`SpectralError::Fft`] if
+/// FFT planning or execution fails.
 pub fn periodogram<F: Float>(
     samples: &[F],
     sample_rate_hz: F,
@@ -1372,6 +1475,13 @@ pub fn periodogram<F: Float>(
 }
 
 /// Compute Welch's averaged modified periodogram for real-valued `samples`.
+///
+/// # Errors
+///
+/// Returns [`SpectralError::InvalidParameter`] if `sample_rate_hz` is non-positive or non-finite,
+/// `opts` has invalid `segment_len`, `overlap`, `nfft`, or `window` parameters, or
+/// `samples.len() < opts.segment_len`, or [`SpectralError::Fft`] if FFT planning or execution
+/// fails.
 pub fn welch<F: Float>(
     samples: &[F],
     sample_rate_hz: F,
@@ -1383,6 +1493,13 @@ pub fn welch<F: Float>(
 /// Compute Welch's two-sided averaged modified periodogram for complex I/Q `samples`.
 ///
 /// Output frequencies follow standard two-sided DFT order (`[0, ..., +fs/2, -fs/2, ..., -df]`).
+///
+/// # Errors
+///
+/// Returns [`SpectralError::InvalidParameter`] if `sample_rate_hz` is non-positive or non-finite,
+/// `opts` has invalid `segment_len`, `overlap`, `nfft`, or `window` parameters, or
+/// `samples.len() < opts.segment_len`, or [`SpectralError::Fft`] if FFT planning or execution
+/// fails.
 pub fn welch_complex<F: Float>(
     samples: &[Complex<F>],
     sample_rate_hz: F,
@@ -1453,6 +1570,12 @@ pub fn welch_complex<F: Float>(
 }
 
 /// Compute a single-segment two-sided periodogram for complex I/Q `samples`.
+///
+/// # Errors
+///
+/// Returns [`SpectralError::InvalidParameter`] if `samples` is empty, `sample_rate_hz` is
+/// non-positive or non-finite, or `window` parameters are invalid, or [`SpectralError::Fft`] if
+/// FFT planning or execution fails.
 pub fn periodogram_complex<F: Float>(
     samples: &[Complex<F>],
     sample_rate_hz: F,
@@ -1482,6 +1605,13 @@ pub fn periodogram_complex<F: Float>(
 }
 
 /// Estimate the cross-spectral density `P_xy(f) = E[conj(X(f)) * Y(f)]` using Welch's method.
+///
+/// # Errors
+///
+/// Returns [`SpectralError::LengthMismatch`] if `x.len() != y.len()`,
+/// [`SpectralError::InvalidParameter`] if `sample_rate_hz` is non-positive or non-finite, `opts`
+/// has invalid `segment_len`, `overlap`, `nfft`, or `window` parameters, or
+/// `x.len() < opts.segment_len`, or [`SpectralError::Fft`] if FFT planning or execution fails.
 pub fn csd<F: Float>(
     x: &[F],
     y: &[F],
@@ -1492,6 +1622,13 @@ pub fn csd<F: Float>(
 }
 
 /// Estimate the magnitude-squared coherence `C_xy(f) = |P_xy(f)|^2 / (P_xx(f) * P_yy(f))` in `[0, 1]`.
+///
+/// # Errors
+///
+/// Returns [`SpectralError::LengthMismatch`] if `x.len() != y.len()`,
+/// [`SpectralError::InvalidParameter`] if `sample_rate_hz` is non-positive or non-finite, `opts`
+/// has invalid `segment_len`, `overlap`, `nfft`, or `window` parameters, or
+/// `x.len() < opts.segment_len`, or [`SpectralError::Fft`] if FFT planning or execution fails.
 pub fn coherence<F: Float>(
     x: &[F],
     y: &[F],
@@ -1503,6 +1640,13 @@ pub fn coherence<F: Float>(
 
 /// Estimate the empirical transfer function `H(f) = P_xy(f) / P_xx(f)` (input `x` -> output `y`)
 /// together with its companion magnitude-squared coherence `C_xy(f)`.
+///
+/// # Errors
+///
+/// Returns [`SpectralError::LengthMismatch`] if `x.len() != y.len()`,
+/// [`SpectralError::InvalidParameter`] if `sample_rate_hz` is non-positive or non-finite, `opts`
+/// has invalid `segment_len`, `overlap`, `nfft`, or `window` parameters, or
+/// `x.len() < opts.segment_len`, or [`SpectralError::Fft`] if FFT planning or execution fails.
 pub fn tfestimate<F: Float>(
     x: &[F],
     y: &[F],

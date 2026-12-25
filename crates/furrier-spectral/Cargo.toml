@@ -10,6 +10,9 @@ readme = "README.md"
 keywords = ["dsp", "psd", "welch", "stft", "spectral"]
 description = "Window functions, Welch PSD, STFT, tone metrics, coherence, Hilbert envelope, Goertzel, and multi-tone harmonic balance"
 
+[lints]
+workspace = true
+
 [package.metadata.docs.rs]
 all-features = true
 

@@ -481,7 +481,7 @@ pub fn lomb_scargle_fast_grid<F: Float>(
         let c2_v = spec_w[2 * k].re;
         let s2_v = -spec_w[2 * k].im;
 
-        let cc_raw = 0.5 * (n_f + c2_v);
+        let cc_raw = f64::midpoint(n_f, c2_v);
         let ss_raw = 0.5 * (n_f - c2_v);
         let cs_raw = 0.5 * s2_v;
 
@@ -609,7 +609,7 @@ fn eval_lomb_bin(
         0.0
     };
 
-    let p_psd = 0.5 * (term_c + term_s);
+    let p_psd = f64::midpoint(term_c, term_s);
     scale_lomb(p_psd, yy, n, norm)
 }
 

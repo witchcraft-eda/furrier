@@ -1,9 +1,10 @@
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use cauldrun_scheduler::{DispatchOptions, WorkScheduler};
+use furrier_core::__internal::scale_slice;
 use furrier_core::{
     Direction, FftError, FftPlan, FftPlanNd, FftWorkspace, MemBuffer, MemStack, Normalization,
-    RfftPlanNd, StackReq, scale_slice,
+    RfftPlanNd, StackReq,
 };
 
 use crate::batch::{par_fft_batch, par_irfft_batch_scaled, par_rfft_batch};
@@ -22,6 +23,8 @@ fn par_process_nd_axis<F: Float>(
     scale: Option<F>,
     opts: DispatchOptions,
 ) -> Result<(), ParallelFftError> {
+    const FIBER_TILE: usize = 16;
+
     let axis_len = axis_plan.len();
 
     if inner == 1 {
@@ -43,8 +46,6 @@ fn par_process_nd_axis<F: Float>(
 
         return Ok(());
     }
-
-    const FIBER_TILE: usize = 16;
 
     let fibers = DisjointNdFibersMut::new(data, outer, axis_len, inner);
     let inner_tiles = inner.div_ceil(FIBER_TILE);
@@ -170,6 +171,11 @@ fn par_fft_nd_scaled_with_stack<F: Float>(
 }
 
 /// Execute an arbitrary-rank N-dimensional complex FFT in parallel using caller-owned scratch.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()` or `stack` cannot satisfy
+/// `par_fft_nd_scratch_req(plan)`, or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_fft_nd_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlanNd<F>,
@@ -183,6 +189,11 @@ pub fn par_fft_nd_with_stack<F: Float>(
 
 /// Execute a normalized (`1 / plan.transform_len()`) inverse N-dimensional complex FFT in parallel
 /// using caller-owned scratch.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()` or `stack` cannot satisfy
+/// `par_fft_nd_scratch_req(plan)`, or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_ifft_nd_normalized_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlanNd<F>,
@@ -204,6 +215,11 @@ pub fn par_ifft_nd_normalized_with_stack<F: Float>(
 }
 
 /// Execute an N-dimensional complex FFT in parallel using a reusable [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[inline]
 pub fn par_fft_nd_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -224,6 +240,11 @@ pub fn par_fft_nd_with<F: Float>(
 }
 
 /// Execute a normalized inverse N-dimensional complex FFT in parallel using a reusable [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[inline]
 pub fn par_ifft_nd_normalized_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -257,6 +278,11 @@ pub fn par_ifft_nd_normalized_with<F: Float>(
 /// par_ifft_nd_normalized(WorkScheduler::global(), &plan, &mut data, DispatchOptions::interactive()).unwrap();
 /// assert!((data[5].re - orig[5].re).abs() < 1e-11);
 /// ```
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_fft_nd<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlanNd<F>,
@@ -276,6 +302,11 @@ pub fn par_fft_nd<F: Float>(
 }
 
 /// Execute a normalized inverse N-dimensional complex FFT in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_ifft_nd_normalized<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlanNd<F>,
@@ -298,6 +329,12 @@ pub fn par_rfft_nd_scratch_req<F: Float>(plan: &RfftPlanNd<F>) -> StackReq {
 }
 
 /// Execute a forward N-dimensional real-to-complex FFT in parallel using caller-owned scratch.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `input.len() != plan.input_len()`,
+/// `output.len() != plan.spectrum_len()`, or `stack` cannot satisfy
+/// `par_rfft_nd_scratch_req(plan)`; or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_rfft_nd_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RfftPlanNd<F>,
@@ -364,6 +401,12 @@ pub fn par_rfft_nd_with_stack<F: Float>(
 }
 
 /// Execute a forward N-dimensional real-to-complex FFT in parallel using a reusable [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `input.len() != plan.input_len()` or
+/// `output.len() != plan.spectrum_len()`, or [`ParallelFftError::Cancelled`] if cancelled
+/// via `opts`.
 #[inline]
 pub fn par_rfft_nd_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -384,6 +427,12 @@ pub fn par_rfft_nd_with<F: Float>(
 }
 
 /// Execute a forward N-dimensional real-to-complex FFT in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `input.len() != plan.input_len()` or
+/// `output.len() != plan.spectrum_len()`, or [`ParallelFftError::Cancelled`] if cancelled
+/// via `opts`.
 pub fn par_rfft_nd<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RfftPlanNd<F>,
@@ -414,6 +463,12 @@ pub fn par_irfft_nd_scratch_req<F: Float>(plan: &RfftPlanNd<F>) -> StackReq {
 }
 
 /// Execute an inverse N-dimensional complex-to-real FFT in parallel using caller-owned scratch.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `spectrum.len() != plan.spectrum_len()`,
+/// `output.len() != plan.input_len()`, or `stack` cannot satisfy
+/// `par_irfft_nd_scratch_req(plan)`; or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_irfft_nd_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RfftPlanNd<F>,
@@ -494,6 +549,12 @@ pub fn par_irfft_nd_with_stack<F: Float>(
 }
 
 /// Execute an inverse N-dimensional complex-to-real FFT in parallel using a reusable [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `spectrum.len() != plan.spectrum_len()` or
+/// `output.len() != plan.input_len()`, or [`ParallelFftError::Cancelled`] if cancelled
+/// via `opts`.
 #[inline]
 pub fn par_irfft_nd_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -516,6 +577,12 @@ pub fn par_irfft_nd_with<F: Float>(
 }
 
 /// Execute an inverse N-dimensional complex-to-real FFT in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `spectrum.len() != plan.spectrum_len()` or
+/// `output.len() != plan.input_len()`, or [`ParallelFftError::Cancelled`] if cancelled
+/// via `opts`.
 pub fn par_irfft_nd<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RfftPlanNd<F>,

@@ -1086,6 +1086,11 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Execute an in-place forward transform using caller-owned scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`, or
+    /// [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::scratch_req`].
     #[inline]
     pub fn forward_with_stack(
         &self,
@@ -1096,6 +1101,11 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Execute an unnormalized in-place inverse transform using caller-owned scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`, or
+    /// [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::scratch_req`].
     #[inline]
     pub fn inverse_with_stack(
         &self,
@@ -1106,6 +1116,11 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Execute an in-place inverse transform scaled by `1 / N` using caller-owned scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`, or
+    /// [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::scratch_req`].
     pub fn inverse_normalized_with_stack(
         &self,
         buffer: &mut [Complex<F>],
@@ -1133,6 +1148,12 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Execute an in-place transform across `batch` contiguous length-`N` slices using one stack.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::BatchLengthMismatch`] if `buffer.len()` is not a multiple of
+    /// `self.len()`, or [`FftError::ScratchTooSmall`] if `stack` cannot satisfy
+    /// [`Self::scratch_req`].
     pub fn process_batch_with_stack(
         &self,
         buffer: &mut [Complex<F>],
@@ -1157,6 +1178,12 @@ impl<F: Float> FftPlan<F> {
 
     /// Execute normalized (`1 / N`) in-place inverse transforms across `batch` contiguous
     /// length-`N` slices using one stack.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::BatchLengthMismatch`] if `buffer.len()` is not a multiple of
+    /// `self.len()`, or [`FftError::ScratchTooSmall`] if `stack` cannot satisfy
+    /// [`Self::scratch_req`].
     pub fn inverse_normalized_batch_with_stack(
         &self,
         buffer: &mut [Complex<F>],
@@ -1188,6 +1215,14 @@ impl<F: Float> FftPlan<F> {
     /// gathering (requiring only [`Self::scratch_req`]); when `elem_stride > 1`, each
     /// slice is gathered into `stack`, transformed, and scattered back (requiring
     /// [`Self::strided_scratch_req`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::ZeroStride`] if `elem_stride == 0`.
+    /// - [`FftError::SizeOverflow`] if the strided buffer span overflows `usize`.
+    /// - [`FftError::LengthMismatch`] if `buffer.len()` is smaller than the minimum required span.
+    /// - [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::scratch_req`]
+    ///   (for `elem_stride == 1`) or [`Self::strided_scratch_req`] (for `elem_stride > 1`).
     pub fn process_strided_with_stack(
         &self,
         buffer: &mut [Complex<F>],
@@ -1257,6 +1292,10 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Execute an in-place transform using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`.
     #[inline]
     pub fn process_with(
         &self,
@@ -1268,6 +1307,10 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Execute an in-place forward transform using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`.
     #[inline]
     pub fn forward_with(
         &self,
@@ -1278,6 +1321,10 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Execute an unnormalized in-place inverse transform using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`.
     #[inline]
     pub fn inverse_with(
         &self,
@@ -1288,6 +1335,10 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Execute a `1 / N`-scaled in-place inverse transform using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`.
     #[inline]
     pub fn inverse_normalized_with(
         &self,
@@ -1298,6 +1349,11 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Execute an in-place transform across `batch` contiguous length-`N` slices using [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::BatchLengthMismatch`] if `buffer.len()` is not a multiple of
+    /// `self.len()`.
     #[inline]
     pub fn process_batch_with(
         &self,
@@ -1310,6 +1366,11 @@ impl<F: Float> FftPlan<F> {
 
     /// Execute normalized (`1 / N`) in-place inverse transforms across `batch` contiguous
     /// length-`N` slices using [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::BatchLengthMismatch`] if `buffer.len()` is not a multiple of
+    /// `self.len()`.
     #[inline]
     pub fn inverse_normalized_batch_with(
         &self,
@@ -1320,6 +1381,10 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Convenience in-place transform in `direction` (allocates temporary scratch once).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`.
     pub fn process_in_place(
         &self,
         buffer: &mut [Complex<F>],
@@ -1330,6 +1395,10 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Convenience allocating forward transform returning a new `Vec<Complex<F>>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn forward(&self, input: &[Complex<F>]) -> Result<Vec<Complex<F>>, FftError> {
         if input.len() != self.len {
             return Err(FftError::LengthMismatch {
@@ -1344,6 +1413,10 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Convenience allocating unnormalized inverse transform returning a new `Vec<Complex<F>>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn inverse(&self, input: &[Complex<F>]) -> Result<Vec<Complex<F>>, FftError> {
         if input.len() != self.len {
             return Err(FftError::LengthMismatch {
@@ -1358,6 +1431,10 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Convenience allocating `1 / N`-scaled inverse transform returning a new `Vec<Complex<F>>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn inverse_normalized(&self, input: &[Complex<F>]) -> Result<Vec<Complex<F>>, FftError> {
         if input.len() != self.len {
             return Err(FftError::LengthMismatch {
@@ -1372,18 +1449,30 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Convenience in-place forward transform (allocates temporary scratch once).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`.
     pub fn forward_in_place(&self, buffer: &mut [Complex<F>]) -> Result<(), FftError> {
         let mut mem = MemBuffer::new(self.scratch_req());
         self.forward_with_stack(buffer, MemStack::new(&mut mem))
     }
 
     /// Convenience unnormalized in-place inverse transform (allocates temporary scratch once).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`.
     pub fn inverse_in_place(&self, buffer: &mut [Complex<F>]) -> Result<(), FftError> {
         let mut mem = MemBuffer::new(self.scratch_req());
         self.inverse_with_stack(buffer, MemStack::new(&mut mem))
     }
 
     /// Convenience `1 / N`-scaled in-place inverse transform (allocates temporary scratch once).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`.
     pub fn inverse_normalized_in_place(&self, buffer: &mut [Complex<F>]) -> Result<(), FftError> {
         let mut mem = MemBuffer::new(self.scratch_req());
         self.inverse_normalized_with_stack(buffer, MemStack::new(&mut mem))
@@ -1393,6 +1482,12 @@ impl<F: Float> FftPlan<F> {
     ///
     /// For Stockham, Rader, and Bluestein plans this reads `input` directly into
     /// stage 0 without an extra `output.copy_from_slice(input)` pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.len()`, or [`FftError::ScratchTooSmall`] if `stack` cannot
+    /// satisfy [`Self::scratch_req`].
     pub fn forward_out_of_place(
         &self,
         input: &[Complex<F>],
@@ -1406,6 +1501,12 @@ impl<F: Float> FftPlan<F> {
     ///
     /// For Stockham, Rader, MixedFactor, and Bluestein plans this reads `input` directly
     /// without an extra `output.copy_from_slice(input)` pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.len()`, or [`FftError::ScratchTooSmall`] if `stack` cannot
+    /// satisfy [`Self::scratch_req`].
     pub fn inverse_out_of_place(
         &self,
         input: &[Complex<F>],
@@ -1416,6 +1517,12 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Out-of-place `1 / N`-scaled inverse transform from `input` into `output`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.len()`, or [`FftError::ScratchTooSmall`] if `stack` cannot
+    /// satisfy [`Self::scratch_req`].
     pub fn inverse_normalized_out_of_place(
         &self,
         input: &[Complex<F>],
@@ -1433,6 +1540,12 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Out-of-place transform in `direction` from `input` into `output`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.len()`, or [`FftError::ScratchTooSmall`] if `stack` cannot
+    /// satisfy [`Self::scratch_req`].
     pub fn process_out_of_place_with_stack(
         &self,
         input: &[Complex<F>],
@@ -1718,6 +1831,11 @@ impl<F: Float> FftPlan<F> {
     ///     assert!((a - b).abs() < 1e-12);
     /// }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `re.len() != self.len()` or `im.len() != self.len()`,
+    /// or [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::split_scratch_req`].
     #[inline]
     pub fn forward_split_with_stack(
         &self,
@@ -1730,6 +1848,11 @@ impl<F: Float> FftPlan<F> {
 
     /// Execute an unnormalized in-place inverse 1D FFT directly on split-complex `(re, im)`
     /// slices using caller-owned scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `re.len() != self.len()` or `im.len() != self.len()`,
+    /// or [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::split_scratch_req`].
     #[inline]
     pub fn inverse_split_with_stack(
         &self,
@@ -1742,6 +1865,11 @@ impl<F: Float> FftPlan<F> {
 
     /// Execute an in-place inverse 1D FFT scaled by `1 / N` directly on split-complex
     /// `(re, im)` slices using caller-owned scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `re.len() != self.len()` or `im.len() != self.len()`,
+    /// or [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::split_scratch_req`].
     pub fn inverse_normalized_split_with_stack(
         &self,
         re: &mut [F],
@@ -1770,6 +1898,10 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Execute an in-place split-complex 1D FFT in `direction` using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `re.len() != self.len()` or `im.len() != self.len()`.
     #[inline]
     pub fn process_split_with(
         &self,
@@ -1787,6 +1919,10 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Execute an in-place forward split-complex 1D FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `re.len() != self.len()` or `im.len() != self.len()`.
     #[inline]
     pub fn forward_split_with(
         &self,
@@ -1798,6 +1934,10 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Execute an unnormalized in-place inverse split-complex 1D FFT using [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `re.len() != self.len()` or `im.len() != self.len()`.
     #[inline]
     pub fn inverse_split_with(
         &self,
@@ -1809,6 +1949,10 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Execute a `1 / N`-scaled in-place inverse split-complex 1D FFT using [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `re.len() != self.len()` or `im.len() != self.len()`.
     #[inline]
     pub fn inverse_normalized_split_with(
         &self,
@@ -1824,6 +1968,10 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Convenience in-place split-complex transform in `direction` (allocates scratch once).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `re.len() != self.len()` or `im.len() != self.len()`.
     pub fn process_split_in_place(
         &self,
         re: &mut [F],
@@ -1835,18 +1983,30 @@ impl<F: Float> FftPlan<F> {
     }
 
     /// Convenience in-place forward split-complex transform (allocates scratch once).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `re.len() != self.len()` or `im.len() != self.len()`.
     pub fn forward_split_in_place(&self, re: &mut [F], im: &mut [F]) -> Result<(), FftError> {
         let mut mem = MemBuffer::new(self.split_scratch_req());
         self.forward_split_with_stack(re, im, MemStack::new(&mut mem))
     }
 
     /// Convenience unnormalized in-place inverse split-complex transform (allocates scratch once).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `re.len() != self.len()` or `im.len() != self.len()`.
     pub fn inverse_split_in_place(&self, re: &mut [F], im: &mut [F]) -> Result<(), FftError> {
         let mut mem = MemBuffer::new(self.split_scratch_req());
         self.inverse_split_with_stack(re, im, MemStack::new(&mut mem))
     }
 
     /// Convenience `1 / N`-scaled in-place inverse split-complex transform (allocates scratch once).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `re.len() != self.len()` or `im.len() != self.len()`.
     pub fn inverse_normalized_split_in_place(
         &self,
         re: &mut [F],

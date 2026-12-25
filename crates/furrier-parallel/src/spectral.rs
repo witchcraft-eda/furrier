@@ -7,7 +7,7 @@ use cauldrun_scheduler::{DispatchOptions, WorkScheduler};
 use furrier_core::{
     FftError, MemBuffer, MemStack, Normalization, RfftPlan2D, StackReq, next_fast_len,
 };
-use furrier_spectral::psd::{
+use furrier_spectral::__internal::{
     build_psd_freqs, compute_segment_power, segment_power_scratch_req, transform_real_segment,
 };
 use furrier_spectral::{
@@ -26,6 +26,12 @@ use crate::{PAR_1D_SERIAL_THRESHOLD, PAR_2D_SERIAL_THRESHOLD, ParallelFftError, 
 ///
 /// Accumulates each worker's segments into per-lane compensated [`Accumulator`]s and
 /// merges them without premature rounding.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Spectral`] if `sample_rate_hz` is non-positive or non-finite, or
+/// if `samples.len()` is shorter than `plan.options().segment_len`; or
+/// [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
 pub fn par_welch<F: Float>(
     scheduler: &WorkScheduler,
     plan: &WelchPlan<F>,
@@ -140,6 +146,11 @@ pub fn par_welch<F: Float>(
 }
 
 /// Parallel Short-Time Fourier Transform (`STFT`) over [`WorkScheduler`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Spectral`] if `sample_rate_hz` is non-positive or non-finite, or
+/// if `signal` is empty; or [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
 pub fn par_stft<F: Float>(
     scheduler: &WorkScheduler,
     plan: &StftPlan<F>,
@@ -401,6 +412,12 @@ fn par_accumulate_cross<F: Float>(
 }
 
 /// Parallel cross-spectral density `P_xy(f) = E[conj(X(f)) * Y(f)]` over [`WorkScheduler`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Spectral`] if `x.len() != y.len()`, `sample_rate_hz` is
+/// non-positive or non-finite, or the signals are shorter than `plan.options().segment_len`; or
+/// [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
 pub fn par_csd<F: Float>(
     scheduler: &WorkScheduler,
     plan: &WelchPlan<F>,
@@ -450,6 +467,12 @@ pub fn par_csd<F: Float>(
 
 /// Parallel magnitude-squared coherence `C_xy(f) = |P_xy(f)|^2 / (P_xx(f) * P_yy(f))` over
 /// [`WorkScheduler`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Spectral`] if `x.len() != y.len()`, `sample_rate_hz` is
+/// non-positive or non-finite, or the signals are shorter than `plan.options().segment_len`; or
+/// [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
 pub fn par_coherence<F: Float>(
     scheduler: &WorkScheduler,
     plan: &WelchPlan<F>,
@@ -499,6 +522,12 @@ pub fn par_coherence<F: Float>(
 
 /// Parallel empirical transfer function `H(f) = P_xy(f) / P_xx(f)` with companion coherence
 /// over [`WorkScheduler`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Spectral`] if `x.len() != y.len()`, `sample_rate_hz` is
+/// non-positive or non-finite, or the signals are shorter than `plan.options().segment_len`; or
+/// [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
 pub fn par_tfestimate<F: Float>(
     scheduler: &WorkScheduler,
     plan: &WelchPlan<F>,
@@ -556,6 +585,13 @@ pub fn par_tfestimate<F: Float>(
 ///
 /// Designed for Harmonic Balance residual and matrix-free Jacobian matvecs transforming
 /// multiple nonlinear-active circuit nodes simultaneously across worker threads.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `specs.len()` is not a multiple of `plan.num_tones()`,
+/// the expected output length overflows `usize`, or `out_samples.len()` does not match
+/// `batch * plan.num_samples()`; [`ParallelFftError::Spectral`] if an underlying torus
+/// transform fails; or [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
 pub fn par_torus_ifft_batch<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RealTorusPlan<F>,
@@ -622,6 +658,13 @@ pub fn par_torus_ifft_batch<F: Float>(
 
 /// Parallel batched forward real torus analysis (`batch * num_samples -> batch * num_tones`)
 /// for a 1-tone or 2-tone [`RealTorusPlan`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `samples.len()` is not a multiple of
+/// `plan.num_samples()`, the expected output length overflows `usize`, or `out_specs.len()`
+/// does not match `batch * plan.num_tones()`; [`ParallelFftError::Spectral`] if an underlying
+/// torus transform fails; or [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
 pub fn par_torus_fft_batch<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RealTorusPlan<F>,
@@ -686,6 +729,13 @@ pub fn par_torus_fft_batch<F: Float>(
 
 /// Parallel batched inverse N-dimensional real torus synthesis
 /// (`batch * num_tones -> batch * num_samples`) for an arbitrary-tone [`RealTorusPlanNd`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `specs.len()` is not a multiple of `plan.num_tones()`,
+/// the expected output length overflows `usize`, or `out_samples.len()` does not match
+/// `batch * plan.num_samples()`; [`ParallelFftError::Spectral`] if an underlying torus
+/// transform fails; or [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
 pub fn par_torus_nd_ifft_batch<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RealTorusPlanNd<F>,
@@ -752,6 +802,13 @@ pub fn par_torus_nd_ifft_batch<F: Float>(
 
 /// Parallel batched forward N-dimensional real torus analysis
 /// (`batch * num_samples -> batch * num_tones`) for an arbitrary-tone [`RealTorusPlanNd`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `samples.len()` is not a multiple of
+/// `plan.num_samples()`, the expected output length overflows `usize`, or `out_specs.len()`
+/// does not match `batch * plan.num_tones()`; [`ParallelFftError::Spectral`] if an underlying
+/// torus transform fails; or [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
 pub fn par_torus_nd_fft_batch<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RealTorusPlanNd<F>,
@@ -839,6 +896,13 @@ fn conv_mode_range(na: usize, nb: usize, mode: ConvolveMode) -> (usize, usize) {
 ///
 /// Matches [`furrier_spectral::convolve_fft_2d`] across [`ConvolveMode::Full`],
 /// [`ConvolveMode::Same`], and [`ConvolveMode::Valid`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Spectral`] if either shape contains a zero dimension or `a.len()`
+/// / `b.len()` does not match `a_shape` / `b_shape`; [`ParallelFftError::Fft`] if the padded FFT
+/// dimensions overflow `usize` or internal FFT planning/execution fails; or
+/// [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
 pub fn par_convolve_fft_2d<F: Float>(
     scheduler: &WorkScheduler,
     a: &[F],
@@ -848,6 +912,8 @@ pub fn par_convolve_fft_2d<F: Float>(
     mode: ConvolveMode,
     dispatch_opts: DispatchOptions,
 ) -> Result<(Vec<F>, (usize, usize)), ParallelFftError> {
+    const MUL_CHUNK: usize = 2048;
+
     check_cancelled(&dispatch_opts)?;
 
     let (ar, ac) = a_shape;
@@ -937,7 +1003,6 @@ pub fn par_convolve_fft_2d<F: Float>(
         dispatch_opts.clone(),
     )?;
 
-    const MUL_CHUNK: usize = 2048;
     let sb_ref: &[Complex<F>] = &spec_b;
     scheduler
         .dispatch(dispatch_opts.clone())

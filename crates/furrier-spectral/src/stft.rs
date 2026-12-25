@@ -311,6 +311,14 @@ impl<F: Float> StftPlan<F> {
     /// Compute the forward STFT spectrogram directly into row-major `out_frames`
     /// (length `self.frame_count(signal.len()) * self.freq_bins()`) using caller-owned scratch
     /// with zero heap allocations, returning `num_frames`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::InvalidParameter`] if `signal` is empty,
+    /// [`SpectralError::LengthMismatch`] if
+    /// `out_frames.len() != self.frame_count(signal.len()) * self.freq_bins()`, or
+    /// [`SpectralError::Fft`] if `stack` is smaller than [`Self::stft_scratch_req`]
+    /// (`FftError::ScratchTooSmall`) or an underlying FFT fails.
     pub fn stft_into_with_stack(
         &self,
         signal: &[F],
@@ -365,6 +373,13 @@ impl<F: Float> StftPlan<F> {
 
     /// Compute the forward STFT spectrogram into `out_frames` reusing a growable [`FftWorkspace`]
     /// with zero warm heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::InvalidParameter`] if `signal` is empty,
+    /// [`SpectralError::LengthMismatch`] if
+    /// `out_frames.len() != self.frame_count(signal.len()) * self.freq_bins()`, or
+    /// [`SpectralError::Fft`] if an underlying FFT fails.
     #[inline]
     pub fn stft_into_with(
         &self,
@@ -377,6 +392,11 @@ impl<F: Float> StftPlan<F> {
     }
 
     /// Compute the forward Short-Time Fourier Transform of `signal`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::InvalidParameter`] if `sample_rate_hz` is non-positive or
+    /// non-finite, or `signal` is empty, or [`SpectralError::Fft`] if an underlying FFT fails.
     pub fn stft(&self, signal: &[F], sample_rate_hz: F) -> Result<StftReport<F>, SpectralError> {
         if !sample_rate_hz.is_finite() || sample_rate_hz <= F::ZERO {
             return Err(SpectralError::InvalidParameter {
@@ -440,6 +460,13 @@ impl<F: Float> StftPlan<F> {
 
     /// Reconstruct a time-domain signal directly into `out_signal` from row-major `frames`
     /// (`num_frames * self.freq_bins()`) using caller scratch with zero heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `frames.len() != num_frames * self.freq_bins()`,
+    /// [`SpectralError::InvalidParameter`] if `num_frames > 0` and the window/hop pair violates
+    /// NOLA, or [`SpectralError::Fft`] if `stack` is smaller than [`Self::istft_scratch_req`]
+    /// (`FftError::ScratchTooSmall`) or an underlying inverse FFT fails.
     pub fn istft_into_with_stack(
         &self,
         frames: &[Complex<F>],
@@ -523,6 +550,12 @@ impl<F: Float> StftPlan<F> {
 
     /// Reconstruct a time-domain signal directly into `out_signal` reusing a growable
     /// [`FftWorkspace`] with zero warm heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `frames.len() != num_frames * self.freq_bins()`,
+    /// [`SpectralError::InvalidParameter`] if `num_frames > 0` and the window/hop pair violates
+    /// NOLA, or [`SpectralError::Fft`] if an underlying inverse FFT fails.
     #[inline]
     pub fn istft_into_with(
         &self,

@@ -325,7 +325,7 @@ pub fn dpss<F: Float>(len: usize, nw: f64, kmax: usize) -> Result<DpssResult<F>,
         let mut hi = hi_bound;
 
         for _ in 0..80 {
-            let mid = 0.5 * (lo + hi);
+            let mid = f64::midpoint(lo, hi);
             let gt = count_eigenvalues_gt(&diag, &off_sq, mid);
             if gt > k {
                 lo = mid;
@@ -338,7 +338,7 @@ pub fn dpss<F: Float>(len: usize, nw: f64, kmax: usize) -> Result<DpssResult<F>,
             }
         }
 
-        eigvals.push(0.5 * (lo + hi));
+        eigvals.push(f64::midpoint(lo, hi));
     }
 
     // 2. Shifted inverse iteration + symmetry enforcement + Modified Gram–Schmidt
@@ -373,7 +373,7 @@ pub fn dpss<F: Float>(len: usize, nw: f64, kmax: usize) -> Result<DpssResult<F>,
             for i in 0..(len / 2) {
                 let j = len - 1 - i;
                 if is_even {
-                    let avg = 0.5 * (tmp[i] + tmp[j]);
+                    let avg = f64::midpoint(tmp[i], tmp[j]);
                     tmp[i] = avg;
                     tmp[j] = avg;
                 } else {
@@ -556,7 +556,7 @@ pub fn multitaper_psd<F: Float>(
 
     for bin in 0..spec_len {
         let mut s_est = if kmax >= 2 {
-            0.5 * (eig_specs[bin] + eig_specs[spec_len + bin])
+            f64::midpoint(eig_specs[bin], eig_specs[spec_len + bin])
         } else {
             eig_specs[bin]
         };

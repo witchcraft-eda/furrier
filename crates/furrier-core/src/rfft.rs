@@ -186,6 +186,12 @@ impl<F: Float> RfftPlan<F> {
     }
 
     /// Transform `len` real samples into `spectrum_len` complex bins without allocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.spectrum_len()`, or [`FftError::ScratchTooSmall`] if `stack`
+    /// cannot satisfy [`Self::forward_scratch_req`].
     pub fn forward_with_stack(
         &self,
         input: &[F],
@@ -292,6 +298,12 @@ impl<F: Float> RfftPlan<F> {
     /// Transform `spectrum_len` Hermitian complex bins into `len` real samples (unnormalized).
     ///
     /// DC (`spectrum[0]`) and Nyquist (`spectrum[N/2]` for even `N`) imaginary parts are ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `spectrum.len() != self.spectrum_len()` or
+    /// `output.len() != self.len()`, or [`FftError::ScratchTooSmall`] if `stack` cannot
+    /// satisfy [`Self::inverse_scratch_req`].
     pub fn inverse_with_stack(
         &self,
         spectrum: &[Complex<F>],
@@ -303,6 +315,12 @@ impl<F: Float> RfftPlan<F> {
 
     /// Transform `spectrum_len` Hermitian bins into `len` real samples, scaled by `1 / N`
     /// (fused into the output unpack pass).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `spectrum.len() != self.spectrum_len()` or
+    /// `output.len() != self.len()`, or [`FftError::ScratchTooSmall`] if `stack` cannot
+    /// satisfy [`Self::inverse_scratch_req`].
     pub fn inverse_normalized_with_stack(
         &self,
         spectrum: &[Complex<F>],
@@ -439,6 +457,11 @@ impl<F: Float> RfftPlan<F> {
     }
 
     /// Forward 1D real-to-complex FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.spectrum_len()`.
     #[inline]
     pub fn forward_with(
         &self,
@@ -454,6 +477,11 @@ impl<F: Float> RfftPlan<F> {
     }
 
     /// Unnormalized inverse 1D complex-to-real FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `spectrum.len() != self.spectrum_len()` or
+    /// `output.len() != self.len()`.
     #[inline]
     pub fn inverse_with(
         &self,
@@ -469,6 +497,11 @@ impl<F: Float> RfftPlan<F> {
     }
 
     /// Normalized (`1 / N`) inverse 1D complex-to-real FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `spectrum.len() != self.spectrum_len()` or
+    /// `output.len() != self.len()`.
     #[inline]
     pub fn inverse_normalized_with(
         &self,
@@ -484,6 +517,10 @@ impl<F: Float> RfftPlan<F> {
     }
 
     /// Convenience allocating forward real-to-complex FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn forward(&self, input: &[F]) -> Result<Vec<Complex<F>>, FftError> {
         let mut out = vec![Complex::new(F::ZERO, F::ZERO); self.spectrum_len()];
         let mut mem = MemBuffer::new(self.forward_scratch_req());
@@ -492,6 +529,10 @@ impl<F: Float> RfftPlan<F> {
     }
 
     /// Convenience allocating unnormalized complex-to-real IFFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `spectrum.len() != self.spectrum_len()`.
     pub fn inverse(&self, spectrum: &[Complex<F>]) -> Result<Vec<F>, FftError> {
         let mut out = vec![F::ZERO; self.len];
         let mut mem = MemBuffer::new(self.inverse_scratch_req());
@@ -500,6 +541,10 @@ impl<F: Float> RfftPlan<F> {
     }
 
     /// Convenience allocating `1 / N`-scaled complex-to-real IFFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `spectrum.len() != self.spectrum_len()`.
     pub fn inverse_normalized(&self, spectrum: &[Complex<F>]) -> Result<Vec<F>, FftError> {
         let mut out = vec![F::ZERO; self.len];
         let mut mem = MemBuffer::new(self.inverse_scratch_req());
@@ -509,6 +554,13 @@ impl<F: Float> RfftPlan<F> {
 
     /// Execute forward 1D real-to-complex FFTs across a contiguous batch of real signals
     /// using caller-owned scratch (zero heap allocations).
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::BatchLengthMismatch`] if `input.len()` is not a multiple of `self.len()`.
+    /// - [`FftError::SizeOverflow`] if the expected output batch length overflows `usize`.
+    /// - [`FftError::LengthMismatch`] if `output.len()` does not match `(input.len() / self.len()) * self.spectrum_len()`.
+    /// - [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::forward_scratch_req`].
     pub fn forward_batch_with_stack(
         &self,
         input: &[F],
@@ -547,6 +599,13 @@ impl<F: Float> RfftPlan<F> {
 
     /// Execute inverse 1D complex-to-real FFTs across a contiguous batch of Hermitian spectra
     /// using caller-owned scratch (zero heap allocations).
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::BatchLengthMismatch`] if `spectra.len()` is not a multiple of `self.spectrum_len()`.
+    /// - [`FftError::SizeOverflow`] if the expected output batch length overflows `usize`.
+    /// - [`FftError::LengthMismatch`] if `output.len()` does not match `(spectra.len() / self.spectrum_len()) * self.len()`.
+    /// - [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::inverse_scratch_req`].
     pub fn inverse_batch_with_stack(
         &self,
         spectra: &[Complex<F>],
@@ -590,6 +649,12 @@ impl<F: Float> RfftPlan<F> {
     }
 
     /// Execute forward 1D real-to-complex FFTs across a contiguous batch using [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::BatchLengthMismatch`] if `input.len()` is not a multiple of `self.len()`.
+    /// - [`FftError::SizeOverflow`] if the expected output batch length overflows `usize`.
+    /// - [`FftError::LengthMismatch`] if `output.len()` does not match `(input.len() / self.len()) * self.spectrum_len()`.
     #[inline]
     pub fn forward_batch_with(
         &self,
@@ -605,6 +670,12 @@ impl<F: Float> RfftPlan<F> {
     }
 
     /// Execute inverse 1D complex-to-real FFTs across a contiguous batch using [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::BatchLengthMismatch`] if `spectra.len()` is not a multiple of `self.spectrum_len()`.
+    /// - [`FftError::SizeOverflow`] if the expected output batch length overflows `usize`.
+    /// - [`FftError::LengthMismatch`] if `output.len()` does not match `(spectra.len() / self.spectrum_len()) * self.len()`.
     #[inline]
     pub fn inverse_batch_with(
         &self,

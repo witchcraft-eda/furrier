@@ -10,6 +10,9 @@ readme = "README.md"
 keywords = ["fft", "metal", "gpu", "apple-silicon", "dsp"]
 description = "Apple Silicon Metal GPU FP32 and double-single (f64) 1D, batched, real, and 2D FFT plans"
 
+[lints]
+workspace = true
+
 [package.metadata.docs.rs]
 all-features = true
 

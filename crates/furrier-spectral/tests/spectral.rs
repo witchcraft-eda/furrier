@@ -895,6 +895,8 @@ fn large_beta_kaiser_reinsch_goertzel_filon_and_phase_helpers() {
 
 #[test]
 fn welch_plan_complex_psd_band_power_2d_conv_and_real_torus_plan() {
+    use furrier_spectral::{RealTorusPlanNd, TorusConfigNd};
+
     // 1. WelchPlan + complex PSD + PsdReport band_power / integrated_rms / slope
     let fs = 4096.0_f64;
     let n = 2048usize;
@@ -1133,8 +1135,6 @@ fn welch_plan_complex_psd_band_power_2d_conv_and_real_torus_plan() {
     }
 
     // 5. RealTorusPlanNd 1-tone, 2-tone parity, and 3-tone RF (LO + RF1 + RF2) round-trip + Parseval
-    use furrier_spectral::{RealTorusPlanNd, TorusConfigNd};
-
     let t2_old = RealTorusPlan::<f64>::new(TorusConfig::two_tone(
         1e9,
         4,

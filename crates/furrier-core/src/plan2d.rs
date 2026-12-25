@@ -94,13 +94,14 @@ unsafe fn transpose_strided_raw<T: Copy>(
 
 /// Cache-blocked 8x8 stack-buffered in-place transpose of a contiguous square `n x n` matrix.
 pub(crate) fn transpose_square_in_place<T: Copy>(data: &mut [T], n: usize) {
+    const TILE: usize = 8;
+
     debug_assert_eq!(data.len(), n * n);
 
     if n <= 1 {
         return;
     }
 
-    const TILE: usize = 8;
     let mut tile_a = [[MaybeUninit::<T>::uninit(); TILE]; TILE];
     let mut tile_b = [[MaybeUninit::<T>::uninit(); TILE]; TILE];
 
@@ -2391,6 +2392,11 @@ impl<F: Float> FftPlan2D<F> {
     }
 
     /// Execute an in-place 2D transform on a contiguous row-major `rows x cols` slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`, or
+    /// [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::scratch_req`].
     pub fn process_with_stack(
         &self,
         data: &mut [Complex<F>],
@@ -2432,6 +2438,11 @@ impl<F: Float> FftPlan2D<F> {
     }
 
     /// Execute an in-place forward 2D transform on a row-major slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`, or
+    /// [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::scratch_req`].
     #[inline]
     pub fn forward_with_stack(
         &self,
@@ -2442,6 +2453,11 @@ impl<F: Float> FftPlan2D<F> {
     }
 
     /// Execute an unnormalized in-place inverse 2D transform on a row-major slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`, or
+    /// [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::scratch_req`].
     #[inline]
     pub fn inverse_with_stack(
         &self,
@@ -2453,6 +2469,11 @@ impl<F: Float> FftPlan2D<F> {
 
     /// Execute an in-place inverse 2D transform scaled by `1 / (rows * cols)`
     /// (fused into the L1-resident column pass).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`, or
+    /// [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::scratch_req`].
     pub fn inverse_normalized_with_stack(
         &self,
         data: &mut [Complex<F>],
@@ -2467,6 +2488,12 @@ impl<F: Float> FftPlan2D<F> {
     /// Both contiguous row-major and contiguous column-major views execute directly
     /// in place without extra packing copies; arbitrarily strided views pack into
     /// `stack` and write back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ShapeMismatch`] if `view.shape() != self.shape()`, or
+    /// [`FftError::ScratchTooSmall`] if `stack` cannot satisfy the required scratch
+    /// (bounded by [`Self::view_scratch_req`]).
     pub fn process_view_with_stack(
         &self,
         mut view: MatrixViewMut<'_, Complex<F>>,
@@ -2540,6 +2567,10 @@ impl<F: Float> FftPlan2D<F> {
     }
 
     /// Execute an in-place 2D FFT in `direction` using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     #[inline]
     pub fn process_with(
         &self,
@@ -2551,6 +2582,10 @@ impl<F: Float> FftPlan2D<F> {
     }
 
     /// Execute an in-place forward 2D FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     #[inline]
     pub fn forward_with(
         &self,
@@ -2561,6 +2596,10 @@ impl<F: Float> FftPlan2D<F> {
     }
 
     /// Execute an unnormalized in-place inverse 2D FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     #[inline]
     pub fn inverse_with(
         &self,
@@ -2571,6 +2610,10 @@ impl<F: Float> FftPlan2D<F> {
     }
 
     /// Execute a normalized (`1 / (rows * cols)`) in-place inverse 2D FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     #[inline]
     pub fn inverse_normalized_with(
         &self,
@@ -2581,6 +2624,10 @@ impl<F: Float> FftPlan2D<F> {
     }
 
     /// Convenience allocating in-place 2D FFT in `direction` on a row-major slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn process_in_place(
         &self,
         data: &mut [Complex<F>],
@@ -2591,24 +2638,40 @@ impl<F: Float> FftPlan2D<F> {
     }
 
     /// Convenience allocating in-place forward 2D FFT on a row-major slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn forward_in_place(&self, data: &mut [Complex<F>]) -> Result<(), FftError> {
         let mut mem = MemBuffer::new(self.scratch_req());
         self.forward_with_stack(data, MemStack::new(&mut mem))
     }
 
     /// Convenience allocating unnormalized in-place inverse 2D FFT on a row-major slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn inverse_in_place(&self, data: &mut [Complex<F>]) -> Result<(), FftError> {
         let mut mem = MemBuffer::new(self.scratch_req());
         self.inverse_with_stack(data, MemStack::new(&mut mem))
     }
 
     /// Convenience allocating `1 / (rows * cols)`-scaled in-place inverse 2D FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn inverse_normalized_in_place(&self, data: &mut [Complex<F>]) -> Result<(), FftError> {
         let mut mem = MemBuffer::new(self.scratch_req());
         self.inverse_normalized_with_stack(data, MemStack::new(&mut mem))
     }
 
     /// Convenience allocating forward 2D FFT returning a new row-major `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn forward(&self, input: &[Complex<F>]) -> Result<Vec<Complex<F>>, FftError> {
         let total = self.len();
         if input.len() != total {
@@ -2624,6 +2687,10 @@ impl<F: Float> FftPlan2D<F> {
     }
 
     /// Convenience allocating unnormalized inverse 2D FFT returning a new row-major `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn inverse(&self, input: &[Complex<F>]) -> Result<Vec<Complex<F>>, FftError> {
         let total = self.len();
         if input.len() != total {
@@ -2639,6 +2706,10 @@ impl<F: Float> FftPlan2D<F> {
     }
 
     /// Convenience allocating `1 / (rows * cols)`-scaled inverse 2D FFT returning a new row-major `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn inverse_normalized(&self, input: &[Complex<F>]) -> Result<Vec<Complex<F>>, FftError> {
         let total = self.len();
         if input.len() != total {
@@ -2669,6 +2740,11 @@ pub struct RfftPlan2D<F: Float> {
 
 impl<F: Float> RfftPlan2D<F> {
     /// Construct a 2D real FFT plan for `rows >= 1, cols >= 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if `rows == 0` or `cols == 0`, or
+    /// [`FftError::SizeOverflow`] if grid, spectrum, or internal scratch dimensions overflow `usize`.
     pub fn new(rows: usize, cols: usize) -> Result<Self, FftError> {
         if rows == 0 || cols == 0 {
             return Err(FftError::ZeroLength);
@@ -2793,6 +2869,12 @@ impl<F: Float> RfftPlan2D<F> {
     }
 
     /// Forward 2D real-to-complex FFT: `rows * cols` real -> `rows * (cols/2 + 1)` complex.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or `output.len()`
+    /// does not match `self.spectrum_shape()`, or [`FftError::ScratchTooSmall`] if `stack`
+    /// cannot satisfy [`Self::forward_scratch_req`].
     pub fn forward_with_stack(
         &self,
         input: &[F],
@@ -2883,6 +2965,12 @@ impl<F: Float> RfftPlan2D<F> {
     }
 
     /// Unnormalized inverse 2D complex-to-real FFT: `rows * (cols/2 + 1)` complex -> `rows * cols` real.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `spectrum.len()` does not match
+    /// `self.spectrum_shape()` or `output.len() != self.len()`, or [`FftError::ScratchTooSmall`]
+    /// if `stack` cannot satisfy [`Self::inverse_scratch_req`].
     pub fn inverse_with_stack(
         &self,
         spectrum: &[Complex<F>],
@@ -2894,6 +2982,12 @@ impl<F: Float> RfftPlan2D<F> {
 
     /// Normalized (`1 / (rows * cols)`) inverse 2D complex-to-real FFT
     /// (fuses scaling into the L1-resident column pass).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `spectrum.len()` does not match
+    /// `self.spectrum_shape()` or `output.len() != self.len()`, or [`FftError::ScratchTooSmall`]
+    /// if `stack` cannot satisfy [`Self::inverse_scratch_req`].
     pub fn inverse_normalized_with_stack(
         &self,
         spectrum: &[Complex<F>],
@@ -3016,6 +3110,11 @@ impl<F: Float> RfftPlan2D<F> {
     }
 
     /// Forward 2D real-to-complex FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or `output.len()`
+    /// does not match `self.spectrum_shape()`.
     #[inline]
     pub fn forward_with(
         &self,
@@ -3031,6 +3130,11 @@ impl<F: Float> RfftPlan2D<F> {
     }
 
     /// Unnormalized inverse 2D complex-to-real FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `spectrum.len()` does not match
+    /// `self.spectrum_shape()` or `output.len() != self.len()`.
     #[inline]
     pub fn inverse_with(
         &self,
@@ -3046,6 +3150,11 @@ impl<F: Float> RfftPlan2D<F> {
     }
 
     /// Normalized (`1 / (rows * cols)`) inverse 2D complex-to-real FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `spectrum.len()` does not match
+    /// `self.spectrum_shape()` or `output.len() != self.len()`.
     #[inline]
     pub fn inverse_normalized_with(
         &self,
@@ -3081,6 +3190,12 @@ impl<F: Float> RfftPlan2D<F> {
     }
 
     /// Forward 2D real-to-complex FFT over arbitrary [`MatrixView`] / [`MatrixViewMut`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ShapeMismatch`] if `input.shape() != self.shape()` or
+    /// `output.shape() != self.spectrum_shape()`, or [`FftError::ScratchTooSmall`] if `stack`
+    /// cannot satisfy the required scratch (bounded by [`Self::forward_view_scratch_req`]).
     pub fn forward_view_with_stack(
         &self,
         input: MatrixView<'_, F>,
@@ -3136,6 +3251,12 @@ impl<F: Float> RfftPlan2D<F> {
     }
 
     /// Inverse 2D complex-to-real FFT over arbitrary [`MatrixView`] / [`MatrixViewMut`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ShapeMismatch`] if `spectrum.shape() != self.spectrum_shape()` or
+    /// `output.shape() != self.shape()`, or [`FftError::ScratchTooSmall`] if `stack` cannot
+    /// satisfy the required scratch (bounded by [`Self::inverse_view_scratch_req`]).
     pub fn inverse_view_with_stack(
         &self,
         spectrum: MatrixView<'_, Complex<F>>,
@@ -3206,6 +3327,10 @@ impl<F: Float> RfftPlan2D<F> {
     }
 
     /// Convenience allocating forward 2D RFFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn forward(&self, input: &[F]) -> Result<Vec<Complex<F>>, FftError> {
         let (sr, sc) = self.spectrum_shape();
         let mut out = vec![Complex::new(F::ZERO, F::ZERO); sr * sc];
@@ -3215,6 +3340,11 @@ impl<F: Float> RfftPlan2D<F> {
     }
 
     /// Convenience allocating unnormalized inverse 2D RFFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `spectrum.len()` does not match
+    /// `self.spectrum_shape()`.
     pub fn inverse(&self, spectrum: &[Complex<F>]) -> Result<Vec<F>, FftError> {
         let mut out = vec![F::ZERO; self.rows * self.cols];
         let mut mem = MemBuffer::new(self.inverse_scratch_req());
@@ -3223,6 +3353,11 @@ impl<F: Float> RfftPlan2D<F> {
     }
 
     /// Convenience allocating normalized inverse 2D RFFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `spectrum.len()` does not match
+    /// `self.spectrum_shape()`.
     pub fn inverse_normalized(&self, spectrum: &[Complex<F>]) -> Result<Vec<F>, FftError> {
         let mut out = vec![F::ZERO; self.rows * self.cols];
         let mut mem = MemBuffer::new(self.inverse_scratch_req());

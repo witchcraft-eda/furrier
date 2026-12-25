@@ -51,7 +51,12 @@ pub use psd::{
 };
 
 #[doc(hidden)]
-pub use psd::{SegmentPlan, build_psd_freqs, compute_segment_power, segment_power_scratch_req};
+pub mod __internal {
+    pub use crate::psd::{
+        SegmentPlan, build_psd_freqs, compute_segment_power, segment_power_scratch_req,
+        transform_real_segment,
+    };
+}
 
 pub use stft::{StftOptions, StftPlan, StftReport};
 pub use streaming::{PartitionedConvolver, StreamingIstft, StreamingStft, StreamingWelch};

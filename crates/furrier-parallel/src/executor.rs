@@ -96,6 +96,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a single 1D complex FFT in place (using parallel 4-step for large `N`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn fft_1d<F: Float>(
         &self,
         plan: &FftPlan<F>,
@@ -114,6 +119,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a single 1D complex FFT in place using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn fft_1d_with<F: Float>(
         &self,
         plan: &FftPlan<F>,
@@ -133,6 +143,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a normalized (`1 / N`) inverse 1D complex FFT in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn ifft_1d_normalized<F: Float>(
         &self,
         plan: &FftPlan<F>,
@@ -150,6 +165,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a normalized (`1 / N`) inverse 1D complex FFT in place using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn ifft_1d_normalized_with<F: Float>(
         &self,
         plan: &FftPlan<F>,
@@ -168,6 +188,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a contiguous batch of 1D complex FFTs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len()` is not a multiple of `plan.len()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn fft_batch<F: Float>(
         &self,
         plan: &FftPlan<F>,
@@ -179,6 +204,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a contiguous batch of 1D complex FFTs reusing `workspace` in sequential mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len()` is not a multiple of `plan.len()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn fft_batch_with<F: Float>(
         &self,
         plan: &FftPlan<F>,
@@ -198,6 +228,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a contiguous batch of normalized (`1 / N`) inverse 1D complex FFTs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len()` is not a multiple of `plan.len()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn ifft_normalized_batch<F: Float>(
         &self,
         plan: &FftPlan<F>,
@@ -208,6 +243,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a contiguous batch of normalized (`1 / N`) inverse 1D complex FFTs reusing `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len()` is not a multiple of `plan.len()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn ifft_normalized_batch_with<F: Float>(
         &self,
         plan: &FftPlan<F>,
@@ -226,6 +266,13 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a contiguous batch of forward 1D real-to-complex FFTs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `input.len()` is not a multiple of `plan.len()`,
+    /// the expected output length overflows `usize`, or `output.len()` does not match
+    /// `batch * plan.spectrum_len()`; or [`ParallelFftError::Cancelled`] if cancelled in
+    /// parallel mode.
     pub fn rfft_batch<F: Float>(
         &self,
         plan: &RfftPlan<F>,
@@ -237,6 +284,13 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a contiguous batch of forward 1D real-to-complex FFTs reusing `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `input.len()` is not a multiple of `plan.len()`,
+    /// the expected output length overflows `usize`, or `output.len()` does not match
+    /// `batch * plan.spectrum_len()`; or [`ParallelFftError::Cancelled`] if cancelled in
+    /// parallel mode.
     pub fn rfft_batch_with<F: Float>(
         &self,
         plan: &RfftPlan<F>,
@@ -256,6 +310,13 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a contiguous batch of inverse 1D complex-to-real FFTs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `spectra.len()` is not a multiple of
+    /// `plan.spectrum_len()`, the expected output length overflows `usize`, or `output.len()`
+    /// does not match `batch * plan.len()`; or [`ParallelFftError::Cancelled`] if cancelled in
+    /// parallel mode.
     pub fn irfft_batch<F: Float>(
         &self,
         plan: &RfftPlan<F>,
@@ -268,6 +329,13 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a contiguous batch of inverse 1D complex-to-real FFTs reusing `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `spectra.len()` is not a multiple of
+    /// `plan.spectrum_len()`, the expected output length overflows `usize`, or `output.len()`
+    /// does not match `batch * plan.len()`; or [`ParallelFftError::Cancelled`] if cancelled in
+    /// parallel mode.
     pub fn irfft_batch_with<F: Float>(
         &self,
         plan: &RfftPlan<F>,
@@ -293,6 +361,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a 2D complex FFT in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn fft_2d<F: Float>(
         &self,
         plan: &FftPlan2D<F>,
@@ -311,6 +384,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a 2D complex FFT in place using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn fft_2d_with<F: Float>(
         &self,
         plan: &FftPlan2D<F>,
@@ -330,6 +408,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a normalized (`1 / (rows * cols)`) inverse 2D complex FFT in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn ifft_2d_normalized<F: Float>(
         &self,
         plan: &FftPlan2D<F>,
@@ -347,6 +430,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a normalized (`1 / (rows * cols)`) inverse 2D complex FFT in place using [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn ifft_2d_normalized_with<F: Float>(
         &self,
         plan: &FftPlan2D<F>,
@@ -365,6 +453,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a forward 2D real-to-complex FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `input.len()` or `output.len()` does not match
+    /// `plan.shape()` / `plan.spectrum_shape()`, or [`ParallelFftError::Cancelled`] if cancelled
+    /// in parallel mode.
     pub fn rfft_2d<F: Float>(
         &self,
         plan: &RfftPlan2D<F>,
@@ -384,6 +478,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a forward 2D real-to-complex FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `input.len()` or `output.len()` does not match
+    /// `plan.shape()` / `plan.spectrum_shape()`, or [`ParallelFftError::Cancelled`] if cancelled
+    /// in parallel mode.
     pub fn rfft_2d_with<F: Float>(
         &self,
         plan: &RfftPlan2D<F>,
@@ -403,6 +503,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute an inverse 2D complex-to-real FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `spectrum.len()` or `output.len()` does not match
+    /// `plan.spectrum_shape()` / `plan.shape()`, or [`ParallelFftError::Cancelled`] if cancelled
+    /// in parallel mode.
     pub fn irfft_2d<F: Float>(
         &self,
         plan: &RfftPlan2D<F>,
@@ -427,6 +533,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute an inverse 2D complex-to-real FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `spectrum.len()` or `output.len()` does not match
+    /// `plan.spectrum_shape()` / `plan.shape()`, or [`ParallelFftError::Cancelled`] if cancelled
+    /// in parallel mode.
     pub fn irfft_2d_with<F: Float>(
         &self,
         plan: &RfftPlan2D<F>,
@@ -461,6 +573,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a 3D complex FFT in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn fft_3d<F: Float>(
         &self,
         plan: &FftPlan3D<F>,
@@ -479,6 +596,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a 3D complex FFT in place using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn fft_3d_with<F: Float>(
         &self,
         plan: &FftPlan3D<F>,
@@ -498,6 +620,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a normalized inverse 3D complex FFT in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn ifft_3d_normalized<F: Float>(
         &self,
         plan: &FftPlan3D<F>,
@@ -515,6 +642,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a normalized inverse 3D complex FFT in place using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn ifft_3d_normalized_with<F: Float>(
         &self,
         plan: &FftPlan3D<F>,
@@ -533,6 +665,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a forward 3D real-to-complex FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `input.len()` or `output.len()` does not match
+    /// `plan.shape()` / `plan.spectrum_shape()`, or [`ParallelFftError::Cancelled`] if cancelled
+    /// in parallel mode.
     pub fn rfft_3d<F: Float>(
         &self,
         plan: &RfftPlan3D<F>,
@@ -552,6 +690,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a forward 3D real-to-complex FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `input.len()` or `output.len()` does not match
+    /// `plan.shape()` / `plan.spectrum_shape()`, or [`ParallelFftError::Cancelled`] if cancelled
+    /// in parallel mode.
     pub fn rfft_3d_with<F: Float>(
         &self,
         plan: &RfftPlan3D<F>,
@@ -571,6 +715,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute an inverse 3D complex-to-real FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `spectrum.len()` or `output.len()` does not match
+    /// `plan.spectrum_shape()` / `plan.shape()`, or [`ParallelFftError::Cancelled`] if cancelled
+    /// in parallel mode.
     pub fn irfft_3d<F: Float>(
         &self,
         plan: &RfftPlan3D<F>,
@@ -595,6 +745,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute an inverse 3D complex-to-real FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `spectrum.len()` or `output.len()` does not match
+    /// `plan.spectrum_shape()` / `plan.shape()`, or [`ParallelFftError::Cancelled`] if cancelled
+    /// in parallel mode.
     pub fn irfft_3d_with<F: Float>(
         &self,
         plan: &RfftPlan3D<F>,
@@ -629,6 +785,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a contiguous batch of 1D DCTs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `input.len()` is not a multiple of `plan.len()` or
+    /// `output.len() != input.len()`, or [`ParallelFftError::Cancelled`] if cancelled in
+    /// parallel mode.
     pub fn dct_batch<F: Float>(
         &self,
         plan: &DctPlan<F>,
@@ -640,6 +802,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a contiguous batch of 1D DCTs reusing `workspace` in sequential mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `input.len()` is not a multiple of `plan.len()` or
+    /// `output.len() != input.len()`, or [`ParallelFftError::Cancelled`] if cancelled in
+    /// parallel mode.
     pub fn dct_batch_with<F: Float>(
         &self,
         plan: &DctPlan<F>,
@@ -682,6 +850,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a contiguous batch of 1D DSTs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `input.len()` is not a multiple of `plan.len()` or
+    /// `output.len() != input.len()`, or [`ParallelFftError::Cancelled`] if cancelled in
+    /// parallel mode.
     pub fn dst_batch<F: Float>(
         &self,
         plan: &DstPlan<F>,
@@ -693,6 +867,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a contiguous batch of 1D DSTs reusing `workspace` in sequential mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `input.len()` is not a multiple of `plan.len()` or
+    /// `output.len() != input.len()`, or [`ParallelFftError::Cancelled`] if cancelled in
+    /// parallel mode.
     pub fn dst_batch_with<F: Float>(
         &self,
         plan: &DstPlan<F>,
@@ -735,6 +915,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a 2D DCT from `input` into `output`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `input.len()` or `output.len()` does not match
+    /// `plan.shape()`, or [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn dct_2d<F: Float>(
         &self,
         plan: &DctPlan2D<F>,
@@ -754,6 +939,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a 2D DCT from `input` into `output` using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `input.len()` or `output.len()` does not match
+    /// `plan.shape()`, or [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn dct_2d_with<F: Float>(
         &self,
         plan: &DctPlan2D<F>,
@@ -773,6 +963,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a 2D DCT in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn dct_2d_in_place<F: Float>(
         &self,
         plan: &DctPlan2D<F>,
@@ -790,6 +985,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a 2D DCT in place using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn dct_2d_in_place_with<F: Float>(
         &self,
         plan: &DctPlan2D<F>,
@@ -808,6 +1008,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a 2D DST from `input` into `output`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `input.len()` or `output.len()` does not match
+    /// `plan.shape()`, or [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn dst_2d<F: Float>(
         &self,
         plan: &DstPlan2D<F>,
@@ -827,6 +1032,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a 2D DST from `input` into `output` using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `input.len()` or `output.len()` does not match
+    /// `plan.shape()`, or [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn dst_2d_with<F: Float>(
         &self,
         plan: &DstPlan2D<F>,
@@ -846,6 +1056,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a 2D DST in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn dst_2d_in_place<F: Float>(
         &self,
         plan: &DstPlan2D<F>,
@@ -863,6 +1078,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a 2D DST in place using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn dst_2d_in_place_with<F: Float>(
         &self,
         plan: &DstPlan2D<F>,
@@ -881,6 +1101,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute an arbitrary-rank N-dimensional complex FFT in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn fft_nd<F: Float>(
         &self,
         plan: &FftPlanNd<F>,
@@ -899,6 +1124,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute an N-dimensional complex FFT in place using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn fft_nd_with<F: Float>(
         &self,
         plan: &FftPlanNd<F>,
@@ -918,6 +1148,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a normalized inverse N-dimensional complex FFT in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn ifft_nd_normalized<F: Float>(
         &self,
         plan: &FftPlanNd<F>,
@@ -935,6 +1170,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a normalized inverse N-dimensional complex FFT in place using [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn ifft_nd_normalized_with<F: Float>(
         &self,
         plan: &FftPlanNd<F>,
@@ -953,6 +1193,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a forward N-dimensional real-to-complex FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `input.len() != plan.input_len()` or
+    /// `output.len() != plan.spectrum_len()`, or [`ParallelFftError::Cancelled`] if cancelled
+    /// in parallel mode.
     pub fn rfft_nd<F: Float>(
         &self,
         plan: &RfftPlanNd<F>,
@@ -972,6 +1218,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a forward N-dimensional real-to-complex FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `input.len() != plan.input_len()` or
+    /// `output.len() != plan.spectrum_len()`, or [`ParallelFftError::Cancelled`] if cancelled
+    /// in parallel mode.
     pub fn rfft_nd_with<F: Float>(
         &self,
         plan: &RfftPlanNd<F>,
@@ -991,6 +1243,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute an inverse N-dimensional complex-to-real FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `spectrum.len() != plan.spectrum_len()` or
+    /// `output.len() != plan.input_len()`, or [`ParallelFftError::Cancelled`] if cancelled
+    /// in parallel mode.
     pub fn irfft_nd<F: Float>(
         &self,
         plan: &RfftPlanNd<F>,
@@ -1015,6 +1273,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute an inverse N-dimensional complex-to-real FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `spectrum.len() != plan.spectrum_len()` or
+    /// `output.len() != plan.input_len()`, or [`ParallelFftError::Cancelled`] if cancelled
+    /// in parallel mode.
     pub fn irfft_nd_with<F: Float>(
         &self,
         plan: &RfftPlanNd<F>,
@@ -1049,6 +1313,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Compute Welch PSD either sequentially or in parallel using a precomputed [`furrier_spectral::WelchPlan`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Spectral`] if `sample_rate_hz` is non-positive or non-finite,
+    /// or if `samples.len()` is shorter than `plan.options().segment_len`; or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     #[cfg(feature = "spectral")]
     pub fn welch<F: Float>(
         &self,
@@ -1069,6 +1339,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Compute cross-spectral density `P_xy(f)` either sequentially or in parallel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Spectral`] if `x.len() != y.len()`, `sample_rate_hz` is
+    /// non-positive or non-finite, or the signals are shorter than `plan.options().segment_len`;
+    /// or [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     #[cfg(feature = "spectral")]
     pub fn csd<F: Float>(
         &self,
@@ -1086,6 +1362,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Compute magnitude-squared coherence `C_xy(f)` either sequentially or in parallel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Spectral`] if `x.len() != y.len()`, `sample_rate_hz` is
+    /// non-positive or non-finite, or the signals are shorter than `plan.options().segment_len`;
+    /// or [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     #[cfg(feature = "spectral")]
     pub fn coherence<F: Float>(
         &self,
@@ -1108,6 +1390,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Compute empirical transfer function `H(f) = P_xy(f) / P_xx(f)` either sequentially or in parallel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Spectral`] if `x.len() != y.len()`, `sample_rate_hz` is
+    /// non-positive or non-finite, or the signals are shorter than `plan.options().segment_len`;
+    /// or [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     #[cfg(feature = "spectral")]
     pub fn tfestimate<F: Float>(
         &self,
@@ -1130,6 +1418,11 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Compute STFT either sequentially or in parallel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Spectral`] if `sample_rate_hz` is non-positive or non-finite,
+    /// or if `signal` is empty; or [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     #[cfg(feature = "spectral")]
     pub fn stft<F: Float>(
         &self,
@@ -1146,6 +1439,14 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a contiguous batch of inverse 1-tone or 2-tone real torus transforms.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `specs.len()` is not a multiple of
+    /// `plan.num_tones()`, the expected output length overflows `usize`, or `out_samples.len()`
+    /// does not match `batch * plan.num_samples()`; [`ParallelFftError::Spectral`] if an
+    /// underlying torus transform fails; or [`ParallelFftError::Cancelled`] if cancelled in
+    /// parallel mode.
     #[cfg(feature = "spectral")]
     pub fn torus_ifft_batch<F: Float>(
         &self,
@@ -1201,6 +1502,14 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a contiguous batch of forward 1-tone or 2-tone real torus transforms.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `samples.len()` is not a multiple of
+    /// `plan.num_samples()`, the expected output length overflows `usize`, or `out_specs.len()`
+    /// does not match `batch * plan.num_tones()`; [`ParallelFftError::Spectral`] if an
+    /// underlying torus transform fails; or [`ParallelFftError::Cancelled`] if cancelled in
+    /// parallel mode.
     #[cfg(feature = "spectral")]
     pub fn torus_fft_batch<F: Float>(
         &self,
@@ -1254,6 +1563,14 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a contiguous batch of inverse N-dimensional real torus transforms.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `specs.len()` is not a multiple of
+    /// `plan.num_tones()`, the expected output length overflows `usize`, or `out_samples.len()`
+    /// does not match `batch * plan.num_samples()`; [`ParallelFftError::Spectral`] if an
+    /// underlying torus transform fails; or [`ParallelFftError::Cancelled`] if cancelled in
+    /// parallel mode.
     #[cfg(feature = "spectral")]
     pub fn torus_nd_ifft_batch<F: Float>(
         &self,
@@ -1309,6 +1626,14 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a contiguous batch of forward N-dimensional real torus transforms.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `samples.len()` is not a multiple of
+    /// `plan.num_samples()`, the expected output length overflows `usize`, or `out_specs.len()`
+    /// does not match `batch * plan.num_tones()`; [`ParallelFftError::Spectral`] if an
+    /// underlying torus transform fails; or [`ParallelFftError::Cancelled`] if cancelled in
+    /// parallel mode.
     #[cfg(feature = "spectral")]
     pub fn torus_nd_fft_batch<F: Float>(
         &self,
@@ -1362,6 +1687,13 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a contiguous batch of complex Chirp-Z Transforms.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `input.len()` is not a multiple of
+    /// `plan.input_len()`, the expected output length overflows `usize`, or `output.len()`
+    /// does not match `batch * plan.output_len()`; or [`ParallelFftError::Cancelled`] if
+    /// cancelled in parallel mode.
     pub fn czt_batch<F: Float>(
         &self,
         plan: &CztPlan<F>,
@@ -1373,6 +1705,13 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a contiguous batch of complex Chirp-Z Transforms reusing `workspace` in sequential mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `input.len()` is not a multiple of
+    /// `plan.input_len()`, the expected output length overflows `usize`, or `output.len()`
+    /// does not match `batch * plan.output_len()`; or [`ParallelFftError::Cancelled`] if
+    /// cancelled in parallel mode.
     pub fn czt_batch_with<F: Float>(
         &self,
         plan: &CztPlan<F>,
@@ -1418,6 +1757,13 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a contiguous batch of real-input Chirp-Z Transforms.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `input.len()` is not a multiple of
+    /// `plan.input_len()`, the expected output length overflows `usize`, or `output.len()`
+    /// does not match `batch * plan.output_len()`; or [`ParallelFftError::Cancelled`] if
+    /// cancelled in parallel mode.
     pub fn czt_real_batch<F: Float>(
         &self,
         plan: &CztPlan<F>,
@@ -1429,6 +1775,13 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a contiguous batch of real-input Chirp-Z Transforms reusing `workspace` in sequential mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `input.len()` is not a multiple of
+    /// `plan.input_len()`, the expected output length overflows `usize`, or `output.len()`
+    /// does not match `batch * plan.output_len()`; or [`ParallelFftError::Cancelled`] if
+    /// cancelled in parallel mode.
     pub fn czt_real_batch_with<F: Float>(
         &self,
         plan: &CztPlan<F>,
@@ -1474,6 +1827,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a 1D Type-1 NUFFT reusing `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `x.len() != strengths.len()`,
+    /// `output.len() != plan.num_modes()`, or any coordinate in `x` is non-finite; or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn nufft_1d_type1_with<F: Float>(
         &self,
         plan: &NufftPlan1D<F>,
@@ -1502,6 +1861,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a 1D Type-2 NUFFT reusing `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `modes.len() != plan.num_modes()`,
+    /// `output.len() != x.len()`, or any coordinate in `x` is non-finite; or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     pub fn nufft_1d_type2_with<F: Float>(
         &self,
         plan: &NufftPlan1D<F>,
@@ -1530,6 +1895,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a 2D Type-1 NUFFT reusing `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `x`, `y`, and `strengths` differ in length,
+    /// `output.len() != plan.num_modes()`, or any coordinate in `x` or `y` is non-finite; or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     #[allow(clippy::too_many_arguments)]
     pub fn nufft_2d_type1_with<F: Float>(
         &self,
@@ -1561,6 +1932,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a 2D Type-2 NUFFT reusing `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `x`, `y`, and `output` differ in length,
+    /// `modes.len() != plan.num_modes()`, or any coordinate in `x` or `y` is non-finite; or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     #[allow(clippy::too_many_arguments)]
     pub fn nufft_2d_type2_with<F: Float>(
         &self,
@@ -1592,6 +1969,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a 3D Type-1 NUFFT reusing `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `x`, `y`, `z`, and `strengths` differ in length,
+    /// `output.len() != plan.num_modes()`, or any coordinate in `x`, `y`, or `z` is non-finite;
+    /// or [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     #[allow(clippy::too_many_arguments)]
     pub fn nufft_3d_type1_with<F: Float>(
         &self,
@@ -1625,6 +2008,12 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a 3D Type-2 NUFFT reusing `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `x`, `y`, `z`, and `output` differ in length,
+    /// `modes.len() != plan.num_modes()`, or any coordinate in `x`, `y`, or `z` is non-finite;
+    /// or [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     #[allow(clippy::too_many_arguments)]
     pub fn nufft_3d_type2_with<F: Float>(
         &self,
@@ -1658,6 +2047,13 @@ impl<'a> FftExecutor<'a> {
     }
 
     /// Execute a 2D linear FFT convolution either sequentially or in parallel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Spectral`] if either shape contains a zero dimension or
+    /// `a.len()` / `b.len()` does not match `a_shape` / `b_shape`; [`ParallelFftError::Fft`] if
+    /// the padded FFT dimensions overflow `usize` or internal FFT planning/execution fails; or
+    /// [`ParallelFftError::Cancelled`] if cancelled in parallel mode.
     #[cfg(feature = "spectral")]
     pub fn convolve_fft_2d<F: Float>(
         &self,

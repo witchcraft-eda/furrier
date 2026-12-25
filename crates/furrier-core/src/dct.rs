@@ -297,6 +297,12 @@ impl<F: Float> DctPlan<F> {
     }
 
     /// Execute the DCT from `input` into `output` using caller-owned scratch (zero heap allocations).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.len()`, or [`FftError::ScratchTooSmall`] if `stack` cannot
+    /// satisfy [`Self::scratch_req`].
     pub fn process_with_stack(
         &self,
         input: &[F],
@@ -331,6 +337,11 @@ impl<F: Float> DctPlan<F> {
     }
 
     /// Execute the DCT in place on `buffer` using caller-owned scratch (zero heap allocations).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`, or
+    /// [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::in_place_scratch_req`].
     pub fn process_in_place_with_stack(
         &self,
         buffer: &mut [F],
@@ -360,6 +371,11 @@ impl<F: Float> DctPlan<F> {
     }
 
     /// Execute the DCT from `input` into `output` using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.len()`.
     #[inline]
     pub fn process_with(
         &self,
@@ -371,6 +387,10 @@ impl<F: Float> DctPlan<F> {
     }
 
     /// Execute the DCT in place on `buffer` using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`.
     #[inline]
     pub fn process_in_place_with(
         &self,
@@ -381,12 +401,20 @@ impl<F: Float> DctPlan<F> {
     }
 
     /// Convenience allocating in-place DCT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`.
     pub fn process_in_place(&self, buffer: &mut [F]) -> Result<(), FftError> {
         let mut mem = MemBuffer::new(self.in_place_scratch_req());
         self.process_in_place_with_stack(buffer, MemStack::new(&mut mem))
     }
 
     /// Convenience allocating DCT returning a new `Vec<F>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn process(&self, input: &[F]) -> Result<Vec<F>, FftError> {
         let mut out = vec![F::ZERO; self.len];
         let mut mem = MemBuffer::new(self.scratch_req());
@@ -764,6 +792,12 @@ impl<F: Float> DstPlan<F> {
     }
 
     /// Execute the DST from `input` into `output` using caller-owned scratch (zero heap allocations).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.len()`, or [`FftError::ScratchTooSmall`] if `stack` cannot
+    /// satisfy [`Self::scratch_req`].
     pub fn process_with_stack(
         &self,
         input: &[F],
@@ -874,6 +908,11 @@ impl<F: Float> DstPlan<F> {
     }
 
     /// Execute the DST in place on `buffer` using caller-owned scratch (zero heap allocations).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`, or
+    /// [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::in_place_scratch_req`].
     pub fn process_in_place_with_stack(
         &self,
         buffer: &mut [F],
@@ -903,6 +942,11 @@ impl<F: Float> DstPlan<F> {
     }
 
     /// Execute the DST from `input` into `output` using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.len()`.
     #[inline]
     pub fn process_with(
         &self,
@@ -914,6 +958,10 @@ impl<F: Float> DstPlan<F> {
     }
 
     /// Execute the DST in place on `buffer` using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`.
     #[inline]
     pub fn process_in_place_with(
         &self,
@@ -924,12 +972,20 @@ impl<F: Float> DstPlan<F> {
     }
 
     /// Convenience allocating in-place DST.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`.
     pub fn process_in_place(&self, buffer: &mut [F]) -> Result<(), FftError> {
         let mut mem = MemBuffer::new(self.in_place_scratch_req());
         self.process_in_place_with_stack(buffer, MemStack::new(&mut mem))
     }
 
     /// Convenience allocating DST returning a new `Vec<F>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn process(&self, input: &[F]) -> Result<Vec<F>, FftError> {
         let mut out = vec![F::ZERO; self.len];
         let mut mem = MemBuffer::new(self.scratch_req());
@@ -950,6 +1006,12 @@ pub struct DctPlan2D<F: Float> {
 
 impl<F: Float> DctPlan2D<F> {
     /// Construct a 2D DCT plan of shape `(rows, cols)` for `dct_type` and normalization `norm`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if `rows == 0` or `cols == 0`,
+    /// [`FftError::LengthTooSmall`] if `dct_type == DctType::Type1` and either dimension is `< 2`,
+    /// or [`FftError::SizeOverflow`] if grid or internal scratch dimensions overflow `usize`.
     pub fn new(
         rows: usize,
         cols: usize,
@@ -1047,6 +1109,12 @@ impl<F: Float> DctPlan2D<F> {
     }
 
     /// Execute the 2D DCT from `input` into `output` using caller-owned scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.len()`, or [`FftError::ScratchTooSmall`] if `stack` cannot
+    /// satisfy [`Self::scratch_req`].
     pub fn process_with_stack(
         &self,
         input: &[F],
@@ -1111,6 +1179,11 @@ impl<F: Float> DctPlan2D<F> {
     }
 
     /// Execute the 2D DCT in place on `data` using caller-owned scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`, or
+    /// [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::scratch_req`].
     pub fn process_in_place_with_stack(
         &self,
         data: &mut [F],
@@ -1164,6 +1237,11 @@ impl<F: Float> DctPlan2D<F> {
     }
 
     /// Execute the 2D DCT from `input` into `output` using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.len()`.
     #[inline]
     pub fn process_with(
         &self,
@@ -1175,6 +1253,10 @@ impl<F: Float> DctPlan2D<F> {
     }
 
     /// Execute the 2D DCT in place on `data` using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     #[inline]
     pub fn process_in_place_with(
         &self,
@@ -1185,6 +1267,10 @@ impl<F: Float> DctPlan2D<F> {
     }
 
     /// Convenience allocating 2D DCT returning a new `Vec<F>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn process(&self, input: &[F]) -> Result<Vec<F>, FftError> {
         let mut out = vec![F::ZERO; self.len()];
         let mut mem = MemBuffer::new(self.scratch_req());
@@ -1194,6 +1280,10 @@ impl<F: Float> DctPlan2D<F> {
     }
 
     /// Convenience allocating in-place 2D DCT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn process_in_place(&self, data: &mut [F]) -> Result<(), FftError> {
         let mut mem = MemBuffer::new(self.scratch_req());
         self.process_in_place_with_stack(data, MemStack::new(&mut mem))
@@ -1211,6 +1301,11 @@ pub struct DstPlan2D<F: Float> {
 
 impl<F: Float> DstPlan2D<F> {
     /// Construct a 2D DST plan of shape `(rows, cols)` for `dst_type` and normalization `norm`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if `rows == 0` or `cols == 0`, or
+    /// [`FftError::SizeOverflow`] if grid or internal scratch dimensions overflow `usize`.
     pub fn new(
         rows: usize,
         cols: usize,
@@ -1308,6 +1403,12 @@ impl<F: Float> DstPlan2D<F> {
     }
 
     /// Execute the 2D DST from `input` into `output` using caller-owned scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.len()`, or [`FftError::ScratchTooSmall`] if `stack` cannot
+    /// satisfy [`Self::scratch_req`].
     pub fn process_with_stack(
         &self,
         input: &[F],
@@ -1372,6 +1473,11 @@ impl<F: Float> DstPlan2D<F> {
     }
 
     /// Execute the 2D DST in place on `data` using caller-owned scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`, or
+    /// [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::scratch_req`].
     pub fn process_in_place_with_stack(
         &self,
         data: &mut [F],
@@ -1425,6 +1531,11 @@ impl<F: Float> DstPlan2D<F> {
     }
 
     /// Execute the 2D DST from `input` into `output` using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.len()`.
     #[inline]
     pub fn process_with(
         &self,
@@ -1436,6 +1547,10 @@ impl<F: Float> DstPlan2D<F> {
     }
 
     /// Execute the 2D DST in place on `data` using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     #[inline]
     pub fn process_in_place_with(
         &self,
@@ -1446,6 +1561,10 @@ impl<F: Float> DstPlan2D<F> {
     }
 
     /// Convenience allocating 2D DST returning a new `Vec<F>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn process(&self, input: &[F]) -> Result<Vec<F>, FftError> {
         let mut out = vec![F::ZERO; self.len()];
         let mut mem = MemBuffer::new(self.scratch_req());
@@ -1455,6 +1574,10 @@ impl<F: Float> DstPlan2D<F> {
     }
 
     /// Convenience allocating in-place 2D DST.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn process_in_place(&self, data: &mut [F]) -> Result<(), FftError> {
         let mut mem = MemBuffer::new(self.scratch_req());
         self.process_in_place_with_stack(data, MemStack::new(&mut mem))
@@ -1745,6 +1868,12 @@ impl<F: Float> DctPlanNd<F> {
     }
 
     /// Execute the N-D DCT from `input` into `output` using caller-owned scratch (zero heap allocations).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.len()`, or [`FftError::ScratchTooSmall`] if `stack` cannot
+    /// satisfy [`Self::scratch_req`].
     pub fn process_with_stack(
         &self,
         input: &[F],
@@ -1803,6 +1932,11 @@ impl<F: Float> DctPlanNd<F> {
     }
 
     /// Execute the N-D DCT in place on `data` using caller-owned scratch (zero heap allocations).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`, or
+    /// [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::scratch_req`].
     pub fn process_in_place_with_stack(
         &self,
         data: &mut [F],
@@ -1831,6 +1965,11 @@ impl<F: Float> DctPlanNd<F> {
     }
 
     /// Execute the N-D DCT from `input` into `output` reusing a growable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.len()`.
     #[inline]
     pub fn process_with(
         &self,
@@ -1842,6 +1981,10 @@ impl<F: Float> DctPlanNd<F> {
     }
 
     /// Execute the N-D DCT in place on `data` reusing a growable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     #[inline]
     pub fn process_in_place_with(
         &self,
@@ -1852,6 +1995,10 @@ impl<F: Float> DctPlanNd<F> {
     }
 
     /// Convenience allocating N-D DCT returning a new `Vec<F>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn process(&self, input: &[F]) -> Result<Vec<F>, FftError> {
         let mut out = vec![F::ZERO; self.total_len];
         let mut mem = MemBuffer::new(self.scratch_req());
@@ -1861,6 +2008,10 @@ impl<F: Float> DctPlanNd<F> {
     }
 
     /// Convenience allocating in-place N-D DCT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn process_in_place(&self, data: &mut [F]) -> Result<(), FftError> {
         let mut mem = MemBuffer::new(self.scratch_req());
         self.process_in_place_with_stack(data, MemStack::new(&mut mem))
@@ -2033,6 +2184,12 @@ impl<F: Float> DstPlanNd<F> {
     }
 
     /// Execute the N-D DST from `input` into `output` using caller-owned scratch (zero heap allocations).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.len()`, or [`FftError::ScratchTooSmall`] if `stack` cannot
+    /// satisfy [`Self::scratch_req`].
     pub fn process_with_stack(
         &self,
         input: &[F],
@@ -2091,6 +2248,11 @@ impl<F: Float> DstPlanNd<F> {
     }
 
     /// Execute the N-D DST in place on `data` using caller-owned scratch (zero heap allocations).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`, or
+    /// [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::scratch_req`].
     pub fn process_in_place_with_stack(
         &self,
         data: &mut [F],
@@ -2119,6 +2281,11 @@ impl<F: Float> DstPlanNd<F> {
     }
 
     /// Execute the N-D DST from `input` into `output` reusing a growable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.len()`.
     #[inline]
     pub fn process_with(
         &self,
@@ -2130,6 +2297,10 @@ impl<F: Float> DstPlanNd<F> {
     }
 
     /// Execute the N-D DST in place on `data` reusing a growable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     #[inline]
     pub fn process_in_place_with(
         &self,
@@ -2140,6 +2311,10 @@ impl<F: Float> DstPlanNd<F> {
     }
 
     /// Convenience allocating N-D DST returning a new `Vec<F>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn process(&self, input: &[F]) -> Result<Vec<F>, FftError> {
         let mut out = vec![F::ZERO; self.total_len];
         let mut mem = MemBuffer::new(self.scratch_req());
@@ -2149,6 +2324,10 @@ impl<F: Float> DstPlanNd<F> {
     }
 
     /// Convenience allocating in-place N-D DST.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn process_in_place(&self, data: &mut [F]) -> Result<(), FftError> {
         let mut mem = MemBuffer::new(self.scratch_req());
         self.process_in_place_with_stack(data, MemStack::new(&mut mem))

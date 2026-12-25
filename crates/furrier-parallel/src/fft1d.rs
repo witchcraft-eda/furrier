@@ -1,10 +1,8 @@
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use cauldrun_scheduler::{DispatchOptions, WorkScheduler};
-use furrier_core::{
-    Direction, FftError, FftPlan, FftWorkspace, MemBuffer, MemStack, StackReq, cmul_slice_dir,
-    padded_trans_stride, scale_slice,
-};
+use furrier_core::__internal::{cmul_slice_dir, padded_trans_stride, scale_slice};
+use furrier_core::{Direction, FftError, FftPlan, FftWorkspace, MemBuffer, MemStack, StackReq};
 
 use crate::disjoint::{
     SendConstPtr, SendMutPtr, par_copy_from_uninit, par_transpose_strided_from_uninit,
@@ -286,6 +284,11 @@ fn par_fft_1d_scaled_with_stack<F: Float>(
 ///
 /// Transforms shorter than `16384` execute serially on the calling thread while still
 /// honoring [`crate::CancelToken`] cancellation.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()` or `stack` cannot satisfy
+/// `par_fft_1d_scratch_req(plan)`, or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_fft_1d_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlan<F>,
@@ -299,6 +302,11 @@ pub fn par_fft_1d_with_stack<F: Float>(
 
 /// Execute a normalized (`1 / N`) inverse 1D complex FFT in parallel using caller-owned scratch,
 /// fusing scaling into the L1-resident second sub-FFT pass.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()` or `stack` cannot satisfy
+/// `par_fft_1d_scratch_req(plan)`, or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_ifft_1d_normalized_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlan<F>,
@@ -320,6 +328,11 @@ pub fn par_ifft_1d_normalized_with_stack<F: Float>(
 }
 
 /// Execute a single large 1D complex FFT in parallel using a reusable [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[inline]
 pub fn par_fft_1d_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -340,6 +353,11 @@ pub fn par_fft_1d_with<F: Float>(
 }
 
 /// Execute a normalized (`1 / N`) inverse 1D complex FFT in parallel using a reusable [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[inline]
 pub fn par_ifft_1d_normalized_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -358,6 +376,11 @@ pub fn par_ifft_1d_normalized_with<F: Float>(
 }
 
 /// Execute a single large 1D complex FFT in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_fft_1d<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlan<F>,
@@ -378,6 +401,11 @@ pub fn par_fft_1d<F: Float>(
 }
 
 /// Execute a normalized (`1 / N`) inverse 1D complex FFT in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_ifft_1d_normalized<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlan<F>,

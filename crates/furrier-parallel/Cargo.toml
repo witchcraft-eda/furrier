@@ -10,6 +10,9 @@ readme = "README.md"
 keywords = ["fft", "parallel", "multithreaded", "dsp", "spectral"]
 description = "Parallel 1D, batched, 2D, 3D, and Welch FFT transforms with FftExecutor on cauldrun-scheduler"
 
+[lints]
+workspace = true
+
 [package.metadata.docs.rs]
 all-features = true
 

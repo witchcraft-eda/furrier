@@ -12,6 +12,11 @@ use crate::{PAR_1D_SERIAL_THRESHOLD, ParallelFftError, check_cancelled};
 ///
 /// Small batches (`batch <= 1` or `batch * N <= 2048`) execute serially on the calling thread
 /// to avoid thread-pool wake-up overhead while still honoring [`crate::CancelToken`] cancellation.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len()` is not a multiple of `plan.len()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_fft_batch<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlan<F>,
@@ -54,6 +59,11 @@ pub fn par_fft_batch<F: Float>(
 }
 
 /// Execute normalized (`1 / N`) inverse 1D FFTs in parallel across a contiguous batch.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len()` is not a multiple of `plan.len()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_ifft_normalized_batch<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlan<F>,
@@ -95,6 +105,12 @@ pub fn par_ifft_normalized_batch<F: Float>(
 }
 
 /// Execute forward 1D real-to-complex FFTs in parallel across `batch` contiguous real signals.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `input.len()` is not a multiple of `plan.len()`,
+/// the expected output length overflows `usize`, or `output.len()` does not match
+/// `batch * plan.spectrum_len()`; or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_rfft_batch<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RfftPlan<F>,
@@ -222,6 +238,12 @@ pub(crate) fn par_irfft_batch_scaled<F: Float>(
 }
 
 /// Execute inverse 1D complex-to-real FFTs in parallel across `batch` contiguous spectra.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `spectra.len()` is not a multiple of
+/// `plan.spectrum_len()`, the expected output length overflows `usize`, or `output.len()`
+/// does not match `batch * plan.len()`; or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_irfft_batch<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RfftPlan<F>,
@@ -239,6 +261,11 @@ pub fn par_irfft_batch<F: Float>(
 }
 
 /// Execute 1D DCTs in parallel across a contiguous batch of length-`N` real slices.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `input.len()` is not a multiple of `plan.len()` or
+/// `output.len() != input.len()`, or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_dct_batch<F: Float>(
     scheduler: &WorkScheduler,
     plan: &DctPlan<F>,
@@ -294,6 +321,11 @@ pub fn par_dct_batch<F: Float>(
 }
 
 /// Execute 1D DSTs in parallel across a contiguous batch of length-`N` real slices.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `input.len()` is not a multiple of `plan.len()` or
+/// `output.len() != input.len()`, or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_dst_batch<F: Float>(
     scheduler: &WorkScheduler,
     plan: &DstPlan<F>,
@@ -350,6 +382,12 @@ pub fn par_dst_batch<F: Float>(
 
 /// Execute Chirp-Z Transforms in parallel across a contiguous batch of complex length-`N` signals,
 /// writing `batch * M` outputs into `output`.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `input.len()` is not a multiple of `plan.input_len()`,
+/// the expected output length overflows `usize`, or `output.len()` does not match
+/// `batch * plan.output_len()`; or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_czt_batch<F: Float>(
     scheduler: &WorkScheduler,
     plan: &CztPlan<F>,
@@ -409,6 +447,12 @@ pub fn par_czt_batch<F: Float>(
 
 /// Execute Chirp-Z Transforms in parallel across a contiguous batch of real-valued length-`N`
 /// signals, writing `batch * M` complex outputs into `output`.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `input.len()` is not a multiple of `plan.input_len()`,
+/// the expected output length overflows `usize`, or `output.len()` does not match
+/// `batch * plan.output_len()`; or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_czt_real_batch<F: Float>(
     scheduler: &WorkScheduler,
     plan: &CztPlan<F>,

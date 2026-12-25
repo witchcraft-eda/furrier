@@ -212,6 +212,12 @@ fn choose_num_stripes(scheduler: &WorkScheduler, nf0: usize, w: usize) -> usize 
 
 /// Execute a 1D Type-1 NUFFT in parallel using lock-free two-color stripe spreading and
 /// parallel fine-grid FFT, reusing a growable [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `x.len() != strengths.len()`,
+/// `output.len() != plan.num_modes()`, or any coordinate in `x` is non-finite; or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[allow(clippy::too_many_arguments)]
 pub fn par_nufft_1d_type1_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -292,6 +298,12 @@ pub fn par_nufft_1d_type1_with<F: Float>(
 }
 
 /// Execute a 1D Type-1 NUFFT in parallel using lock-free two-color stripe spreading.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `x.len() != strengths.len()`,
+/// `output.len() != plan.num_modes()`, or any coordinate in `x` is non-finite; or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_nufft_1d_type1<F: Float>(
     scheduler: &WorkScheduler,
     plan: &NufftPlan1D<F>,
@@ -308,6 +320,12 @@ pub fn par_nufft_1d_type1<F: Float>(
 }
 
 /// Execute a 1D Type-2 NUFFT in parallel reusing a growable [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `modes.len() != plan.num_modes()`,
+/// `output.len() != x.len()`, or any coordinate in `x` is non-finite; or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[allow(clippy::too_many_arguments)]
 pub fn par_nufft_1d_type2_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -379,6 +397,12 @@ pub fn par_nufft_1d_type2_with<F: Float>(
 }
 
 /// Execute a 1D Type-2 NUFFT in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `modes.len() != plan.num_modes()`,
+/// `output.len() != x.len()`, or any coordinate in `x` is non-finite; or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_nufft_1d_type2<F: Float>(
     scheduler: &WorkScheduler,
     plan: &NufftPlan1D<F>,
@@ -398,6 +422,12 @@ pub fn par_nufft_1d_type2<F: Float>(
 
 /// Execute a 2D Type-1 NUFFT in parallel using lock-free two-color stripe spreading,
 /// parallel 2D fine-grid FFT, and parallel deconvolution, reusing a [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `x`, `y`, and `strengths` differ in length,
+/// `output.len() != plan.num_modes()`, or any coordinate in `x` or `y` is non-finite; or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[allow(clippy::too_many_arguments)]
 pub fn par_nufft_2d_type1_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -502,6 +532,12 @@ pub fn par_nufft_2d_type1_with<F: Float>(
 }
 
 /// Execute a 2D Type-1 NUFFT in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `x`, `y`, and `strengths` differ in length,
+/// `output.len() != plan.num_modes()`, or any coordinate in `x` or `y` is non-finite; or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[allow(clippy::too_many_arguments)]
 pub fn par_nufft_2d_type1<F: Float>(
     scheduler: &WorkScheduler,
@@ -520,6 +556,12 @@ pub fn par_nufft_2d_type1<F: Float>(
 }
 
 /// Execute a 2D Type-2 NUFFT in parallel reusing a [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `x`, `y`, and `output` differ in length,
+/// `modes.len() != plan.num_modes()`, or any coordinate in `x` or `y` is non-finite; or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[allow(clippy::too_many_arguments)]
 pub fn par_nufft_2d_type2_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -602,6 +644,12 @@ pub fn par_nufft_2d_type2_with<F: Float>(
 }
 
 /// Execute a 2D Type-2 NUFFT in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `x`, `y`, and `output` differ in length,
+/// `modes.len() != plan.num_modes()`, or any coordinate in `x` or `y` is non-finite; or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[allow(clippy::too_many_arguments)]
 pub fn par_nufft_2d_type2<F: Float>(
     scheduler: &WorkScheduler,
@@ -625,6 +673,12 @@ pub fn par_nufft_2d_type2<F: Float>(
 
 /// Execute a 3D Type-1 NUFFT in parallel using lock-free two-color stripe spreading,
 /// parallel 3D fine-grid FFT, and parallel plane deconvolution, reusing a [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `x`, `y`, `z`, and `strengths` differ in length,
+/// `output.len() != plan.num_modes()`, or any coordinate in `x`, `y`, or `z` is non-finite; or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[allow(clippy::too_many_arguments)]
 pub fn par_nufft_3d_type1_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -743,6 +797,12 @@ pub fn par_nufft_3d_type1_with<F: Float>(
 }
 
 /// Execute a 3D Type-1 NUFFT in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `x`, `y`, `z`, and `strengths` differ in length,
+/// `output.len() != plan.num_modes()`, or any coordinate in `x`, `y`, or `z` is non-finite; or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[allow(clippy::too_many_arguments)]
 pub fn par_nufft_3d_type1<F: Float>(
     scheduler: &WorkScheduler,
@@ -762,6 +822,12 @@ pub fn par_nufft_3d_type1<F: Float>(
 }
 
 /// Execute a 3D Type-2 NUFFT in parallel reusing a [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `x`, `y`, `z`, and `output` differ in length,
+/// `modes.len() != plan.num_modes()`, or any coordinate in `x`, `y`, or `z` is non-finite; or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[allow(clippy::too_many_arguments)]
 pub fn par_nufft_3d_type2_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -856,6 +922,12 @@ pub fn par_nufft_3d_type2_with<F: Float>(
 }
 
 /// Execute a 3D Type-2 NUFFT in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `x`, `y`, `z`, and `output` differ in length,
+/// `modes.len() != plan.num_modes()`, or any coordinate in `x`, `y`, or `z` is non-finite; or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[allow(clippy::too_many_arguments)]
 pub fn par_nufft_3d_type2<F: Float>(
     scheduler: &WorkScheduler,

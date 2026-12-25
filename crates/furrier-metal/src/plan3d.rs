@@ -62,6 +62,13 @@ impl<S: MetalScalar> fmt::Debug for MetalFftPlan3D<S> {
 
 impl<S: MetalScalar> MetalFftPlan3D<S> {
     /// Construct a 3D GPU complex FFT plan for `(d0, d1, d2)` with all dimensions `>= 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if any dimension is `0` or size calculations overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if `d0 * d1 * d2` (or an internal FFT length) exceeds
+    /// `u32::MAX`, or [`MetalFftError::Metal`] if the Metal device, compute pipelines, or
+    /// twiddle buffers are unavailable or fail to initialize.
     pub fn new(d0: usize, d1: usize, d2: usize) -> Result<Self, MetalFftError> {
         if d0 == 0 || d1 == 0 || d2 == 0 {
             return Err(FftError::ZeroLength.into());
@@ -171,6 +178,13 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
 
     /// Record an in-place batched 3D complex GPU FFT into `graph` for deferred
     /// single-command-buffer execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on element-count or byte-size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if `batch` or total element counts exceed `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if `data` or `scratch` is too small, aliases another buffer,
+    /// belongs to a different graph, or required scratch is missing.
     pub fn encode_shared<'b>(
         &'b self,
         data: impl Into<GraphBuffer<'b>>,
@@ -371,6 +385,12 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
     }
 
     /// Execute a batched 3D complex FFT in place directly on Unified-Memory [`SharedMetalBuffer`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on size overflow, [`MetalFftError::ExceedsGpuLimit`] if
+    /// `batch` or total element counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers
+    /// are too small, required scratch is missing, or Metal command-buffer execution fails.
     pub fn process_shared(
         &self,
         data: &mut SharedMetalBuffer,
@@ -394,6 +414,12 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
     }
 
     /// Execute a batched 3D complex FFT in place reusing pooled buffers in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `data.len()` is not a multiple of `d0 * d1 * d2` or size
+    /// calculations overflow, [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed
+    /// `u32::MAX`, or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn process_batch_with(
         &self,
         data: &mut [Complex<S>],
@@ -431,6 +457,12 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
     }
 
     /// Execute a batched 3D complex FFT in place (`data.len() == batch * d0 * d1 * d2`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `data.len()` is not a multiple of `d0 * d1 * d2` or size
+    /// calculations overflow, [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed
+    /// `u32::MAX`, or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn process_batch(
         &self,
         data: &mut [Complex<S>],
@@ -442,6 +474,12 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
     }
 
     /// Execute a forward 3D complex FFT returning a newly allocated `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `input.len() != self.len()` or on size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if internal transform dimensions exceed `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn forward(&self, input: &[Complex<S>]) -> Result<Vec<Complex<S>>, MetalFftError> {
         if input.len() != self.len() {
             return Err(FftError::LengthMismatch {
@@ -457,6 +495,12 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
     }
 
     /// Execute an unnormalized inverse 3D complex FFT returning a newly allocated `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `input.len() != self.len()` or on size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if internal transform dimensions exceed `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn inverse(&self, input: &[Complex<S>]) -> Result<Vec<Complex<S>>, MetalFftError> {
         if input.len() != self.len() {
             return Err(FftError::LengthMismatch {
@@ -472,6 +516,12 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
     }
 
     /// Execute a normalized (`1 / (d0 * d1 * d2)`) inverse 3D complex FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `input.len() != self.len()` or on size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if internal transform dimensions exceed `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn inverse_normalized(
         &self,
         input: &[Complex<S>],
@@ -518,6 +568,13 @@ impl<S: MetalScalar> fmt::Debug for MetalRfftPlan3D<S> {
 
 impl<S: MetalScalar> MetalRfftPlan3D<S> {
     /// Construct a 3D GPU real-to-complex FFT plan for `(d0, d1, d2)` with all dimensions `>= 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if any dimension is `0` or size calculations overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if `d0 * d1 * d2` (or an internal FFT length) exceeds
+    /// `u32::MAX`, or [`MetalFftError::Metal`] if the Metal device, compute pipelines, or
+    /// twiddle buffers are unavailable or fail to initialize.
     pub fn new(d0: usize, d1: usize, d2: usize) -> Result<Self, MetalFftError> {
         if d0 == 0 || d1 == 0 || d2 == 0 {
             return Err(FftError::ZeroLength.into());
@@ -978,6 +1035,13 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
     /// execution.
     ///
     /// For non-SRAM even `d2`, `real_work` is overwritten in place during axis-2 RFFTs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on element-count or byte-size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if `batch` or total element counts exceed `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if buffers alias, are too small, belong to a different graph,
+    /// or required scratch is missing.
     pub fn encode_forward_shared<'b>(
         &'b self,
         real_work: impl Into<GraphBuffer<'b>>,
@@ -1051,6 +1115,13 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
     /// single-command-buffer execution.
     ///
     /// `spectrum_work` is overwritten in place during axis-0 and axis-1 transforms.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on element-count or byte-size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if `batch` or total element counts exceed `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if buffers alias, are too small, belong to a different graph,
+    /// or required scratch is missing.
     pub fn encode_inverse_shared<'b>(
         &'b self,
         spectrum_work: impl Into<GraphBuffer<'b>>,
@@ -1129,6 +1200,12 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
     }
 
     /// Execute batched forward 3D GPU RFFT directly on Unified-Memory buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on size overflow, [`MetalFftError::ExceedsGpuLimit`] if
+    /// `batch` or total element counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers
+    /// are too small, required scratch is missing, or Metal command-buffer execution fails.
     pub fn forward_shared(
         &self,
         real_work: &mut SharedMetalBuffer,
@@ -1144,6 +1221,12 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
     }
 
     /// Execute batched inverse 3D GPU complex-to-real FFT directly on Unified-Memory buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on size overflow, [`MetalFftError::ExceedsGpuLimit`] if
+    /// `batch` or total element counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers
+    /// are too small, required scratch is missing, or Metal command-buffer execution fails.
     pub fn inverse_shared(
         &self,
         spectrum_work: &mut SharedMetalBuffer,
@@ -1167,6 +1250,13 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
     }
 
     /// Batched forward 3D GPU RFFT reusing pooled Unified-Memory buffers in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `input.len()` is not a multiple of `d0 * d1 * d2`,
+    /// `output.len()` does not match `batch * d0 * d1 * (d2 / 2 + 1)`, or size calculations
+    /// overflow, [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn forward_batch_with(
         &self,
         input: &[S],
@@ -1219,6 +1309,13 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
     }
 
     /// Batched inverse 3D GPU complex-to-real FFT reusing pooled buffers in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `spectra.len()` is not a multiple of
+    /// `d0 * d1 * (d2 / 2 + 1)`, `output.len()` does not match `batch * d0 * d1 * d2`, or size
+    /// calculations overflow, [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed
+    /// `u32::MAX`, or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn inverse_batch_with(
         &self,
         spectra: &[Complex<S>],
@@ -1272,6 +1369,12 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
     }
 
     /// Batched forward 3D GPU RFFT (`input.len() == batch * d0 * d1 * d2`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `input` or `output` lengths are mismatched or overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn forward_batch(
         &self,
         input: &[S],
@@ -1282,6 +1385,12 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
     }
 
     /// Batched inverse 3D GPU complex-to-real FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `spectra` or `output` lengths are mismatched or overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn inverse_batch(
         &self,
         spectra: &[Complex<S>],
@@ -1293,6 +1402,12 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
     }
 
     /// Forward 3D GPU real-to-complex FFT returning a newly allocated `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `input.len() != d0 * d1 * d2` or on size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if internal transform dimensions exceed `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn forward(&self, input: &[S]) -> Result<Vec<Complex<S>>, MetalFftError> {
         let real_vol = self.d0 * self.d1 * self.d2;
         let spec_vol = self.d0 * self.d1 * self.rfft_d2.spectrum_len();
@@ -1311,6 +1426,12 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
     }
 
     /// Unnormalized inverse 3D GPU complex-to-real FFT returning a newly allocated `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `spectrum.len() != d0 * d1 * (d2 / 2 + 1)` or on size
+    /// overflow, [`MetalFftError::ExceedsGpuLimit`] if internal transform dimensions exceed
+    /// `u32::MAX`, or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn inverse(&self, spectrum: &[Complex<S>]) -> Result<Vec<S>, MetalFftError> {
         let real_vol = self.d0 * self.d1 * self.d2;
         let spec_vol = self.d0 * self.d1 * self.rfft_d2.spectrum_len();
@@ -1329,6 +1450,12 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
     }
 
     /// Normalized (`1 / (d0 * d1 * d2)`) inverse 3D GPU complex-to-real FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `spectrum.len() != d0 * d1 * (d2 / 2 + 1)` or on size
+    /// overflow, [`MetalFftError::ExceedsGpuLimit`] if internal transform dimensions exceed
+    /// `u32::MAX`, or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn inverse_normalized(&self, spectrum: &[Complex<S>]) -> Result<Vec<S>, MetalFftError> {
         let real_vol = self.d0 * self.d1 * self.d2;
         let spec_vol = self.d0 * self.d1 * self.rfft_d2.spectrum_len();

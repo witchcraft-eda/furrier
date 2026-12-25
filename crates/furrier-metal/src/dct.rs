@@ -968,6 +968,13 @@ impl<S: MetalScalar> MetalDctPlan<S> {
     /// Record a batched GPU DCT into `graph` for deferred single-command-buffer execution.
     ///
     /// `input` and `output` may alias for in-place chaining; `scratch` must be distinct from both.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on element-count or byte-size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if `batch` or total element counts exceed `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if buffers are too small, `scratch` aliases `input` or
+    /// `output`, a buffer belongs to a different graph, or required scratch is missing.
     pub fn encode_shared<'b>(
         &'b self,
         input: impl Into<GraphBuffer<'b>>,
@@ -981,6 +988,12 @@ impl<S: MetalScalar> MetalDctPlan<S> {
     }
 
     /// Execute a batched GPU DCT directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on size overflow, [`MetalFftError::ExceedsGpuLimit`] if
+    /// `batch` or total element counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers
+    /// are too small or Metal command-buffer execution fails.
     pub fn process_shared(
         &self,
         input: &SharedMetalBuffer,
@@ -992,6 +1005,13 @@ impl<S: MetalScalar> MetalDctPlan<S> {
     }
 
     /// Execute a batched GPU DCT reusing pooled buffers in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `input.len()` is not a multiple of `self.len()`,
+    /// `output.len() != input.len()`, or size calculations overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn process_batch_with(
         &self,
         input: &[S],
@@ -1002,12 +1022,23 @@ impl<S: MetalScalar> MetalDctPlan<S> {
     }
 
     /// Execute a batched GPU DCT (`input.len() == batch * len`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `input` or `output` lengths are mismatched or overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn process_batch(&self, input: &[S], output: &mut [S]) -> Result<(), MetalFftError> {
         let mut ws = MetalWorkspace::with_context(self.core.ctx);
         self.process_batch_with(input, output, &mut ws)
     }
 
     /// Execute a single GPU DCT returning a newly allocated `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `input.len() != self.len()` or on size overflow, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn process(&self, input: &[S]) -> Result<Vec<S>, MetalFftError> {
         if input.len() != self.core.len {
             return Err(FftError::LengthMismatch {
@@ -1046,6 +1077,13 @@ impl<S: MetalScalar> fmt::Debug for MetalDstPlan<S> {
 
 impl<S: MetalScalar> MetalDstPlan<S> {
     /// Construct a GPU DST plan of length `len >= 1` for `dst_type` (`Type1`–`Type4`) and `norm`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `len == 0` or internal size calculations overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if `len` (or an internal FFT length) exceeds `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if the Metal device, compute pipelines, or twiddle buffers are
+    /// unavailable or fail to initialize.
     pub fn new(len: usize, dst_type: DstType, norm: DctNorm) -> Result<Self, MetalFftError> {
         let kind = match dst_type {
             DstType::Type1 => GpuTrigKind::Type1,
@@ -1104,6 +1142,13 @@ impl<S: MetalScalar> MetalDstPlan<S> {
     /// Record a batched GPU DST into `graph` for deferred single-command-buffer execution.
     ///
     /// `input` and `output` may alias for in-place chaining; `scratch` must be distinct from both.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on element-count or byte-size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if `batch` or total element counts exceed `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if buffers are too small, `scratch` aliases `input` or
+    /// `output`, a buffer belongs to a different graph, or required scratch is missing.
     pub fn encode_shared<'b>(
         &'b self,
         input: impl Into<GraphBuffer<'b>>,
@@ -1117,6 +1162,12 @@ impl<S: MetalScalar> MetalDstPlan<S> {
     }
 
     /// Execute a batched GPU DST directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on size overflow, [`MetalFftError::ExceedsGpuLimit`] if
+    /// `batch` or total element counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers
+    /// are too small or Metal command-buffer execution fails.
     pub fn process_shared(
         &self,
         input: &SharedMetalBuffer,
@@ -1128,6 +1179,13 @@ impl<S: MetalScalar> MetalDstPlan<S> {
     }
 
     /// Execute a batched GPU DST reusing pooled buffers in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `input.len()` is not a multiple of `self.len()`,
+    /// `output.len() != input.len()`, or size calculations overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn process_batch_with(
         &self,
         input: &[S],
@@ -1138,12 +1196,23 @@ impl<S: MetalScalar> MetalDstPlan<S> {
     }
 
     /// Execute a batched GPU DST (`input.len() == batch * len`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `input` or `output` lengths are mismatched or overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn process_batch(&self, input: &[S], output: &mut [S]) -> Result<(), MetalFftError> {
         let mut ws = MetalWorkspace::with_context(self.core.ctx);
         self.process_batch_with(input, output, &mut ws)
     }
 
     /// Execute a single GPU DST returning a newly allocated `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `input.len() != self.len()` or on size overflow, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn process(&self, input: &[S]) -> Result<Vec<S>, MetalFftError> {
         if input.len() != self.core.len {
             return Err(FftError::LengthMismatch {
@@ -1413,6 +1482,14 @@ impl<S: MetalScalar> fmt::Debug for MetalDctPlan2D<S> {
 
 impl<S: MetalScalar> MetalDctPlan2D<S> {
     /// Construct a GPU 2D DCT plan of shape `(rows, cols)` for `dct_type` (`Type1`–`Type4`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `rows == 0`, `cols == 0`, `dct_type == DctType::Type1`
+    /// with `rows < 2` or `cols < 2`, or size calculations overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if `rows * cols` (or an internal FFT length) exceeds
+    /// `u32::MAX`, or [`MetalFftError::Metal`] if the Metal device, compute pipelines, or
+    /// twiddle buffers are unavailable or fail to initialize.
     pub fn new(
         rows: usize,
         cols: usize,
@@ -1481,6 +1558,13 @@ impl<S: MetalScalar> MetalDctPlan2D<S> {
     /// Record a batched 2D GPU DCT into `graph` for deferred single-command-buffer execution.
     ///
     /// `input` and `output` may alias for in-place chaining; `scratch` must be distinct from both.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on element-count or byte-size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if `batch` or total element counts exceed `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if buffers are too small, `scratch` aliases `input` or
+    /// `output`, a buffer belongs to a different graph, or required scratch is missing.
     pub fn encode_shared<'b>(
         &'b self,
         input: impl Into<GraphBuffer<'b>>,
@@ -1494,6 +1578,12 @@ impl<S: MetalScalar> MetalDctPlan2D<S> {
     }
 
     /// Execute a batched 2D GPU DCT directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on size overflow, [`MetalFftError::ExceedsGpuLimit`] if
+    /// `batch` or total element counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers
+    /// are too small or Metal command-buffer execution fails.
     pub fn process_shared(
         &self,
         input: &SharedMetalBuffer,
@@ -1505,6 +1595,13 @@ impl<S: MetalScalar> MetalDctPlan2D<S> {
     }
 
     /// Execute a batched 2D GPU DCT reusing pooled buffers in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `input.len()` is not a multiple of `rows * cols`,
+    /// `output.len() != input.len()`, or size calculations overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn process_batch_with(
         &self,
         input: &[S],
@@ -1515,12 +1612,24 @@ impl<S: MetalScalar> MetalDctPlan2D<S> {
     }
 
     /// Execute a batched 2D GPU DCT (`input.len() == batch * rows * cols`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `input` or `output` lengths are mismatched or overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn process_batch(&self, input: &[S], output: &mut [S]) -> Result<(), MetalFftError> {
         let mut ws = MetalWorkspace::with_context(self.core.row_core.ctx);
         self.process_batch_with(input, output, &mut ws)
     }
 
     /// Execute a single 2D GPU DCT returning a newly allocated `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `input.len() != self.len()` or on size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if internal transform dimensions exceed `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn process(&self, input: &[S]) -> Result<Vec<S>, MetalFftError> {
         if input.len() != self.len() {
             return Err(FftError::LengthMismatch {
@@ -1558,6 +1667,13 @@ impl<S: MetalScalar> fmt::Debug for MetalDstPlan2D<S> {
 
 impl<S: MetalScalar> MetalDstPlan2D<S> {
     /// Construct a GPU 2D DST plan of shape `(rows, cols)` for `dst_type` (`Type1`–`Type4`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `rows == 0`, `cols == 0`, or size calculations overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if `rows * cols` (or an internal FFT length) exceeds
+    /// `u32::MAX`, or [`MetalFftError::Metal`] if the Metal device, compute pipelines, or
+    /// twiddle buffers are unavailable or fail to initialize.
     pub fn new(
         rows: usize,
         cols: usize,
@@ -1626,6 +1742,13 @@ impl<S: MetalScalar> MetalDstPlan2D<S> {
     /// Record a batched 2D GPU DST into `graph` for deferred single-command-buffer execution.
     ///
     /// `input` and `output` may alias for in-place chaining; `scratch` must be distinct from both.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on element-count or byte-size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if `batch` or total element counts exceed `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if buffers are too small, `scratch` aliases `input` or
+    /// `output`, a buffer belongs to a different graph, or required scratch is missing.
     pub fn encode_shared<'b>(
         &'b self,
         input: impl Into<GraphBuffer<'b>>,
@@ -1639,6 +1762,12 @@ impl<S: MetalScalar> MetalDstPlan2D<S> {
     }
 
     /// Execute a batched 2D GPU DST directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on size overflow, [`MetalFftError::ExceedsGpuLimit`] if
+    /// `batch` or total element counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers
+    /// are too small or Metal command-buffer execution fails.
     pub fn process_shared(
         &self,
         input: &SharedMetalBuffer,
@@ -1650,6 +1779,13 @@ impl<S: MetalScalar> MetalDstPlan2D<S> {
     }
 
     /// Execute a batched 2D GPU DST reusing pooled buffers in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `input.len()` is not a multiple of `rows * cols`,
+    /// `output.len() != input.len()`, or size calculations overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn process_batch_with(
         &self,
         input: &[S],
@@ -1660,12 +1796,24 @@ impl<S: MetalScalar> MetalDstPlan2D<S> {
     }
 
     /// Execute a batched 2D GPU DST (`input.len() == batch * rows * cols`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `input` or `output` lengths are mismatched or overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn process_batch(&self, input: &[S], output: &mut [S]) -> Result<(), MetalFftError> {
         let mut ws = MetalWorkspace::with_context(self.core.row_core.ctx);
         self.process_batch_with(input, output, &mut ws)
     }
 
     /// Execute a single 2D GPU DST returning a newly allocated `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `input.len() != self.len()` or on size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if internal transform dimensions exceed `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn process(&self, input: &[S]) -> Result<Vec<S>, MetalFftError> {
         if input.len() != self.len() {
             return Err(FftError::LengthMismatch {

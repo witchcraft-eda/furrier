@@ -406,12 +406,22 @@ impl<F: Float> Planner<F> {
     }
 
     /// Retrieve or build a cached 1D complex FFT plan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if `len == 0`, or [`FftError::SizeOverflow`] if
+    /// internal transform sizes overflow `usize`.
     pub fn plan_fft_1d(&self, len: usize) -> Result<Arc<FftPlan<F>>, FftError> {
         self.fft_1d
             .get_or_try_insert(len, || FftPlan::new(len), FftPlan::estimated_bytes)
     }
 
     /// Retrieve or build a cached 2D complex FFT plan (sharing cached 1D row/column plans).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if `rows == 0` or `cols == 0`, or
+    /// [`FftError::SizeOverflow`] if grid or internal scratch dimensions overflow `usize`.
     pub fn plan_fft_2d(&self, rows: usize, cols: usize) -> Result<Arc<FftPlan2D<F>>, FftError> {
         self.fft_2d.get_or_try_insert(
             (rows, cols),
@@ -425,6 +435,11 @@ impl<F: Float> Planner<F> {
     }
 
     /// Retrieve or build a cached 3D complex FFT plan (sharing cached 1D and 2D subplans).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if any dimension is zero, or
+    /// [`FftError::SizeOverflow`] if `d0 * d1 * d2` or internal scratch dimensions overflow `usize`.
     pub fn plan_fft_3d(
         &self,
         d0: usize,
@@ -443,12 +458,23 @@ impl<F: Float> Planner<F> {
     }
 
     /// Retrieve or build a cached arbitrary-rank N-dimensional complex FFT plan over all axes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if `shape` is empty or contains a zero dimension, or
+    /// [`FftError::SizeOverflow`] if the element count or internal sizes overflow `usize`.
     pub fn plan_fft_nd(&self, shape: &[usize]) -> Result<Arc<crate::FftPlanNd<F>>, FftError> {
         let axes: Vec<usize> = (0..shape.len()).collect();
         self.plan_fft_nd_axes(shape, &axes)
     }
 
     /// Retrieve or build a cached axis-selective N-dimensional complex FFT plan.
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::ZeroLength`] if `shape` is empty or contains a zero dimension.
+    /// - [`FftError::SizeOverflow`] if the element count or internal sizes overflow `usize`.
+    /// - [`FftError::InvalidParameter`] if any axis is `>= shape.len()` or duplicated.
     pub fn plan_fft_nd_axes(
         &self,
         shape: &[usize],
@@ -462,6 +488,11 @@ impl<F: Float> Planner<F> {
     }
 
     /// Retrieve or build a cached arbitrary-rank N-dimensional real-to-complex FFT plan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if `shape` is empty or contains a zero dimension, or
+    /// [`FftError::SizeOverflow`] if the element count or internal sizes overflow `usize`.
     pub fn plan_rfft_nd(&self, shape: &[usize]) -> Result<Arc<crate::RfftPlanNd<F>>, FftError> {
         self.rfft_nd.get_or_try_insert(
             shape.to_vec(),
@@ -471,6 +502,11 @@ impl<F: Float> Planner<F> {
     }
 
     /// Retrieve or build a cached 1D real FFT plan (sharing its inner 1D complex plan).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if `len == 0`, or [`FftError::SizeOverflow`] if
+    /// internal transform sizes overflow `usize`.
     pub fn plan_rfft_1d(&self, len: usize) -> Result<Arc<RfftPlan<F>>, FftError> {
         self.rfft_1d.get_or_try_insert(
             len,
@@ -496,6 +532,11 @@ impl<F: Float> Planner<F> {
     }
 
     /// Retrieve or build a cached 2D real FFT plan (sharing cached 1D plans).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if `rows == 0` or `cols == 0`, or
+    /// [`FftError::SizeOverflow`] if grid or internal scratch dimensions overflow `usize`.
     pub fn plan_rfft_2d(&self, rows: usize, cols: usize) -> Result<Arc<RfftPlan2D<F>>, FftError> {
         self.rfft_2d.get_or_try_insert(
             (rows, cols),
@@ -509,6 +550,11 @@ impl<F: Float> Planner<F> {
     }
 
     /// Retrieve or build a cached 3D real FFT plan (sharing cached 1D and 2D plans).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if any dimension is zero, or
+    /// [`FftError::SizeOverflow`] if `d0 * d1 * d2` or internal scratch dimensions overflow `usize`.
     pub fn plan_rfft_3d(
         &self,
         d0: usize,
@@ -527,6 +573,12 @@ impl<F: Float> Planner<F> {
     }
 
     /// Retrieve or build a cached 1D DCT plan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if `len == 0`, [`FftError::LengthTooSmall`] if
+    /// `dct_type == DctType::Type1` and `len < 2`, or [`FftError::SizeOverflow`] if internal
+    /// transform sizes overflow `usize`.
     pub fn plan_dct_1d(
         &self,
         len: usize,
@@ -541,6 +593,11 @@ impl<F: Float> Planner<F> {
     }
 
     /// Retrieve or build a cached 1D DST plan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if `len == 0`, or [`FftError::SizeOverflow`] if
+    /// internal transform sizes overflow `usize`.
     pub fn plan_dst_1d(
         &self,
         len: usize,
@@ -555,6 +612,12 @@ impl<F: Float> Planner<F> {
     }
 
     /// Retrieve or build a cached 2D DCT plan (sharing cached 1D DCT subplans).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if `rows == 0` or `cols == 0`,
+    /// [`FftError::LengthTooSmall`] if `dct_type == DctType::Type1` and either dimension is `< 2`,
+    /// or [`FftError::SizeOverflow`] if grid or internal scratch dimensions overflow `usize`.
     pub fn plan_dct_2d(
         &self,
         rows: usize,
@@ -574,6 +637,11 @@ impl<F: Float> Planner<F> {
     }
 
     /// Retrieve or build a cached 2D DST plan (sharing cached 1D DST subplans).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if `rows == 0` or `cols == 0`, or
+    /// [`FftError::SizeOverflow`] if grid or internal scratch dimensions overflow `usize`.
     pub fn plan_dst_2d(
         &self,
         rows: usize,
@@ -593,6 +661,12 @@ impl<F: Float> Planner<F> {
     }
 
     /// Retrieve or build a cached arbitrary-rank N-dimensional DCT plan over all axes.
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::ZeroLength`] if `shape` is empty or contains a zero dimension.
+    /// - [`FftError::LengthTooSmall`] if `dct_type == DctType::Type1` and any axis has length `< 2`.
+    /// - [`FftError::SizeOverflow`] if the element count or internal scratch dimensions overflow `usize`.
     pub fn plan_dct_nd(
         &self,
         shape: &[usize],
@@ -604,6 +678,13 @@ impl<F: Float> Planner<F> {
     }
 
     /// Retrieve or build a cached axis-selective N-dimensional DCT plan.
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::ZeroLength`] if `shape` is empty or contains a zero dimension.
+    /// - [`FftError::LengthTooSmall`] if `dct_type == DctType::Type1` and any transformed axis has length `< 2`.
+    /// - [`FftError::InvalidParameter`] if any axis is `>= shape.len()` or duplicated.
+    /// - [`FftError::SizeOverflow`] if the element count or internal scratch dimensions overflow `usize`.
     pub fn plan_dct_nd_axes(
         &self,
         shape: &[usize],
@@ -619,6 +700,11 @@ impl<F: Float> Planner<F> {
     }
 
     /// Retrieve or build a cached arbitrary-rank N-dimensional DST plan over all axes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if `shape` is empty or contains a zero dimension, or
+    /// [`FftError::SizeOverflow`] if the element count or internal scratch dimensions overflow `usize`.
     pub fn plan_dst_nd(
         &self,
         shape: &[usize],
@@ -630,6 +716,12 @@ impl<F: Float> Planner<F> {
     }
 
     /// Retrieve or build a cached axis-selective N-dimensional DST plan.
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::ZeroLength`] if `shape` is empty or contains a zero dimension.
+    /// - [`FftError::InvalidParameter`] if any axis is `>= shape.len()` or duplicated.
+    /// - [`FftError::SizeOverflow`] if the element count or internal scratch dimensions overflow `usize`.
     pub fn plan_dst_nd_axes(
         &self,
         shape: &[usize],
@@ -701,31 +793,63 @@ impl<F: Float> Planner<F> {
 /// One-shot forward 1D complex FFT (allocates a plan and output vector).
 ///
 /// Prefer [`FftPlan`] or [`Planner`] when running repeated transforms of the same length.
+///
+/// # Errors
+///
+/// Returns [`FftError::ZeroLength`] if `input` is empty, or [`FftError::SizeOverflow`] if
+/// internal transform sizes overflow `usize`.
 pub fn fft<F: Float>(input: &[Complex<F>]) -> Result<Vec<Complex<F>>, FftError> {
     FftPlan::new(input.len())?.forward(input)
 }
 
 /// One-shot unnormalized inverse 1D complex FFT.
+///
+/// # Errors
+///
+/// Returns [`FftError::ZeroLength`] if `input` is empty, or [`FftError::SizeOverflow`] if
+/// internal transform sizes overflow `usize`.
 pub fn ifft<F: Float>(input: &[Complex<F>]) -> Result<Vec<Complex<F>>, FftError> {
     FftPlan::new(input.len())?.inverse(input)
 }
 
 /// One-shot `1 / N`-normalized inverse 1D complex FFT.
+///
+/// # Errors
+///
+/// Returns [`FftError::ZeroLength`] if `input` is empty, or [`FftError::SizeOverflow`] if
+/// internal transform sizes overflow `usize`.
 pub fn ifft_normalized<F: Float>(input: &[Complex<F>]) -> Result<Vec<Complex<F>>, FftError> {
     FftPlan::new(input.len())?.inverse_normalized(input)
 }
 
 /// One-shot forward 1D real-to-complex FFT returning `input.len() / 2 + 1` Hermitian bins.
+///
+/// # Errors
+///
+/// Returns [`FftError::ZeroLength`] if `input` is empty, or [`FftError::SizeOverflow`] if
+/// internal transform sizes overflow `usize`.
 pub fn rfft<F: Float>(input: &[F]) -> Result<Vec<Complex<F>>, FftError> {
     RfftPlan::new(input.len())?.forward(input)
 }
 
 /// One-shot unnormalized inverse 1D complex-to-real FFT producing `output_len` real samples.
+///
+/// # Errors
+///
+/// Returns [`FftError::ZeroLength`] if `output_len == 0`, [`FftError::LengthMismatch`] if
+/// `spectrum.len() != output_len / 2 + 1`, or [`FftError::SizeOverflow`] if internal transform
+/// sizes overflow `usize`.
 pub fn irfft<F: Float>(spectrum: &[Complex<F>], output_len: usize) -> Result<Vec<F>, FftError> {
     RfftPlan::new(output_len)?.inverse(spectrum)
 }
 
 /// One-shot `1 / N`-normalized inverse 1D complex-to-real FFT producing `output_len` real samples.
+///
+/// # Errors
+///
+/// Returns [`FftError::ZeroLength`] if `output_len == 0`, [`FftError::LengthMismatch`] if
+/// `spectrum.len() != output_len / 2 + 1`, or [`FftError::SizeOverflow`] if internal transform
+/// sizes overflow `usize`.
 pub fn irfft_normalized<F: Float>(
     spectrum: &[Complex<F>],
     output_len: usize,
@@ -734,16 +858,34 @@ pub fn irfft_normalized<F: Float>(
 }
 
 /// One-shot 1D Discrete Cosine Transform (Types I–IV).
+///
+/// # Errors
+///
+/// Returns [`FftError::ZeroLength`] if `input` is empty, [`FftError::LengthTooSmall`] if
+/// `dct_type == DctType::Type1` and `input.len() < 2`, or [`FftError::SizeOverflow`] if
+/// internal transform sizes overflow `usize`.
 pub fn dct<F: Float>(input: &[F], dct_type: DctType, norm: DctNorm) -> Result<Vec<F>, FftError> {
     DctPlan::new(input.len(), dct_type, norm)?.process(input)
 }
 
 /// One-shot 1D Discrete Sine Transform (Types I–IV).
+///
+/// # Errors
+///
+/// Returns [`FftError::ZeroLength`] if `input` is empty, or [`FftError::SizeOverflow`] if
+/// internal transform sizes overflow `usize`.
 pub fn dst<F: Float>(input: &[F], dst_type: DstType, norm: DctNorm) -> Result<Vec<F>, FftError> {
     DstPlan::new(input.len(), dst_type, norm)?.process(input)
 }
 
 /// One-shot Chirp-Z Transform evaluating `output_len` spiral points `z_k = a * w^{-k}`.
+///
+/// # Errors
+///
+/// - [`FftError::ZeroLength`] if `input` is empty or `output_len == 0`.
+/// - [`FftError::InvalidParameter`] if `w` or `a` is zero, non-finite, or causes exponential
+///   spiral overflow.
+/// - [`FftError::SizeOverflow`] if `input.len() + output_len - 1` or internal FFT sizes overflow `usize`.
 pub fn czt<F: Float>(
     input: &[Complex<F>],
     output_len: usize,
@@ -754,6 +896,12 @@ pub fn czt<F: Float>(
 }
 
 /// One-shot unit-circle Zoom-FFT on a complex signal across `[f_start_hz, f_end_hz]`.
+///
+/// # Errors
+///
+/// - [`FftError::ZeroLength`] if `input` is empty or `output_len == 0`.
+/// - [`FftError::InvalidParameter`] if `sample_rate_hz <= 0` or any frequency parameter is non-finite.
+/// - [`FftError::SizeOverflow`] if internal convolution sizes overflow `usize`.
 pub fn zoom_fft<F: Float>(
     input: &[Complex<F>],
     output_len: usize,
@@ -774,6 +922,12 @@ pub fn zoom_fft<F: Float>(
 }
 
 /// One-shot unit-circle Zoom-FFT on a real signal across `[f_start_hz, f_end_hz]`.
+///
+/// # Errors
+///
+/// - [`FftError::ZeroLength`] if `input` is empty or `output_len == 0`.
+/// - [`FftError::InvalidParameter`] if `sample_rate_hz <= 0` or any frequency parameter is non-finite.
+/// - [`FftError::SizeOverflow`] if internal convolution sizes overflow `usize`.
 pub fn zoom_fft_real<F: Float>(
     input: &[F],
     output_len: usize,

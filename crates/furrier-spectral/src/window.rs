@@ -511,6 +511,11 @@ impl<F: Float> WindowCoefficients<F> {
     }
 
     /// Multiply `input` elementwise by this window into `output`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.len()`.
     pub fn apply_into(&self, input: &[F], output: &mut [F]) -> Result<(), SpectralError> {
         if input.len() != self.weights.len() {
             return Err(SpectralError::LengthMismatch {
@@ -534,6 +539,10 @@ impl<F: Float> WindowCoefficients<F> {
     }
 
     /// Multiply `data` in place by this window.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn apply_in_place(&self, data: &mut [F]) -> Result<(), SpectralError> {
         if data.len() != self.weights.len() {
             return Err(SpectralError::LengthMismatch {
@@ -550,6 +559,11 @@ impl<F: Float> WindowCoefficients<F> {
     }
 
     /// Multiply complex `input` elementwise by this real window into `output`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.len()`.
     pub fn apply_complex_into(
         &self,
         input: &[Complex<F>],
@@ -577,6 +591,10 @@ impl<F: Float> WindowCoefficients<F> {
     }
 
     /// Multiply complex `data` in place by this real window.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn apply_complex_in_place(&self, data: &mut [Complex<F>]) -> Result<(), SpectralError> {
         if data.len() != self.weights.len() {
             return Err(SpectralError::LengthMismatch {

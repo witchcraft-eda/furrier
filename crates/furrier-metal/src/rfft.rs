@@ -68,6 +68,13 @@ impl<S: MetalScalar> fmt::Debug for MetalRfftPlan<S> {
 
 impl<S: MetalScalar> MetalRfftPlan<S> {
     /// Construct a GPU real-to-complex FFT plan for length `len >= 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `len == 0` or internal size calculations overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if `len` (or an internal padded FFT length) exceeds
+    /// `u32::MAX`, or [`MetalFftError::Metal`] if the Metal device, compute pipelines, or
+    /// twiddle buffers are unavailable or fail to initialize.
     pub fn new(len: usize) -> Result<Self, MetalFftError> {
         if len == 0 {
             return Err(FftError::ZeroLength.into());
@@ -645,6 +652,13 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
     ///
     /// For non-SRAM even lengths, `real_work` is overwritten in place during the half-length FFT.
     /// `real_work`, `spectrum`, and `scratch` (when required) must be distinct buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on element-count or byte-size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if `batch` or total element counts exceed `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if buffers alias, are too small, belong to a different graph,
+    /// or required scratch is missing.
     pub fn encode_forward_shared<'b>(
         &'b self,
         real_work: impl Into<GraphBuffer<'b>>,
@@ -712,6 +726,13 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
     /// execution.
     ///
     /// `spectrum`, `real_out`, and `scratch` (when required) must be distinct buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on element-count or byte-size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if `batch` or total element counts exceed `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if buffers alias, are too small, belong to a different graph,
+    /// or required scratch is missing.
     pub fn encode_inverse_shared<'b>(
         &'b self,
         spectrum: impl Into<GraphBuffer<'b>>,
@@ -783,6 +804,12 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
     }
 
     /// Execute batched forward GPU RFFT directly on caller-owned [`SharedMetalBuffer`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on size overflow, [`MetalFftError::ExceedsGpuLimit`] if
+    /// `batch` or total element counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers
+    /// are too small, required scratch is missing, or Metal command-buffer execution fails.
     pub fn forward_shared(
         &self,
         real_work: &mut SharedMetalBuffer,
@@ -798,6 +825,12 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
     }
 
     /// Execute batched inverse GPU RFFT directly on caller-owned [`SharedMetalBuffer`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on size overflow, [`MetalFftError::ExceedsGpuLimit`] if
+    /// `batch` or total element counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers
+    /// are too small, required scratch is missing, or Metal command-buffer execution fails.
     pub fn inverse_shared(
         &self,
         spectrum: &SharedMetalBuffer,
@@ -821,6 +854,13 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
     }
 
     /// Execute batched forward GPU RFFT reusing pooled Unified-Memory buffers in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `input.len()` is not a multiple of `self.len()`,
+    /// `output.len()` does not match `batch * self.spectrum_len()`, or size calculations overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn forward_batch_with(
         &self,
         input: &[S],
@@ -872,6 +912,13 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
     }
 
     /// Execute batched inverse GPU RFFT reusing pooled Unified-Memory buffers in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `spectra.len()` is not a multiple of
+    /// `self.spectrum_len()`, `output.len()` does not match `batch * self.len()`, or size
+    /// calculations overflow, [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed
+    /// `u32::MAX`, or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn inverse_batch_with(
         &self,
         spectra: &[Complex<S>],
@@ -923,6 +970,12 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
     }
 
     /// Execute batched forward GPU RFFT (`input.len() == batch * N`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `input` or `output` lengths are mismatched or overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn forward_batch(
         &self,
         input: &[S],
@@ -933,6 +986,12 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
     }
 
     /// Execute batched inverse GPU RFFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `spectra` or `output` lengths are mismatched or overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn inverse_batch(
         &self,
         spectra: &[Complex<S>],
@@ -944,6 +1003,11 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
     }
 
     /// Convenience single forward GPU RFFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `input.len() != self.len()` or on size overflow, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn forward(&self, input: &[S]) -> Result<Vec<Complex<S>>, MetalFftError> {
         if input.len() != self.len {
             return Err(FftError::LengthMismatch {
@@ -959,6 +1023,11 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
     }
 
     /// Convenience single unnormalized inverse GPU RFFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `spectrum.len() != self.spectrum_len()` or on size
+    /// overflow, or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn inverse(&self, spectrum: &[Complex<S>]) -> Result<Vec<S>, MetalFftError> {
         if spectrum.len() != self.spectrum_len() {
             return Err(FftError::LengthMismatch {
@@ -974,6 +1043,11 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
     }
 
     /// Convenience single `1 / N`-scaled inverse GPU RFFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `spectrum.len() != self.spectrum_len()` or on size
+    /// overflow, or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn inverse_normalized(&self, spectrum: &[Complex<S>]) -> Result<Vec<S>, MetalFftError> {
         if spectrum.len() != self.spectrum_len() {
             return Err(FftError::LengthMismatch {

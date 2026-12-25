@@ -31,6 +31,10 @@ impl fmt::Debug for MetalWorkspace {
 
 impl MetalWorkspace {
     /// Create an empty GPU workspace bound to [`MetalContext::global`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if no Metal GPU device is available.
     pub fn new() -> Result<Self, MetalFftError> {
         let ctx = MetalContext::global().ok_or(MetalError::Unavailable)?;
         Ok(Self::with_context(ctx))

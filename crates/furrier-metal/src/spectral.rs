@@ -66,6 +66,14 @@ impl<S: MetalScalar> MetalStftPlan<S> {
     /// Construct a GPU STFT plan with precomputed real `window` coefficients, `hop_len`,
     /// FFT size `nfft >= window.len()`, and optional `center` zero-padding (`window.len() / 2`
     /// on both ends).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `window` is empty, `hop_len == 0`, `nfft < window.len()`,
+    /// any window coefficient is non-finite, or internal size calculations overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if `window.len()`, `hop_len`, `nfft`, or an internal
+    /// FFT length exceeds `u32::MAX`, or [`MetalFftError::Metal`] if the Metal device, compute
+    /// pipelines, or window buffer are unavailable or fail to initialize.
     pub fn new(
         window: &[S],
         hop_len: usize,
@@ -293,6 +301,14 @@ impl<S: MetalScalar> MetalStftPlan<S> {
     /// `signal` must hold `batch * signal_len` GPU reals; `output` must hold
     /// `batch * frame_count(signal_len) * freq_bins()` GPU complex values; `scratch` must be
     /// distinct from `signal` and `output` and hold at least `scratch_bytes(signal_len, batch)` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `batch > 0` and `signal_len` is too short to produce any
+    /// frame or on size overflow, [`MetalFftError::ExceedsGpuLimit`] if batch, frame, or sample
+    /// counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers are too small, `scratch`
+    /// aliases `signal` or `output`, a buffer belongs to a different graph, or required scratch is
+    /// missing.
     pub fn encode_stft_shared<'b>(
         &'b self,
         signal: impl Into<GraphBuffer<'b>>,
@@ -359,6 +375,13 @@ impl<S: MetalScalar> MetalStftPlan<S> {
     /// `signal` must hold `batch * signal_len` GPU reals; `output` must hold
     /// `batch * frame_count(signal_len) * freq_bins()` GPU complex values; `scratch` must hold
     /// at least `scratch_bytes(signal_len, batch)` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `batch > 0` and `signal_len` is too short to produce any
+    /// frame or on size overflow, [`MetalFftError::ExceedsGpuLimit`] if batch, frame, or sample
+    /// counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers are too small or Metal
+    /// command-buffer execution fails.
     pub fn stft_shared(
         &self,
         signal: &SharedMetalBuffer,
@@ -376,6 +399,14 @@ impl<S: MetalScalar> MetalStftPlan<S> {
 
     /// Execute batched GPU STFT over `batch` contiguous length-`signal_len` real signals
     /// reusing pooled GPU buffers in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `signal_len == 0`, `signals.len()` is not a multiple of
+    /// `signal_len`, `batch > 0` and `signal_len` produces zero frames, `output.len()` does not
+    /// match `batch * frame_count(signal_len) * freq_bins()`, or size calculations overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if batch, frame, or sample counts exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn stft_batch_with(
         &self,
         signals: &[S],
@@ -454,6 +485,13 @@ impl<S: MetalScalar> MetalStftPlan<S> {
     }
 
     /// Execute single-channel GPU STFT reusing pooled GPU buffers in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `signal` is empty, too short to produce any frame,
+    /// `output.len()` does not match `frame_count(signal.len()) * freq_bins()`, or size
+    /// calculations overflow, [`MetalFftError::ExceedsGpuLimit`] if frame or sample counts exceed
+    /// `u32::MAX`, or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn stft_with(
         &self,
         signal: &[S],
@@ -464,6 +502,12 @@ impl<S: MetalScalar> MetalStftPlan<S> {
     }
 
     /// Convenience allocating single-channel GPU STFT returning flattened `[num_frames * freq_bins]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `signal` is empty, too short to produce any frame, or
+    /// size calculations overflow, [`MetalFftError::ExceedsGpuLimit`] if frame or sample counts
+    /// exceed `u32::MAX`, or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn stft(&self, signal: &[S]) -> Result<Vec<Complex<S>>, MetalFftError> {
         let num_frames = self.frame_count(signal.len());
         let mut out = vec![Complex::new(S::ZERO, S::ZERO); num_frames * self.freq_bins()];
@@ -525,6 +569,15 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
     /// Construct a GPU Welch PSD plan with `window`, `overlap < window.len()`,
     /// `nfft >= window.len()`, optional constant-mean detrending (`detrend_mean`),
     /// and one-sided (`nfft / 2 + 1` bins) or two-sided (`nfft` bins) output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `window` is empty, `overlap >= window.len()`,
+    /// `nfft < window.len()`, any window coefficient is non-finite, window energy is non-positive,
+    /// or internal size calculations overflow, [`MetalFftError::ExceedsGpuLimit`] if
+    /// `window.len()`, `nfft`, or an internal FFT length exceeds `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if the Metal device, compute pipelines, or window buffer are
+    /// unavailable or fail to initialize.
     pub fn new(
         window: &[S],
         overlap: usize,
@@ -867,6 +920,15 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
     ///
     /// When `density` is `true`, computes spectral density (`V^2/Hz`); when `false`, computes
     /// power spectrum (`V^2`). `scratch` must be distinct from `signal` and `output`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `batch > 0` and `signal_len < segment_len`,
+    /// `sample_rate_hz` is non-finite or non-positive, the normalization factor is invalid, or
+    /// size calculations overflow, [`MetalFftError::ExceedsGpuLimit`] if batch, segment, or
+    /// sample counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers are too small,
+    /// `scratch` aliases `signal` or `output`, a buffer belongs to a different graph, or required
+    /// scratch is missing.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_psd_shared<'b>(
         &'b self,
@@ -936,6 +998,14 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
     ///
     /// When `density` is `true`, computes spectral density (`V^2/Hz`); when `false`, computes
     /// power spectrum (`V^2`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `batch > 0` and `signal_len < segment_len`,
+    /// `sample_rate_hz` is non-finite or non-positive, the normalization factor is invalid, or
+    /// size calculations overflow, [`MetalFftError::ExceedsGpuLimit`] if batch, segment, or
+    /// sample counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers are too small or
+    /// Metal command-buffer execution fails.
     #[allow(clippy::too_many_arguments)]
     pub fn psd_shared(
         &self,
@@ -965,6 +1035,15 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
 
     /// Execute batched GPU Welch PSD across `batch` contiguous length-`signal_len` real signals
     /// reusing pooled GPU buffers in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `signal_len == 0`, `signals.len()` is not a multiple of
+    /// `signal_len`, `batch > 0` and `signal_len < segment_len`, `output.len()` does not match
+    /// `batch * bins()`, `sample_rate_hz` is non-finite or non-positive, the normalization factor
+    /// is invalid, or size calculations overflow, [`MetalFftError::ExceedsGpuLimit`] if batch,
+    /// segment, or sample counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if GPU buffer
+    /// allocation or execution fails.
     pub fn psd_batch_with(
         &self,
         signals: &[S],
@@ -1046,6 +1125,14 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
     }
 
     /// Execute single-channel GPU Welch PSD reusing pooled GPU buffers in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `signal` is empty or shorter than `segment_len`,
+    /// `output.len() != bins()`, `sample_rate_hz` is non-finite or non-positive, the
+    /// normalization factor is invalid, or size calculations overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if segment or sample counts exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn psd_with(
         &self,
         signal: &[S],
@@ -1065,6 +1152,13 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
     }
 
     /// Convenience allocating single-channel GPU Welch PSD returning `[bins()]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `signal` is empty or shorter than `segment_len`,
+    /// `sample_rate_hz` is non-finite or non-positive, the normalization factor is invalid, or
+    /// size calculations overflow, [`MetalFftError::ExceedsGpuLimit`] if segment or sample counts
+    /// exceed `u32::MAX`, or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn psd(
         &self,
         signal: &[S],

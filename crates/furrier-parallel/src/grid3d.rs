@@ -1,9 +1,10 @@
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use cauldrun_scheduler::{DispatchOptions, WorkScheduler};
+use furrier_core::__internal::scale_slice;
 use furrier_core::{
     Direction, FftError, FftPlan3D, FftWorkspace, MemBuffer, MemStack, Normalization, RfftPlan3D,
-    StackReq, scale_slice,
+    StackReq,
 };
 
 use crate::disjoint::DisjointFibersMut;
@@ -39,6 +40,8 @@ fn par_fft_3d_scaled_with_stack<F: Float>(
     stack: &mut MemStack,
     opts: DispatchOptions,
 ) -> Result<(), ParallelFftError> {
+    const FIBER_TILE: usize = 16;
+
     let (d0, d1, d2) = plan.shape();
     let plane_size = d1 * d2;
     let total = d0 * plane_size;
@@ -101,8 +104,6 @@ fn par_fft_3d_scaled_with_stack<F: Float>(
     }
 
     // 2. Parallel 1D transforms along axis 0 (all `plane_size` fibers), tiled in strips of 16
-    const FIBER_TILE: usize = 16;
-
     let axis0 = plan.axis0_plan();
     let fibers = DisjointFibersMut::new(data, d0, plane_size);
     let num_tiles = plane_size.div_ceil(FIBER_TILE);
@@ -138,6 +139,11 @@ fn par_fft_3d_scaled_with_stack<F: Float>(
 }
 
 /// Execute a 3D complex FFT in parallel using caller-owned scratch.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()` or `stack` cannot satisfy
+/// `par_fft_3d_scratch_req(plan)`, or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_fft_3d_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlan3D<F>,
@@ -150,6 +156,11 @@ pub fn par_fft_3d_with_stack<F: Float>(
 }
 
 /// Execute a normalized (`1 / (d0 * d1 * d2)`) inverse 3D complex FFT in parallel using caller-owned scratch.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()` or `stack` cannot satisfy
+/// `par_fft_3d_scratch_req(plan)`, or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_ifft_3d_normalized_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlan3D<F>,
@@ -171,6 +182,11 @@ pub fn par_ifft_3d_normalized_with_stack<F: Float>(
 }
 
 /// Execute a 3D complex FFT in parallel using a reusable [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[inline]
 pub fn par_fft_3d_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -191,6 +207,11 @@ pub fn par_fft_3d_with<F: Float>(
 }
 
 /// Execute a normalized (`1 / (d0 * d1 * d2)`) inverse 3D complex FFT in parallel using a reusable [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[inline]
 pub fn par_ifft_3d_normalized_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -209,6 +230,11 @@ pub fn par_ifft_3d_normalized_with<F: Float>(
 }
 
 /// Execute a 3D complex FFT in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_fft_3d<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlan3D<F>,
@@ -229,6 +255,11 @@ pub fn par_fft_3d<F: Float>(
 }
 
 /// Execute a normalized (`1 / (d0 * d1 * d2)`) inverse 3D complex FFT in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len() != plan.len()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_ifft_3d_normalized<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlan3D<F>,
@@ -257,6 +288,12 @@ pub fn par_rfft_3d_scratch_req<F: Float>(plan: &RfftPlan3D<F>) -> StackReq {
 }
 
 /// Execute a forward 3D real-to-complex FFT in parallel using caller-owned scratch.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `input.len()` or `output.len()` does not match
+/// `plan.shape()` / `plan.spectrum_shape()`, or `stack` cannot satisfy
+/// `par_rfft_3d_scratch_req(plan)`; or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_rfft_3d_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RfftPlan3D<F>,
@@ -265,6 +302,8 @@ pub fn par_rfft_3d_with_stack<F: Float>(
     stack: &mut MemStack,
     opts: DispatchOptions,
 ) -> Result<(), ParallelFftError> {
+    const FIBER_TILE: usize = 16;
+
     let (d0, d1, d2) = plan.shape();
     let (_, _, spec_d2) = plan.spectrum_shape();
     let real_plane = d1 * d2;
@@ -322,8 +361,6 @@ pub fn par_rfft_3d_with_stack<F: Float>(
     }
 
     // 2. Parallel 1D complex FFTs along axis 0 over `spec_plane` fibers
-    const FIBER_TILE: usize = 16;
-
     let axis0 = plan.axis0_plan();
     let fibers = DisjointFibersMut::new(output, d0, spec_plane);
     let num_tiles = spec_plane.div_ceil(FIBER_TILE);
@@ -355,6 +392,12 @@ pub fn par_rfft_3d_with_stack<F: Float>(
 }
 
 /// Execute a forward 3D real-to-complex FFT in parallel using a reusable [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `input.len()` or `output.len()` does not match
+/// `plan.shape()` / `plan.spectrum_shape()`, or [`ParallelFftError::Cancelled`] if cancelled
+/// via `opts`.
 #[inline]
 pub fn par_rfft_3d_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -375,6 +418,12 @@ pub fn par_rfft_3d_with<F: Float>(
 }
 
 /// Execute a forward 3D real-to-complex FFT in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `input.len()` or `output.len()` does not match
+/// `plan.shape()` / `plan.spectrum_shape()`, or [`ParallelFftError::Cancelled`] if cancelled
+/// via `opts`.
 pub fn par_rfft_3d<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RfftPlan3D<F>,
@@ -415,6 +464,12 @@ pub fn par_irfft_3d_scratch_req<F: Float>(plan: &RfftPlan3D<F>) -> StackReq {
 }
 
 /// Execute an inverse 3D complex-to-real FFT in parallel using caller-owned scratch (zero heap allocations).
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `spectrum.len()` or `output.len()` does not match
+/// `plan.spectrum_shape()` / `plan.shape()`, or `stack` cannot satisfy
+/// `par_irfft_3d_scratch_req(plan)`; or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_irfft_3d_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RfftPlan3D<F>,
@@ -557,6 +612,12 @@ pub fn par_irfft_3d_with_stack<F: Float>(
 }
 
 /// Execute an inverse 3D complex-to-real FFT in parallel using a reusable [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `spectrum.len()` or `output.len()` does not match
+/// `plan.spectrum_shape()` / `plan.shape()`, or [`ParallelFftError::Cancelled`] if cancelled
+/// via `opts`.
 #[inline]
 pub fn par_irfft_3d_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -579,6 +640,12 @@ pub fn par_irfft_3d_with<F: Float>(
 }
 
 /// Execute an inverse 3D complex-to-real FFT in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `spectrum.len()` or `output.len()` does not match
+/// `plan.spectrum_shape()` / `plan.shape()`, or [`ParallelFftError::Cancelled`] if cancelled
+/// via `opts`.
 pub fn par_irfft_3d<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RfftPlan3D<F>,

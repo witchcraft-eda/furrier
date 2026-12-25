@@ -54,6 +54,11 @@ pub struct StreamingWelch<F: Float> {
 
 impl<F: Float> StreamingWelch<F> {
     /// Construct a streaming Welch estimator from `opts`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::InvalidParameter`] if `opts` has invalid `segment_len`, `overlap`,
+    /// `nfft`, or `window` parameters, or [`SpectralError::Fft`] if FFT planning fails.
     pub fn new(opts: WelchOptions) -> Result<Self, SpectralError> {
         Ok(Self::from_plan(WelchPlan::new(opts)?))
     }
@@ -129,6 +134,10 @@ impl<F: Float> StreamingWelch<F> {
 
     /// Ingest a chunk of samples using caller-owned `workspace` (zero warm scratch allocations),
     /// returning the number of segments processed during this call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::Fft`] if an underlying segment FFT fails.
     pub fn push_with_workspace(
         &mut self,
         samples: &[F],
@@ -191,6 +200,10 @@ impl<F: Float> StreamingWelch<F> {
 
     /// Ingest a chunk of samples, accumulating every newly completed segment and returning
     /// the number of segments processed during this call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::Fft`] if an underlying segment FFT fails.
     pub fn push(&mut self, samples: &[F]) -> Result<usize, SpectralError> {
         if samples.is_empty() {
             return Ok(0);
@@ -259,6 +272,11 @@ impl<F: Float> StreamingWelch<F> {
     }
 
     /// Consume the accumulator and return the final [`PsdReport`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::InvalidParameter`] if `sample_rate_hz` is non-positive or
+    /// non-finite, or if zero complete segments have been accumulated yet.
     pub fn finish(self, sample_rate_hz: F) -> Result<PsdReport<F>, SpectralError> {
         self.snapshot(sample_rate_hz)
     }
@@ -285,6 +303,11 @@ pub struct StreamingStft<F: Float> {
 
 impl<F: Float> StreamingStft<F> {
     /// Construct a streaming STFT analyzer from `opts`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::InvalidParameter`] if `opts` has invalid `window_len`, `hop_len`,
+    /// `nfft`, or `window` parameters, or [`SpectralError::Fft`] if FFT planning fails.
     pub fn new(opts: StftOptions) -> Result<Self, SpectralError> {
         Ok(Self::from_plan(StftPlan::new(opts)?))
     }
@@ -380,6 +403,10 @@ impl<F: Float> StreamingStft<F> {
 
     /// Ingest `samples` and invoke `on_frame` for each newly completed STFT frame, reusing
     /// caller-owned `workspace` with zero per-call heap scratch allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::Fft`] if an underlying forward FFT fails.
     pub fn push_with_workspace<G>(
         &mut self,
         samples: &[F],
@@ -400,6 +427,10 @@ impl<F: Float> StreamingStft<F> {
 
     /// Ingest `samples` and invoke `on_frame` for each newly completed STFT frame.
     /// Returns the number of frames emitted during this call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::Fft`] if an underlying forward FFT fails.
     pub fn push_with<G>(&mut self, samples: &[F], on_frame: G) -> Result<usize, SpectralError>
     where
         G: FnMut(&[Complex<F>]),
@@ -409,6 +440,10 @@ impl<F: Float> StreamingStft<F> {
     }
 
     /// Ingest `samples` and return all newly completed frames as owned vectors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::Fft`] if an underlying forward FFT fails.
     pub fn push(&mut self, samples: &[F]) -> Result<Vec<Vec<Complex<F>>>, SpectralError> {
         let mut out = Vec::new();
         self.push_with(samples, |frame| out.push(frame.to_vec()))?;
@@ -417,6 +452,10 @@ impl<F: Float> StreamingStft<F> {
 
     /// Flush end-of-stream boundary frames using a reusable `workspace` so total emitted
     /// frames match [`StftPlan::frame_count`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::Fft`] if an underlying forward FFT fails.
     pub fn flush_with_workspace<G>(
         &mut self,
         workspace: &mut FftWorkspace,
@@ -459,6 +498,10 @@ impl<F: Float> StreamingStft<F> {
     }
 
     /// Flush end-of-stream boundary frames so total emitted frames match [`StftPlan::frame_count`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::Fft`] if an underlying forward FFT fails.
     pub fn flush_with<G>(&mut self, on_frame: G) -> Result<usize, SpectralError>
     where
         G: FnMut(&[Complex<F>]),
@@ -468,6 +511,10 @@ impl<F: Float> StreamingStft<F> {
     }
 
     /// Flush end-of-stream frames and return them as owned vectors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::Fft`] if an underlying forward FFT fails.
     pub fn flush(&mut self) -> Result<Vec<Vec<Complex<F>>>, SpectralError> {
         let mut out = Vec::new();
         self.flush_with(|frame| out.push(frame.to_vec()))?;
@@ -491,6 +538,11 @@ pub struct StreamingIstft<F: Float> {
 
 impl<F: Float> StreamingIstft<F> {
     /// Construct a streaming ISTFT synthesizer from `opts`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::InvalidParameter`] if `opts` has invalid `window_len`, `hop_len`,
+    /// `nfft`, or `window` parameters, or [`SpectralError::Fft`] if FFT planning fails.
     pub fn new(opts: StftOptions) -> Result<Self, SpectralError> {
         Ok(Self::from_plan(StftPlan::new(opts)?))
     }
@@ -530,6 +582,11 @@ impl<F: Float> StreamingIstft<F> {
 
     /// Feed one frequency frame (length [`StftPlan::freq_bins`]) reusing caller-owned `workspace`
     /// with zero per-frame FFT scratch allocations, appending newly finalized samples to `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `frame.len() != self.plan().freq_bins()`, or
+    /// [`SpectralError::Fft`] if the underlying inverse FFT fails.
     pub fn push_frame_with_workspace(
         &mut self,
         frame: &[Complex<F>],
@@ -586,6 +643,11 @@ impl<F: Float> StreamingIstft<F> {
 
     /// Feed one frequency frame (length [`StftPlan::freq_bins`]) and append newly finalized
     /// time-domain samples to `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `frame.len() != self.plan().freq_bins()`, or
+    /// [`SpectralError::Fft`] if the underlying inverse FFT fails.
     pub fn push_frame(
         &mut self,
         frame: &[Complex<F>],
@@ -780,6 +842,12 @@ impl<F: Float> PartitionedConvolver<F> {
 
     /// Process exactly one block of length `self.block_size()` with zero heap allocations
     /// using caller-provided [`MemStack`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `input.len() != self.block_size()` or
+    /// `output.len() != self.block_size()`, or [`SpectralError::Fft`] if `stack` is smaller than
+    /// [`Self::scratch_req`] (`FftError::ScratchTooSmall`) or an underlying FFT fails.
     pub fn process_block_with_stack(
         &mut self,
         input: &[F],
@@ -848,6 +916,11 @@ impl<F: Float> PartitionedConvolver<F> {
 
     /// Process exactly one block of length `self.block_size()` with zero warm heap allocations
     /// using caller-provided [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `input.len() != self.block_size()` or
+    /// `output.len() != self.block_size()`, or [`SpectralError::Fft`] if an underlying FFT fails.
     #[inline]
     pub fn process_block_with(
         &mut self,
@@ -860,6 +933,11 @@ impl<F: Float> PartitionedConvolver<F> {
     }
 
     /// Process exactly one block of length `self.block_size()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `input.len() != self.block_size()` or
+    /// `output.len() != self.block_size()`, or [`SpectralError::Fft`] if an underlying FFT fails.
     pub fn process_block(&mut self, input: &[F], output: &mut [F]) -> Result<(), SpectralError> {
         let mut ws = FftWorkspace::with_req(self.scratch_req());
         self.process_block_with(input, output, &mut ws)
@@ -867,6 +945,10 @@ impl<F: Float> PartitionedConvolver<F> {
 
     /// Process an arbitrarily sized input chunk, emitting every newly completed block of
     /// convolved output samples (buffering any remainder `< block_size` for the next call).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::Fft`] if an underlying block FFT fails.
     pub fn process_slice(&mut self, input: &[F]) -> Result<Vec<F>, SpectralError> {
         let b = self.block_size;
         let mut out = Vec::new();
@@ -904,6 +986,10 @@ impl<F: Float> PartitionedConvolver<F> {
 
     /// Flush any buffered partial input plus the remaining `kernel_len - 1` impulse-response
     /// tail samples, then reset the convolver state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::Fft`] if an underlying block FFT fails.
     pub fn flush(&mut self) -> Result<Vec<F>, SpectralError> {
         let b = self.block_size;
         let buffered = self.partial_in.len();

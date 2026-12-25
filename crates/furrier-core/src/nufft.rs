@@ -911,6 +911,12 @@ impl<F: Float> NufftPlan1D<F> {
     }
 
     /// Execute a 1D Type-1 NUFFT reusing a growable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::LengthMismatch`] if `x.len() != strengths.len()` or
+    ///   `output.len() != self.num_modes()`.
+    /// - [`FftError::InvalidParameter`] if any coordinate in `x` is non-finite.
     #[inline]
     pub fn type1_with(
         &self,
@@ -925,6 +931,11 @@ impl<F: Float> NufftPlan1D<F> {
     }
 
     /// Execute a 1D Type-1 NUFFT, returning a newly allocated `Vec` of `num_modes` modes.
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::LengthMismatch`] if `x.len() != strengths.len()`.
+    /// - [`FftError::InvalidParameter`] if any coordinate in `x` is non-finite.
     pub fn type1(
         &self,
         x: &[F],
@@ -1038,6 +1049,12 @@ impl<F: Float> NufftPlan1D<F> {
     }
 
     /// Execute a 1D Type-2 NUFFT reusing a growable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::LengthMismatch`] if `modes.len() != self.num_modes()` or
+    ///   `output.len() != x.len()`.
+    /// - [`FftError::InvalidParameter`] if any coordinate in `x` is non-finite.
     #[inline]
     pub fn type2_with(
         &self,
@@ -1052,6 +1069,11 @@ impl<F: Float> NufftPlan1D<F> {
     }
 
     /// Execute a 1D Type-2 NUFFT, returning a newly allocated `Vec` of `x.len()` evaluations.
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::LengthMismatch`] if `modes.len() != self.num_modes()`.
+    /// - [`FftError::InvalidParameter`] if any coordinate in `x` is non-finite.
     pub fn type2(
         &self,
         x: &[F],
@@ -1617,6 +1639,12 @@ impl<F: Float> NufftPlan2D<F> {
     }
 
     /// Execute a 2D Type-1 NUFFT reusing a growable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::LengthMismatch`] if `x.len() != y.len()`, `x.len() != strengths.len()`,
+    ///   or `output.len() != self.num_modes()`.
+    /// - [`FftError::InvalidParameter`] if any coordinate in `x` or `y` is non-finite.
     #[inline]
     pub fn type1_with(
         &self,
@@ -1632,6 +1660,11 @@ impl<F: Float> NufftPlan2D<F> {
     }
 
     /// Execute a 2D Type-1 NUFFT, returning a row-major `Vec` of length `n0 * n1`.
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::LengthMismatch`] if `x.len() != y.len()` or `x.len() != strengths.len()`.
+    /// - [`FftError::InvalidParameter`] if any coordinate in `x` or `y` is non-finite.
     pub fn type1(
         &self,
         x: &[F],
@@ -1747,6 +1780,12 @@ impl<F: Float> NufftPlan2D<F> {
     }
 
     /// Execute a 2D Type-2 NUFFT reusing a growable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::LengthMismatch`] if `x.len() != y.len()`, `modes.len() != self.num_modes()`,
+    ///   or `output.len() != x.len()`.
+    /// - [`FftError::InvalidParameter`] if any coordinate in `x` or `y` is non-finite.
     #[inline]
     pub fn type2_with(
         &self,
@@ -1762,6 +1801,11 @@ impl<F: Float> NufftPlan2D<F> {
     }
 
     /// Execute a 2D Type-2 NUFFT, returning a `Vec` of `x.len()` evaluations.
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::LengthMismatch`] if `x.len() != y.len()` or `modes.len() != self.num_modes()`.
+    /// - [`FftError::InvalidParameter`] if any coordinate in `x` or `y` is non-finite.
     pub fn type2(
         &self,
         x: &[F],
@@ -2451,6 +2495,12 @@ impl<F: Float> NufftPlan3D<F> {
     }
 
     /// Execute a 3D Type-1 NUFFT reusing a growable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::LengthMismatch`] if `x`, `y`, `z`, and `strengths` differ in length,
+    ///   or `output.len() != self.num_modes()`.
+    /// - [`FftError::InvalidParameter`] if any coordinate in `x`, `y`, or `z` is non-finite.
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub fn type1_with(
@@ -2468,6 +2518,11 @@ impl<F: Float> NufftPlan3D<F> {
     }
 
     /// Execute a 3D Type-1 NUFFT, returning a row-major `Vec` of length `n0 * n1 * n2`.
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::LengthMismatch`] if `x`, `y`, `z`, and `strengths` differ in length.
+    /// - [`FftError::InvalidParameter`] if any coordinate in `x`, `y`, or `z` is non-finite.
     pub fn type1(
         &self,
         x: &[F],
@@ -2601,6 +2656,12 @@ impl<F: Float> NufftPlan3D<F> {
     }
 
     /// Execute a 3D Type-2 NUFFT reusing a growable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::LengthMismatch`] if `x`, `y`, `z`, and `output` differ in length,
+    ///   or `modes.len() != self.num_modes()`.
+    /// - [`FftError::InvalidParameter`] if any coordinate in `x`, `y`, or `z` is non-finite.
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub fn type2_with(
@@ -2618,6 +2679,12 @@ impl<F: Float> NufftPlan3D<F> {
     }
 
     /// Execute a 3D Type-2 NUFFT, returning a `Vec` of `x.len()` evaluations.
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::LengthMismatch`] if `x`, `y`, and `z` differ in length, or
+    ///   `modes.len() != self.num_modes()`.
+    /// - [`FftError::InvalidParameter`] if any coordinate in `x`, `y`, or `z` is non-finite.
     pub fn type2(
         &self,
         x: &[F],
@@ -2966,7 +3033,14 @@ pub fn nufft1d3<F: Float>(
 
 /// One-shot 1D Type-3 NUFFT with explicit [`NufftOptions`].
 ///
-/// See [`nufft1d3`] for the mathematical definition and error conditions.
+/// See [`nufft1d3`] for the mathematical definition.
+///
+/// # Errors
+///
+/// - [`FftError::LengthMismatch`] if `x.len() != strengths.len()`.
+/// - [`FftError::InvalidParameter`] if `options` is invalid or any coordinate in `x`
+///   or `targets` is non-finite.
+/// - [`FftError::SizeOverflow`] if the required intermediate grid overflows `usize`.
 pub fn nufft1d3_with_options<F: Float>(
     x: &[F],
     strengths: &[Complex<F>],
@@ -3065,7 +3139,13 @@ pub fn nufft2d3<F: Float>(
 
 /// One-shot 2D Type-3 NUFFT with explicit [`NufftOptions`].
 ///
-/// See [`nufft2d3`] for the mathematical definition and error conditions.
+/// See [`nufft2d3`] for the mathematical definition.
+///
+/// # Errors
+///
+/// - [`FftError::LengthMismatch`] if `x`, `y`, and `strengths` differ in length, or `s.len() != t.len()`.
+/// - [`FftError::InvalidParameter`] if `options` is invalid or any coordinate/frequency is non-finite.
+/// - [`FftError::SizeOverflow`] if the intermediate grid overflows `usize`.
 #[allow(clippy::too_many_arguments)]
 pub fn nufft2d3_with_options<F: Float>(
     x: &[F],
@@ -3191,7 +3271,13 @@ pub fn nufft3d3<F: Float>(
 
 /// One-shot 3D Type-3 NUFFT with explicit [`NufftOptions`].
 ///
-/// See [`nufft3d3`] for the mathematical definition and error conditions.
+/// See [`nufft3d3`] for the mathematical definition.
+///
+/// # Errors
+///
+/// - [`FftError::LengthMismatch`] if source slices or target slices have mismatched lengths.
+/// - [`FftError::InvalidParameter`] if `options` is invalid or any coordinate/frequency is non-finite.
+/// - [`FftError::SizeOverflow`] if the intermediate grid overflows `usize`.
 #[allow(clippy::too_many_arguments)]
 pub fn nufft3d3_with_options<F: Float>(
     x: &[F],

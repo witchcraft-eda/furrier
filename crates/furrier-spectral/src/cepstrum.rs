@@ -81,7 +81,7 @@ pub fn complex_cepstrum<F: Float>(signal: &[F]) -> Result<(Vec<F>, isize), Spect
         let nyq_phase = if n.is_multiple_of(2) {
             phases[n / 2]
         } else {
-            0.5 * (phases[n / 2] + phases[n / 2 + 1])
+            f64::midpoint(phases[n / 2], phases[n / 2 + 1])
         };
 
         (-nyq_phase / core::f64::consts::PI).round() as isize

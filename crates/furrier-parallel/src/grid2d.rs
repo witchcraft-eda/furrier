@@ -1,9 +1,10 @@
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use cauldrun_scheduler::{DispatchOptions, WorkScheduler};
+use furrier_core::__internal::{padded_trans_stride, scale_slice};
 use furrier_core::{
     DctPlan2D, Direction, DstPlan2D, FftError, FftPlan2D, FftWorkspace, MemBuffer, MemStack,
-    Normalization, RfftPlan2D, StackReq, padded_trans_stride, scale_slice,
+    Normalization, RfftPlan2D, StackReq,
 };
 
 use crate::batch::{
@@ -110,6 +111,12 @@ pub(crate) fn par_fft_2d_scaled_with_stack<F: Float>(
 ///
 /// Degenerate (`rows == 1 || cols == 1`) and small (`rows * cols <= 4096`) grids run serially
 /// on the calling thread while honoring [`crate::CancelToken`] cancellation.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()` or `stack`
+/// cannot satisfy `par_fft_2d_scratch_req(plan)`, or [`ParallelFftError::Cancelled`] if cancelled
+/// via `opts`.
 pub fn par_fft_2d_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlan2D<F>,
@@ -123,6 +130,12 @@ pub fn par_fft_2d_with_stack<F: Float>(
 
 /// Execute a normalized (`1 / (rows * cols)`) inverse 2D complex FFT in parallel using caller-owned scratch,
 /// fusing scaling into the parallel column FFT pass.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()` or `stack`
+/// cannot satisfy `par_fft_2d_scratch_req(plan)`, or [`ParallelFftError::Cancelled`] if cancelled
+/// via `opts`.
 pub fn par_ifft_2d_normalized_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlan2D<F>,
@@ -145,6 +158,11 @@ pub fn par_ifft_2d_normalized_with_stack<F: Float>(
 }
 
 /// Execute a 2D complex FFT in parallel using a reusable [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[inline]
 pub fn par_fft_2d_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -165,6 +183,11 @@ pub fn par_fft_2d_with<F: Float>(
 }
 
 /// Execute a normalized (`1 / (rows * cols)`) inverse 2D complex FFT in parallel using a reusable [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[inline]
 pub fn par_ifft_2d_normalized_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -183,6 +206,11 @@ pub fn par_ifft_2d_normalized_with<F: Float>(
 }
 
 /// Execute a 2D complex FFT in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_fft_2d<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlan2D<F>,
@@ -203,6 +231,11 @@ pub fn par_fft_2d<F: Float>(
 }
 
 /// Execute a normalized (`1 / (rows * cols)`) inverse 2D complex FFT in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_ifft_2d_normalized<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlan2D<F>,
@@ -229,6 +262,12 @@ pub fn par_rfft_2d_scratch_req<F: Float>(plan: &RfftPlan2D<F>) -> StackReq {
 }
 
 /// Execute a forward 2D real-to-complex FFT in parallel using caller-owned scratch.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `input.len()` or `output.len()` does not match
+/// `plan.shape()` / `plan.spectrum_shape()`, or `stack` cannot satisfy
+/// `par_rfft_2d_scratch_req(plan)`; or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_rfft_2d_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RfftPlan2D<F>,
@@ -310,6 +349,12 @@ pub fn par_rfft_2d_with_stack<F: Float>(
 }
 
 /// Execute a forward 2D real-to-complex FFT in parallel using a reusable [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `input.len()` or `output.len()` does not match
+/// `plan.shape()` / `plan.spectrum_shape()`, or [`ParallelFftError::Cancelled`] if cancelled
+/// via `opts`.
 #[inline]
 pub fn par_rfft_2d_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -330,6 +375,12 @@ pub fn par_rfft_2d_with<F: Float>(
 }
 
 /// Execute a forward 2D real-to-complex FFT in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `input.len()` or `output.len()` does not match
+/// `plan.shape()` / `plan.spectrum_shape()`, or [`ParallelFftError::Cancelled`] if cancelled
+/// via `opts`.
 pub fn par_rfft_2d<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RfftPlan2D<F>,
@@ -367,6 +418,12 @@ pub fn par_irfft_2d_scratch_req<F: Float>(plan: &RfftPlan2D<F>) -> StackReq {
 
 /// Execute an inverse 2D complex-to-real FFT in parallel using caller-owned scratch,
 /// fusing optional `1 / (rows * cols)` normalization into the parallel row IRFFT pass.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `spectrum.len()` or `output.len()` does not match
+/// `plan.spectrum_shape()` / `plan.shape()`, or `stack` cannot satisfy
+/// `par_irfft_2d_scratch_req(plan)`; or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_irfft_2d_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RfftPlan2D<F>,
@@ -466,6 +523,12 @@ pub fn par_irfft_2d_with_stack<F: Float>(
 }
 
 /// Execute an inverse 2D complex-to-real FFT in parallel using a reusable [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `spectrum.len()` or `output.len()` does not match
+/// `plan.spectrum_shape()` / `plan.shape()`, or [`ParallelFftError::Cancelled`] if cancelled
+/// via `opts`.
 #[inline]
 pub fn par_irfft_2d_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -488,6 +551,12 @@ pub fn par_irfft_2d_with<F: Float>(
 }
 
 /// Execute an inverse 2D complex-to-real FFT in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `spectrum.len()` or `output.len()` does not match
+/// `plan.spectrum_shape()` / `plan.shape()`, or [`ParallelFftError::Cancelled`] if cancelled
+/// via `opts`.
 pub fn par_irfft_2d<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RfftPlan2D<F>,
@@ -524,6 +593,12 @@ pub fn par_dct_2d_scratch_req<F: Float>(plan: &DctPlan2D<F>) -> StackReq {
 }
 
 /// Execute a 2D DCT from `input` into `output` in parallel using caller-owned scratch.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `input.len()` or `output.len()` does not match
+/// `plan.shape()`, or `stack` cannot satisfy `par_dct_2d_scratch_req(plan)`; or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_dct_2d_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &DctPlan2D<F>,
@@ -601,6 +676,12 @@ pub fn par_dct_2d_with_stack<F: Float>(
 }
 
 /// Execute a 2D DCT in place on `data` in parallel using caller-owned scratch.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()` or `stack`
+/// cannot satisfy `par_dct_2d_scratch_req(plan)`, or [`ParallelFftError::Cancelled`] if cancelled
+/// via `opts`.
 pub fn par_dct_2d_in_place_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &DctPlan2D<F>,
@@ -677,6 +758,11 @@ pub fn par_dct_2d_in_place_with_stack<F: Float>(
 }
 
 /// Execute a 2D DCT from `input` into `output` in parallel using a reusable [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `input.len()` or `output.len()` does not match
+/// `plan.shape()`, or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[inline]
 pub fn par_dct_2d_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -697,6 +783,11 @@ pub fn par_dct_2d_with<F: Float>(
 }
 
 /// Execute a 2D DCT in place in parallel using a reusable [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[inline]
 pub fn par_dct_2d_in_place_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -715,6 +806,11 @@ pub fn par_dct_2d_in_place_with<F: Float>(
 }
 
 /// Execute a 2D DCT from `input` into `output` in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `input.len()` or `output.len()` does not match
+/// `plan.shape()`, or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_dct_2d<F: Float>(
     scheduler: &WorkScheduler,
     plan: &DctPlan2D<F>,
@@ -734,6 +830,11 @@ pub fn par_dct_2d<F: Float>(
 }
 
 /// Execute a 2D DCT in place in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_dct_2d_in_place<F: Float>(
     scheduler: &WorkScheduler,
     plan: &DctPlan2D<F>,
@@ -759,6 +860,12 @@ pub fn par_dst_2d_scratch_req<F: Float>(plan: &DstPlan2D<F>) -> StackReq {
 }
 
 /// Execute a 2D DST from `input` into `output` in parallel using caller-owned scratch.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `input.len()` or `output.len()` does not match
+/// `plan.shape()`, or `stack` cannot satisfy `par_dst_2d_scratch_req(plan)`; or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_dst_2d_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &DstPlan2D<F>,
@@ -836,6 +943,12 @@ pub fn par_dst_2d_with_stack<F: Float>(
 }
 
 /// Execute a 2D DST in place on `data` in parallel using caller-owned scratch.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()` or `stack`
+/// cannot satisfy `par_dst_2d_scratch_req(plan)`, or [`ParallelFftError::Cancelled`] if cancelled
+/// via `opts`.
 pub fn par_dst_2d_in_place_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &DstPlan2D<F>,
@@ -912,6 +1025,11 @@ pub fn par_dst_2d_in_place_with_stack<F: Float>(
 }
 
 /// Execute a 2D DST from `input` into `output` in parallel using a reusable [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `input.len()` or `output.len()` does not match
+/// `plan.shape()`, or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[inline]
 pub fn par_dst_2d_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -932,6 +1050,11 @@ pub fn par_dst_2d_with<F: Float>(
 }
 
 /// Execute a 2D DST in place in parallel using a reusable [`FftWorkspace`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 #[inline]
 pub fn par_dst_2d_in_place_with<F: Float>(
     scheduler: &WorkScheduler,
@@ -950,6 +1073,11 @@ pub fn par_dst_2d_in_place_with<F: Float>(
 }
 
 /// Execute a 2D DST from `input` into `output` in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `input.len()` or `output.len()` does not match
+/// `plan.shape()`, or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_dst_2d<F: Float>(
     scheduler: &WorkScheduler,
     plan: &DstPlan2D<F>,
@@ -969,6 +1097,11 @@ pub fn par_dst_2d<F: Float>(
 }
 
 /// Execute a 2D DST in place in parallel.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()`, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `opts`.
 pub fn par_dst_2d_in_place<F: Float>(
     scheduler: &WorkScheduler,
     plan: &DstPlan2D<F>,

@@ -235,7 +235,7 @@ pub fn fourier_tone(
         for i in 1..times.len() {
             let dt = times[i] - times[i - 1];
             if dt > 0.0 {
-                sum_v.add_product(0.5 * (values[i] + values[i - 1]), dt);
+                sum_v.add_product(f64::midpoint(values[i], values[i - 1]), dt);
             }
         }
 
@@ -276,6 +276,13 @@ pub fn fourier_tone(
 /// Linearly interpolates an exact boundary sample at `t_start = t_end - n_cycles / freq_hz`
 /// so the integration interval spans an exact integer number of cycles with zero truncation
 /// leakage.
+///
+/// # Errors
+///
+/// Returns [`SpectralError::LengthMismatch`] if `times.len() != values.len()`, or
+/// [`SpectralError::InvalidParameter`] if fewer than 2 samples are provided, timestamps are
+/// non-finite, non-monotonic, or have non-positive duration, or `freq_hz` is non-positive or
+/// non-finite.
 pub fn fourier_tone_steady_tail(
     times: &[f64],
     values: &[f64],
@@ -377,6 +384,12 @@ impl FilonHarmonicPlan {
     }
 
     /// Construct a Filon harmonic quadrature plan with an explicit phase reference `t_ref`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::InvalidParameter`] if fewer than 2 timestamps are provided,
+    /// timestamps are non-finite, non-monotonic, or have non-positive duration, `period` is
+    /// non-positive or non-finite, or `t_ref` is non-finite.
     pub fn with_time_origin(
         times: &[f64],
         period: f64,
@@ -504,6 +517,10 @@ impl FilonHarmonicPlan {
     }
 
     /// Evaluate and return Fourier series coefficients `c[0..=max_harmonic]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `values.len() != self.sample_len()`.
     pub fn eval(&self, values: &[f64]) -> Result<Vec<Complex64>, SpectralError> {
         let mut out = vec![Complex64::new(0.0, 0.0); self.harmonic_weights.len() + 1];
         self.eval_into(values, &mut out)?;
@@ -512,6 +529,10 @@ impl FilonHarmonicPlan {
 
     /// Evaluate and return single-sided peak phasors `[c_0, 2*c_1, ..., 2*c_H]` so that
     /// a pure sinusoid `A * cos(2*pi*k*(t - t_ref)/T + phi)` yields magnitude `A` at index `k`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `values.len() != self.sample_len()`.
     pub fn eval_peak_phasors(&self, values: &[f64]) -> Result<Vec<Complex64>, SpectralError> {
         let mut out = self.eval(values)?;
 

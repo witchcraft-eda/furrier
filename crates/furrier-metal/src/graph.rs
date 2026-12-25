@@ -351,6 +351,12 @@ impl<'b> MetalFftGraph<'b> {
     /// The recorded passes are preserved after execution so the graph may be replayed; use
     /// [`Self::execute_and_clear`] for one-shot graphs.
     ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if the graph uses live transient buffers (requiring
+    /// [`Self::execute_with_workspace`] or [`Self::execute_with_arena`]) or if Metal
+    /// command-buffer submission or execution fails.
+    ///
     /// # Safety
     ///
     /// Caller must ensure no CPU thread concurrently reads from or writes to any
@@ -363,6 +369,12 @@ impl<'b> MetalFftGraph<'b> {
 
     /// Submit all recorded compute passes in a single `MTLCommandBuffer`, wait for completion,
     /// and clear all recorded passes on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if the graph uses live transient buffers (requiring
+    /// [`Self::execute_with_workspace_and_clear`] or [`Self::execute_with_arena`]) or if Metal
+    /// command-buffer submission or execution fails.
     ///
     /// # Safety
     ///
@@ -378,6 +390,11 @@ impl<'b> MetalFftGraph<'b> {
 
     /// Submit all recorded compute passes in a single `MTLCommandBuffer`, backing all live
     /// transient buffers with a single aliased arena pooled inside `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if transient arena allocation or Metal command-buffer
+    /// execution fails, or [`MetalFftError::Fft`] if a transient buffer offset overflows `usize`.
     ///
     /// # Safety
     ///
@@ -402,6 +419,11 @@ impl<'b> MetalFftGraph<'b> {
     /// Submit all recorded compute passes using `workspace` for transient arena backing, wait for
     /// completion, and clear the graph on success.
     ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if transient arena allocation or Metal command-buffer
+    /// execution fails, or [`MetalFftError::Fft`] if a transient buffer offset overflows `usize`.
+    ///
     /// # Safety
     ///
     /// Caller must ensure no CPU thread concurrently reads from or writes to any external
@@ -420,6 +442,12 @@ impl<'b> MetalFftGraph<'b> {
     /// Submit all recorded compute passes in a single `MTLCommandBuffer`, backing all live
     /// transient buffers with caller-provided `arena` (must hold at least
     /// [`Self::peak_transient_bytes`] bytes and be distinct from all external IO buffers).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if `arena` is smaller than [`Self::peak_transient_bytes`]
+    /// or Metal command-buffer execution fails, or [`MetalFftError::Fft`] if a transient buffer
+    /// offset overflows `usize`.
     ///
     /// # Safety
     ///

@@ -321,6 +321,8 @@ fn fft_2d_and_rfft_2d_match_separable_1d_and_strided_views() {
 
 #[test]
 fn errors_batch_and_shifts_behave_as_documented() {
+    use furrier_core::{FftWorkspace, next_fast_len};
+
     assert_eq!(FftPlan::<f64>::new(0).unwrap_err(), FftError::ZeroLength);
     assert_eq!(RfftPlan::<f64>::new(0).unwrap_err(), FftError::ZeroLength);
     assert_eq!(
@@ -364,7 +366,6 @@ fn errors_batch_and_shifts_behave_as_documented() {
     }
 
     // next_fast_len (7-smooth), fftfreq, rfftfreq, fftfreq_hz, rfftfreq_hz, and Planner
-    use furrier_core::{FftWorkspace, next_fast_len};
     assert_eq!(next_fast_len(0), 1);
     assert_eq!(next_fast_len(1), 1);
     assert_eq!(next_fast_len(7), 7);

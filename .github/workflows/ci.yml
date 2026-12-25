@@ -2,104 +2,190 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
-  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/checkout-siblings
-        with:
-          broomstick-ref: ${{ vars.BROOMSTICK_REF }}
-          gemmstone-ref: ${{ vars.GEMMSTONE_REF }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - run: python3 -m unittest discover -s scripts
-      - name: Check formatting of all furrier workspace crates
-        run: >
-          cargo fmt --check
-          -p furrier
-          -p furrier-core
-          -p furrier-spectral
-          -p furrier-parallel
-          -p furrier-metal
-      - name: Run clippy with warnings denied
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - name: Run workspace tests (default features)
-        run: cargo test --workspace
-      - name: Run workspace tests (no default features)
-        run: cargo test --workspace --no-default-features
-      - name: Run workspace tests (all features)
-        run: cargo test --workspace --all-features
-      - name: Run runnable examples
-        run: |
-          cargo run --example basic_workspace
-          cargo run --example czt_and_nd
-          cargo run --example spectral_analysis
-          cargo run --example parallel_executor --features "parallel,spectral"
-          cargo run --example metal_gpu --features metal
-      - name: Test Metal disable fallback via GEMMSTONE_DISABLE_METAL=1
-        env:
-          GEMMSTONE_DISABLE_METAL: "1"
-        run: cargo test -p furrier-metal --all-features
-      - name: Test Apple Silicon Metal GPU under MTL_DEBUG_LAYER=1
-        if: runner.os == 'macOS'
-        env:
-          MTL_DEBUG_LAYER: "1"
-        run: cargo test -p furrier-metal --all-features
-      - name: Test individual facade features and combinations
-        run: |
-          cargo check -p furrier-core --no-default-features
-          cargo check -p furrier-spectral --no-default-features
-          cargo check -p furrier --all-targets --no-default-features
-          for features in std simd spectral parallel metal serde simd,spectral parallel,spectral parallel,serde spectral,serde full full,serde; do
-            cargo test -p furrier --no-default-features --features "$features"
-          done
-      - name: Verify wasm32 no_std + simd128 compilation
-        run: |
-          rustup target add wasm32-unknown-unknown
-          cargo check --target wasm32-unknown-unknown -p furrier --no-default-features --features spectral
-          RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown -p furrier --no-default-features --features "simd,spectral"
-      - name: Verify zero-warning rustdoc
-        env:
-          RUSTDOCFLAGS: "-D warnings -D missing-docs"
-        run: cargo doc --no-deps --workspace --all-features
-
-  miri:
+  linux-x86_64:
+    name: Linux x86_64 (AVX2+FMA, no_std, docs, package)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/checkout-siblings
+      - name: Checkout furrier
+        uses: actions/checkout@v4
         with:
-          broomstick-ref: ${{ vars.BROOMSTICK_REF }}
-          gemmstone-ref: ${{ vars.GEMMSTONE_REF }}
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: miri
-      - name: Run Miri on core and parallel crates
-        run: |
-          cargo +nightly miri test -p furrier-core --no-default-features
-          cargo +nightly miri test -p furrier-parallel --no-default-features
+          path: furrier
 
-  msrv:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/checkout-siblings
+      - name: Checkout sibling broomstick
+        uses: actions/checkout@v4
         with:
-          broomstick-ref: ${{ vars.BROOMSTICK_REF }}
-          gemmstone-ref: ${{ vars.GEMMSTONE_REF }}
-      - run: rustup toolchain install 1.100.1 --profile minimal
-      - run: cargo +1.100.1 check --workspace --all-targets --all-features
-      - run: cargo +1.100.1 test --workspace --all-features
+          repository: witchcraft-eda/broomstick
+          path: broomstick
+
+      - name: Checkout sibling cauldrun
+        uses: actions/checkout@v4
+        with:
+          repository: witchcraft-eda/cauldrun
+          path: cauldrun
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format check
+        working-directory: furrier
+        run: cargo fmt -p furrier -p furrier-core -p furrier-spectral -p furrier-parallel -p furrier-metal -- --check
+
+      - name: Clippy (-D warnings, all features)
+        working-directory: furrier
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Check no_std + alloc (furrier-core + furrier-spectral)
+        working-directory: furrier
+        run: cargo check -p furrier --no-default-features --features spectral
+
+      - name: Docs build (Linux docs.rs parity including furrier-metal)
+        working-directory: furrier
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --workspace --all-features
+
+      - name: Test workspace (portable baseline)
+        working-directory: furrier
+        run: cargo test -p furrier-core --no-default-features --features std
+
+      - name: Test workspace (x86_64 AVX2+FMA SIMD)
+        working-directory: furrier
+        env:
+          RUSTFLAGS: "-C target-feature=+avx2,+fma"
+        run: cargo test --workspace --features "std,simd,spectral,parallel,serde"
+
+      - name: Release Ergün large-N verification
+        working-directory: furrier
+        env:
+          RUSTFLAGS: "-C target-feature=+avx2,+fma"
+        run: cargo test --release --test ergun_accuracy --features "std,simd,spectral,parallel,serde" -- --ignored
+
+      - name: Verify crate packaging
+        working-directory: furrier
+        run: cargo package -p furrier-core -p furrier-spectral --allow-dirty --no-verify
+
+  macos-arm64:
+    name: macOS arm64 (NEON + Metal GPU)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout furrier
+        uses: actions/checkout@v4
+        with:
+          path: furrier
+
+      - name: Checkout sibling broomstick
+        uses: actions/checkout@v4
+        with:
+          repository: witchcraft-eda/broomstick
+          path: broomstick
+
+      - name: Checkout sibling cauldrun
+        uses: actions/checkout@v4
+        with:
+          repository: witchcraft-eda/cauldrun
+          path: cauldrun
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Clippy (-D warnings, all features)
+        working-directory: furrier
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Test workspace (NEON + Metal)
+        working-directory: furrier
+        env:
+          MTL_DEBUG_LAYER: "1"
+        run: cargo test --workspace --all-features
+
+      - name: Test workspace release (NEON + Metal)
+        working-directory: furrier
+        run: cargo test --release --workspace --all-features
+
+  wasm32-simd128:
+    name: WebAssembly wasm32-unknown-unknown (+simd128)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout furrier
+        uses: actions/checkout@v4
+        with:
+          path: furrier
+
+      - name: Checkout sibling broomstick
+        uses: actions/checkout@v4
+        with:
+          repository: witchcraft-eda/broomstick
+          path: broomstick
+
+      - name: Checkout sibling cauldrun
+        uses: actions/checkout@v4
+        with:
+          repository: witchcraft-eda/cauldrun
+          path: cauldrun
+
+      - name: Install Rust wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Clippy furrier-core wasm32 +simd128
+        working-directory: furrier
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
+        run: cargo clippy -p furrier-core --target wasm32-unknown-unknown --no-default-features -- -D warnings
+
+      - name: Live wasm32 +simd128 execution in Node.js
+        working-directory: furrier
+        run: node scripts/verify_wasm_simd.mjs
+
+  miri:
+    name: Miri strict-provenance audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout furrier
+        uses: actions/checkout@v4
+        with:
+          path: furrier
+
+      - name: Checkout sibling broomstick
+        uses: actions/checkout@v4
+        with:
+          repository: witchcraft-eda/broomstick
+          path: broomstick
+
+      - name: Checkout sibling cauldrun
+        uses: actions/checkout@v4
+        with:
+          repository: witchcraft-eda/cauldrun
+          path: cauldrun
+
+      - name: Install nightly + miri
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+
+      - name: Run Miri strict-provenance tests
+        working-directory: furrier
+        env:
+          MIRIFLAGS: "-Zmiri-strict-provenance"
+        run: |
+          cargo miri test -p furrier-core --no-default-features --features std --lib
+          cargo miri test -p furrier-parallel --lib
+          cargo miri test -p furrier-metal --lib

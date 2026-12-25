@@ -54,11 +54,11 @@ pub use shift::{
 pub use workspace::FftWorkspace;
 
 #[doc(hidden)]
-pub use kernels::{cmul_slice_dir, scale_slice};
-#[doc(hidden)]
-pub use plan1d::{BluesteinView, FourStepView};
-#[doc(hidden)]
-pub use plan2d::padded_trans_stride;
+pub mod __internal {
+    pub use crate::kernels::{cmul_slice_dir, scale_slice};
+    pub use crate::plan1d::{BluesteinView, FourStepView};
+    pub use crate::plan2d::padded_trans_stride;
+}
 
 /// Direction of a discrete Fourier transform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

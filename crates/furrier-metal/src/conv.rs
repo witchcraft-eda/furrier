@@ -263,6 +263,13 @@ impl<S: MetalScalar> MetalConvolver<S> {
 
     /// Record a batched in-place GPU linear convolution into `graph` for deferred
     /// single-command-buffer execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on element-count or byte-size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if `padded_io` or `scratch` is too small, aliases another buffer,
+    /// belongs to a different graph, or required scratch is missing.
     pub fn encode_convolve_shared<'b>(
         &'b self,
         padded_io: impl Into<GraphBuffer<'b>>,
@@ -281,6 +288,13 @@ impl<S: MetalScalar> MetalConvolver<S> {
 
     /// Record a batched in-place GPU linear cross-correlation into `graph` for deferred
     /// single-command-buffer execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on element-count or byte-size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if `padded_io` or `scratch` is too small, aliases another buffer,
+    /// belongs to a different graph, or required scratch is missing.
     pub fn encode_correlate_shared<'b>(
         &'b self,
         padded_io: impl Into<GraphBuffer<'b>>,
@@ -300,6 +314,12 @@ impl<S: MetalScalar> MetalConvolver<S> {
     /// Execute batched GPU linear convolution in place on zero-padded Unified-Memory buffers
     /// (`padded_io` holds `batch * nfft` real samples with `[signal_len..nfft]` zero-padded per lane;
     /// upon return each lane's `[0..output_len]` contains the linear convolution result).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on size overflow, [`MetalFftError::ExceedsGpuLimit`] if
+    /// batch dimensions exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers are too small
+    /// or Metal command-buffer execution fails.
     pub fn convolve_shared(
         &self,
         padded_io: &mut SharedMetalBuffer,
@@ -314,6 +334,12 @@ impl<S: MetalScalar> MetalConvolver<S> {
     }
 
     /// Execute batched GPU linear cross-correlation in place on zero-padded Unified-Memory buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on size overflow, [`MetalFftError::ExceedsGpuLimit`] if
+    /// batch dimensions exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers are too small
+    /// or Metal command-buffer execution fails.
     pub fn correlate_shared(
         &self,
         padded_io: &mut SharedMetalBuffer,
@@ -437,6 +463,13 @@ impl<S: MetalScalar> MetalConvolver<S> {
 
     /// Execute batched full linear convolution (`signals.len() == batch * signal_len`,
     /// `outputs.len() == batch * output_len`) reusing pooled buffers in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `signals.len()` is not a multiple of `signal_len`,
+    /// `outputs.len()` does not match `batch * output_len`, or size calculations overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn convolve_batch_with(
         &self,
         signals: &[S],
@@ -447,12 +480,23 @@ impl<S: MetalScalar> MetalConvolver<S> {
     }
 
     /// Execute batched full linear convolution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `signals` or `outputs` lengths are mismatched or overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn convolve_batch(&self, signals: &[S], outputs: &mut [S]) -> Result<(), MetalFftError> {
         let mut ws = MetalWorkspace::with_context(self.ctx);
         self.convolve_batch_with(signals, outputs, &mut ws)
     }
 
     /// Execute a single full linear convolution returning a newly allocated `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `signal.len() != self.signal_len()` or on size overflow,
+    /// or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn convolve(&self, signal: &[S]) -> Result<Vec<S>, MetalFftError> {
         if signal.len() != self.signal_len {
             return Err(FftError::LengthMismatch {
@@ -468,6 +512,13 @@ impl<S: MetalScalar> MetalConvolver<S> {
     }
 
     /// Execute batched full linear cross-correlation (matched filter) reusing `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `signals.len()` is not a multiple of `signal_len`,
+    /// `outputs.len()` does not match `batch * output_len`, or size calculations overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn correlate_batch_with(
         &self,
         signals: &[S],
@@ -478,12 +529,23 @@ impl<S: MetalScalar> MetalConvolver<S> {
     }
 
     /// Execute batched full linear cross-correlation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `signals` or `outputs` lengths are mismatched or overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn correlate_batch(&self, signals: &[S], outputs: &mut [S]) -> Result<(), MetalFftError> {
         let mut ws = MetalWorkspace::with_context(self.ctx);
         self.correlate_batch_with(signals, outputs, &mut ws)
     }
 
     /// Execute a single full linear cross-correlation returning a newly allocated `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `signal.len() != self.signal_len()` or on size overflow,
+    /// or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn correlate(&self, signal: &[S]) -> Result<Vec<S>, MetalFftError> {
         if signal.len() != self.signal_len {
             return Err(FftError::LengthMismatch {

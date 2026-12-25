@@ -804,6 +804,11 @@ pub fn harmonic_distortion_from_phasors(
 
 /// Compute harmonic distortion from a DC-first Fourier series `[DC, H_1, H_2, ...]`
 /// (such as the direct output of [`crate::FilonHarmonicPlan::eval`]).
+///
+/// # Errors
+///
+/// Returns [`SpectralError::InvalidParameter`] if `series` has fewer than 2 entries
+/// (`[DC, H_1]`) or if the fundamental magnitude `|H_1|` is non-positive or non-finite.
 pub fn harmonic_distortion_from_series(
     series: &[Complex64],
 ) -> Result<HarmonicDistortionReport, SpectralError> {
@@ -845,7 +850,7 @@ pub fn two_tone_ip3(
     p_im3_hi_dbm: f64,
     pin_dbm: f64,
 ) -> TwoToneIp3Report {
-    let pout_dbm = 0.5 * (p_fund1_dbm + p_fund2_dbm);
+    let pout_dbm = f64::midpoint(p_fund1_dbm, p_fund2_dbm);
     let im3_dbm = p_im3_lo_dbm.max(p_im3_hi_dbm);
     let delta = pout_dbm - im3_dbm;
 

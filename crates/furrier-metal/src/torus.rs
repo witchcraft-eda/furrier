@@ -627,6 +627,14 @@ impl<S: MetalScalar> fmt::Debug for MetalTorusPlan<S> {
 impl<S: MetalScalar> MetalTorusPlan<S> {
     /// Construct a 1-tone GPU Harmonic Balance torus plan for fundamental `f1_hz`, harmonic order
     /// `h1 >= 1`, and anti-aliasing factor `oversample >= 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `f1_hz` is non-finite or non-positive, `h1 == 0`,
+    /// `oversample == 0`, `h1` exceeds `i32::MAX`, or grid size calculations overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if derived FFT dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if the Metal device, compute pipelines, or GPU buffers are
+    /// unavailable or fail to initialize.
     pub fn one_tone(f1_hz: f64, h1: usize, oversample: usize) -> Result<Self, MetalFftError> {
         if !f1_hz.is_finite() || f1_hz <= 0.0 {
             return Err(FftError::InvalidParameter {
@@ -710,6 +718,14 @@ impl<S: MetalScalar> MetalTorusPlan<S> {
     /// Construct a 2-tone GPU Harmonic Balance torus plan for fundamentals `f1_hz`, `f2_hz`,
     /// harmonic orders `h1 >= 1`, `h2 >= 1`, `truncation` (`Box` or `Diamond`), and anti-aliasing
     /// factor `oversample >= 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `f1_hz` or `f2_hz` is non-finite or non-positive,
+    /// `h1 == 0`, `h2 == 0`, `oversample == 0`, `h1` or `h2` exceeds `i32::MAX`, or grid size
+    /// calculations overflow, [`MetalFftError::ExceedsGpuLimit`] if derived FFT dimensions or
+    /// spectrum sizes exceed `u32::MAX`, or [`MetalFftError::Metal`] if the Metal device, compute
+    /// pipelines, or GPU buffers are unavailable or fail to initialize.
     pub fn two_tone(
         f1_hz: f64,
         h1: usize,
@@ -913,6 +929,13 @@ impl<S: MetalScalar> MetalTorusPlan<S> {
     }
 
     /// Record batched real torus synthesis (`spec -> real_out`) into `graph`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on element-count or byte-size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if `batch` or total element counts exceed `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if buffers are too small, `scratch` aliases `spec` or
+    /// `real_out`, a buffer belongs to a different graph, or required scratch is missing.
     pub fn encode_ifft_shared<'b>(
         &'b self,
         spec: impl Into<GraphBuffer<'b>>,
@@ -928,6 +951,13 @@ impl<S: MetalScalar> MetalTorusPlan<S> {
     /// Record batched real torus analysis (`samples_work -> spec_out`) into `graph`.
     ///
     /// `samples_work` may be overwritten in place as working storage during the forward real FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on element-count or byte-size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if `batch` or total element counts exceed `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if buffers are too small, `scratch` aliases `samples_work` or
+    /// `spec_out`, a buffer belongs to a different graph, or required scratch is missing.
     pub fn encode_fft_shared<'b>(
         &'b self,
         samples_work: impl Into<GraphBuffer<'b>>,
@@ -946,6 +976,12 @@ impl<S: MetalScalar> MetalTorusPlan<S> {
     }
 
     /// Execute batched real torus synthesis directly on Unified-Memory [`SharedMetalBuffer`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on size overflow, [`MetalFftError::ExceedsGpuLimit`] if
+    /// `batch` or total element counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers
+    /// are too small or Metal command-buffer execution fails.
     pub fn ifft_real_shared(
         &self,
         spec: &SharedMetalBuffer,
@@ -959,6 +995,12 @@ impl<S: MetalScalar> MetalTorusPlan<S> {
     /// Execute batched real torus analysis directly on Unified-Memory [`SharedMetalBuffer`]s.
     ///
     /// `samples_work` may be overwritten in place as working storage during the forward real FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on size overflow, [`MetalFftError::ExceedsGpuLimit`] if
+    /// `batch` or total element counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers
+    /// are too small or Metal command-buffer execution fails.
     pub fn fft_real_shared(
         &self,
         samples_work: &mut SharedMetalBuffer,
@@ -971,6 +1013,13 @@ impl<S: MetalScalar> MetalTorusPlan<S> {
     }
 
     /// Execute batched real torus synthesis reusing pooled Unified-Memory buffers in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `specs.len()` is not a multiple of `self.num_tones()`,
+    /// `out_samples.len()` does not match `batch * self.num_samples()`, or size calculations
+    /// overflow, [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn ifft_real_batch_with(
         &self,
         specs: &[Complex<S>],
@@ -982,6 +1031,13 @@ impl<S: MetalScalar> MetalTorusPlan<S> {
     }
 
     /// Execute batched real torus analysis reusing pooled Unified-Memory buffers in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `samples.len()` is not a multiple of
+    /// `self.num_samples()`, `spec_out.len()` does not match `batch * self.num_tones()`, or size
+    /// calculations overflow, [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed
+    /// `u32::MAX`, or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn fft_real_batch_with(
         &self,
         samples: &[S],
@@ -993,6 +1049,12 @@ impl<S: MetalScalar> MetalTorusPlan<S> {
 
     /// Execute batched real torus synthesis (`specs.len() == batch * num_tones`,
     /// `out_samples.len() == batch * num_samples`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `specs` or `out_samples` lengths are mismatched or
+    /// overflow, [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn ifft_real_batch(
         &self,
         specs: &[Complex<S>],
@@ -1004,6 +1066,12 @@ impl<S: MetalScalar> MetalTorusPlan<S> {
 
     /// Execute batched real torus analysis (`samples.len() == batch * num_samples`,
     /// `spec_out.len() == batch * num_tones`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `samples` or `spec_out` lengths are mismatched or
+    /// overflow, [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn fft_real_batch(
         &self,
         samples: &[S],
@@ -1014,6 +1082,12 @@ impl<S: MetalScalar> MetalTorusPlan<S> {
     }
 
     /// Convenience single real torus synthesis (`spec -> real samples`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `spec.len() != self.num_tones()` or on size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if internal transform dimensions exceed `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn ifft_real(&self, spec: &[Complex<S>]) -> Result<Vec<S>, MetalFftError> {
         if spec.len() != self.num_tones() {
             return Err(FftError::LengthMismatch {
@@ -1029,6 +1103,12 @@ impl<S: MetalScalar> MetalTorusPlan<S> {
     }
 
     /// Convenience single real torus analysis (`real samples -> canonical tones`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `samples.len() != self.num_samples()` or on size
+    /// overflow, [`MetalFftError::ExceedsGpuLimit`] if internal transform dimensions exceed
+    /// `u32::MAX`, or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn fft_real(&self, samples: &[S]) -> Result<Vec<Complex<S>>, MetalFftError> {
         if samples.len() != self.num_samples() {
             return Err(FftError::LengthMismatch {
@@ -1409,6 +1489,13 @@ impl<S: MetalScalar> MetalTorusPlanNd<S> {
     }
 
     /// Record batched real N-D torus synthesis (`spec -> real_out`) into `graph`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on element-count or byte-size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if `batch` or total element counts exceed `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if buffers are too small, `scratch` aliases `spec` or
+    /// `real_out`, a buffer belongs to a different graph, or required scratch is missing.
     pub fn encode_ifft_shared<'b>(
         &'b self,
         spec: impl Into<GraphBuffer<'b>>,
@@ -1424,6 +1511,13 @@ impl<S: MetalScalar> MetalTorusPlanNd<S> {
     /// Record batched real N-D torus analysis (`samples_work -> spec_out`) into `graph`.
     ///
     /// `samples_work` may be overwritten in place as working storage during the forward real FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on element-count or byte-size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if `batch` or total element counts exceed `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if buffers are too small, `scratch` aliases `samples_work` or
+    /// `spec_out`, a buffer belongs to a different graph, or required scratch is missing.
     pub fn encode_fft_shared<'b>(
         &'b self,
         samples_work: impl Into<GraphBuffer<'b>>,
@@ -1442,6 +1536,12 @@ impl<S: MetalScalar> MetalTorusPlanNd<S> {
     }
 
     /// Execute batched real N-D torus synthesis directly on Unified-Memory [`SharedMetalBuffer`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on size overflow, [`MetalFftError::ExceedsGpuLimit`] if
+    /// `batch` or total element counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers
+    /// are too small or Metal command-buffer execution fails.
     pub fn ifft_real_shared(
         &self,
         spec: &SharedMetalBuffer,
@@ -1455,6 +1555,12 @@ impl<S: MetalScalar> MetalTorusPlanNd<S> {
     /// Execute batched real N-D torus analysis directly on Unified-Memory [`SharedMetalBuffer`]s.
     ///
     /// `samples_work` may be overwritten in place as working storage during the forward real FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on size overflow, [`MetalFftError::ExceedsGpuLimit`] if
+    /// `batch` or total element counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers
+    /// are too small or Metal command-buffer execution fails.
     pub fn fft_real_shared(
         &self,
         samples_work: &mut SharedMetalBuffer,
@@ -1467,6 +1573,13 @@ impl<S: MetalScalar> MetalTorusPlanNd<S> {
     }
 
     /// Execute batched real N-D torus synthesis reusing pooled Unified-Memory buffers in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `specs.len()` is not a multiple of `self.num_tones()`,
+    /// `out_samples.len()` does not match `batch * self.num_samples()`, or size calculations
+    /// overflow, [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn ifft_real_batch_with(
         &self,
         specs: &[Complex<S>],
@@ -1478,6 +1591,13 @@ impl<S: MetalScalar> MetalTorusPlanNd<S> {
     }
 
     /// Execute batched real N-D torus analysis reusing pooled Unified-Memory buffers in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `samples.len()` is not a multiple of
+    /// `self.num_samples()`, `spec_out.len()` does not match `batch * self.num_tones()`, or size
+    /// calculations overflow, [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed
+    /// `u32::MAX`, or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn fft_real_batch_with(
         &self,
         samples: &[S],
@@ -1489,6 +1609,12 @@ impl<S: MetalScalar> MetalTorusPlanNd<S> {
 
     /// Execute batched real N-D torus synthesis (`specs.len() == batch * num_tones`,
     /// `out_samples.len() == batch * num_samples`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `specs` or `out_samples` lengths are mismatched or
+    /// overflow, [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn ifft_real_batch(
         &self,
         specs: &[Complex<S>],
@@ -1500,6 +1626,12 @@ impl<S: MetalScalar> MetalTorusPlanNd<S> {
 
     /// Execute batched real N-D torus analysis (`samples.len() == batch * num_samples`,
     /// `spec_out.len() == batch * num_tones`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `samples` or `spec_out` lengths are mismatched or
+    /// overflow, [`MetalFftError::ExceedsGpuLimit`] if batch dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn fft_real_batch(
         &self,
         samples: &[S],
@@ -1510,6 +1642,12 @@ impl<S: MetalScalar> MetalTorusPlanNd<S> {
     }
 
     /// Convenience single real N-D torus synthesis (`spec -> real samples`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `spec.len() != self.num_tones()` or on size overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if internal transform dimensions exceed `u32::MAX`,
+    /// or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn ifft_real(&self, spec: &[Complex<S>]) -> Result<Vec<S>, MetalFftError> {
         if spec.len() != self.num_tones() {
             return Err(FftError::LengthMismatch {
@@ -1525,6 +1663,12 @@ impl<S: MetalScalar> MetalTorusPlanNd<S> {
     }
 
     /// Convenience single real N-D torus analysis (`real samples -> canonical tones`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `samples.len() != self.num_samples()` or on size
+    /// overflow, [`MetalFftError::ExceedsGpuLimit`] if internal transform dimensions exceed
+    /// `u32::MAX`, or [`MetalFftError::Metal`] if GPU buffer allocation or execution fails.
     pub fn fft_real(&self, samples: &[S]) -> Result<Vec<Complex<S>>, MetalFftError> {
         if samples.len() != self.num_samples() {
             return Err(FftError::LengthMismatch {

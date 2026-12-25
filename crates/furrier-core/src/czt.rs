@@ -413,6 +413,12 @@ impl<F: Float> CztPlan<F> {
 
     /// Execute the Chirp-Z Transform on real-valued `input` into `output` using `stack`,
     /// avoiding any intermediate complex input allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.input_len()` or
+    /// `output.len() != self.output_len()`, or [`FftError::ScratchTooSmall`] if `stack`
+    /// cannot satisfy [`Self::scratch_req`].
     pub fn process_real_with_stack(
         &self,
         input: &[F],
@@ -461,6 +467,11 @@ impl<F: Float> CztPlan<F> {
     }
 
     /// Execute the Chirp-Z Transform on complex `input` into `output` reusing `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.input_len()` or
+    /// `output.len() != self.output_len()`.
     pub fn process_with(
         &self,
         input: &[Complex<F>],
@@ -472,6 +483,11 @@ impl<F: Float> CztPlan<F> {
     }
 
     /// Execute the Chirp-Z Transform on real `input` into `output` reusing `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.input_len()` or
+    /// `output.len() != self.output_len()`.
     pub fn process_real_with(
         &self,
         input: &[F],
@@ -483,6 +499,10 @@ impl<F: Float> CztPlan<F> {
     }
 
     /// Execute the Chirp-Z Transform on complex `input`, returning a newly allocated `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.input_len()`.
     pub fn process(&self, input: &[Complex<F>]) -> Result<Vec<Complex<F>>, FftError> {
         let mut out = vec![Complex::new(F::ZERO, F::ZERO); self.output_len];
         let mut mem = MemBuffer::new(self.scratch_req());
@@ -493,6 +513,10 @@ impl<F: Float> CztPlan<F> {
     }
 
     /// Execute the Chirp-Z Transform on real `input`, returning a newly allocated `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.input_len()`.
     pub fn process_real(&self, input: &[F]) -> Result<Vec<Complex<F>>, FftError> {
         let mut out = vec![Complex::new(F::ZERO, F::ZERO); self.output_len];
         let mut mem = MemBuffer::new(self.scratch_req());

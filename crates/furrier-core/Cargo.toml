@@ -10,6 +10,9 @@ readme = "README.md"
 keywords = ["fft", "dft", "dct", "simd", "stockham"]
 description = "Core 1D/2D/3D complex, real, and DCT/DST FFT plans with mixed-radix Stockham, 4-step, Bluestein, dyn-stack scratch, and NEON/AVX2 SIMD kernels"
 
+[lints]
+workspace = true
+
 [package.metadata.docs.rs]
 all-features = true
 

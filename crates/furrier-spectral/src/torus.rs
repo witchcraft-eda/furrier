@@ -374,6 +374,13 @@ impl<F: Float> RealTorusPlan<F> {
 
     /// Synthesize real torus samples `out_samples[0..num_samples]` from canonical Fourier
     /// series coefficients `spec[0..num_tones]` with zero heap allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `spec.len() != self.num_tones()` or
+    /// `out_samples.len() != self.num_samples()`, or [`SpectralError::Fft`] if `stack` is smaller
+    /// than [`Self::scratch_req`] (`FftError::ScratchTooSmall`) or the underlying inverse FFT
+    /// fails.
     pub fn ifft_real_with_stack(
         &self,
         spec: &[Complex<F>],
@@ -429,6 +436,12 @@ impl<F: Float> RealTorusPlan<F> {
 
     /// Analyze real torus samples `samples[0..num_samples]` into canonical Fourier series
     /// coefficients `spec_out[0..num_tones]` with zero heap allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `samples.len() != self.num_samples()` or
+    /// `spec_out.len() != self.num_tones()`, or [`SpectralError::Fft`] if `stack` is smaller than
+    /// [`Self::scratch_req`] (`FftError::ScratchTooSmall`) or the underlying forward FFT fails.
     pub fn fft_real_with_stack(
         &self,
         samples: &[F],
@@ -484,6 +497,12 @@ impl<F: Float> RealTorusPlan<F> {
 
     /// Synthesize real torus samples into `out_samples` reusing a growable [`FftWorkspace`]
     /// with zero warm heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `spec.len() != self.num_tones()` or
+    /// `out_samples.len() != self.num_samples()`, or [`SpectralError::Fft`] if the underlying
+    /// inverse FFT fails.
     #[inline]
     pub fn ifft_real_with(
         &self,
@@ -497,6 +516,12 @@ impl<F: Float> RealTorusPlan<F> {
 
     /// Analyze real torus samples into `spec_out` reusing a growable [`FftWorkspace`]
     /// with zero warm heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `samples.len() != self.num_samples()` or
+    /// `spec_out.len() != self.num_tones()`, or [`SpectralError::Fft`] if the underlying forward
+    /// FFT fails.
     #[inline]
     pub fn fft_real_with(
         &self,
@@ -509,6 +534,11 @@ impl<F: Float> RealTorusPlan<F> {
     }
 
     /// Convenience allocating inverse torus transform (`spec -> real samples`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `spec.len() != self.num_tones()`, or
+    /// [`SpectralError::Fft`] if the underlying inverse FFT fails.
     pub fn ifft_real(&self, spec: &[Complex<F>]) -> Result<Vec<F>, SpectralError> {
         let mut out = vec![F::ZERO; self.s_total];
         let mut mem = MemBuffer::new(self.scratch_req());
@@ -517,6 +547,11 @@ impl<F: Float> RealTorusPlan<F> {
     }
 
     /// Convenience allocating forward torus transform (`real samples -> canonical tones`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `samples.len() != self.num_samples()`, or
+    /// [`SpectralError::Fft`] if the underlying forward FFT fails.
     pub fn fft_real(&self, samples: &[F]) -> Result<Vec<Complex<F>>, SpectralError> {
         let mut out = vec![Complex::new(F::ZERO, F::ZERO); self.tones.len()];
         let mut mem = MemBuffer::new(self.scratch_req());
@@ -864,6 +899,13 @@ impl<F: Float> RealTorusPlanNd<F> {
     }
 
     /// Synthesize real N-D torus samples from canonical Fourier series coefficients with zero heap allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `spec.len() != self.num_tones()` or
+    /// `out_samples.len() != self.num_samples()`, or [`SpectralError::Fft`] if `stack` is smaller
+    /// than [`Self::scratch_req`] (`FftError::ScratchTooSmall`) or the underlying inverse FFT
+    /// fails.
     pub fn ifft_real_with_stack(
         &self,
         spec: &[Complex<F>],
@@ -910,6 +952,12 @@ impl<F: Float> RealTorusPlanNd<F> {
     }
 
     /// Analyze real N-D torus samples into canonical Fourier series coefficients with zero heap allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `samples.len() != self.num_samples()` or
+    /// `spec_out.len() != self.num_tones()`, or [`SpectralError::Fft`] if `stack` is smaller than
+    /// [`Self::scratch_req`] (`FftError::ScratchTooSmall`) or the underlying forward FFT fails.
     pub fn fft_real_with_stack(
         &self,
         samples: &[F],
@@ -958,6 +1006,12 @@ impl<F: Float> RealTorusPlanNd<F> {
 
     /// Synthesize real N-D torus samples into `out_samples` reusing a growable [`FftWorkspace`]
     /// with zero warm heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `spec.len() != self.num_tones()` or
+    /// `out_samples.len() != self.num_samples()`, or [`SpectralError::Fft`] if the underlying
+    /// inverse FFT fails.
     #[inline]
     pub fn ifft_real_with(
         &self,
@@ -971,6 +1025,12 @@ impl<F: Float> RealTorusPlanNd<F> {
 
     /// Analyze real N-D torus samples into `spec_out` reusing a growable [`FftWorkspace`]
     /// with zero warm heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `samples.len() != self.num_samples()` or
+    /// `spec_out.len() != self.num_tones()`, or [`SpectralError::Fft`] if the underlying forward
+    /// FFT fails.
     #[inline]
     pub fn fft_real_with(
         &self,
@@ -983,6 +1043,11 @@ impl<F: Float> RealTorusPlanNd<F> {
     }
 
     /// Convenience allocating inverse N-D torus transform (`spec -> real samples`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `spec.len() != self.num_tones()`, or
+    /// [`SpectralError::Fft`] if the underlying inverse FFT fails.
     pub fn ifft_real(&self, spec: &[Complex<F>]) -> Result<Vec<F>, SpectralError> {
         let mut out = vec![F::ZERO; self.s_total];
         let mut mem = MemBuffer::new(self.scratch_req());
@@ -991,6 +1056,11 @@ impl<F: Float> RealTorusPlanNd<F> {
     }
 
     /// Convenience allocating forward N-D torus transform (`real samples -> canonical tones`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `samples.len() != self.num_samples()`, or
+    /// [`SpectralError::Fft`] if the underlying forward FFT fails.
     pub fn fft_real(&self, samples: &[F]) -> Result<Vec<Complex<F>>, SpectralError> {
         let mut out = vec![Complex::new(F::ZERO, F::ZERO); self.num_tones()];
         let mut mem = MemBuffer::new(self.scratch_req());

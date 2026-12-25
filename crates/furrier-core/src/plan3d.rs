@@ -182,6 +182,11 @@ impl<F: Float> FftPlan3D<F> {
     }
 
     /// Execute an in-place 3D complex FFT on a contiguous row-major `(d0, d1, d2)` slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`, or
+    /// [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::scratch_req`].
     pub fn process_with_stack(
         &self,
         data: &mut [Complex<F>],
@@ -228,6 +233,11 @@ impl<F: Float> FftPlan3D<F> {
     }
 
     /// Execute an in-place forward 3D FFT using caller-owned scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`, or
+    /// [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::scratch_req`].
     #[inline]
     pub fn forward_with_stack(
         &self,
@@ -238,6 +248,11 @@ impl<F: Float> FftPlan3D<F> {
     }
 
     /// Execute an unnormalized in-place inverse 3D FFT using caller-owned scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`, or
+    /// [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::scratch_req`].
     #[inline]
     pub fn inverse_with_stack(
         &self,
@@ -249,6 +264,11 @@ impl<F: Float> FftPlan3D<F> {
 
     /// Execute a `1 / (d0 * d1 * d2)`-scaled in-place inverse 3D FFT using caller-owned scratch
     /// (fuses scaling into the axis-0 fiber pass).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`, or
+    /// [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::scratch_req`].
     pub fn inverse_normalized_with_stack(
         &self,
         data: &mut [Complex<F>],
@@ -259,6 +279,10 @@ impl<F: Float> FftPlan3D<F> {
     }
 
     /// Execute an in-place 3D FFT in `direction` using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     #[inline]
     pub fn process_with(
         &self,
@@ -270,6 +294,10 @@ impl<F: Float> FftPlan3D<F> {
     }
 
     /// Execute an in-place forward 3D FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     #[inline]
     pub fn forward_with(
         &self,
@@ -280,6 +308,10 @@ impl<F: Float> FftPlan3D<F> {
     }
 
     /// Execute an unnormalized in-place inverse 3D FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     #[inline]
     pub fn inverse_with(
         &self,
@@ -290,6 +322,10 @@ impl<F: Float> FftPlan3D<F> {
     }
 
     /// Execute a normalized inverse 3D FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     #[inline]
     pub fn inverse_normalized_with(
         &self,
@@ -300,6 +336,10 @@ impl<F: Float> FftPlan3D<F> {
     }
 
     /// Convenience allocating in-place 3D FFT in `direction`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn process_in_place(
         &self,
         data: &mut [Complex<F>],
@@ -310,24 +350,40 @@ impl<F: Float> FftPlan3D<F> {
     }
 
     /// Convenience allocating in-place forward 3D FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn forward_in_place(&self, data: &mut [Complex<F>]) -> Result<(), FftError> {
         let mut mem = MemBuffer::new(self.scratch_req());
         self.forward_with_stack(data, MemStack::new(&mut mem))
     }
 
     /// Convenience allocating unnormalized in-place inverse 3D FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn inverse_in_place(&self, data: &mut [Complex<F>]) -> Result<(), FftError> {
         let mut mem = MemBuffer::new(self.scratch_req());
         self.inverse_with_stack(data, MemStack::new(&mut mem))
     }
 
     /// Convenience allocating `1 / (d0 * d1 * d2)`-scaled in-place inverse 3D FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn inverse_normalized_in_place(&self, data: &mut [Complex<F>]) -> Result<(), FftError> {
         let mut mem = MemBuffer::new(self.scratch_req());
         self.inverse_normalized_with_stack(data, MemStack::new(&mut mem))
     }
 
     /// Convenience allocating forward 3D FFT returning a new `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn forward(&self, input: &[Complex<F>]) -> Result<Vec<Complex<F>>, FftError> {
         if input.len() != self.len() {
             return Err(FftError::LengthMismatch {
@@ -342,6 +398,10 @@ impl<F: Float> FftPlan3D<F> {
     }
 
     /// Convenience allocating unnormalized inverse 3D FFT returning a new `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn inverse(&self, input: &[Complex<F>]) -> Result<Vec<Complex<F>>, FftError> {
         if input.len() != self.len() {
             return Err(FftError::LengthMismatch {
@@ -356,6 +416,10 @@ impl<F: Float> FftPlan3D<F> {
     }
 
     /// Convenience allocating normalized inverse 3D FFT returning a new `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn inverse_normalized(&self, input: &[Complex<F>]) -> Result<Vec<Complex<F>>, FftError> {
         if input.len() != self.len() {
             return Err(FftError::LengthMismatch {
@@ -385,6 +449,11 @@ pub struct RfftPlan3D<F: Float> {
 
 impl<F: Float> RfftPlan3D<F> {
     /// Construct a 3D real-to-complex FFT plan for `(d0, d1, d2)` with all dimensions `>= 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if any dimension is zero, or
+    /// [`FftError::SizeOverflow`] if `d0 * d1 * d2` or internal scratch dimensions overflow `usize`.
     pub fn new(d0: usize, d1: usize, d2: usize) -> Result<Self, FftError> {
         if d0 == 0 || d1 == 0 || d2 == 0 {
             return Err(FftError::ZeroLength);
@@ -507,6 +576,12 @@ impl<F: Float> RfftPlan3D<F> {
     }
 
     /// Forward 3D real-to-complex FFT: `(d0 * d1 * d2)` real -> `(d0 * d1 * (d2/2 + 1))` complex.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or `output.len()`
+    /// does not match `self.spectrum_shape()`, or [`FftError::ScratchTooSmall`] if `stack`
+    /// cannot satisfy [`Self::forward_scratch_req`].
     pub fn forward_with_stack(
         &self,
         input: &[F],
@@ -557,6 +632,12 @@ impl<F: Float> RfftPlan3D<F> {
     }
 
     /// Unnormalized inverse 3D complex-to-real FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `spectrum.len()` does not match
+    /// `self.spectrum_shape()` or `output.len() != self.len()`, or [`FftError::ScratchTooSmall`]
+    /// if `stack` cannot satisfy [`Self::inverse_scratch_req`].
     pub fn inverse_with_stack(
         &self,
         spectrum: &[Complex<F>],
@@ -568,6 +649,12 @@ impl<F: Float> RfftPlan3D<F> {
 
     /// Normalized (`1 / (d0 * d1 * d2)`) inverse 3D complex-to-real FFT
     /// (fuses scaling into the axis-0 pass).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `spectrum.len()` does not match
+    /// `self.spectrum_shape()` or `output.len() != self.len()`, or [`FftError::ScratchTooSmall`]
+    /// if `stack` cannot satisfy [`Self::inverse_scratch_req`].
     pub fn inverse_normalized_with_stack(
         &self,
         spectrum: &[Complex<F>],
@@ -645,6 +732,11 @@ impl<F: Float> RfftPlan3D<F> {
     }
 
     /// Forward 3D real-to-complex FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()` or `output.len()`
+    /// does not match `self.spectrum_shape()`.
     #[inline]
     pub fn forward_with(
         &self,
@@ -660,6 +752,11 @@ impl<F: Float> RfftPlan3D<F> {
     }
 
     /// Unnormalized inverse 3D complex-to-real FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `spectrum.len()` does not match
+    /// `self.spectrum_shape()` or `output.len() != self.len()`.
     #[inline]
     pub fn inverse_with(
         &self,
@@ -675,6 +772,11 @@ impl<F: Float> RfftPlan3D<F> {
     }
 
     /// Normalized (`1 / (d0 * d1 * d2)`) inverse 3D complex-to-real FFT using a reusable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `spectrum.len()` does not match
+    /// `self.spectrum_shape()` or `output.len() != self.len()`.
     #[inline]
     pub fn inverse_normalized_with(
         &self,
@@ -690,6 +792,10 @@ impl<F: Float> RfftPlan3D<F> {
     }
 
     /// Convenience allocating forward 3D RFFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn forward(&self, input: &[F]) -> Result<Vec<Complex<F>>, FftError> {
         let (s0, s1, s2) = self.spectrum_shape();
         let mut out = vec![Complex::new(F::ZERO, F::ZERO); s0 * s1 * s2];
@@ -699,6 +805,11 @@ impl<F: Float> RfftPlan3D<F> {
     }
 
     /// Convenience allocating unnormalized inverse 3D RFFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `spectrum.len()` does not match
+    /// `self.spectrum_shape()`.
     pub fn inverse(&self, spectrum: &[Complex<F>]) -> Result<Vec<F>, FftError> {
         let mut out = vec![F::ZERO; self.d0 * self.d1 * self.d2];
         let mut mem = MemBuffer::new(self.inverse_scratch_req());
@@ -707,6 +818,11 @@ impl<F: Float> RfftPlan3D<F> {
     }
 
     /// Convenience allocating normalized inverse 3D RFFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `spectrum.len()` does not match
+    /// `self.spectrum_shape()`.
     pub fn inverse_normalized(&self, spectrum: &[Complex<F>]) -> Result<Vec<F>, FftError> {
         let mut out = vec![F::ZERO; self.d0 * self.d1 * self.d2];
         let mut mem = MemBuffer::new(self.inverse_scratch_req());

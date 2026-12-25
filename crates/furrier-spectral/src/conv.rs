@@ -161,6 +161,14 @@ impl<F: Float> FftConvolver<F> {
 
     /// Convolve `signal` with the pre-transformed kernel, writing the full linear convolution
     /// of length `signal.len() + kernel_len - 1` into `out` with zero heap allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::InvalidParameter`] if `signal` is empty or the output length
+    /// overflows, [`SpectralError::LengthMismatch`] if
+    /// `out.len() != signal.len() + self.kernel_len() - 1`, or [`SpectralError::Fft`] if `stack`
+    /// is smaller than [`Self::scratch_req`] (`FftError::ScratchTooSmall`) or an underlying FFT
+    /// fails.
     pub fn convolve_full_into_with_stack(
         &self,
         signal: &[F],
@@ -233,6 +241,13 @@ impl<F: Float> FftConvolver<F> {
 
     /// Convolve `signal` into `out` (length `signal.len() + kernel_len - 1`) reusing a growable
     /// [`FftWorkspace`] with zero warm heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::InvalidParameter`] if `signal` is empty or the output length
+    /// overflows, [`SpectralError::LengthMismatch`] if
+    /// `out.len() != signal.len() + self.kernel_len() - 1`, or [`SpectralError::Fft`] if an
+    /// underlying FFT fails.
     #[inline]
     pub fn convolve_full_into_with(
         &self,
@@ -245,6 +260,11 @@ impl<F: Float> FftConvolver<F> {
     }
 
     /// Convolve `signal` with the pre-transformed kernel under `mode`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::InvalidParameter`] if `signal` is empty or the full convolution
+    /// length overflows, or [`SpectralError::Fft`] if an underlying FFT fails.
     pub fn convolve(&self, signal: &[F], mode: ConvolveMode) -> Result<Vec<F>, SpectralError> {
         if signal.is_empty() {
             return Err(SpectralError::InvalidParameter {
