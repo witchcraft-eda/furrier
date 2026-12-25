@@ -1,0 +1,116 @@
+#![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+//! ## Quick Start
+//!
+//! ```rust
+//! use furrier::{Complex64, FftPlan, FftWorkspace, RfftPlan, fft, rfft};
+//!
+//! let plan = FftPlan::<f64>::new(8).unwrap();
+//! let mut ws = FftWorkspace::new();
+//! let mut buf = [Complex64::new(1.0, 0.0); 8];
+//! plan.forward_with(&mut buf, &mut ws).unwrap();
+//! assert!((buf[0].re - 8.0).abs() < 1e-12);
+//!
+//! let rplan = RfftPlan::<f64>::new(8).unwrap();
+//! let spec = rplan.forward(&[1.0; 8]).unwrap();
+//! assert_eq!(spec.len(), 5);
+//!
+//! // One-shot helpers for quick scripts and tests
+//! let quick = rfft(&[1.0_f64; 8]).unwrap();
+//! assert_eq!(quick.len(), 5);
+//! let _ = fft(&[Complex64::new(1.0, 0.0); 8]).unwrap();
+//! ```
+
+/// Core 1D/2D/3D complex FFT, real-to-complex FFT, DCT/DST, workspace, and planner types.
+pub mod core {
+    #[doc(inline)]
+    pub use furrier_core::*;
+}
+
+/// Window functions, Goertzel & Filon harmonic quadrature, phase/group delay,
+/// periodogram/Welch PSD, STFT/ISTFT, convolution/Hilbert, IEEE-1241 metrics,
+/// and quasi-periodic real torus plans.
+#[cfg(feature = "spectral")]
+pub mod spectral {
+    #[doc(inline)]
+    pub use furrier_spectral::*;
+}
+
+/// Parallel 1D 4-step, batched 1D, 2D, 3D, DCT/DST, Welch, and STFT transforms via `gemmstone-scheduler`.
+#[cfg(feature = "parallel")]
+pub mod parallel {
+    #[doc(inline)]
+    pub use furrier_parallel::*;
+}
+
+/// Apple Silicon Metal GPU FP32 (`f32`) and ~48-bit double-single (`f64`) 1D/batched/2D/RFFT plans.
+#[cfg(feature = "metal")]
+pub mod metal {
+    #[doc(inline)]
+    pub use furrier_metal::*;
+}
+
+pub use furrier_core::{
+    Complex, Complex32, Complex64, DctNorm, DctPlan, DctPlan2D, DctType, Direction, DstPlan,
+    DstPlan2D, DstType, FftError, FftPlan, FftPlan2D, FftPlan3D, FftWorkspace, Float, MemBuffer,
+    MemStack, Normalization, Planner, RfftPlan, RfftPlan2D, RfftPlan3D, StackReq, dct, dst, fft,
+    fftfreq, fftfreq_hz, fftshift, fftshift_2d, fftshift_2d_view, fftshift_3d, ifft,
+    ifft_normalized, ifftshift, ifftshift_2d, ifftshift_2d_view, ifftshift_3d, irfft,
+    irfft_normalized, next_fast_len, rfft, rfftfreq, rfftfreq_hz,
+};
+
+/// Convenient glob re-exports for enabled `furrier` features.
+pub mod prelude {
+    pub use crate::core::{
+        Complex, Complex32, Complex64, DctNorm, DctPlan, DctPlan2D, DctType, Direction, DstPlan,
+        DstPlan2D, DstType, FftError, FftPlan, FftPlan2D, FftPlan3D, FftWorkspace, MemBuffer,
+        MemStack, Normalization, Planner, RfftPlan, RfftPlan2D, RfftPlan3D, StackReq, dct, dst,
+        fft, fftfreq, fftfreq_hz, fftshift, fftshift_2d, fftshift_2d_view, fftshift_3d, ifft,
+        ifft_normalized, ifftshift, ifftshift_2d, ifftshift_2d_view, ifftshift_3d, irfft,
+        irfft_normalized, next_fast_len, rfft, rfftfreq, rfftfreq_hz,
+    };
+
+    #[cfg(feature = "spectral")]
+    pub use crate::spectral::{
+        CoherenceReport, ConvolveMode, CsdReport, Detrend, FftConvolver, FilonHarmonicPlan,
+        HarmonicDistortionReport, PeakEstimate, PeakScale, PsdReport, RealTorusPlan,
+        SpectrumScaling, SpectrumSides, StftOptions, StftPlan, StftReport, ToneMetrics,
+        ToneMetricsOptions, TorusConfig, TorusTruncation, TransferFunctionReport, TwoToneIp3Report,
+        WelchOptions, WelchPlan, Window, WindowCoefficients, WindowSymmetry, analyze_tone_spectrum,
+        autocorrelate_fft, autocorrelate_fft_complex, bessel_i0, bessel_i0e, coherence,
+        convolve_fft, convolve_fft_2d, convolve_fft_complex, convolve_overlap_add, correlate_fft,
+        correlate_fft_complex, csd, fourier_tone, fourier_tone_steady_tail, goertzel,
+        goertzel_freq, group_delay, group_delay_deg_hz, group_delay_from_response, group_delay_hz,
+        harmonic_distortion_from_phasors, harmonic_distortion_from_series, hilbert, hilbert_padded,
+        log_band_slope_db_per_decade, periodogram, periodogram_complex, refine_peak_jacobsen,
+        refine_peak_parabolic, resample_uniform, tfestimate, two_tone_ip3, unwrap_phase,
+        unwrap_phase_deg, welch, welch_complex,
+    };
+
+    #[cfg(feature = "parallel")]
+    pub use crate::parallel::{
+        DispatchOptions, FftExecutor, WorkScheduler, par_dct_batch, par_dst_batch, par_fft_1d,
+        par_fft_1d_scratch_req, par_fft_1d_with, par_fft_1d_with_stack, par_fft_2d,
+        par_fft_2d_scratch_req, par_fft_2d_with, par_fft_2d_with_stack, par_fft_3d,
+        par_fft_3d_scratch_req, par_fft_3d_with, par_fft_3d_with_stack, par_fft_batch,
+        par_ifft_1d_normalized, par_ifft_1d_normalized_with, par_ifft_1d_normalized_with_stack,
+        par_ifft_2d_normalized, par_ifft_2d_normalized_with, par_ifft_2d_normalized_with_stack,
+        par_ifft_3d_normalized, par_ifft_3d_normalized_with, par_ifft_3d_normalized_with_stack,
+        par_ifft_normalized_batch, par_irfft_2d, par_irfft_2d_scratch_req, par_irfft_2d_with,
+        par_irfft_2d_with_stack, par_irfft_3d, par_irfft_3d_scratch_req, par_irfft_3d_with,
+        par_irfft_3d_with_stack, par_irfft_batch, par_rfft_2d, par_rfft_2d_scratch_req,
+        par_rfft_2d_with, par_rfft_2d_with_stack, par_rfft_3d, par_rfft_3d_scratch_req,
+        par_rfft_3d_with, par_rfft_3d_with_stack, par_rfft_batch,
+    };
+
+    #[cfg(all(feature = "parallel", feature = "spectral"))]
+    pub use crate::parallel::{par_stft, par_welch};
+
+    #[cfg(feature = "metal")]
+    pub use crate::metal::{
+        MetalContext, MetalFftPlan, MetalFftPlan2D, MetalRfftPlan, MetalRfftPlan2D, MetalScalar,
+        MetalWorkspace,
+    };
+}

@@ -1,0 +1,28 @@
+[package]
+repository.workspace = true
+name = "furrier-spectral"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+categories.workspace = true
+readme = "README.md"
+keywords = ["dsp", "psd", "welch", "stft", "spectral"]
+description = "Window functions, Welch PSD, STFT, tone metrics, coherence, Hilbert envelope, Goertzel, and multi-tone harmonic balance"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+serde = ["dep:serde", "furrier-core/serde"]
+
+[dependencies]
+broomstick-core.workspace = true
+broomstick-complex.workspace = true
+broomstick-sum.workspace = true
+broomstick-views.workspace = true
+furrier-core.workspace = true
+dyn-stack.workspace = true
+thiserror.workspace = true
+serde = { workspace = true, optional = true }

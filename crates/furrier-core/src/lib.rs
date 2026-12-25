@@ -1,0 +1,132 @@
+#![doc = include_str!("../README.md")]
+#![deny(missing_docs)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+mod dct;
+mod kernels;
+mod plan1d;
+mod plan2d;
+mod plan3d;
+mod planner;
+mod rfft;
+mod shift;
+mod twiddle;
+mod workspace;
+
+pub use broomstick_complex::{Complex, Complex32, Complex64};
+pub use broomstick_core::Float;
+pub use broomstick_views::{MatrixView, MatrixViewMut, ShapeError};
+pub use dyn_stack::{MemBuffer, MemStack, StackReq};
+
+pub use dct::{DctNorm, DctPlan, DctPlan2D, DctType, DstPlan, DstPlan2D, DstType};
+pub use plan1d::FftPlan;
+pub use plan2d::{FftPlan2D, RfftPlan2D, transpose_tiled};
+pub use plan3d::{FftPlan3D, RfftPlan3D};
+pub use planner::{
+    Planner, dct, dst, fft, fftfreq, fftfreq_hz, ifft, ifft_normalized, irfft, irfft_normalized,
+    next_fast_len, rfft, rfftfreq, rfftfreq_hz,
+};
+pub use rfft::RfftPlan;
+pub use shift::{
+    fftshift, fftshift_2d, fftshift_2d_view, fftshift_3d, ifftshift, ifftshift_2d,
+    ifftshift_2d_view, ifftshift_3d,
+};
+pub use workspace::FftWorkspace;
+
+#[doc(hidden)]
+pub use kernels::{cmul_slice_dir, scale_slice};
+#[doc(hidden)]
+pub use plan1d::{BluesteinView, FourStepView};
+#[doc(hidden)]
+pub use plan2d::padded_trans_stride;
+
+/// Direction of a discrete Fourier transform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Direction {
+    /// Forward DFT using `exp(-i * 2*pi * k * n / N)` (unnormalized).
+    Forward,
+
+    /// Inverse DFT using `exp(+i * 2*pi * k * n / N)` (unnormalized).
+    Inverse,
+}
+
+/// Scaling convention for inverse Fourier transforms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Normalization {
+    /// Unnormalized transform (matches FFTW3 default).
+    #[default]
+    Unnormalized,
+
+    /// Divide inverse output by the total transform size (`1 / N`, `1 / (rows * cols)`, etc.).
+    Normalized,
+}
+
+/// Errors produced during FFT plan construction or execution.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum FftError {
+    /// Transform length or dimension was zero.
+    #[error("FFT transform length must be at least 1")]
+    ZeroLength,
+
+    /// Transform length was smaller than the algorithm's minimum (e.g. DCT-I requires N >= 2).
+    #[error("transform length must be at least {min}, got {actual}")]
+    LengthTooSmall {
+        /// Minimum supported length.
+        min: usize,
+        /// Actual length provided.
+        actual: usize,
+    },
+
+    /// Element stride was zero.
+    #[error("strided transform element stride must be at least 1")]
+    ZeroStride,
+
+    /// Internal transform dimensions overflowed `usize`.
+    #[error("FFT transform size overflows usize")]
+    SizeOverflow,
+
+    /// Slice length did not match the plan's expected length.
+    #[error("expected buffer of length {expected}, got {actual}")]
+    LengthMismatch {
+        /// Expected number of elements.
+        expected: usize,
+        /// Actual number of elements provided.
+        actual: usize,
+    },
+
+    /// Batched buffer length was not an integer multiple of the transform length.
+    #[error("batch buffer length {actual} is not a multiple of transform length {stride}")]
+    BatchLengthMismatch {
+        /// Transform length of each slice in the batch.
+        stride: usize,
+        /// Total number of elements provided.
+        actual: usize,
+    },
+
+    /// 2D matrix view shape did not match the plan dimensions.
+    #[error("expected 2D shape {expected:?}, got {actual:?}")]
+    ShapeMismatch {
+        /// Expected `(rows, cols)`.
+        expected: (usize, usize),
+        /// Actual `(rows, cols)`.
+        actual: (usize, usize),
+    },
+
+    /// Caller-supplied `MemStack` had insufficient space for the plan's scratch requirement.
+    #[error("insufficient FFT scratch memory: need {required_bytes} bytes, got {available_bytes}")]
+    ScratchTooSmall {
+        /// Minimum scratch bytes required (including alignment).
+        required_bytes: usize,
+        /// Available scratch bytes in the provided stack.
+        available_bytes: usize,
+    },
+
+    /// Caller supplied an invalid parameter (such as non-positive or non-finite sample spacing).
+    #[error("invalid FFT parameter: {message}")]
+    InvalidParameter {
+        /// Description of the violated precondition.
+        message: String,
+    },
+}

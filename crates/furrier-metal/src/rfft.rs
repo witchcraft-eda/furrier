@@ -1,0 +1,770 @@
+//! Generic 1D & batched Apple Silicon Metal GPU real-to-complex (`RFFT`) plan:
+//! `MetalRfftPlan<f32>` (FP32) and `MetalRfftPlan<f64>` (~48-bit double-single).
+
+#![deny(unsafe_op_in_unsafe_fn)]
+
+use std::fmt;
+use std::marker::PhantomData;
+
+use broomstick_complex::Complex;
+use broomstick_core::Float;
+use furrier_core::{FftError, Normalization};
+use gemmstone_metal::{MetalBufferBinding, MetalContext, MetalError, SharedMetalBuffer};
+
+use crate::MetalFftError;
+use crate::msl::{MetalFftKernels, RfftParams};
+use crate::plan1d::{
+    MetalFftPlan, ParamBox, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up, to_u32,
+};
+use crate::scalar::{MetalKernelsExt, MetalScalar};
+use crate::workspace::MetalWorkspace;
+
+enum MetalRfftInner<S: MetalScalar> {
+    Trivial,
+    Even {
+        half: usize,
+        half_plan: MetalFftPlan<S>,
+        half_twiddles: SharedMetalBuffer,
+    },
+    Odd {
+        full_plan: MetalFftPlan<S>,
+    },
+}
+
+/// Apple Silicon Metal GPU 1D & batched real-to-complex FFT plan.
+///
+/// Generic over [`MetalScalar`] (`f32` native FP32 or `f64` ~48-bit double-single).
+/// Maps `batch * N` real samples to `batch * (N / 2 + 1)` Hermitian complex bins (and back).
+/// Even lengths use the `N / 2`-complex packing trick directly on GPU inside one `MTLCommandBuffer`.
+pub struct MetalRfftPlan<S: MetalScalar> {
+    len: usize,
+    ctx: &'static MetalContext,
+    kernels: &'static MetalFftKernels,
+    inner: MetalRfftInner<S>,
+    _scalar: PhantomData<S>,
+}
+
+impl<S: MetalScalar> fmt::Debug for MetalRfftPlan<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetalRfftPlan")
+            .field("scalar", &S::LABEL)
+            .field("len", &self.len)
+            .field("spectrum_len", &self.spectrum_len())
+            .finish()
+    }
+}
+
+impl<S: MetalScalar> MetalRfftPlan<S> {
+    /// Construct a GPU real-to-complex FFT plan for length `len >= 1`.
+    pub fn new(len: usize) -> Result<Self, MetalFftError> {
+        if len == 0 {
+            return Err(FftError::ZeroLength.into());
+        }
+
+        let _ = to_u32(len)?;
+        let ctx = MetalContext::global().ok_or(MetalError::Unavailable)?;
+        let kernels = MetalFftKernels::global()?;
+
+        if len == 1 {
+            return Ok(Self {
+                len,
+                ctx,
+                kernels,
+                inner: MetalRfftInner::Trivial,
+                _scalar: PhantomData,
+            });
+        }
+
+        if len.is_multiple_of(2) {
+            let half = len / 2;
+            let half_plan = MetalFftPlan::<S>::new(half)?;
+
+            let host_tw: Vec<(f64, f64)> = (0..half)
+                .map(|k| {
+                    let angle_pi = (k as f64) / (half as f64);
+                    let (s, c) = angle_pi.sin_cos_pi();
+                    (c, -s)
+                })
+                .collect();
+            let half_twiddles = S::alloc_complex_table(ctx, &host_tw)?;
+
+            Ok(Self {
+                len,
+                ctx,
+                kernels,
+                inner: MetalRfftInner::Even {
+                    half,
+                    half_plan,
+                    half_twiddles,
+                },
+                _scalar: PhantomData,
+            })
+        } else {
+            let full_plan = MetalFftPlan::<S>::new(len)?;
+
+            Ok(Self {
+                len,
+                ctx,
+                kernels,
+                inner: MetalRfftInner::Odd { full_plan },
+                _scalar: PhantomData,
+            })
+        }
+    }
+
+    /// Real length `N`.
+    #[must_use]
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Always `false` for valid plans.
+    #[must_use]
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Complex spectrum length `N / 2 + 1`.
+    #[must_use]
+    #[inline]
+    pub fn spectrum_len(&self) -> usize {
+        self.len / 2 + 1
+    }
+
+    /// Borrow the underlying [`MetalContext`].
+    #[must_use]
+    #[inline]
+    pub fn context(&self) -> &'static MetalContext {
+        self.ctx
+    }
+
+    pub(crate) fn checked_scratch_bytes(&self, batch: usize) -> Result<usize, MetalFftError> {
+        if batch == 0 {
+            return Ok(0);
+        }
+
+        match &self.inner {
+            MetalRfftInner::Trivial => Ok(0),
+            MetalRfftInner::Even { half_plan, .. } => half_plan.checked_scratch_bytes(batch),
+            MetalRfftInner::Odd { full_plan } => {
+                let raw = batch
+                    .checked_mul(self.len)
+                    .and_then(|v| v.checked_mul(S::COMPLEX_BYTES))
+                    .ok_or(FftError::SizeOverflow)?;
+                let work = checked_align_up(raw, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
+                let inner_b = full_plan.checked_scratch_bytes(batch)?;
+
+                work.checked_add(inner_b)
+                    .ok_or(FftError::SizeOverflow.into())
+            }
+        }
+    }
+
+    /// Required scratch buffer size in bytes for executing a batch of `batch` transforms.
+    #[must_use]
+    pub fn scratch_bytes(&self, batch: usize) -> usize {
+        self.checked_scratch_bytes(batch).unwrap_or(usize::MAX)
+    }
+
+    /// Encode forward RFFT passes (`real_work_buf` is overwritten in place for even `N`, or
+    /// preserved for odd `N`) writing `batch * spectrum_len` complex values into `spec_buf`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_forward<'b>(
+        &'b self,
+        real_work_buf: &'b SharedMetalBuffer,
+        spec_buf: &'b SharedMetalBuffer,
+        scratch_buf: Option<&'b SharedMetalBuffer>,
+        scratch_offset: usize,
+        batch: usize,
+        rec: &mut PassRecorder<'b>,
+    ) -> Result<(), MetalFftError> {
+        let n_u32 = to_u32(self.len)?;
+        let spec_len = self.spectrum_len();
+        let spec_u32 = to_u32(spec_len)?;
+        let batch_u32 = to_u32(batch)?;
+        let total_real = batch.checked_mul(self.len).ok_or(FftError::SizeOverflow)?;
+        let total_spec = batch.checked_mul(spec_len).ok_or(FftError::SizeOverflow)?;
+        let _ = to_u32(total_real)?;
+        let _ = to_u32(total_spec)?;
+
+        match &self.inner {
+            MetalRfftInner::Trivial => {
+                rec.push_1d(
+                    S::pipe_real_to_complex(self.kernels),
+                    &[
+                        MetalBufferBinding::new(0, real_work_buf),
+                        MetalBufferBinding::new(1, spec_buf),
+                    ],
+                    2,
+                    ParamBox::Rfft(RfftParams {
+                        n: 1,
+                        half: 0,
+                        spec_len: 1,
+                        batch: batch_u32,
+                        scale: 1.0,
+                        scale_lo: 0.0,
+                        _pad1: 0,
+                        _pad2: 0,
+                    }),
+                    batch,
+                );
+            }
+
+            MetalRfftInner::Even {
+                half,
+                half_plan,
+                half_twiddles,
+            } => {
+                // `real_work_buf` holds `batch * 2 * half` real elements == `batch * half` GPU complex elements in place.
+                half_plan.encode_passes(
+                    real_work_buf,
+                    0,
+                    scratch_buf,
+                    scratch_offset,
+                    batch,
+                    false,
+                    S::ONE_SCALE,
+                    rec,
+                )?;
+
+                let half_u32 = to_u32(*half)?;
+                rec.push_1d(
+                    S::pipe_rfft_unpack_even(self.kernels),
+                    &[
+                        MetalBufferBinding::new(0, real_work_buf),
+                        MetalBufferBinding::new(1, spec_buf),
+                        MetalBufferBinding::new(2, half_twiddles),
+                    ],
+                    3,
+                    ParamBox::Rfft(RfftParams {
+                        n: n_u32,
+                        half: half_u32,
+                        spec_len: spec_u32,
+                        batch: batch_u32,
+                        scale: 1.0,
+                        scale_lo: 0.0,
+                        _pad1: 0,
+                        _pad2: 0,
+                    }),
+                    total_spec,
+                );
+            }
+
+            MetalRfftInner::Odd { full_plan } => {
+                let scratch = scratch_buf.ok_or_else(|| MetalError::InvalidArgument {
+                    message: "odd-length MetalRfftPlan requires scratch".into(),
+                })?;
+
+                let work_raw = total_real
+                    .checked_mul(S::COMPLEX_BYTES)
+                    .ok_or(FftError::SizeOverflow)?;
+                let work_bytes =
+                    checked_align_up(work_raw, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
+                let inner_off = scratch_offset
+                    .checked_add(work_bytes)
+                    .ok_or(FftError::SizeOverflow)?;
+                let inner_buf = (full_plan.checked_scratch_bytes(batch)? > 0).then_some(scratch);
+
+                let params = RfftParams {
+                    n: n_u32,
+                    half: 0,
+                    spec_len: spec_u32,
+                    batch: batch_u32,
+                    scale: 1.0,
+                    scale_lo: 0.0,
+                    _pad1: 0,
+                    _pad2: 0,
+                };
+
+                rec.push_1d(
+                    S::pipe_real_to_complex(self.kernels),
+                    &[
+                        MetalBufferBinding::new(0, real_work_buf),
+                        MetalBufferBinding::with_offset(1, scratch, scratch_offset),
+                    ],
+                    2,
+                    ParamBox::Rfft(params),
+                    total_real,
+                );
+
+                full_plan.encode_passes(
+                    scratch,
+                    scratch_offset,
+                    inner_buf,
+                    inner_off,
+                    batch,
+                    false,
+                    S::ONE_SCALE,
+                    rec,
+                )?;
+
+                rec.push_1d(
+                    S::pipe_slice_spectrum(self.kernels),
+                    &[
+                        MetalBufferBinding::with_offset(0, scratch, scratch_offset),
+                        MetalBufferBinding::new(1, spec_buf),
+                    ],
+                    2,
+                    ParamBox::Rfft(params),
+                    total_spec,
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Encode inverse RFFT passes reading `batch * spectrum_len` complex values from `spec_buf`
+    /// and writing `batch * N` real values into `real_out_buf`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_inverse<'b>(
+        &'b self,
+        spec_buf: &'b SharedMetalBuffer,
+        real_out_buf: &'b SharedMetalBuffer,
+        scratch_buf: Option<&'b SharedMetalBuffer>,
+        scratch_offset: usize,
+        batch: usize,
+        scale: [f32; 2],
+        rec: &mut PassRecorder<'b>,
+    ) -> Result<(), MetalFftError> {
+        let n_u32 = to_u32(self.len)?;
+        let spec_len = self.spectrum_len();
+        let spec_u32 = to_u32(spec_len)?;
+        let batch_u32 = to_u32(batch)?;
+        let total_real = batch.checked_mul(self.len).ok_or(FftError::SizeOverflow)?;
+        let total_spec = batch.checked_mul(spec_len).ok_or(FftError::SizeOverflow)?;
+        let _ = to_u32(total_real)?;
+        let _ = to_u32(total_spec)?;
+
+        match &self.inner {
+            MetalRfftInner::Trivial => {
+                rec.push_1d(
+                    S::pipe_complex_to_real(self.kernels),
+                    &[
+                        MetalBufferBinding::new(0, spec_buf),
+                        MetalBufferBinding::new(1, real_out_buf),
+                    ],
+                    2,
+                    ParamBox::Rfft(RfftParams {
+                        n: 1,
+                        half: 0,
+                        spec_len: 1,
+                        batch: batch_u32,
+                        scale: scale[0],
+                        scale_lo: scale[1],
+                        _pad1: 0,
+                        _pad2: 0,
+                    }),
+                    batch,
+                );
+            }
+
+            MetalRfftInner::Even {
+                half,
+                half_plan,
+                half_twiddles,
+            } => {
+                let half_u32 = to_u32(*half)?;
+                rec.push_1d(
+                    S::pipe_irfft_pack_even(self.kernels),
+                    &[
+                        MetalBufferBinding::new(0, spec_buf),
+                        MetalBufferBinding::new(1, real_out_buf),
+                        MetalBufferBinding::new(2, half_twiddles),
+                    ],
+                    3,
+                    ParamBox::Rfft(RfftParams {
+                        n: n_u32,
+                        half: half_u32,
+                        spec_len: spec_u32,
+                        batch: batch_u32,
+                        scale: 1.0,
+                        scale_lo: 0.0,
+                        _pad1: 0,
+                        _pad2: 0,
+                    }),
+                    batch * *half,
+                );
+
+                half_plan.encode_passes(
+                    real_out_buf,
+                    0,
+                    scratch_buf,
+                    scratch_offset,
+                    batch,
+                    true,
+                    scale,
+                    rec,
+                )?;
+            }
+
+            MetalRfftInner::Odd { full_plan } => {
+                let scratch = scratch_buf.ok_or_else(|| MetalError::InvalidArgument {
+                    message: "odd-length MetalRfftPlan inverse requires scratch".into(),
+                })?;
+
+                let work_raw = total_real
+                    .checked_mul(S::COMPLEX_BYTES)
+                    .ok_or(FftError::SizeOverflow)?;
+                let work_bytes =
+                    checked_align_up(work_raw, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
+                let inner_off = scratch_offset
+                    .checked_add(work_bytes)
+                    .ok_or(FftError::SizeOverflow)?;
+                let inner_buf = (full_plan.checked_scratch_bytes(batch)? > 0).then_some(scratch);
+
+                let params = RfftParams {
+                    n: n_u32,
+                    half: 0,
+                    spec_len: spec_u32,
+                    batch: batch_u32,
+                    scale: scale[0],
+                    scale_lo: scale[1],
+                    _pad1: 0,
+                    _pad2: 0,
+                };
+
+                rec.push_1d(
+                    S::pipe_expand_hermitian(self.kernels),
+                    &[
+                        MetalBufferBinding::new(0, spec_buf),
+                        MetalBufferBinding::with_offset(1, scratch, scratch_offset),
+                    ],
+                    2,
+                    ParamBox::Rfft(params),
+                    total_real,
+                );
+
+                full_plan.encode_passes(
+                    scratch,
+                    scratch_offset,
+                    inner_buf,
+                    inner_off,
+                    batch,
+                    true,
+                    S::ONE_SCALE,
+                    rec,
+                )?;
+
+                rec.push_1d(
+                    S::pipe_complex_to_real(self.kernels),
+                    &[
+                        MetalBufferBinding::with_offset(0, scratch, scratch_offset),
+                        MetalBufferBinding::new(1, real_out_buf),
+                    ],
+                    2,
+                    ParamBox::Rfft(params),
+                    total_real,
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Execute batched forward GPU RFFT directly on caller-owned [`SharedMetalBuffer`]s.
+    pub fn forward_shared(
+        &self,
+        real_work: &mut SharedMetalBuffer,
+        spectrum: &mut SharedMetalBuffer,
+        scratch: Option<&mut SharedMetalBuffer>,
+        batch: usize,
+    ) -> Result<(), MetalFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+
+        let need_real = batch
+            .checked_mul(self.len)
+            .and_then(|v| v.checked_mul(S::REAL_BYTES))
+            .ok_or(FftError::SizeOverflow)?;
+        let need_spec = batch
+            .checked_mul(self.spectrum_len())
+            .and_then(|v| v.checked_mul(S::COMPLEX_BYTES))
+            .ok_or(FftError::SizeOverflow)?;
+
+        if real_work.logical_bytes() < need_real {
+            return Err(MetalError::InvalidArgument {
+                message: "SharedMetalBuffer too small for MetalRfftPlan real input".into(),
+            }
+            .into());
+        }
+
+        if spectrum.logical_bytes() < need_spec {
+            return Err(MetalError::InvalidArgument {
+                message: "SharedMetalBuffer too small for MetalRfftPlan spectrum output".into(),
+            }
+            .into());
+        }
+
+        let need_scratch = self.checked_scratch_bytes(batch)?;
+        let scratch_ref = match scratch {
+            Some(s) => {
+                if s.logical_bytes() < need_scratch {
+                    return Err(MetalError::InvalidArgument {
+                        message: "SharedMetalBuffer too small for MetalRfftPlan scratch".into(),
+                    }
+                    .into());
+                }
+
+                Some(&*s)
+            }
+            None if need_scratch == 0 => None,
+            None => {
+                return Err(MetalError::InvalidArgument {
+                    message: "MetalRfftPlan requires a scratch SharedMetalBuffer".into(),
+                }
+                .into());
+            }
+        };
+
+        let mut rec = PassRecorder::new();
+        self.encode_forward(real_work, spectrum, scratch_ref, 0, batch, &mut rec)?;
+
+        // SAFETY: Buffers are exclusively borrowed and verified large enough.
+        unsafe { rec.execute(self.ctx)? };
+
+        Ok(())
+    }
+
+    /// Execute batched inverse GPU RFFT directly on caller-owned [`SharedMetalBuffer`]s.
+    pub fn inverse_shared(
+        &self,
+        spectrum: &SharedMetalBuffer,
+        real_out: &mut SharedMetalBuffer,
+        scratch: Option<&mut SharedMetalBuffer>,
+        batch: usize,
+        normalization: Normalization,
+    ) -> Result<(), MetalFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+
+        let need_spec = batch
+            .checked_mul(self.spectrum_len())
+            .and_then(|v| v.checked_mul(S::COMPLEX_BYTES))
+            .ok_or(FftError::SizeOverflow)?;
+        let need_real = batch
+            .checked_mul(self.len)
+            .and_then(|v| v.checked_mul(S::REAL_BYTES))
+            .ok_or(FftError::SizeOverflow)?;
+
+        if spectrum.logical_bytes() < need_spec {
+            return Err(MetalError::InvalidArgument {
+                message: "SharedMetalBuffer too small for MetalRfftPlan spectrum input".into(),
+            }
+            .into());
+        }
+
+        if real_out.logical_bytes() < need_real {
+            return Err(MetalError::InvalidArgument {
+                message: "SharedMetalBuffer too small for MetalRfftPlan real output".into(),
+            }
+            .into());
+        }
+
+        let need_scratch = self.checked_scratch_bytes(batch)?;
+        let scratch_ref = match scratch {
+            Some(s) => {
+                if s.logical_bytes() < need_scratch {
+                    return Err(MetalError::InvalidArgument {
+                        message: "SharedMetalBuffer too small for MetalRfftPlan scratch".into(),
+                    }
+                    .into());
+                }
+
+                Some(&*s)
+            }
+            None if need_scratch == 0 => None,
+            None => {
+                return Err(MetalError::InvalidArgument {
+                    message: "MetalRfftPlan requires a scratch SharedMetalBuffer".into(),
+                }
+                .into());
+            }
+        };
+
+        let scale = match normalization {
+            Normalization::Normalized => S::scale_from_f64(1.0 / (self.len as f64)),
+            Normalization::Unnormalized => S::ONE_SCALE,
+        };
+
+        let mut rec = PassRecorder::new();
+        self.encode_inverse(spectrum, real_out, scratch_ref, 0, batch, scale, &mut rec)?;
+
+        // SAFETY: Buffers are disjoint and verified large enough.
+        unsafe { rec.execute(self.ctx)? };
+
+        Ok(())
+    }
+
+    /// Execute batched forward GPU RFFT reusing pooled Unified-Memory buffers in `workspace`.
+    pub fn forward_batch_with(
+        &self,
+        input: &[S],
+        output: &mut [Complex<S>],
+        workspace: &mut MetalWorkspace,
+    ) -> Result<(), MetalFftError> {
+        if !input.len().is_multiple_of(self.len) {
+            return Err(FftError::BatchLengthMismatch {
+                stride: self.len,
+                actual: input.len(),
+            }
+            .into());
+        }
+
+        let batch = input.len() / self.len;
+        let expected_out = batch
+            .checked_mul(self.spectrum_len())
+            .ok_or(FftError::SizeOverflow)?;
+
+        if output.len() != expected_out {
+            return Err(FftError::LengthMismatch {
+                expected: expected_out,
+                actual: output.len(),
+            }
+            .into());
+        }
+
+        if batch == 0 {
+            return Ok(());
+        }
+
+        let real_bytes = input
+            .len()
+            .checked_mul(S::REAL_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let spec_bytes = output
+            .len()
+            .checked_mul(S::COMPLEX_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let sb = self.checked_scratch_bytes(batch)?;
+        let (real_buf, spec_buf, scratch) =
+            workspace.acquire_io_and_scratch(real_bytes, spec_bytes, sb)?;
+
+        S::upload_real(input, real_buf);
+        self.forward_shared(real_buf, spec_buf, scratch, batch)?;
+        S::download_complex(spec_buf, output);
+
+        Ok(())
+    }
+
+    /// Execute batched inverse GPU RFFT reusing pooled Unified-Memory buffers in `workspace`.
+    pub fn inverse_batch_with(
+        &self,
+        spectra: &[Complex<S>],
+        output: &mut [S],
+        normalization: Normalization,
+        workspace: &mut MetalWorkspace,
+    ) -> Result<(), MetalFftError> {
+        let spec_len = self.spectrum_len();
+        if !spectra.len().is_multiple_of(spec_len) {
+            return Err(FftError::BatchLengthMismatch {
+                stride: spec_len,
+                actual: spectra.len(),
+            }
+            .into());
+        }
+
+        let batch = spectra.len() / spec_len;
+        let expected_out = batch.checked_mul(self.len).ok_or(FftError::SizeOverflow)?;
+
+        if output.len() != expected_out {
+            return Err(FftError::LengthMismatch {
+                expected: expected_out,
+                actual: output.len(),
+            }
+            .into());
+        }
+
+        if batch == 0 {
+            return Ok(());
+        }
+
+        let spec_bytes = spectra
+            .len()
+            .checked_mul(S::COMPLEX_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let real_bytes = output
+            .len()
+            .checked_mul(S::REAL_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let sb = self.checked_scratch_bytes(batch)?;
+        let (spec_buf, real_buf, scratch) =
+            workspace.acquire_io_and_scratch(spec_bytes, real_bytes, sb)?;
+
+        S::upload_complex(spectra, spec_buf);
+        self.inverse_shared(spec_buf, real_buf, scratch, batch, normalization)?;
+        S::download_real(real_buf, output);
+
+        Ok(())
+    }
+
+    /// Execute batched forward GPU RFFT (`input.len() == batch * N`).
+    pub fn forward_batch(
+        &self,
+        input: &[S],
+        output: &mut [Complex<S>],
+    ) -> Result<(), MetalFftError> {
+        let mut ws = MetalWorkspace::with_context(self.ctx);
+        self.forward_batch_with(input, output, &mut ws)
+    }
+
+    /// Execute batched inverse GPU RFFT.
+    pub fn inverse_batch(
+        &self,
+        spectra: &[Complex<S>],
+        output: &mut [S],
+        normalization: Normalization,
+    ) -> Result<(), MetalFftError> {
+        let mut ws = MetalWorkspace::with_context(self.ctx);
+        self.inverse_batch_with(spectra, output, normalization, &mut ws)
+    }
+
+    /// Convenience single forward GPU RFFT.
+    pub fn forward(&self, input: &[S]) -> Result<Vec<Complex<S>>, MetalFftError> {
+        if input.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: input.len(),
+            }
+            .into());
+        }
+
+        let mut out = vec![Complex::new(S::ZERO, S::ZERO); self.spectrum_len()];
+        self.forward_batch(input, &mut out)?;
+        Ok(out)
+    }
+
+    /// Convenience single unnormalized inverse GPU RFFT.
+    pub fn inverse(&self, spectrum: &[Complex<S>]) -> Result<Vec<S>, MetalFftError> {
+        if spectrum.len() != self.spectrum_len() {
+            return Err(FftError::LengthMismatch {
+                expected: self.spectrum_len(),
+                actual: spectrum.len(),
+            }
+            .into());
+        }
+
+        let mut out = vec![S::ZERO; self.len];
+        self.inverse_batch(spectrum, &mut out, Normalization::Unnormalized)?;
+        Ok(out)
+    }
+
+    /// Convenience single `1 / N`-scaled inverse GPU RFFT.
+    pub fn inverse_normalized(&self, spectrum: &[Complex<S>]) -> Result<Vec<S>, MetalFftError> {
+        if spectrum.len() != self.spectrum_len() {
+            return Err(FftError::LengthMismatch {
+                expected: self.spectrum_len(),
+                actual: spectrum.len(),
+            }
+            .into());
+        }
+
+        let mut out = vec![S::ZERO; self.len];
+        self.inverse_batch(spectrum, &mut out, Normalization::Normalized)?;
+        Ok(out)
+    }
+}

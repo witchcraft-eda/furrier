@@ -1,0 +1,50 @@
+name: Check out sibling workspaces
+description: Place broomstick and gemmstone beside furrier when Cargo.toml uses local path dependencies.
+inputs:
+  broomstick-ref:
+    description: Broomstick branch, tag, or commit. Leave empty for the default branch.
+    required: false
+    default: ''
+  gemmstone-ref:
+    description: Gemmstone branch, tag, or commit. Leave empty for the default branch.
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - id: source
+      shell: sh
+      run: |
+        if grep -Fq 'path = "../broomstick/' Cargo.toml; then
+          echo "broomstick=true" >> "$GITHUB_OUTPUT"
+        fi
+        if grep -Fq 'path = "../gemmstone/' Cargo.toml; then
+          echo "gemmstone=true" >> "$GITHUB_OUTPUT"
+        fi
+    - if: steps.source.outputs.broomstick == 'true'
+      uses: actions/checkout@v7
+      with:
+        repository: witchcraft-eda/broomstick
+        ref: ${{ inputs.broomstick-ref }}
+        path: .broomstick-checkout
+        persist-credentials: false
+    # actions/checkout only accepts destinations inside GITHUB_WORKSPACE.
+    - if: steps.source.outputs.broomstick == 'true'
+      shell: sh
+      run: |
+        sibling="$(dirname "$GITHUB_WORKSPACE")/broomstick"
+        test ! -e "$sibling"
+        mv "$GITHUB_WORKSPACE/.broomstick-checkout" "$sibling"
+    - if: steps.source.outputs.gemmstone == 'true'
+      uses: actions/checkout@v7
+      with:
+        repository: witchcraft-eda/gemmstone
+        ref: ${{ inputs.gemmstone-ref }}
+        path: .gemmstone-checkout
+        persist-credentials: false
+    - if: steps.source.outputs.gemmstone == 'true'
+      shell: sh
+      run: |
+        sibling="$(dirname "$GITHUB_WORKSPACE")/gemmstone"
+        test ! -e "$sibling"
+        mv "$GITHUB_WORKSPACE/.gemmstone-checkout" "$sibling"

@@ -1,0 +1,67 @@
+[workspace]
+members = [".", "crates/*"]
+exclude = ["benchmarks"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/witchcraft-eda/furrier"
+categories = ["algorithms", "mathematics", "science"]
+
+[workspace.dependencies]
+broomstick-core = { path = "../broomstick/crates/broomstick-core", version = "0.2.0" }
+broomstick-complex = { path = "../broomstick/crates/broomstick-complex", version = "0.2.0" }
+broomstick-sum = { path = "../broomstick/crates/broomstick-sum", version = "0.2.0" }
+broomstick-views = { path = "../broomstick/crates/broomstick-views", version = "0.2.0" }
+gemmstone-scheduler = { path = "../gemmstone/crates/gemmstone-scheduler", version = "0.2.0" }
+gemmstone-metal = { path = "../gemmstone/crates/gemmstone-metal", version = "0.2.0" }
+furrier-core = { path = "crates/furrier-core", version = "0.1.0", default-features = false }
+furrier-spectral = { path = "crates/furrier-spectral", version = "0.1.0", default-features = false }
+furrier-parallel = { path = "crates/furrier-parallel", version = "0.1.0", default-features = false }
+furrier-metal = { path = "crates/furrier-metal", version = "0.1.0", default-features = false }
+dyn-stack = "0.13.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[package]
+repository.workspace = true
+name = "furrier"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+categories.workspace = true
+readme = "README.md"
+exclude = [".github/", "scripts/"]
+keywords = ["fft", "dft", "dsp", "spectral", "metal"]
+description = "Fast Fourier transforms, spectral analysis, and Apple Metal GPU DFTs"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["simd", "spectral"]
+simd = ["furrier-core/simd"]
+spectral = ["dep:furrier-spectral", "furrier-parallel?/spectral"]
+parallel = ["dep:furrier-parallel"]
+metal = ["dep:furrier-metal"]
+serde = ["furrier-core/serde", "furrier-spectral?/serde"]
+full = ["simd", "spectral", "parallel", "metal"]
+
+[dependencies]
+furrier-core.workspace = true
+furrier-spectral = { workspace = true, optional = true }
+furrier-parallel = { workspace = true, optional = true }
+furrier-metal = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[[bench]]
+name = "fft_bench"
+harness = false
+required-features = ["full"]

@@ -1,0 +1,27 @@
+[package]
+repository.workspace = true
+name = "furrier-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+categories.workspace = true
+readme = "README.md"
+keywords = ["fft", "dft", "dct", "simd", "stockham"]
+description = "Core 1D/2D/3D complex, real, and DCT/DST FFT plans with mixed-radix Stockham, 4-step, Bluestein, dyn-stack scratch, and NEON/AVX2 SIMD kernels"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["simd"]
+simd = []
+serde = ["dep:serde", "broomstick-complex/serde"]
+
+[dependencies]
+broomstick-core.workspace = true
+broomstick-complex.workspace = true
+broomstick-views.workspace = true
+dyn-stack.workspace = true
+thiserror.workspace = true
+serde = { workspace = true, optional = true }

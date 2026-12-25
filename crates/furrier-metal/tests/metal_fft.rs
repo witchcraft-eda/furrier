@@ -1,0 +1,521 @@
+use broomstick_complex::{Complex32, Complex64};
+use furrier_core::{Direction, FftPlan, FftPlan2D, Normalization, RfftPlan, RfftPlan2D};
+use furrier_metal::{
+    MetalContext, MetalFftPlan, MetalFftPlan2D, MetalRfftPlan, MetalRfftPlan2D, MetalWorkspace,
+    ds_to_f64, f64_to_ds,
+};
+
+fn require_or_skip_metal() -> Option<&'static MetalContext> {
+    match MetalContext::global() {
+        Some(ctx) => Some(ctx),
+        None => {
+            if std::env::var_os("FURRIER_REQUIRE_METAL").is_some() {
+                panic!("FURRIER_REQUIRE_METAL is set, but MetalContext::global() is unavailable");
+            }
+
+            None
+        }
+    }
+}
+
+fn rel_err_c32(a: &[Complex32], b: &[Complex32]) -> f64 {
+    let norm = b
+        .iter()
+        .map(|z| f64::from(z.re).powi(2) + f64::from(z.im).powi(2))
+        .sum::<f64>()
+        .sqrt()
+        .max(1.0);
+
+    let err = a
+        .iter()
+        .zip(b.iter())
+        .map(|(x, y)| {
+            let dr = f64::from(x.re) - f64::from(y.re);
+            let di = f64::from(x.im) - f64::from(y.im);
+            dr * dr + di * di
+        })
+        .sum::<f64>()
+        .sqrt();
+
+    err / norm
+}
+
+fn rel_err_c64(a: &[Complex64], b: &[Complex64]) -> f64 {
+    let norm = b
+        .iter()
+        .map(|z| z.re * z.re + z.im * z.im)
+        .sum::<f64>()
+        .sqrt()
+        .max(1.0);
+
+    let err = a
+        .iter()
+        .zip(b.iter())
+        .map(|(x, y)| {
+            let dr = x.re - y.re;
+            let di = x.im - y.im;
+            dr * dr + di * di
+        })
+        .sum::<f64>()
+        .sqrt();
+
+    err / norm
+}
+
+#[test]
+fn metal_f32_1d_batched_matches_cpu_across_sram_stockham_four_step_and_bluestein() {
+    if require_or_skip_metal().is_none() {
+        return;
+    }
+
+    // Covers:
+    // - Trivial (1)
+    // - Padded SRAM radix-2 pow2 (2, 16, 256, 1024)
+    // - Single-pass mixed-radix SRAM 7-smooth (7, 12, 14, 49, 60, 100, 343, 360, 729, 1000)
+    // - Global Stockham with radix-8 (2048, 4096, 1500)
+    // - GPU 4-step composites (22, 33, 77, 143, 1100)
+    // - GPU Bluestein primes (13, 97, 257)
+    let sizes = [
+        1, 2, 7, 12, 13, 14, 16, 22, 33, 49, 60, 77, 97, 100, 143, 256, 257, 343, 360, 729, 1000,
+        1024, 1100, 1500, 2048, 4096,
+    ];
+    let batch = 4;
+    let mut ws = MetalWorkspace::new().unwrap();
+
+    // Verify single-pass SRAM plans require zero global GPU scratch.
+    for &sram_n in &[16usize, 49, 100, 343, 360, 729, 1000, 1024] {
+        let p = MetalFftPlan::<f32>::new(sram_n).unwrap();
+        assert_eq!(
+            p.scratch_bytes(batch),
+            0,
+            "expected zero global scratch for f32 SRAM N={sram_n}"
+        );
+    }
+
+    for &n in &sizes {
+        let gpu = MetalFftPlan::<f32>::new(n).unwrap();
+        let cpu = FftPlan::<f32>::new(n).unwrap();
+
+        let orig: Vec<Complex32> = (0..batch * n)
+            .map(|i| {
+                let t = (i as f64) + 0.5;
+                Complex32::new((t * 0.43).sin() as f32, (t * 0.79).cos() as f32)
+            })
+            .collect();
+
+        let mut cpu_fwd = orig.clone();
+        for chunk in cpu_fwd.chunks_exact_mut(n) {
+            cpu.forward_in_place(chunk).unwrap();
+        }
+
+        let mut gpu_fwd = orig.clone();
+        gpu.process_batch_with(
+            &mut gpu_fwd,
+            Direction::Forward,
+            Normalization::Unnormalized,
+            &mut ws,
+        )
+        .unwrap();
+        let err = rel_err_c32(&gpu_fwd, &cpu_fwd);
+        assert!(err < 5e-5, "Metal f32 fwd n={n}: rel_err={err:e}");
+
+        gpu.process_batch_with(
+            &mut gpu_fwd,
+            Direction::Inverse,
+            Normalization::Normalized,
+            &mut ws,
+        )
+        .unwrap();
+        let err_rt = rel_err_c32(&gpu_fwd, &orig);
+        assert!(
+            err_rt < 5e-5,
+            "Metal f32 roundtrip n={n}: rel_err={err_rt:e}"
+        );
+    }
+
+    assert!(ws.capacity_bytes() > 0);
+}
+
+#[test]
+fn metal_f32_rfft_and_2d_match_cpu() {
+    if require_or_skip_metal().is_none() {
+        return;
+    }
+
+    let mut ws = MetalWorkspace::new().unwrap();
+
+    for &n in &[1, 2, 7, 14, 16, 49, 60, 77, 97, 256, 2048] {
+        let gpu = MetalRfftPlan::<f32>::new(n).unwrap();
+        let cpu = RfftPlan::<f32>::new(n).unwrap();
+        let real: Vec<f32> = (0..n)
+            .map(|i| ((i as f64) * 0.37).sin() as f32 - 0.3 * ((i as f64) * 1.13).cos() as f32)
+            .collect();
+
+        let cpu_spec = cpu.forward(&real).unwrap();
+        let mut gpu_spec = vec![Complex32::new(0.0, 0.0); gpu.spectrum_len()];
+        gpu.forward_batch_with(&real, &mut gpu_spec, &mut ws)
+            .unwrap();
+        let err = rel_err_c32(&gpu_spec, &cpu_spec);
+        assert!(err < 5e-5, "Metal rfft fwd n={n}: rel_err={err:e}");
+
+        let mut back = vec![0.0_f32; n];
+        gpu.inverse_batch_with(&gpu_spec, &mut back, Normalization::Normalized, &mut ws)
+            .unwrap();
+
+        for (i, (&g, &w)) in back.iter().zip(real.iter()).enumerate() {
+            assert!((g - w).abs() < 5e-4, "Metal irfft n={n} i={i}: {g} vs {w}");
+        }
+    }
+
+    for &(rows, cols) in &[(1, 16), (16, 1), (17, 23), (24, 30), (32, 64)] {
+        let gpu2d = MetalFftPlan2D::<f32>::new(rows, cols).unwrap();
+        let cpu2d = FftPlan2D::<f32>::new(rows, cols).unwrap();
+        let orig: Vec<Complex32> = (0..rows * cols)
+            .map(|i| {
+                let t = (i as f64) + 0.25;
+                Complex32::new((t * 0.29).sin() as f32, (t * 0.61).cos() as f32)
+            })
+            .collect();
+
+        let mut cpu_out = orig.clone();
+        cpu2d.forward_in_place(&mut cpu_out).unwrap();
+
+        let mut gpu_out = orig.clone();
+        gpu2d.forward_in_place_with(&mut gpu_out, &mut ws).unwrap();
+        let err = rel_err_c32(&gpu_out, &cpu_out);
+        assert!(err < 5e-5, "Metal 2D fwd ({rows}x{cols}): err={err:e}");
+
+        gpu2d
+            .inverse_normalized_in_place_with(&mut gpu_out, &mut ws)
+            .unwrap();
+        let err_rt = rel_err_c32(&gpu_out, &orig);
+        assert!(err_rt < 5e-5, "Metal 2D rt ({rows}x{cols}): err={err_rt:e}");
+
+        let gpur = MetalRfftPlan2D::<f32>::new(rows, cols).unwrap();
+        let cpur = RfftPlan2D::<f32>::new(rows, cols).unwrap();
+        let real: Vec<f32> = orig.iter().map(|z| z.re).collect();
+
+        let cpu_rspec = cpur.forward(&real).unwrap();
+        let gpu_rspec = gpur.forward(&real).unwrap();
+        let err_r = rel_err_c32(&gpu_rspec, &cpu_rspec);
+        assert!(err_r < 5e-5, "Metal 2D rfft ({rows}x{cols}): err={err_r:e}");
+
+        let back = gpur.inverse_normalized(&gpu_rspec).unwrap();
+        for (i, (&g, &w)) in back.iter().zip(real.iter()).enumerate() {
+            assert!((g - w).abs() < 5e-4, "Metal 2D irfft ({rows}x{cols}) i={i}");
+        }
+    }
+}
+
+#[test]
+fn metal_double_single_1d_rfft_and_2d_achieve_high_precision_against_cpu_f64() {
+    if require_or_skip_metal().is_none() {
+        return;
+    }
+
+    let mut ws = MetalWorkspace::new().unwrap();
+
+    // Verify DS single-pass SRAM sizes require zero global scratch (pow2 <= 1024, 7-smooth <= 512).
+    for &sram_n in &[16usize, 49, 100, 343, 360, 512, 1024] {
+        let p = MetalFftPlan::<f64>::new(sram_n).unwrap();
+        assert_eq!(
+            p.scratch_bytes(2),
+            0,
+            "expected zero global scratch for f64(ds) SRAM N={sram_n}"
+        );
+    }
+
+    // 1D DS across trivial, padded SRAM pow2, mixed-radix SRAM (49, 100, 343, 360),
+    // Stockham radix-8 (2048, 4096), 4-step composites (22, 77, 143, 1100), and Bluestein primes.
+    for &n in &[
+        1, 2, 7, 8, 13, 14, 22, 30, 49, 64, 77, 97, 100, 143, 256, 343, 360, 512, 521, 1024, 1100,
+        2048, 4096,
+    ] {
+        let gpu = MetalFftPlan::<f64>::new(n).unwrap();
+        let cpu = FftPlan::<f64>::new(n).unwrap();
+
+        let orig: Vec<Complex64> = (0..n)
+            .map(|i| {
+                let t = (i as f64) + 0.5;
+                Complex64::new((t * 0.713).sin(), (t * 1.197).cos())
+            })
+            .collect();
+
+        let mut cpu_fwd = orig.clone();
+        cpu.forward_in_place(&mut cpu_fwd).unwrap();
+
+        let mut gpu_fwd = orig.clone();
+        gpu.forward_in_place_with(&mut gpu_fwd, &mut ws).unwrap();
+        let err_fwd = rel_err_c64(&gpu_fwd, &cpu_fwd);
+        assert!(
+            err_fwd < 1e-11,
+            "Metal DS fwd n={n}: rel_err={err_fwd:e} (expected < 1e-11)"
+        );
+
+        gpu.inverse_normalized_in_place_with(&mut gpu_fwd, &mut ws)
+            .unwrap();
+        let err_rt = rel_err_c64(&gpu_fwd, &orig);
+        assert!(
+            err_rt < 1e-11,
+            "Metal DS roundtrip n={n}: rel_err={err_rt:e} (expected < 1e-11)"
+        );
+    }
+
+    // 1D DS RFFT (even, odd, 7-smooth, 4-step composite, prime)
+    for &n in &[1, 2, 7, 14, 30, 64, 77, 97, 256] {
+        let gpu = MetalRfftPlan::<f64>::new(n).unwrap();
+        let cpu = RfftPlan::<f64>::new(n).unwrap();
+        let real: Vec<f64> = (0..n)
+            .map(|i| ((i as f64) * 0.41).sin() - 0.35 * ((i as f64) * 1.17).cos())
+            .collect();
+
+        let cpu_spec = cpu.forward(&real).unwrap();
+        let gpu_spec = gpu.forward(&real).unwrap();
+        assert!(
+            rel_err_c64(&gpu_spec, &cpu_spec) < 1e-11,
+            "Metal DS rfft n={n}"
+        );
+
+        let back = gpu.inverse_normalized(&gpu_spec).unwrap();
+        for (i, (&g, &w)) in back.iter().zip(real.iter()).enumerate() {
+            assert!((g - w).abs() < 1e-10, "Metal DS irfft n={n} i={i}");
+        }
+    }
+
+    // 2D DS complex FFT AND 2D DS RFFT (newly enabled via unified MetalScalar!)
+    for &(rows, cols) in &[(1, 16), (16, 1), (17, 21), (24, 35)] {
+        let gpu2d = MetalFftPlan2D::<f64>::new(rows, cols).unwrap();
+        let cpu2d = FftPlan2D::<f64>::new(rows, cols).unwrap();
+        let orig: Vec<Complex64> = (0..rows * cols)
+            .map(|i| {
+                let t = (i as f64) + 0.25;
+                Complex64::new((t * 0.29).sin(), (t * 0.61).cos())
+            })
+            .collect();
+
+        let cpu_out = cpu2d.forward(&orig).unwrap();
+        let gpu_out = gpu2d.forward(&orig).unwrap();
+        assert!(
+            rel_err_c64(&gpu_out, &cpu_out) < 1e-11,
+            "Metal DS 2D fwd ({rows}x{cols})"
+        );
+
+        let back = gpu2d.inverse_normalized(&gpu_out).unwrap();
+        assert!(
+            rel_err_c64(&back, &orig) < 1e-11,
+            "Metal DS 2D rt ({rows}x{cols})"
+        );
+
+        let gpur = MetalRfftPlan2D::<f64>::new(rows, cols).unwrap();
+        let cpur = RfftPlan2D::<f64>::new(rows, cols).unwrap();
+        let real: Vec<f64> = orig.iter().map(|z| z.re).collect();
+
+        let cpu_rspec = cpur.forward(&real).unwrap();
+        let gpu_rspec = gpur.forward(&real).unwrap();
+        assert!(
+            rel_err_c64(&gpu_rspec, &cpu_rspec) < 1e-11,
+            "Metal DS 2D rfft ({rows}x{cols})"
+        );
+
+        let back_r = gpur.inverse_normalized(&gpu_rspec).unwrap();
+        for (i, (&g, &w)) in back_r.iter().zip(real.iter()).enumerate() {
+            assert!(
+                (g - w).abs() < 1e-10,
+                "Metal DS 2D irfft ({rows}x{cols}) i={i}: {g} vs {w}"
+            );
+        }
+    }
+}
+
+#[test]
+fn metal_zero_copy_shared_buffer_path_matches_host_path() {
+    let Some(ctx) = require_or_skip_metal() else {
+        return;
+    };
+
+    let n = 512;
+    let plan = MetalFftPlan::<f32>::new(n).unwrap();
+    let orig: Vec<Complex32> = (0..n)
+        .map(|i| Complex32::new(((i as f64) * 0.13).sin() as f32, 0.0))
+        .collect();
+    let expected = plan.forward(&orig).unwrap();
+
+    let mut shared = ctx.alloc_shared::<[f32; 2]>(n).unwrap();
+    for (dst, src) in shared
+        .as_mut_slice::<[f32; 2]>(n)
+        .iter_mut()
+        .zip(orig.iter())
+    {
+        *dst = [src.re, src.im];
+    }
+
+    let sb = plan.scratch_bytes(1);
+    let mut scratch = (sb > 0).then(|| ctx.alloc_shared_bytes(sb).unwrap());
+    plan.process_shared(
+        &mut shared,
+        scratch.as_mut(),
+        1,
+        Direction::Forward,
+        Normalization::Unnormalized,
+    )
+    .unwrap();
+
+    let got: Vec<Complex32> = shared
+        .as_slice::<[f32; 2]>(n)
+        .iter()
+        .map(|v| Complex32::new(v[0], v[1]))
+        .collect();
+    assert!(rel_err_c32(&got, &expected) < 1e-6);
+
+    // Zero-copy MetalFftPlan<f64>::process_shared (using padded SRAM N = 1024 with zero scratch!)
+    let ds_plan = MetalFftPlan::<f64>::new(1024).unwrap();
+    assert_eq!(ds_plan.scratch_bytes(2), 0);
+
+    let ds_orig: Vec<Complex64> = (0..2 * 1024)
+        .map(|i| Complex64::new(((i as f64) * 0.17).sin(), ((i as f64) * 0.31).cos()))
+        .collect();
+    let mut ds_expected = ds_orig.clone();
+    ds_plan
+        .process_batch(
+            &mut ds_expected,
+            Direction::Forward,
+            Normalization::Unnormalized,
+        )
+        .unwrap();
+
+    let mut ds_shared = ctx.alloc_shared::<[f32; 4]>(2 * 1024).unwrap();
+    for (dst, src) in ds_shared
+        .as_mut_slice::<[f32; 4]>(2 * 1024)
+        .iter_mut()
+        .zip(ds_orig.iter())
+    {
+        let r = f64_to_ds(src.re);
+        let im = f64_to_ds(src.im);
+        *dst = [r[0], r[1], im[0], im[1]];
+    }
+
+    ds_plan
+        .process_shared(
+            &mut ds_shared,
+            None,
+            2,
+            Direction::Forward,
+            Normalization::Unnormalized,
+        )
+        .unwrap();
+
+    let ds_got: Vec<Complex64> = ds_shared
+        .as_slice::<[f32; 4]>(2 * 1024)
+        .iter()
+        .map(|&v| Complex64::new(ds_to_f64([v[0], v[1]]), ds_to_f64([v[2], v[3]])))
+        .collect();
+    assert!(rel_err_c64(&ds_got, &ds_expected) < 1e-13);
+
+    // Zero-copy MetalFftPlan2D, MetalRfftPlan, MetalRfftPlan2D
+    let p2d = MetalFftPlan2D::<f32>::new(32, 48).unwrap();
+    let grid: Vec<Complex32> = (0..32 * 48)
+        .map(|i| {
+            Complex32::new(
+                ((i as f64) * 0.23).sin() as f32,
+                ((i as f64) * 0.41).cos() as f32,
+            )
+        })
+        .collect();
+    let grid_expected = p2d.forward(&grid).unwrap();
+
+    let mut grid_shared = ctx.alloc_shared::<[f32; 2]>(32 * 48).unwrap();
+    for (dst, src) in grid_shared
+        .as_mut_slice::<[f32; 2]>(32 * 48)
+        .iter_mut()
+        .zip(grid.iter())
+    {
+        *dst = [src.re, src.im];
+    }
+
+    let mut p2d_scratch = ctx.alloc_shared_bytes(p2d.scratch_bytes(1)).unwrap();
+    p2d.process_shared(
+        &mut grid_shared,
+        Some(&mut p2d_scratch),
+        1,
+        Direction::Forward,
+        Normalization::Unnormalized,
+    )
+    .unwrap();
+
+    let grid_got: Vec<Complex32> = grid_shared
+        .as_slice::<[f32; 2]>(32 * 48)
+        .iter()
+        .map(|v| Complex32::new(v[0], v[1]))
+        .collect();
+    assert!(rel_err_c32(&grid_got, &grid_expected) < 1e-6);
+
+    let r1d = MetalRfftPlan::<f32>::new(256).unwrap();
+    let r_in: Vec<f32> = (0..256).map(|i| ((i as f64) * 0.29).sin() as f32).collect();
+    let r_exp = r1d.forward(&r_in).unwrap();
+
+    let mut r_work = ctx.alloc_shared::<f32>(256).unwrap();
+    r_work.as_mut_slice::<f32>(256).copy_from_slice(&r_in);
+    let mut r_spec = ctx.alloc_shared::<[f32; 2]>(r1d.spectrum_len()).unwrap();
+    let r_sb = r1d.scratch_bytes(1);
+    let mut r_scratch = (r_sb > 0).then(|| ctx.alloc_shared_bytes(r_sb).unwrap());
+
+    r1d.forward_shared(&mut r_work, &mut r_spec, r_scratch.as_mut(), 1)
+        .unwrap();
+
+    let r_got: Vec<Complex32> = r_spec
+        .as_slice::<[f32; 2]>(r1d.spectrum_len())
+        .iter()
+        .map(|v| Complex32::new(v[0], v[1]))
+        .collect();
+    assert!(rel_err_c32(&r_got, &r_exp) < 1e-6);
+
+    let mut r_back = ctx.alloc_shared::<f32>(256).unwrap();
+    r1d.inverse_shared(
+        &r_spec,
+        &mut r_back,
+        r_scratch.as_mut(),
+        1,
+        Normalization::Normalized,
+    )
+    .unwrap();
+
+    for (g, w) in r_back.as_slice::<f32>(256).iter().zip(r_in.iter()) {
+        assert!((g - w).abs() < 1e-4);
+    }
+
+    let r2d = MetalRfftPlan2D::<f32>::new(24, 32).unwrap();
+    let r2_in: Vec<f32> = (0..24 * 32)
+        .map(|i| ((i as f64) * 0.19).cos() as f32)
+        .collect();
+    let r2_exp = r2d.forward(&r2_in).unwrap();
+
+    let (_, sc2) = r2d.spectrum_shape();
+    let mut r2_work = ctx.alloc_shared::<f32>(24 * 32).unwrap();
+    r2_work.as_mut_slice::<f32>(24 * 32).copy_from_slice(&r2_in);
+    let mut r2_spec = ctx.alloc_shared::<[f32; 2]>(24 * sc2).unwrap();
+    let mut r2_scratch = ctx.alloc_shared_bytes(r2d.scratch_bytes(1)).unwrap();
+
+    r2d.forward_shared(&mut r2_work, &mut r2_spec, Some(&mut r2_scratch), 1)
+        .unwrap();
+
+    let r2_got: Vec<Complex32> = r2_spec
+        .as_slice::<[f32; 2]>(24 * sc2)
+        .iter()
+        .map(|v| Complex32::new(v[0], v[1]))
+        .collect();
+    assert!(rel_err_c32(&r2_got, &r2_exp) < 1e-6);
+
+    let mut r2_back = ctx.alloc_shared::<f32>(24 * 32).unwrap();
+    r2d.inverse_shared(
+        &mut r2_spec,
+        &mut r2_back,
+        Some(&mut r2_scratch),
+        1,
+        Normalization::Normalized,
+    )
+    .unwrap();
+
+    for (g, w) in r2_back.as_slice::<f32>(24 * 32).iter().zip(r2_in.iter()) {
+        assert!((g - w).abs() < 1e-4);
+    }
+}

@@ -1,0 +1,128 @@
+// ---- Complex FP32 helpers ----
+
+inline float2 c_mul(float2 a, float2 b) {
+    return float2(metal::fma(a.x, b.x, -(a.y * b.y)), metal::fma(a.x, b.y, a.y * b.x));
+}
+
+inline float2 c_conj(float2 a) {
+    return float2(a.x, -a.y);
+}
+
+// ---- Complex Double-Single helpers: float4(re_hi, re_lo, im_hi, im_lo) ----
+
+inline float4 cds_add(float4 a, float4 b) {
+    float2 re = ds_add(a.xy, b.xy);
+    float2 im = ds_add(a.zw, b.zw);
+    return float4(re.x, re.y, im.x, im.y);
+}
+
+inline float4 cds_sub(float4 a, float4 b) {
+    float2 re = ds_sub(a.xy, b.xy);
+    float2 im = ds_sub(a.zw, b.zw);
+    return float4(re.x, re.y, im.x, im.y);
+}
+
+inline float4 cds_conj(float4 a) {
+    return float4(a.x, a.y, -a.z, -a.w);
+}
+
+inline float4 cds_mul(float4 a, float4 b) {
+    float2 re = ds_sub(ds_mul(a.xy, b.xy), ds_mul(a.zw, b.zw));
+    float2 im = ds_add(ds_mul(a.xy, b.zw), ds_mul(a.zw, b.xy));
+    return float4(re.x, re.y, im.x, im.y);
+}
+
+inline float4 cds_scale(float4 a, float2 s) {
+    float2 re = ds_mul(a.xy, s);
+    float2 im = ds_mul(a.zw, s);
+    return float4(re.x, re.y, im.x, im.y);
+}
+
+// ---- Kernel Parameter Structs (must match Rust #[repr(C)] MetalPod structs) ----
+
+struct TgRadix2Params {
+    uint n;
+    uint log2_n;
+    uint inverse;
+    float scale;
+};
+
+struct TgRadix2DsParams {
+    uint n;
+    uint log2_n;
+    uint inverse;
+    uint _pad0;
+    float scale_hi;
+    float scale_lo;
+    uint _pad1;
+    uint _pad2;
+};
+
+struct TgMixedParams {
+    uint n;
+    uint num_stages;
+    uint inverse;
+    uint _pad0;
+    float scale_hi;
+    float scale_lo;
+    uint _pad1;
+    uint _pad2;
+    uint radices[8];
+    uint ms[8];
+    uint qs[8];
+    uint tw_offsets[8];
+};
+
+struct StockhamParams {
+    uint n;
+    uint m;
+    uint q;
+    uint batch;
+    uint tw_offset;
+    uint inverse;
+    uint _pad0;
+    uint _pad1;
+};
+
+struct FourStepTwiddleParams {
+    uint total;
+    uint mat_len;
+    uint inverse;
+    uint _pad0;
+};
+
+struct ScaleCopyParams {
+    uint count;
+    float scale_hi;
+    float scale_lo;
+    uint _pad;
+};
+
+struct BluesteinParams {
+    uint n;
+    uint m;
+    uint batch;
+    uint inverse;
+    float scale_hi;
+    float scale_lo;
+    uint _pad0;
+    uint _pad1;
+};
+
+struct RfftParams {
+    uint n;
+    uint half_n;
+    uint spec_len;
+    uint batch;
+    float scale;
+    float scale_lo;
+    uint _pad1;
+    uint _pad2;
+};
+
+struct TransposeParams {
+    uint rows;
+    uint cols;
+    uint batch;
+    uint _pad;
+};

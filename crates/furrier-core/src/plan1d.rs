@@ -1,0 +1,1600 @@
+//! 1D complex-to-complex FFT plans (mixed-radix Stockham `(8, 4, 2, 3, 5, 7)`,
+//! Cooley–Tukey composite factorization, Rader small primes, and 7-smooth Bluestein).
+
+use std::mem::MaybeUninit;
+
+use broomstick_complex::Complex;
+use broomstick_core::Float;
+use dyn_stack::{MemBuffer, MemStack, StackReq};
+
+use crate::kernels::{self, as_uninit_slice_mut, assume_init_slice_mut};
+use crate::plan2d::{
+    padded_trans_stride, transpose_square_in_place, transpose_strided_from_uninit,
+    transpose_strided_uninit,
+};
+use crate::planner::next_fast_len;
+use crate::twiddle::{bluestein_chirp, twiddle};
+use crate::{Direction, FftError, FftWorkspace};
+
+/// Minimum 7-smooth length at which 1D transforms switch from flat Stockham to
+/// cache-blocked Bailey 4-step decomposition (`N = n1 * n2` with L1-resident sub-FFTs).
+const FOUR_STEP_SMOOTH_THRESHOLD: usize = 16_384;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Radix {
+    R2,
+    R3,
+    R4,
+    R5,
+    R7,
+    R8,
+}
+
+impl Radix {
+    #[inline]
+    const fn factor(self) -> usize {
+        match self {
+            Self::R2 => 2,
+            Self::R3 => 3,
+            Self::R4 => 4,
+            Self::R5 => 5,
+            Self::R7 => 7,
+            Self::R8 => 8,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct StockhamStage<F> {
+    radix: Radix,
+    m: usize,
+    q: usize,
+    twiddles: Vec<Complex<F>>,
+}
+
+#[derive(Clone, Debug)]
+struct BluesteinData<F: Float> {
+    fft_len: usize,
+    chirp: Vec<Complex<F>>,
+    kernel_fft_scaled: Vec<Complex<F>>,
+    inner: Box<FftPlan<F>>,
+}
+
+#[derive(Clone, Debug)]
+struct RaderData<F: Float> {
+    in_perm: Vec<usize>,
+    out_perm: Vec<usize>,
+    kernel_fwd: Vec<Complex<F>>,
+    kernel_inv: Vec<Complex<F>>,
+    inner: Box<FftPlan<F>>,
+}
+
+#[derive(Clone, Debug)]
+struct FourStepData<F: Float> {
+    n1: usize,
+    n2: usize,
+    plan1: Box<FftPlan<F>>,
+    plan2: Box<FftPlan<F>>,
+    twiddles: Vec<Complex<F>>,
+}
+
+#[derive(Clone, Debug)]
+enum PlanKind<F: Float> {
+    Trivial,
+    Fixed2,
+    Fixed3,
+    Fixed4,
+    Fixed5,
+    Fixed7,
+    Fixed8,
+    Fixed16,
+    Fixed32 { twiddles: Box<[Complex<F>; 24]> },
+    Fixed64 { twiddles: Box<[Complex<F>; 56]> },
+    Stockham(Vec<StockhamStage<F>>),
+    FourStep(FourStepData<F>),
+    Rader(RaderData<F>),
+    Bluestein(BluesteinData<F>),
+}
+
+/// Internal borrowed view of a four-step decomposition for `furrier-parallel`.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct FourStepView<'a, F: Float> {
+    /// Column length (first transform).
+    pub n1: usize,
+    /// Row length (second transform).
+    pub n2: usize,
+    /// Length-`n1` sub-plan.
+    pub plan1: &'a FftPlan<F>,
+    /// Length-`n2` sub-plan.
+    pub plan2: &'a FftPlan<F>,
+    /// Forward inter-factor twiddles (`n2 * n1`, row-major in `(i2, k1)`).
+    pub twiddles: &'a [Complex<F>],
+}
+
+/// Internal borrowed view of a Bluestein decomposition for `furrier-parallel`.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct BluesteinView<'a, F: Float> {
+    /// Zero-padded convolution FFT length (`>= 2*N - 1`, 7-smooth).
+    pub fft_len: usize,
+    /// Chirp weights of length `N`.
+    pub chirp: &'a [Complex<F>],
+    /// Pre-scaled FFT of the Bluestein convolution kernel of length `fft_len`.
+    pub kernel_fft_scaled: &'a [Complex<F>],
+    /// Inner 7-smooth FFT plan of length `fft_len`.
+    pub inner: &'a FftPlan<F>,
+}
+
+/// Precomputed 1D complex-to-complex FFT plan for any length `N >= 1`.
+///
+/// Transforms are **unnormalized** in both directions:
+/// - Forward: `X[k] = sum_{n=0}^{N-1} x[n] * exp(-i * 2*pi * k * n / N)`
+/// - Inverse: `x[n] = sum_{k=0}^{N-1} X[k] * exp(+i * 2*pi * k * n / N)`
+///
+/// Use [`Self::inverse_normalized_with_stack`] or [`Self::inverse_normalized_in_place`]
+/// to scale the inverse by `1 / N`.
+///
+/// Execution strategy:
+/// - Small fixed lengths (`1, 2, 3, 4, 5, 7, 8, 16, 32, 64`): zero-scratch in-place codelets.
+/// - 7-smooth lengths (`2^a * 3^b * 5^c * 7^d`): auto-sorting Stockham mixed-radix `(8, 4, 2, 3, 5, 7)`.
+/// - General composite lengths: four-step Cooley–Tukey split isolating smooth and prime factors.
+/// - Small primes `p <= 257` with 7-smooth `p - 1`: zero-padding Rader cyclic convolution.
+/// - Remaining large primes: Bluestein's algorithm over the smallest 7-smooth length `>= 2*N - 1`.
+#[derive(Clone, Debug)]
+pub struct FftPlan<F: Float> {
+    len: usize,
+    kind: PlanKind<F>,
+}
+
+fn factor_7_smooth(mut n: usize) -> Option<Vec<Radix>> {
+    // Emit odd radices (7, 5, 3) first so `q` retains power-of-two factors throughout their
+    // inner loops (maximizing SIMD vector width and placing the twiddle-free `m == 1` stage
+    // on the highest radix). Decompose the remaining `2^k` into the minimum-stage mix of
+    // `{R8, R4, R2}`, placing `R8` before `R4` so `m == 1` gets twiddle-free radix-8 when
+    // no odd factors are present and `q == 1` gets register-light radix-4 when available.
+    let mut radices = Vec::new();
+
+    while n.is_multiple_of(7) {
+        radices.push(Radix::R7);
+        n /= 7;
+    }
+    while n.is_multiple_of(5) {
+        radices.push(Radix::R5);
+        n /= 5;
+    }
+    while n.is_multiple_of(3) {
+        radices.push(Radix::R3);
+        n /= 3;
+    }
+
+    let mut pow2 = 0usize;
+    while n.is_multiple_of(2) {
+        pow2 += 1;
+        n /= 2;
+    }
+
+    if n != 1 {
+        return None;
+    }
+
+    match pow2 {
+        0 => {}
+        1 => radices.push(Radix::R2),
+        2 => radices.push(Radix::R4),
+        k => {
+            let (r8_count, r4_count) = match k % 3 {
+                0 => (k / 3, 0),
+                1 => ((k - 4) / 3, 2),
+                _ => ((k - 2) / 3, 1),
+            };
+
+            for _ in 0..r8_count {
+                radices.push(Radix::R8);
+            }
+            for _ in 0..r4_count {
+                radices.push(Radix::R4);
+            }
+        }
+    }
+
+    Some(radices)
+}
+
+/// Split a non-7-smooth composite `n` into `(n1, n2)` with `n1 * n2 == n`, `n1 > 1`, `n2 > 1`.
+/// Returns `None` if `n` is prime (or 7-smooth).
+fn split_composite(n: usize) -> Option<(usize, usize)> {
+    let mut smooth = 1usize;
+    let mut rem = n;
+
+    for f in [2usize, 3, 5, 7] {
+        while rem.is_multiple_of(f) {
+            smooth *= f;
+            rem /= f;
+        }
+    }
+
+    if smooth > 1 && rem > 1 {
+        return Some((smooth, rem));
+    }
+
+    // No 7-smooth factor: find smallest odd prime divisor >= 11.
+    let mut d = 11usize;
+    while d * d <= n {
+        if n.is_multiple_of(d) {
+            return Some((d, n / d));
+        }
+        d += 2;
+    }
+
+    None
+}
+
+/// Choose balanced 7-smooth `(n1, n2)` (`n1 <= n2`, `n1 * n2 == n`) closest to `sqrt(n)`
+/// for cache-blocked Bailey 4-step execution.
+fn split_four_step_smooth(n: usize) -> Option<(usize, usize)> {
+    let mut rem = n;
+    let mut c2 = 0u32;
+    let mut c3 = 0u32;
+    let mut c5 = 0u32;
+    let mut c7 = 0u32;
+
+    while rem.is_multiple_of(2) {
+        c2 += 1;
+        rem /= 2;
+    }
+    while rem.is_multiple_of(3) {
+        c3 += 1;
+        rem /= 3;
+    }
+    while rem.is_multiple_of(5) {
+        c5 += 1;
+        rem /= 5;
+    }
+    while rem.is_multiple_of(7) {
+        c7 += 1;
+        rem /= 7;
+    }
+
+    if rem != 1 {
+        return None;
+    }
+
+    let root = (n as f64).sqrt() as usize;
+    let mut best = 1usize;
+    let mut p7 = 1usize;
+
+    for _ in 0..=c7 {
+        let mut p57 = p7;
+        for _ in 0..=c5 {
+            let mut p357 = p57;
+            for _ in 0..=c3 {
+                let mut d = p357;
+                for _ in 0..=c2 {
+                    if d <= root && d > best {
+                        best = d;
+                    }
+
+                    if let Some(next) = d.checked_mul(2) {
+                        d = next;
+                    } else {
+                        break;
+                    }
+                }
+
+                if let Some(next) = p357.checked_mul(3) {
+                    p357 = next;
+                } else {
+                    break;
+                }
+            }
+
+            if let Some(next) = p57.checked_mul(5) {
+                p57 = next;
+            } else {
+                break;
+            }
+        }
+
+        if let Some(next) = p7.checked_mul(7) {
+            p7 = next;
+        } else {
+            break;
+        }
+    }
+
+    let n2 = n / best;
+    if best >= 8 && n2 >= 8 {
+        Some((best, n2))
+    } else {
+        None
+    }
+}
+
+fn build_stockham_stages<F: Float>(len: usize, radices: &[Radix]) -> Vec<StockhamStage<F>> {
+    let mut stages = Vec::with_capacity(radices.len());
+    let mut m = 1usize;
+
+    for &radix in radices {
+        let r = radix.factor();
+        let rm = r * m;
+        let q = len / rm;
+        let tw_count = (r - 1) * m;
+
+        let mut twiddles = Vec::with_capacity(tw_count);
+        for j in 0..m {
+            for t in 1..r {
+                twiddles.push(twiddle(t * j, rm, false));
+            }
+        }
+
+        stages.push(StockhamStage {
+            radix,
+            m,
+            q,
+            twiddles,
+        });
+        m = rm;
+    }
+
+    stages
+}
+
+fn build_four_step<F: Float>(n1: usize, n2: usize) -> Result<FourStepData<F>, FftError> {
+    let len = n1.checked_mul(n2).ok_or(FftError::SizeOverflow)?;
+    let _ = n2
+        .checked_mul(padded_trans_stride(n1))
+        .ok_or(FftError::SizeOverflow)?;
+
+    let plan1 = Box::new(FftPlan::<F>::new(n1)?);
+    let plan2 = Box::new(FftPlan::<F>::new(n2)?);
+
+    let mut twiddles = Vec::with_capacity(len);
+    for i2 in 0..n2 {
+        for k1 in 0..n1 {
+            let prod = (i2 as u128 * k1 as u128) % (len as u128);
+            twiddles.push(twiddle(prod as usize, len, false));
+        }
+    }
+
+    Ok(FourStepData {
+        n1,
+        n2,
+        plan1,
+        plan2,
+        twiddles,
+    })
+}
+
+pub(crate) fn check_stack(stack: &MemStack, req: StackReq) -> Result<(), FftError> {
+    if stack.can_hold(req) {
+        Ok(())
+    } else {
+        let padding = stack.as_ptr().align_offset(req.align_bytes());
+        Err(FftError::ScratchTooSmall {
+            required_bytes: req.size_bytes().saturating_add(padding),
+            available_bytes: stack.len_bytes(),
+        })
+    }
+}
+
+fn is_prime(n: usize) -> bool {
+    if n < 2 {
+        return false;
+    }
+    if n == 2 || n == 3 {
+        return true;
+    }
+    if n.is_multiple_of(2) || n.is_multiple_of(3) {
+        return false;
+    }
+
+    let mut d = 5usize;
+    while d * d <= n {
+        if n.is_multiple_of(d) || n.is_multiple_of(d + 2) {
+            return false;
+        }
+        d += 6;
+    }
+
+    true
+}
+
+fn mod_pow(base: usize, mut exp: usize, modulus: usize) -> usize {
+    let m = modulus as u128;
+    let mut b = (base as u128) % m;
+    let mut acc = 1u128;
+
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = (acc * b) % m;
+        }
+        b = (b * b) % m;
+        exp >>= 1;
+    }
+
+    acc as usize
+}
+
+fn primitive_root(p: usize) -> usize {
+    let phi = p - 1;
+    let mut factors = Vec::new();
+    let mut rem = phi;
+    let mut d = 2usize;
+
+    while d * d <= rem {
+        if rem.is_multiple_of(d) {
+            factors.push(d);
+            while rem.is_multiple_of(d) {
+                rem /= d;
+            }
+        }
+        d += 1;
+    }
+
+    if rem > 1 {
+        factors.push(rem);
+    }
+
+    'cand: for g in 2..p {
+        for &q in &factors {
+            if mod_pow(g, phi / q, p) == 1 {
+                continue 'cand;
+            }
+        }
+        return g;
+    }
+
+    unreachable!("every prime p >= 3 has a primitive root");
+}
+
+fn build_rader<F: Float>(p: usize) -> Result<RaderData<F>, FftError> {
+    let m = p - 1;
+    let g = primitive_root(p);
+
+    let mut out_perm = Vec::with_capacity(m);
+    let mut cur = 1usize;
+    for _ in 0..m {
+        out_perm.push(cur);
+        cur = (cur * g) % p;
+    }
+
+    let mut in_perm = Vec::with_capacity(m);
+    for q in 0..m {
+        in_perm.push(out_perm[(m - q) % m]);
+    }
+
+    // Compute convolution kernels in f64 at plan time for maximal accuracy.
+    let inner_f64 = FftPlan::<f64>::new(m)?;
+    let inv_m = 1.0 / (m as f64);
+
+    let mut h_fwd: Vec<Complex<f64>> = out_perm
+        .iter()
+        .map(|&r| twiddle::<f64>(r, p, false))
+        .collect();
+    let mut h_inv: Vec<Complex<f64>> = out_perm
+        .iter()
+        .map(|&r| twiddle::<f64>(r, p, true))
+        .collect();
+    inner_f64.forward_in_place(&mut h_fwd)?;
+    inner_f64.forward_in_place(&mut h_inv)?;
+
+    let kernel_fwd: Vec<Complex<F>> = h_fwd
+        .into_iter()
+        .map(|z| Complex::new(F::from_f64(z.re * inv_m), F::from_f64(z.im * inv_m)))
+        .collect();
+    let kernel_inv: Vec<Complex<F>> = h_inv
+        .into_iter()
+        .map(|z| Complex::new(F::from_f64(z.re * inv_m), F::from_f64(z.im * inv_m)))
+        .collect();
+
+    let inner = FftPlan::<F>::new(m)?;
+
+    Ok(RaderData {
+        in_perm,
+        out_perm,
+        kernel_fwd,
+        kernel_inv,
+        inner: Box::new(inner),
+    })
+}
+
+fn build_fixed_32_twiddles<F: Float>() -> Box<[Complex<F>; 24]> {
+    let mut tw = [Complex::new(F::ONE, F::ZERO); 24];
+
+    for k1 in 1..4 {
+        for n2 in 0..8 {
+            tw[(k1 - 1) * 8 + n2] = twiddle(k1 * n2, 32, false);
+        }
+    }
+
+    Box::new(tw)
+}
+
+fn build_fixed_64_twiddles<F: Float>() -> Box<[Complex<F>; 56]> {
+    let mut tw = [Complex::new(F::ONE, F::ZERO); 56];
+
+    for k1 in 1..8 {
+        for n2 in 0..8 {
+            tw[(k1 - 1) * 8 + n2] = twiddle(k1 * n2, 64, false);
+        }
+    }
+
+    Box::new(tw)
+}
+
+impl<F: Float> FftPlan<F> {
+    /// Construct a reusable 1D FFT plan for length `len >= 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] when `len == 0`.
+    pub fn new(len: usize) -> Result<Self, FftError> {
+        if len == 0 {
+            return Err(FftError::ZeroLength);
+        }
+
+        let fixed_kind = match len {
+            1 => Some(PlanKind::Trivial),
+            2 => Some(PlanKind::Fixed2),
+            3 => Some(PlanKind::Fixed3),
+            4 => Some(PlanKind::Fixed4),
+            5 => Some(PlanKind::Fixed5),
+            7 => Some(PlanKind::Fixed7),
+            8 => Some(PlanKind::Fixed8),
+            16 => Some(PlanKind::Fixed16),
+            32 => Some(PlanKind::Fixed32 {
+                twiddles: build_fixed_32_twiddles(),
+            }),
+            64 => Some(PlanKind::Fixed64 {
+                twiddles: build_fixed_64_twiddles(),
+            }),
+            _ => None,
+        };
+
+        if let Some(kind) = fixed_kind {
+            return Ok(Self { len, kind });
+        }
+
+        if len >= FOUR_STEP_SMOOTH_THRESHOLD
+            && let Some((n1, n2)) = split_four_step_smooth(len)
+        {
+            return Ok(Self {
+                len,
+                kind: PlanKind::FourStep(build_four_step(n1, n2)?),
+            });
+        }
+
+        if let Some(radices) = factor_7_smooth(len) {
+            let stages = build_stockham_stages(len, &radices);
+            return Ok(Self {
+                len,
+                kind: PlanKind::Stockham(stages),
+            });
+        }
+
+        // General composite lengths: split into smooth and/or prime factors via 4-step Cooley–Tukey
+        // instead of falling back to full-length Bluestein.
+        if let Some((n1, n2)) = split_composite(len) {
+            return Ok(Self {
+                len,
+                kind: PlanKind::FourStep(build_four_step(n1, n2)?),
+            });
+        }
+
+        // Small primes where `p - 1` is 7-smooth execute via Rader's algorithm without zero padding.
+        if (11..=257).contains(&len) && is_prime(len) && factor_7_smooth(len - 1).is_some() {
+            let rader = build_rader(len)?;
+            return Ok(Self {
+                len,
+                kind: PlanKind::Rader(rader),
+            });
+        }
+
+        // General prime length: Bluestein's algorithm over the smallest 7-smooth length >= 2*len - 1.
+        // Precompute the convolution kernel in `f64` at plan time for maximal `f32` and `f64` accuracy.
+        let min_conv = len
+            .checked_mul(2)
+            .and_then(|v| v.checked_sub(1))
+            .ok_or(FftError::SizeOverflow)?;
+        let fft_len = next_fast_len(min_conv);
+        if fft_len < min_conv || fft_len == usize::MAX {
+            return Err(FftError::SizeOverflow);
+        }
+
+        let inner = Self::new(fft_len)?;
+        let chirp_f64: Vec<Complex<f64>> =
+            (0..len).map(|n| bluestein_chirp::<f64>(n, len)).collect();
+        let chirp: Vec<Complex<F>> = chirp_f64
+            .iter()
+            .map(|z| Complex::new(F::from_f64(z.re), F::from_f64(z.im)))
+            .collect();
+
+        let inner_f64 = FftPlan::<f64>::new(fft_len)?;
+        let mut kernel_f64 = vec![Complex::new(0.0_f64, 0.0_f64); fft_len];
+        kernel_f64[0] = Complex::new(1.0, 0.0);
+
+        for m in 1..len {
+            let c = chirp_f64[m].conj();
+            kernel_f64[m] = c;
+            kernel_f64[fft_len - m] = c;
+        }
+
+        inner_f64.forward_in_place(&mut kernel_f64)?;
+        let inv_m = 1.0 / (fft_len as f64);
+        let kernel: Vec<Complex<F>> = kernel_f64
+            .into_iter()
+            .map(|slot| Complex::new(F::from_f64(slot.re * inv_m), F::from_f64(slot.im * inv_m)))
+            .collect();
+
+        Ok(Self {
+            len,
+            kind: PlanKind::Bluestein(BluesteinData {
+                fft_len,
+                chirp,
+                kernel_fft_scaled: kernel,
+                inner: Box::new(inner),
+            }),
+        })
+    }
+
+    /// Transform length `N`.
+    #[must_use]
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Always `false` since valid plans have `len >= 1`.
+    #[must_use]
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Internal decomposition accessor for `furrier-parallel`'s multi-threaded 4-step 1D FFT.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn four_step_view(&self) -> Option<FourStepView<'_, F>> {
+        match &self.kind {
+            PlanKind::FourStep(fs) => Some(FourStepView {
+                n1: fs.n1,
+                n2: fs.n2,
+                plan1: &fs.plan1,
+                plan2: &fs.plan2,
+                twiddles: &fs.twiddles,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Internal decomposition accessor for `furrier-parallel`'s multi-threaded Bluestein 1D FFT.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn bluestein_view(&self) -> Option<BluesteinView<'_, F>> {
+        match &self.kind {
+            PlanKind::Bluestein(b) => Some(BluesteinView {
+                fft_len: b.fft_len,
+                chirp: &b.chirp,
+                kernel_fft_scaled: &b.kernel_fft_scaled,
+                inner: &b.inner,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Estimated heap memory footprint of this plan in bytes (used for byte-budgeted caching).
+    #[must_use]
+    pub fn estimated_bytes(&self) -> usize {
+        let own = size_of::<Self>();
+        let elem = size_of::<Complex<F>>();
+
+        match &self.kind {
+            PlanKind::Trivial
+            | PlanKind::Fixed2
+            | PlanKind::Fixed3
+            | PlanKind::Fixed4
+            | PlanKind::Fixed5
+            | PlanKind::Fixed7
+            | PlanKind::Fixed8
+            | PlanKind::Fixed16 => own,
+            PlanKind::Fixed32 { .. } => own + 24 * elem,
+            PlanKind::Fixed64 { .. } => own + 56 * elem,
+            PlanKind::Stockham(stages) => {
+                own + stages
+                    .iter()
+                    .map(|s| size_of::<StockhamStage<F>>() + s.twiddles.len() * elem)
+                    .sum::<usize>()
+            }
+            PlanKind::FourStep(fs) => {
+                own + fs.twiddles.len() * elem
+                    + fs.plan1.estimated_bytes()
+                    + fs.plan2.estimated_bytes()
+            }
+            PlanKind::Rader(r) => {
+                own + (r.in_perm.len() + r.out_perm.len()) * size_of::<usize>()
+                    + (r.kernel_fwd.len() + r.kernel_inv.len()) * elem
+                    + r.inner.estimated_bytes()
+            }
+            PlanKind::Bluestein(b) => {
+                own + (b.chirp.len() + b.kernel_fft_scaled.len()) * elem + b.inner.estimated_bytes()
+            }
+        }
+    }
+
+    /// Scratch memory requirement for zero-allocation execution on a [`MemStack`].
+    #[must_use]
+    #[inline]
+    pub fn scratch_req(&self) -> StackReq {
+        match &self.kind {
+            PlanKind::Trivial
+            | PlanKind::Fixed2
+            | PlanKind::Fixed3
+            | PlanKind::Fixed4
+            | PlanKind::Fixed5
+            | PlanKind::Fixed7
+            | PlanKind::Fixed8
+            | PlanKind::Fixed16
+            | PlanKind::Fixed32 { .. }
+            | PlanKind::Fixed64 { .. } => StackReq::EMPTY,
+            PlanKind::Stockham(_) => StackReq::new::<Complex<F>>(self.len),
+            PlanKind::FourStep(fs) => {
+                let trans_elems = fs.n2 * padded_trans_stride(fs.n1);
+                StackReq::new::<Complex<F>>(trans_elems).and(StackReq::any_of(&[
+                    fs.plan1.scratch_req(),
+                    fs.plan2.scratch_req(),
+                ]))
+            }
+            PlanKind::Rader(r) => {
+                StackReq::new::<Complex<F>>(self.len - 1).and(r.inner.scratch_req())
+            }
+            PlanKind::Bluestein(b) => {
+                StackReq::new::<Complex<F>>(b.fft_len).and(b.inner.scratch_req())
+            }
+        }
+    }
+
+    /// Execute without re-checking buffer length or stack capacity (internal hot path).
+    #[inline]
+    pub(crate) fn process_unchecked(
+        &self,
+        buffer: &mut [Complex<F>],
+        direction: Direction,
+        stack: &mut MemStack,
+    ) {
+        self.process_scaled_unchecked(buffer, direction, None, stack);
+    }
+
+    /// Execute with optional fused output scaling (`scale = Some(1/N)` for normalized inverse).
+    #[inline]
+    pub(crate) fn process_scaled_unchecked(
+        &self,
+        buffer: &mut [Complex<F>],
+        direction: Direction,
+        scale: Option<F>,
+        stack: &mut MemStack,
+    ) {
+        let inverse = direction == Direction::Inverse;
+
+        match &self.kind {
+            PlanKind::Trivial => {}
+            PlanKind::Fixed2 => kernels::codelets::fft_2(buffer),
+            PlanKind::Fixed3 => kernels::codelets::fft_3(buffer, inverse),
+            PlanKind::Fixed4 => kernels::codelets::fft_4(buffer, inverse),
+            PlanKind::Fixed5 => kernels::codelets::fft_5(buffer, inverse),
+            PlanKind::Fixed7 => kernels::codelets::fft_7(buffer, inverse),
+            PlanKind::Fixed8 => kernels::codelets::fft_8(buffer, inverse),
+            PlanKind::Fixed16 => kernels::codelets::fft_16(buffer, inverse),
+            PlanKind::Fixed32 { twiddles } => kernels::codelets::fft_32(buffer, twiddles, inverse),
+            PlanKind::Fixed64 { twiddles } => kernels::codelets::fft_64(buffer, twiddles, inverse),
+            PlanKind::Stockham(stages) => {
+                let (scratch, _) = stack.make_uninit::<Complex<F>>(self.len);
+                run_stockham_in_place(stages, buffer, scratch, inverse);
+            }
+            PlanKind::FourStep(fs) => {
+                let trans_elems = fs.n2 * padded_trans_stride(fs.n1);
+                let (scratch_uninit, rest) = stack.make_uninit::<Complex<F>>(trans_elems);
+
+                transpose_strided_uninit(
+                    buffer,
+                    fs.n2,
+                    scratch_uninit,
+                    padded_trans_stride(fs.n1),
+                    fs.n1,
+                    fs.n2,
+                );
+                run_four_step_after_step1(fs, scratch_uninit, buffer, direction, scale, rest);
+                return;
+            }
+            PlanKind::Rader(r) => {
+                run_rader_in_place(r, buffer, inverse, stack);
+            }
+            PlanKind::Bluestein(b) => {
+                run_bluestein_in_place(b, buffer, inverse, stack);
+            }
+        }
+
+        if let Some(s) = scale {
+            kernels::scale_slice(buffer, s);
+        }
+    }
+
+    /// Execute an in-place forward or inverse transform using caller-owned scratch.
+    ///
+    /// Performs zero heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`, or
+    /// [`FftError::ScratchTooSmall`] if `stack` cannot satisfy [`Self::scratch_req`].
+    pub fn process_with_stack(
+        &self,
+        buffer: &mut [Complex<F>],
+        direction: Direction,
+        stack: &mut MemStack,
+    ) -> Result<(), FftError> {
+        if buffer.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: buffer.len(),
+            });
+        }
+
+        let req = self.scratch_req();
+        check_stack(stack, req)?;
+
+        self.process_unchecked(buffer, direction, stack);
+        Ok(())
+    }
+
+    /// Execute an in-place forward transform using caller-owned scratch.
+    #[inline]
+    pub fn forward_with_stack(
+        &self,
+        buffer: &mut [Complex<F>],
+        stack: &mut MemStack,
+    ) -> Result<(), FftError> {
+        self.process_with_stack(buffer, Direction::Forward, stack)
+    }
+
+    /// Execute an unnormalized in-place inverse transform using caller-owned scratch.
+    #[inline]
+    pub fn inverse_with_stack(
+        &self,
+        buffer: &mut [Complex<F>],
+        stack: &mut MemStack,
+    ) -> Result<(), FftError> {
+        self.process_with_stack(buffer, Direction::Inverse, stack)
+    }
+
+    /// Execute an in-place inverse transform scaled by `1 / N` using caller-owned scratch.
+    pub fn inverse_normalized_with_stack(
+        &self,
+        buffer: &mut [Complex<F>],
+        stack: &mut MemStack,
+    ) -> Result<(), FftError> {
+        if buffer.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: buffer.len(),
+            });
+        }
+
+        check_stack(stack, self.scratch_req())?;
+
+        let scale = F::from_f64(1.0 / (self.len as f64));
+        self.process_scaled_unchecked(buffer, Direction::Inverse, Some(scale), stack);
+        Ok(())
+    }
+
+    /// Scratch requirement for [`Self::process_strided_with_stack`] when `elem_stride > 1`.
+    #[must_use]
+    #[inline]
+    pub fn strided_scratch_req(&self) -> StackReq {
+        StackReq::new::<Complex<F>>(self.len).and(self.scratch_req())
+    }
+
+    /// Execute an in-place transform across `batch` contiguous length-`N` slices using one stack.
+    pub fn process_batch_with_stack(
+        &self,
+        buffer: &mut [Complex<F>],
+        direction: Direction,
+        stack: &mut MemStack,
+    ) -> Result<(), FftError> {
+        if !buffer.len().is_multiple_of(self.len) {
+            return Err(FftError::BatchLengthMismatch {
+                stride: self.len,
+                actual: buffer.len(),
+            });
+        }
+
+        check_stack(stack, self.scratch_req())?;
+
+        for chunk in buffer.chunks_exact_mut(self.len) {
+            self.process_unchecked(chunk, direction, stack);
+        }
+
+        Ok(())
+    }
+
+    /// Execute normalized (`1 / N`) in-place inverse transforms across `batch` contiguous
+    /// length-`N` slices using one stack.
+    pub fn inverse_normalized_batch_with_stack(
+        &self,
+        buffer: &mut [Complex<F>],
+        stack: &mut MemStack,
+    ) -> Result<(), FftError> {
+        if !buffer.len().is_multiple_of(self.len) {
+            return Err(FftError::BatchLengthMismatch {
+                stride: self.len,
+                actual: buffer.len(),
+            });
+        }
+
+        check_stack(stack, self.scratch_req())?;
+
+        let scale = F::from_f64(1.0 / (self.len as f64));
+        for chunk in buffer.chunks_exact_mut(self.len) {
+            self.process_scaled_unchecked(chunk, Direction::Inverse, Some(scale), stack);
+        }
+
+        Ok(())
+    }
+
+    /// Execute an in-place transform across `batch` strided slices within `buffer`.
+    ///
+    /// Transform `b` (`0 <= b < batch`) reads and writes elements at indices
+    /// `b * batch_stride + k * elem_stride` for `0 <= k < self.len()`.
+    ///
+    /// When `elem_stride == 1`, each slice is transformed directly in place without
+    /// gathering (requiring only [`Self::scratch_req`]); when `elem_stride > 1`, each
+    /// slice is gathered into `stack`, transformed, and scattered back (requiring
+    /// [`Self::strided_scratch_req`]).
+    pub fn process_strided_with_stack(
+        &self,
+        buffer: &mut [Complex<F>],
+        elem_stride: usize,
+        batch: usize,
+        batch_stride: usize,
+        direction: Direction,
+        stack: &mut MemStack,
+    ) -> Result<(), FftError> {
+        if elem_stride == 0 {
+            return Err(FftError::ZeroStride);
+        }
+
+        if batch == 0 {
+            return Ok(());
+        }
+
+        let max_batch_off = (batch - 1)
+            .checked_mul(batch_stride)
+            .ok_or(FftError::SizeOverflow)?;
+        let max_elem_off = (self.len - 1)
+            .checked_mul(elem_stride)
+            .ok_or(FftError::SizeOverflow)?;
+        let min_len = max_batch_off
+            .checked_add(max_elem_off)
+            .and_then(|v| v.checked_add(1))
+            .ok_or(FftError::SizeOverflow)?;
+
+        if buffer.len() < min_len {
+            return Err(FftError::LengthMismatch {
+                expected: min_len,
+                actual: buffer.len(),
+            });
+        }
+
+        if elem_stride == 1 {
+            check_stack(stack, self.scratch_req())?;
+
+            for b in 0..batch {
+                let off = b * batch_stride;
+                self.process_unchecked(&mut buffer[off..off + self.len], direction, stack);
+            }
+
+            return Ok(());
+        }
+
+        check_stack(stack, self.strided_scratch_req())?;
+
+        let (line_uninit, rest) = stack.make_uninit::<Complex<F>>(self.len);
+
+        for b in 0..batch {
+            let off = b * batch_stride;
+            for (k, dst) in line_uninit.iter_mut().enumerate() {
+                dst.write(buffer[off + k * elem_stride]);
+            }
+
+            // SAFETY: all `self.len` entries of `line_uninit` were written above.
+            let line = unsafe { assume_init_slice_mut(line_uninit) };
+            self.process_unchecked(line, direction, rest);
+
+            for (k, &val) in line.iter().enumerate() {
+                buffer[off + k * elem_stride] = val;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Execute an in-place transform using a reusable [`FftWorkspace`].
+    #[inline]
+    pub fn process_with(
+        &self,
+        buffer: &mut [Complex<F>],
+        direction: Direction,
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), FftError> {
+        self.process_with_stack(buffer, direction, workspace.stack_for(self.scratch_req()))
+    }
+
+    /// Execute an in-place forward transform using a reusable [`FftWorkspace`].
+    #[inline]
+    pub fn forward_with(
+        &self,
+        buffer: &mut [Complex<F>],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), FftError> {
+        self.forward_with_stack(buffer, workspace.stack_for(self.scratch_req()))
+    }
+
+    /// Execute an unnormalized in-place inverse transform using a reusable [`FftWorkspace`].
+    #[inline]
+    pub fn inverse_with(
+        &self,
+        buffer: &mut [Complex<F>],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), FftError> {
+        self.inverse_with_stack(buffer, workspace.stack_for(self.scratch_req()))
+    }
+
+    /// Execute a `1 / N`-scaled in-place inverse transform using a reusable [`FftWorkspace`].
+    #[inline]
+    pub fn inverse_normalized_with(
+        &self,
+        buffer: &mut [Complex<F>],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), FftError> {
+        self.inverse_normalized_with_stack(buffer, workspace.stack_for(self.scratch_req()))
+    }
+
+    /// Execute an in-place transform across `batch` contiguous length-`N` slices using [`FftWorkspace`].
+    #[inline]
+    pub fn process_batch_with(
+        &self,
+        buffer: &mut [Complex<F>],
+        direction: Direction,
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), FftError> {
+        self.process_batch_with_stack(buffer, direction, workspace.stack_for(self.scratch_req()))
+    }
+
+    /// Execute normalized (`1 / N`) in-place inverse transforms across `batch` contiguous
+    /// length-`N` slices using [`FftWorkspace`].
+    #[inline]
+    pub fn inverse_normalized_batch_with(
+        &self,
+        buffer: &mut [Complex<F>],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), FftError> {
+        self.inverse_normalized_batch_with_stack(buffer, workspace.stack_for(self.scratch_req()))
+    }
+
+    /// Convenience in-place transform in `direction` (allocates temporary scratch once).
+    pub fn process_in_place(
+        &self,
+        buffer: &mut [Complex<F>],
+        direction: Direction,
+    ) -> Result<(), FftError> {
+        let mut mem = MemBuffer::new(self.scratch_req());
+        self.process_with_stack(buffer, direction, MemStack::new(&mut mem))
+    }
+
+    /// Convenience allocating forward transform returning a new `Vec<Complex<F>>`.
+    pub fn forward(&self, input: &[Complex<F>]) -> Result<Vec<Complex<F>>, FftError> {
+        if input.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: input.len(),
+            });
+        }
+
+        let mut out = input.to_vec();
+        self.forward_in_place(&mut out)?;
+        Ok(out)
+    }
+
+    /// Convenience allocating unnormalized inverse transform returning a new `Vec<Complex<F>>`.
+    pub fn inverse(&self, input: &[Complex<F>]) -> Result<Vec<Complex<F>>, FftError> {
+        if input.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: input.len(),
+            });
+        }
+
+        let mut out = input.to_vec();
+        self.inverse_in_place(&mut out)?;
+        Ok(out)
+    }
+
+    /// Convenience allocating `1 / N`-scaled inverse transform returning a new `Vec<Complex<F>>`.
+    pub fn inverse_normalized(&self, input: &[Complex<F>]) -> Result<Vec<Complex<F>>, FftError> {
+        if input.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: input.len(),
+            });
+        }
+
+        let mut out = input.to_vec();
+        self.inverse_normalized_in_place(&mut out)?;
+        Ok(out)
+    }
+
+    /// Convenience in-place forward transform (allocates temporary scratch once).
+    pub fn forward_in_place(&self, buffer: &mut [Complex<F>]) -> Result<(), FftError> {
+        let mut mem = MemBuffer::new(self.scratch_req());
+        self.forward_with_stack(buffer, MemStack::new(&mut mem))
+    }
+
+    /// Convenience unnormalized in-place inverse transform (allocates temporary scratch once).
+    pub fn inverse_in_place(&self, buffer: &mut [Complex<F>]) -> Result<(), FftError> {
+        let mut mem = MemBuffer::new(self.scratch_req());
+        self.inverse_with_stack(buffer, MemStack::new(&mut mem))
+    }
+
+    /// Convenience `1 / N`-scaled in-place inverse transform (allocates temporary scratch once).
+    pub fn inverse_normalized_in_place(&self, buffer: &mut [Complex<F>]) -> Result<(), FftError> {
+        let mut mem = MemBuffer::new(self.scratch_req());
+        self.inverse_normalized_with_stack(buffer, MemStack::new(&mut mem))
+    }
+
+    /// Out-of-place forward transform from `input` into `output`.
+    ///
+    /// For Stockham, Rader, and Bluestein plans this reads `input` directly into
+    /// stage 0 without an extra `output.copy_from_slice(input)` pass.
+    pub fn forward_out_of_place(
+        &self,
+        input: &[Complex<F>],
+        output: &mut [Complex<F>],
+        stack: &mut MemStack,
+    ) -> Result<(), FftError> {
+        self.process_out_of_place_with_stack(input, output, Direction::Forward, stack)
+    }
+
+    /// Out-of-place unnormalized inverse transform from `input` into `output`.
+    ///
+    /// For Stockham, Rader, MixedFactor, and Bluestein plans this reads `input` directly
+    /// without an extra `output.copy_from_slice(input)` pass.
+    pub fn inverse_out_of_place(
+        &self,
+        input: &[Complex<F>],
+        output: &mut [Complex<F>],
+        stack: &mut MemStack,
+    ) -> Result<(), FftError> {
+        self.process_out_of_place_with_stack(input, output, Direction::Inverse, stack)
+    }
+
+    /// Out-of-place `1 / N`-scaled inverse transform from `input` into `output`.
+    pub fn inverse_normalized_out_of_place(
+        &self,
+        input: &[Complex<F>],
+        output: &mut [Complex<F>],
+        stack: &mut MemStack,
+    ) -> Result<(), FftError> {
+        self.process_out_of_place_with_stack(input, output, Direction::Inverse, stack)?;
+
+        let scale = F::from_f64(1.0 / (self.len as f64));
+        for x in output.iter_mut() {
+            *x = Complex::new(x.re * scale, x.im * scale);
+        }
+
+        Ok(())
+    }
+
+    /// Out-of-place transform in `direction` from `input` into `output`.
+    pub fn process_out_of_place_with_stack(
+        &self,
+        input: &[Complex<F>],
+        output: &mut [Complex<F>],
+        direction: Direction,
+        stack: &mut MemStack,
+    ) -> Result<(), FftError> {
+        if input.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: input.len(),
+            });
+        }
+
+        if output.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: output.len(),
+            });
+        }
+
+        check_stack(stack, self.scratch_req())?;
+
+        let inverse = direction == Direction::Inverse;
+
+        match &self.kind {
+            PlanKind::Stockham(stages) => {
+                let (scratch, _) = stack.make_uninit::<Complex<F>>(self.len);
+                run_stockham_out_of_place(stages, input, output, scratch, inverse);
+                Ok(())
+            }
+
+            PlanKind::FourStep(fs) => {
+                let trans_elems = fs.n2 * padded_trans_stride(fs.n1);
+                let (scratch_uninit, rest) = stack.make_uninit::<Complex<F>>(trans_elems);
+
+                transpose_strided_uninit(
+                    input,
+                    fs.n2,
+                    scratch_uninit,
+                    padded_trans_stride(fs.n1),
+                    fs.n1,
+                    fs.n2,
+                );
+                run_four_step_after_step1(fs, scratch_uninit, output, direction, None, rest);
+                Ok(())
+            }
+
+            PlanKind::Rader(r) => {
+                run_rader_out_of_place(r, input, output, inverse, stack);
+                Ok(())
+            }
+
+            PlanKind::Bluestein(b) => {
+                run_bluestein_out_of_place(b, input, output, inverse, stack);
+                Ok(())
+            }
+
+            _ => {
+                output.copy_from_slice(input);
+                self.process_unchecked(output, direction, stack);
+                Ok(())
+            }
+        }
+    }
+}
+
+#[inline]
+fn run_stage<F: Float>(
+    stage: &StockhamStage<F>,
+    src: &[Complex<F>],
+    dst: &mut [MaybeUninit<Complex<F>>],
+    inverse: bool,
+) {
+    let tw = &stage.twiddles;
+
+    match stage.radix {
+        Radix::R2 => kernels::stage_radix2(src, dst, stage.m, stage.q, tw, inverse),
+        Radix::R3 => kernels::stage_radix3(src, dst, stage.m, stage.q, tw, inverse),
+        Radix::R4 => kernels::stage_radix4(src, dst, stage.m, stage.q, tw, inverse),
+        Radix::R5 => kernels::stage_radix5(src, dst, stage.m, stage.q, tw, inverse),
+        Radix::R7 => kernels::stage_radix7(src, dst, stage.m, stage.q, tw, inverse),
+        Radix::R8 => kernels::stage_radix8(src, dst, stage.m, stage.q, tw, inverse),
+    }
+}
+
+fn run_rader_out_of_place<F: Float>(
+    r: &RaderData<F>,
+    input: &[Complex<F>],
+    output: &mut [Complex<F>],
+    inverse: bool,
+    stack: &mut MemStack,
+) {
+    let m = r.in_perm.len();
+    let x0 = input[0];
+    let mut sum = x0;
+
+    let (mut a, rest) = stack.make_with(m, |q| {
+        let v = input[r.in_perm[q]];
+        sum += v;
+        v
+    });
+
+    r.inner.process_unchecked(&mut a, Direction::Forward, rest);
+
+    let kernel = if inverse {
+        &r.kernel_inv
+    } else {
+        &r.kernel_fwd
+    };
+    kernels::cmul_slice_dir(&mut a, kernel, false);
+
+    r.inner.process_unchecked(&mut a, Direction::Inverse, rest);
+
+    output[0] = sum;
+    for (r_idx, &val) in a.iter().enumerate() {
+        output[r.out_perm[r_idx]] = x0 + val;
+    }
+}
+
+fn run_rader_in_place<F: Float>(
+    r: &RaderData<F>,
+    buffer: &mut [Complex<F>],
+    inverse: bool,
+    stack: &mut MemStack,
+) {
+    let m = r.in_perm.len();
+    let x0 = buffer[0];
+    let mut sum = x0;
+
+    let (mut a, rest) = stack.make_with(m, |q| {
+        let v = buffer[r.in_perm[q]];
+        sum += v;
+        v
+    });
+
+    r.inner.process_unchecked(&mut a, Direction::Forward, rest);
+
+    let kernel = if inverse {
+        &r.kernel_inv
+    } else {
+        &r.kernel_fwd
+    };
+    kernels::cmul_slice_dir(&mut a, kernel, false);
+
+    r.inner.process_unchecked(&mut a, Direction::Inverse, rest);
+
+    buffer[0] = sum;
+    for (r_idx, &val) in a.iter().enumerate() {
+        buffer[r.out_perm[r_idx]] = x0 + val;
+    }
+}
+
+fn run_bluestein_out_of_place<F: Float>(
+    b: &BluesteinData<F>,
+    input: &[Complex<F>],
+    output: &mut [Complex<F>],
+    inverse: bool,
+    stack: &mut MemStack,
+) {
+    let len = b.chirp.len();
+    let (padded_uninit, rest) = stack.make_uninit::<Complex<F>>(b.fft_len);
+    let zero = Complex::new(F::ZERO, F::ZERO);
+
+    if inverse {
+        for ((dst, &src), &w) in padded_uninit[..len]
+            .iter_mut()
+            .zip(input.iter())
+            .zip(b.chirp.iter())
+        {
+            dst.write(kernels::portable::cmul(src.conj(), w));
+        }
+    } else {
+        for ((dst, &src), &w) in padded_uninit[..len]
+            .iter_mut()
+            .zip(input.iter())
+            .zip(b.chirp.iter())
+        {
+            dst.write(kernels::portable::cmul(src, w));
+        }
+    }
+
+    for dst in &mut padded_uninit[len..] {
+        dst.write(zero);
+    }
+
+    // SAFETY: every element of `padded_uninit` was initialized above.
+    let padded = unsafe { assume_init_slice_mut(padded_uninit) };
+    b.inner.process_unchecked(padded, Direction::Forward, rest);
+    kernels::cmul_slice_dir(padded, &b.kernel_fft_scaled, false);
+    b.inner.process_unchecked(padded, Direction::Inverse, rest);
+
+    if inverse {
+        for ((dst, &conv), &w) in output.iter_mut().zip(padded.iter()).zip(b.chirp.iter()) {
+            *dst = kernels::portable::cmul(conv, w).conj();
+        }
+    } else {
+        for ((dst, &conv), &w) in output.iter_mut().zip(padded.iter()).zip(b.chirp.iter()) {
+            *dst = kernels::portable::cmul(conv, w);
+        }
+    }
+}
+
+fn run_bluestein_in_place<F: Float>(
+    b: &BluesteinData<F>,
+    buffer: &mut [Complex<F>],
+    inverse: bool,
+    stack: &mut MemStack,
+) {
+    let len = b.chirp.len();
+    let (padded_uninit, rest) = stack.make_uninit::<Complex<F>>(b.fft_len);
+    let zero = Complex::new(F::ZERO, F::ZERO);
+
+    if inverse {
+        for ((dst, &src), &w) in padded_uninit[..len]
+            .iter_mut()
+            .zip(buffer.iter())
+            .zip(b.chirp.iter())
+        {
+            dst.write(kernels::portable::cmul(src.conj(), w));
+        }
+    } else {
+        for ((dst, &src), &w) in padded_uninit[..len]
+            .iter_mut()
+            .zip(buffer.iter())
+            .zip(b.chirp.iter())
+        {
+            dst.write(kernels::portable::cmul(src, w));
+        }
+    }
+
+    for dst in &mut padded_uninit[len..] {
+        dst.write(zero);
+    }
+
+    // SAFETY: every element of `padded_uninit` was initialized above.
+    let padded = unsafe { assume_init_slice_mut(padded_uninit) };
+    b.inner.process_unchecked(padded, Direction::Forward, rest);
+    kernels::cmul_slice_dir(padded, &b.kernel_fft_scaled, false);
+    b.inner.process_unchecked(padded, Direction::Inverse, rest);
+
+    if inverse {
+        for ((dst, &conv), &w) in buffer.iter_mut().zip(padded.iter()).zip(b.chirp.iter()) {
+            *dst = kernels::portable::cmul(conv, w).conj();
+        }
+    } else {
+        for ((dst, &conv), &w) in buffer.iter_mut().zip(padded.iter()).zip(b.chirp.iter()) {
+            *dst = kernels::portable::cmul(conv, w);
+        }
+    }
+}
+
+/// Complete Bailey 4-step FFT after Step 1 transposed `n1 x n2 -> n2 x padded_s1` into `scratch_uninit`.
+fn run_four_step_after_step1<F: Float>(
+    fs: &FourStepData<F>,
+    scratch_uninit: &mut [MaybeUninit<Complex<F>>],
+    dst: &mut [Complex<F>],
+    direction: Direction,
+    scale: Option<F>,
+    rest: &mut MemStack,
+) {
+    let (n1, n2) = (fs.n1, fs.n2);
+    let padded_s1 = padded_trans_stride(n1);
+    let inverse = direction == Direction::Inverse;
+
+    // 2. Transform `n2` L1-resident rows of length `n1` and fuse SIMD inter-factor twiddles
+    for (i2, row_padded) in scratch_uninit.chunks_exact_mut(padded_s1).enumerate() {
+        // SAFETY: Step 1 initialized `row_padded[..n1]` for every `i2 in 0..n2`.
+        let row = unsafe { assume_init_slice_mut(&mut row_padded[..n1]) };
+        fs.plan1.process_unchecked(row, direction, rest);
+
+        if i2 > 0 {
+            let base = i2 * n1;
+            kernels::cmul_slice_dir(&mut row[1..], &fs.twiddles[base + 1..base + n1], inverse);
+        }
+    }
+
+    // 3. Transpose `n2 x n1 -> n1 x n2` into `dst`
+    // SAFETY: `scratch_uninit[i2 * padded_s1 + k1]` for `i2 < n2, k1 < n1` is initialized.
+    unsafe {
+        transpose_strided_from_uninit(scratch_uninit, padded_s1, dst, n2, n2, n1);
+    }
+
+    // 4. Transform `n1` L1-resident rows of length `n2` (fusing optional `1/N` scale while hot in L1)
+    for row in dst.chunks_exact_mut(n2) {
+        fs.plan2
+            .process_scaled_unchecked(row, direction, scale, rest);
+    }
+
+    // 5. Final transpose `n1 x n2 -> n2 x n1`: zero-copy in-place for square `n1 == n2`!
+    if n1 == n2 {
+        transpose_square_in_place(dst, n1);
+    } else {
+        let total = n1 * n2;
+        transpose_strided_uninit(dst, n2, &mut scratch_uninit[..total], n1, n1, n2);
+
+        // SAFETY: `transpose_strided_uninit` initialized all `total` elements.
+        let scratch = unsafe { assume_init_slice_mut(&mut scratch_uninit[..total]) };
+        dst.copy_from_slice(scratch);
+    }
+}
+
+fn run_stockham_in_place<F: Float>(
+    stages: &[StockhamStage<F>],
+    buffer: &mut [Complex<F>],
+    scratch_uninit: &mut [MaybeUninit<Complex<F>>],
+    inverse: bool,
+) {
+    debug_assert!(!stages.is_empty());
+
+    run_stage(&stages[0], buffer, scratch_uninit, inverse);
+
+    // SAFETY: `run_stage` initializes all `n` elements of `scratch_uninit`.
+    let scratch = unsafe { assume_init_slice_mut(scratch_uninit) };
+
+    let mut in_buffer = false;
+    for stage in &stages[1..] {
+        if in_buffer {
+            // SAFETY: `run_stage` only writes initialized values into `dst`.
+            let dst = unsafe { as_uninit_slice_mut(scratch) };
+            run_stage(stage, buffer, dst, inverse);
+        } else {
+            // SAFETY: `run_stage` only writes initialized values into `dst`.
+            let dst = unsafe { as_uninit_slice_mut(buffer) };
+            run_stage(stage, scratch, dst, inverse);
+        }
+        in_buffer = !in_buffer;
+    }
+
+    if !in_buffer {
+        buffer.copy_from_slice(scratch);
+    }
+}
+
+fn run_stockham_out_of_place<F: Float>(
+    stages: &[StockhamStage<F>],
+    input: &[Complex<F>],
+    output: &mut [Complex<F>],
+    scratch_uninit: &mut [MaybeUninit<Complex<F>>],
+    inverse: bool,
+) {
+    debug_assert!(!stages.is_empty());
+
+    if stages.len().is_multiple_of(2) {
+        // Even number of stages: input -> scratch -> output -> ... -> output (zero copies).
+        run_stage(&stages[0], input, scratch_uninit, inverse);
+
+        // SAFETY: `run_stage` initialized all elements of `scratch_uninit`.
+        let scratch = unsafe { assume_init_slice_mut(scratch_uninit) };
+
+        let mut in_output = false;
+        for stage in &stages[1..] {
+            if in_output {
+                // SAFETY: `run_stage` only writes initialized values.
+                let dst = unsafe { as_uninit_slice_mut(scratch) };
+                run_stage(stage, output, dst, inverse);
+            } else {
+                // SAFETY: `run_stage` only writes initialized values.
+                let dst = unsafe { as_uninit_slice_mut(output) };
+                run_stage(stage, scratch, dst, inverse);
+            }
+            in_output = !in_output;
+        }
+
+        debug_assert!(in_output);
+    } else {
+        // Odd number of stages: input -> output -> scratch -> ... -> output (zero copies).
+        // SAFETY: `run_stage` only writes initialized values into `output`.
+        run_stage(
+            &stages[0],
+            input,
+            unsafe { as_uninit_slice_mut(output) },
+            inverse,
+        );
+
+        if stages.len() == 1 {
+            return;
+        }
+
+        run_stage(&stages[1], output, scratch_uninit, inverse);
+
+        // SAFETY: `run_stage` initialized all elements of `scratch_uninit`.
+        let scratch = unsafe { assume_init_slice_mut(scratch_uninit) };
+
+        let mut in_output = false;
+        for stage in &stages[2..] {
+            if in_output {
+                // SAFETY: `run_stage` only writes initialized values.
+                let dst = unsafe { as_uninit_slice_mut(scratch) };
+                run_stage(stage, output, dst, inverse);
+            } else {
+                // SAFETY: `run_stage` only writes initialized values.
+                let dst = unsafe { as_uninit_slice_mut(output) };
+                run_stage(stage, scratch, dst, inverse);
+            }
+            in_output = !in_output;
+        }
+
+        debug_assert!(in_output);
+    }
+}

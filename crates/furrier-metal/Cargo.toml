@@ -1,0 +1,21 @@
+[package]
+repository.workspace = true
+name = "furrier-metal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+categories.workspace = true
+readme = "README.md"
+keywords = ["fft", "metal", "gpu", "apple-silicon", "dsp"]
+description = "Apple Silicon Metal GPU FP32 and double-single (f64) 1D, batched, real, and 2D FFT plans"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+broomstick-core.workspace = true
+broomstick-complex.workspace = true
+furrier-core.workspace = true
+gemmstone-metal.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/checkout-siblings
+        with:
+          broomstick-ref: ${{ vars.BROOMSTICK_REF }}
+          gemmstone-ref: ${{ vars.GEMMSTONE_REF }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: python3 -m unittest discover -s scripts
+      - name: Check formatting of all furrier workspace crates
+        run: >
+          cargo fmt --check
+          -p furrier
+          -p furrier-core
+          -p furrier-spectral
+          -p furrier-parallel
+          -p furrier-metal
+      - name: Run clippy with warnings denied
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Run workspace tests (default features)
+        run: cargo test --workspace
+      - name: Run workspace tests (no default features)
+        run: cargo test --workspace --no-default-features
+      - name: Run workspace tests (all features)
+        run: cargo test --workspace --all-features
+      - name: Test Metal disable fallback via GEMMSTONE_DISABLE_METAL=1
+        env:
+          GEMMSTONE_DISABLE_METAL: "1"
+        run: cargo test -p furrier-metal --all-features
+      - name: Test Apple Silicon Metal GPU under MTL_DEBUG_LAYER=1
+        if: runner.os == 'macOS'
+        env:
+          MTL_DEBUG_LAYER: "1"
+        run: cargo test -p furrier-metal --all-features
+      - name: Test individual facade features and combinations
+        run: |
+          cargo check -p furrier --all-targets --no-default-features
+          for features in simd spectral parallel metal serde simd,spectral parallel,spectral parallel,serde spectral,serde full full,serde; do
+            cargo test -p furrier --no-default-features --features "$features"
+          done
+      - name: Verify zero-warning rustdoc
+        env:
+          RUSTDOCFLAGS: "-D warnings -D missing-docs"
+        run: cargo doc --no-deps --workspace --all-features
+
+  miri:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/checkout-siblings
+        with:
+          broomstick-ref: ${{ vars.BROOMSTICK_REF }}
+          gemmstone-ref: ${{ vars.GEMMSTONE_REF }}
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - name: Run Miri on core and parallel crates
+        run: |
+          cargo +nightly miri test -p furrier-core --no-default-features
+          cargo +nightly miri test -p furrier-parallel --no-default-features
+
+  msrv:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/checkout-siblings
+        with:
+          broomstick-ref: ${{ vars.BROOMSTICK_REF }}
+          gemmstone-ref: ${{ vars.GEMMSTONE_REF }}
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: cargo +1.100.1 check --workspace --all-targets --all-features
+      - run: cargo +1.100.1 test --workspace --all-features

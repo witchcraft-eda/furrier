@@ -1,0 +1,27 @@
+[package]
+repository.workspace = true
+name = "furrier-parallel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+categories.workspace = true
+readme = "README.md"
+keywords = ["fft", "parallel", "multithreaded", "dsp", "spectral"]
+description = "Parallel 1D, batched, 2D, 3D, and Welch FFT transforms with FftExecutor on gemmstone-scheduler"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["spectral"]
+spectral = ["dep:furrier-spectral", "dep:broomstick-sum"]
+
+[dependencies]
+broomstick-core.workspace = true
+broomstick-complex.workspace = true
+broomstick-sum = { workspace = true, optional = true }
+furrier-core.workspace = true
+furrier-spectral = { workspace = true, optional = true }
+gemmstone-scheduler.workspace = true
+thiserror.workspace = true
