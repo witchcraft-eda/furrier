@@ -5,6 +5,7 @@
 //! AMD HIP/ROCm GPU FFT and spectral DSP plans atop Layer-0 [`cauldrun_hip`] (zero `gemmstone*`
 //! dependencies and zero build-time `hipcc` / ROCm C++ SDK dependencies).
 
+mod apft;
 mod convolve;
 mod hip_src;
 mod kernels;
@@ -25,8 +26,9 @@ pub use cauldrun_hip::{
     hip_disabled_by_env,
 };
 
+pub use apft::HipApftPlan;
 pub use convolve::HipConvolver;
-pub use nufft::{HipNufftPlan1D, HipNufftPlan2D};
+pub use nufft::{HipNufftPlan1D, HipNufftPlan2D, HipNufftPlan3D};
 pub use plan1d::HipFftPlan;
 pub use plan2d::{HipFftPlan2D, HipRfftPlan2D};
 pub use plan3d::{HipFftPlan3D, HipRfftPlan3D};

@@ -5,10 +5,11 @@
 use std::fmt;
 
 use broomstick_complex::Complex;
-use cauldrun_hip::{HipContext, HipError};
+use cauldrun_hip::{HipBuffer, HipContext, HipError, HipFlight};
 use furrier_core::{Direction, FftError, Normalization};
 
 use crate::HipFftError;
+use crate::kernels::GpuPrecision;
 use crate::plan1d::{HipFftPlan, SUB_BUFFER_ALIGN, checked_align_up, encode_transpose, to_u32};
 use crate::rfft::HipRfftPlan;
 use crate::scalar::{HipFftPrecision, HipScalar};
@@ -119,7 +120,12 @@ impl<S: HipScalar> HipFftPlan3D<S> {
         self.plan_z.context()
     }
 
-    fn checked_scratch_bytes(&self, batch: usize) -> Result<usize, HipFftError> {
+    #[inline]
+    pub(crate) fn gpu_precision(&self) -> GpuPrecision {
+        self.plan_z.gpu_precision()
+    }
+
+    pub(crate) fn checked_scratch_bytes(&self, batch: usize) -> Result<usize, HipFftError> {
         if batch == 0 {
             return Ok(0);
         }
@@ -151,6 +157,124 @@ impl<S: HipScalar> HipFftPlan3D<S> {
             .ok_or(FftError::SizeOverflow.into())
     }
 
+    /// Encode in-place 3D FFT passes on device buffer `dev` at byte offset `dev_off` using
+    /// `scratch` at `scratch_off` inside an existing [`HipFlight`].
+    ///
+    /// # Safety
+    /// `dev` must hold `batch * self.len()` complex elements at `dev_off`, `scratch` must hold
+    /// `self.checked_scratch_bytes(batch)` bytes at `scratch_off`, both disjoint and alive until
+    /// `flight.synchronize()`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn encode_passes(
+        &self,
+        flight: &HipFlight,
+        dev: &HipBuffer,
+        dev_off: usize,
+        scratch: &HipBuffer,
+        scratch_off: usize,
+        batch: usize,
+        inverse: bool,
+        scale: f64,
+    ) -> Result<(), HipFftError> {
+        let prec = self.plan_z.gpu_precision();
+        let kernels = self.plan_z.kernels();
+        let data_bytes = batch
+            .checked_mul(self.len())
+            .and_then(|v| v.checked_mul(prec.complex_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+        let vol_span =
+            checked_align_up(data_bytes, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
+        let inner_off = scratch_off
+            .checked_add(vol_span)
+            .ok_or(FftError::SizeOverflow)?;
+
+        let b_nx = batch.checked_mul(self.nx).ok_or(FftError::SizeOverflow)?;
+        let ny_nz = self.ny.checked_mul(self.nz).ok_or(FftError::SizeOverflow)?;
+        let bx = batch.checked_mul(ny_nz).ok_or(FftError::SizeOverflow)?;
+        let by = b_nx.checked_mul(self.nz).ok_or(FftError::SizeOverflow)?;
+        let bz = b_nx.checked_mul(self.ny).ok_or(FftError::SizeOverflow)?;
+
+        // SAFETY: Caller guarantees `dev[dev_off..]` and `scratch[scratch_off..]` are disjoint
+        // and sized for `batch` volumes + inner 1D scratch until synchronization.
+        unsafe {
+            self.plan_z.encode_passes(
+                flight,
+                dev,
+                dev_off,
+                Some(scratch),
+                inner_off,
+                bz,
+                inverse,
+                1.0,
+            )?;
+            encode_transpose(
+                flight,
+                kernels,
+                dev,
+                dev_off,
+                scratch,
+                scratch_off,
+                self.ny,
+                self.nz,
+                b_nx,
+            )?;
+            self.plan_y.encode_passes(
+                flight,
+                scratch,
+                scratch_off,
+                Some(scratch),
+                inner_off,
+                by,
+                inverse,
+                1.0,
+            )?;
+            encode_transpose(
+                flight,
+                kernels,
+                scratch,
+                scratch_off,
+                dev,
+                dev_off,
+                self.nx,
+                ny_nz,
+                batch,
+            )?;
+            self.plan_x.encode_passes(
+                flight,
+                dev,
+                dev_off,
+                Some(scratch),
+                inner_off,
+                bx,
+                inverse,
+                scale,
+            )?;
+            encode_transpose(
+                flight,
+                kernels,
+                dev,
+                dev_off,
+                scratch,
+                scratch_off,
+                ny_nz,
+                self.nx,
+                batch,
+            )?;
+            encode_transpose(
+                flight,
+                kernels,
+                scratch,
+                scratch_off,
+                dev,
+                dev_off,
+                self.nz,
+                self.ny,
+                b_nx,
+            )?;
+        }
+        Ok(())
+    }
+
     fn execute_batch_internal(
         &self,
         data: &mut [Complex<S>],
@@ -176,63 +300,21 @@ impl<S: HipScalar> HipFftPlan3D<S> {
             _ => 1.0,
         };
         let prec = self.plan_z.gpu_precision();
-        let kernels = self.plan_z.kernels();
         let data_bytes = data
             .len()
             .checked_mul(prec.complex_bytes())
             .ok_or(FftError::SizeOverflow)?;
-        let vol_span =
-            checked_align_up(data_bytes, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
         let scratch_bytes = self.checked_scratch_bytes(batch)?;
 
         let (flight, pin, dev, scratch) = ws.acquire_inplace(data_bytes, scratch_bytes)?;
         let scratch = scratch.expect("3D FFT always requests transpose scratch");
         S::pack_complex_pinned(prec, data, pin);
 
-        let b_nx = batch.checked_mul(self.nx).ok_or(FftError::SizeOverflow)?;
-        let ny_nz = self.ny.checked_mul(self.nz).ok_or(FftError::SizeOverflow)?;
-        let bx = batch.checked_mul(ny_nz).ok_or(FftError::SizeOverflow)?;
-        let by = b_nx.checked_mul(self.nz).ok_or(FftError::SizeOverflow)?;
-        let bz = b_nx.checked_mul(self.ny).ok_or(FftError::SizeOverflow)?;
-
         flight.record_start()?;
-        // SAFETY: `scratch[0..vol_span]` and `scratch[vol_span..]` are disjoint from `dev` and
-        // from each other; all buffers remain alive until `flight.synchronize()`.
+        // SAFETY: `scratch` and `dev` are disjoint pooled allocations alive until synchronization.
         unsafe {
             flight.upload_async(pin, dev, data_bytes)?;
-            // 1. Z-axis FFT: (x, y, z) -> (x, y, kz)
-            self.plan_z
-                .encode_passes(flight, dev, 0, Some(scratch), vol_span, bz, inverse, 1.0)?;
-            // 2. Transpose (ny, nz) per (b, x): dev -> scratch: (x, kz, y)
-            encode_transpose(flight, kernels, dev, 0, scratch, 0, self.ny, self.nz, b_nx)?;
-            // 3. Y-axis FFT on scratch: (x, kz, y) -> (x, kz, ky)
-            self.plan_y.encode_passes(
-                flight,
-                scratch,
-                0,
-                Some(scratch),
-                vol_span,
-                by,
-                inverse,
-                1.0,
-            )?;
-            // 4. Transpose (nx, nz*ny) per b: scratch -> dev: (kz, ky, x)
-            encode_transpose(flight, kernels, scratch, 0, dev, 0, self.nx, ny_nz, batch)?;
-            // 5. X-axis FFT on dev (folding scale): (kz, ky, x) -> (kz, ky, kx)
-            self.plan_x.encode_passes(
-                flight,
-                dev,
-                0,
-                Some(scratch),
-                vol_span,
-                bx,
-                inverse,
-                scale,
-            )?;
-            // 6. Transpose (nz*ny, nx) per b: dev -> scratch: (kx, kz, ky)
-            encode_transpose(flight, kernels, dev, 0, scratch, 0, ny_nz, self.nx, batch)?;
-            // 7. Transpose (nz, ny) per (b, kx): scratch -> dev: (kx, ky, kz)
-            encode_transpose(flight, kernels, scratch, 0, dev, 0, self.nz, self.ny, b_nx)?;
+            self.encode_passes(flight, dev, 0, scratch, 0, batch, inverse, scale)?;
             flight.download_async(dev, pin, data_bytes)?;
         }
         flight.record_end()?;

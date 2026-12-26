@@ -163,8 +163,9 @@ pub mod prelude {
 
     #[cfg(feature = "hip")]
     pub use crate::hip::{
-        HipContext, HipConvolver, HipFftError, HipFftPlan, HipFftPlan2D, HipFftPlan3D,
-        HipFftPrecision, HipNufftPlan1D, HipNufftPlan2D, HipRfftPlan, HipRfftPlan2D, HipRfftPlan3D,
-        HipScalar, HipStftPlan, HipTorusPlan, HipTorusPlanNd, HipWelchPlan, HipWorkspace,
+        HipApftPlan, HipContext, HipConvolver, HipFftError, HipFftPlan, HipFftPlan2D, HipFftPlan3D,
+        HipFftPrecision, HipNufftPlan1D, HipNufftPlan2D, HipNufftPlan3D, HipRfftPlan,
+        HipRfftPlan2D, HipRfftPlan3D, HipScalar, HipStftPlan, HipTorusPlan, HipTorusPlanNd,
+        HipWelchPlan, HipWorkspace,
     };
 }

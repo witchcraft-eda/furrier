@@ -202,6 +202,40 @@ pub(crate) struct NufftInterp2dParams {
     pub beta: f64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NufftDeconv3dParams {
+    pub m1: u32,
+    pub m2: u32,
+    pub m3: u32,
+    pub g1: u32,
+    pub g2: u32,
+    pub g3: u32,
+    pub sign_pos: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NufftInterp3dParams {
+    pub n_pts: u32,
+    pub g1: u32,
+    pub g2: u32,
+    pub g3: u32,
+    pub width: u32,
+    pub _pad: u32,
+    pub beta: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ApftBatchParams {
+    pub num_samples: u32,
+    pub num_tones: u32,
+    pub num_dof: u32,
+    pub batch: u32,
+}
+
 // SAFETY: All parameter structs above are `#[repr(C)]`, `Copy`, and contain only `u32`/`f32`/`f64`
 // scalars and arrays matching the exact HIP C++ struct definitions in `hip_src.rs`.
 unsafe impl HipPod for LdsMixedParams {}
@@ -218,6 +252,9 @@ unsafe impl HipPod for NufftDeconvParams {}
 unsafe impl HipPod for NufftDeconv2dParams {}
 unsafe impl HipPod for NufftInterp1dParams {}
 unsafe impl HipPod for NufftInterp2dParams {}
+unsafe impl HipPod for NufftDeconv3dParams {}
+unsafe impl HipPod for NufftInterp3dParams {}
+unsafe impl HipPod for ApftBatchParams {}
 
 /// Compiled HIP pipeline bundle for one precision (`FP32`, `ds_float2`, or native `FP64`).
 pub(crate) struct PrecisionKernels {
@@ -249,6 +286,11 @@ pub(crate) struct PrecisionKernels {
     pub nufft_deconvolve_2d: Arc<HipPipeline>,
     pub nufft_pad_deconvolve_2d: Arc<HipPipeline>,
     pub nufft_interp_2d: Arc<HipPipeline>,
+    pub nufft_deconvolve_3d: Arc<HipPipeline>,
+    pub nufft_pad_deconvolve_3d: Arc<HipPipeline>,
+    pub nufft_interp_3d: Arc<HipPipeline>,
+    pub apft_inverse_batch: Arc<HipPipeline>,
+    pub apft_forward_batch: Arc<HipPipeline>,
 }
 
 static KERNELS_F32: OnceLock<Result<PrecisionKernels, HipError>> = OnceLock::new();
@@ -316,6 +358,11 @@ impl PrecisionKernels {
             "nufft_deconvolve_2d",
             "nufft_pad_deconvolve_2d",
             "nufft_interp_2d",
+            "nufft_deconvolve_3d",
+            "nufft_pad_deconvolve_3d",
+            "nufft_interp_3d",
+            "apft_inverse_batch",
+            "apft_forward_batch",
         ];
         let mut iter = ctx
             .compile_module_kernels(label, &src, &names, &opts)?
@@ -350,6 +397,11 @@ impl PrecisionKernels {
             nufft_deconvolve_2d: iter.next().expect("nufft_deconvolve_2d"),
             nufft_pad_deconvolve_2d: iter.next().expect("nufft_pad_deconvolve_2d"),
             nufft_interp_2d: iter.next().expect("nufft_interp_2d"),
+            nufft_deconvolve_3d: iter.next().expect("nufft_deconvolve_3d"),
+            nufft_pad_deconvolve_3d: iter.next().expect("nufft_pad_deconvolve_3d"),
+            nufft_interp_3d: iter.next().expect("nufft_interp_3d"),
+            apft_inverse_batch: iter.next().expect("apft_inverse_batch"),
+            apft_forward_batch: iter.next().expect("apft_forward_batch"),
         })
     }
 }

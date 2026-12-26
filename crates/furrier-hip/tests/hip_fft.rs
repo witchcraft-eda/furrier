@@ -1,15 +1,18 @@
 //! Live AMD HIP GPU (`gfx1201`) and `CAULDRUN_DISABLE_HIP=1` verification suite for `furrier-hip`.
 //!
 //! Validates Ergün FFT accuracy, 1D/2D/3D complex & real transforms (`FP32`, ~48-bit `ds_float2`,
-//! and native `FP64`), `HipConvolver`, `HipStftPlan`, `HipWelchPlan`, `HipTorusPlan`/`Nd`, and
-//! `HipNufftPlan1D/2D` against exact CPU reference oracles.
+//! and native `FP64`), `HipConvolver`, `HipStftPlan`, `HipWelchPlan`, `HipTorusPlan`/`Nd`,
+//! `HipApftPlan`, and `HipNufftPlan1D/2D/3D` against exact CPU reference oracles.
 
 use broomstick_complex::{Complex32, Complex64};
-use furrier_core::{FftPlan, FftPlan2D, FftPlan3D, RfftPlan, RfftPlan2D, RfftPlan3D};
+use furrier_core::{
+    Direction, FftPlan, FftPlan2D, FftPlan3D, RfftPlan, RfftPlan2D, RfftPlan3D, nufft3d1, nufft3d2,
+};
 use furrier_hip::{
-    HipContext, HipConvolver, HipError, HipFftError, HipFftPlan, HipFftPlan2D, HipFftPlan3D,
-    HipFftPrecision, HipNufftPlan1D, HipNufftPlan2D, HipRfftPlan, HipRfftPlan2D, HipRfftPlan3D,
-    HipStftPlan, HipTorusPlan, HipTorusPlanNd, HipWelchPlan, HipWorkspace, hip_disabled_by_env,
+    HipApftPlan, HipContext, HipConvolver, HipError, HipFftError, HipFftPlan, HipFftPlan2D,
+    HipFftPlan3D, HipFftPrecision, HipNufftPlan1D, HipNufftPlan2D, HipNufftPlan3D, HipRfftPlan,
+    HipRfftPlan2D, HipRfftPlan3D, HipStftPlan, HipTorusPlan, HipTorusPlanNd, HipWelchPlan,
+    HipWorkspace, hip_disabled_by_env,
 };
 use furrier_spectral::{
     ConvolveMode, Detrend, FftConvolver, RealTorusPlan, RealTorusPlanNd, SpectrumScaling,
@@ -638,4 +641,234 @@ fn hip_nufft_1d_and_2d_exact_dft_parity() {
         let e2 = rel_l2_c64(&out_t2, &ref_t2);
         assert!(e2 < 1e-11, "2D NUFFT Type-2 ds sign={sign}: {e2:.3e}");
     }
+}
+
+#[test]
+fn hip_nufft_3d_exact_dft_and_cpu_parity() {
+    let Some(ctx) = require_hip() else {
+        assert!(matches!(
+            HipNufftPlan3D::<f64>::new(8, 8, 8, -1),
+            Err(HipFftError::Hip(HipError::Unavailable))
+        ));
+        return;
+    };
+    let mut ws = HipWorkspace::with_context(ctx).expect("workspace");
+
+    let (m1, m2, m3) = (8usize, 6usize, 7usize);
+    let n_modes = m1 * m2 * m3;
+    let n_pts = 48usize;
+    let x1: Vec<f64> = deterministic_real64(n_pts, 1301)
+        .into_iter()
+        .map(|v| v * std::f64::consts::PI)
+        .collect();
+    let x2: Vec<f64> = deterministic_real64(n_pts, 1302)
+        .into_iter()
+        .map(|v| v * std::f64::consts::PI)
+        .collect();
+    let x3: Vec<f64> = deterministic_real64(n_pts, 1303)
+        .into_iter()
+        .map(|v| v * std::f64::consts::PI)
+        .collect();
+    let c = deterministic_complex64(n_pts, 1304);
+    let modes = deterministic_complex64(n_modes, 1305);
+    let h1 = (m1 / 2) as isize;
+    let h2 = (m2 / 2) as isize;
+    let h3 = (m3 / 2) as isize;
+
+    for sign in [-1, 1] {
+        let mut ref_t1 = vec![Complex64::new(0.0, 0.0); n_modes];
+        for i1 in 0..m1 {
+            let k1 = ((i1 as isize) - h1) as f64;
+            for i2 in 0..m2 {
+                let k2 = ((i2 as isize) - h2) as f64;
+                for i3 in 0..m3 {
+                    let k3 = ((i3 as isize) - h3) as f64;
+                    let mut acc = Complex64::new(0.0, 0.0);
+                    for j in 0..n_pts {
+                        let (s, cs) =
+                            ((sign as f64) * (k1 * x1[j] + k2 * x2[j] + k3 * x3[j])).sin_cos();
+                        acc += c[j] * Complex64::new(cs, s);
+                    }
+                    ref_t1[(i1 * m2 + i2) * m3 + i3] = acc;
+                }
+            }
+        }
+        let mut ref_t2 = vec![Complex64::new(0.0, 0.0); n_pts];
+        for j in 0..n_pts {
+            let mut acc = Complex64::new(0.0, 0.0);
+            for i1 in 0..m1 {
+                let k1 = ((i1 as isize) - h1) as f64;
+                for i2 in 0..m2 {
+                    let k2 = ((i2 as isize) - h2) as f64;
+                    for i3 in 0..m3 {
+                        let k3 = ((i3 as isize) - h3) as f64;
+                        let (s, cs) =
+                            ((sign as f64) * (k1 * x1[j] + k2 * x2[j] + k3 * x3[j])).sin_cos();
+                        acc += modes[(i1 * m2 + i2) * m3 + i3] * Complex64::new(cs, s);
+                    }
+                }
+            }
+            ref_t2[j] = acc;
+        }
+
+        let plan3d = HipNufftPlan3D::<f64>::new(m1, m2, m3, sign).unwrap();
+        let mut out_t1 = vec![Complex64::new(0.0, 0.0); n_modes];
+        plan3d
+            .type1_with(&x1, &x2, &x3, &c, &mut out_t1, &mut ws)
+            .unwrap();
+        let e1 = rel_l2_c64(&out_t1, &ref_t1);
+        assert!(e1 < 1e-11, "3D NUFFT Type-1 ds sign={sign}: {e1:.3e}");
+
+        let mut out_t2 = vec![Complex64::new(0.0, 0.0); n_pts];
+        plan3d
+            .type2_with(&modes, &x1, &x2, &x3, &mut out_t2, &mut ws)
+            .unwrap();
+        let e2 = rel_l2_c64(&out_t2, &ref_t2);
+        assert!(e2 < 1e-11, "3D NUFFT Type-2 ds sign={sign}: {e2:.3e}");
+
+        // Cross-check against furrier-core CPU 3D NUFFT as well.
+        let dir = if sign < 0 {
+            Direction::Forward
+        } else {
+            Direction::Inverse
+        };
+        let cpu_t1 = nufft3d1(&x1, &x2, &x3, &c, m1, m2, m3, dir, 1e-12).unwrap();
+        let cpu_t2 = nufft3d2(&x1, &x2, &x3, &modes, m1, m2, m3, dir, 1e-12).unwrap();
+        assert!(rel_l2_c64(&out_t1, &cpu_t1) < 1e-11);
+        assert!(rel_l2_c64(&out_t2, &cpu_t2) < 1e-11);
+
+        // Native FP32 check
+        let plan3d_f32 = HipNufftPlan3D::<f32>::new(m1, m2, m3, sign).unwrap();
+        let c32: Vec<Complex32> = c
+            .iter()
+            .map(|z| Complex32::new(z.re as f32, z.im as f32))
+            .collect();
+        let m32: Vec<Complex32> = modes
+            .iter()
+            .map(|z| Complex32::new(z.re as f32, z.im as f32))
+            .collect();
+        let out32_t1 = plan3d_f32.type1(&x1, &x2, &x3, &c32).unwrap();
+        let out32_t2 = plan3d_f32.type2(&m32, &x1, &x2, &x3).unwrap();
+        assert!(rel_l2_c32(&out32_t1, &ref_t1) < 3e-5);
+        assert!(rel_l2_c32(&out32_t2, &ref_t2) < 3e-5);
+    }
+}
+
+#[test]
+fn hip_apft_near_orthogonal_widely_spaced_and_pipelined_parity() {
+    // Widely spaced 3-tone RF mixer spectrum: DC + 1 kHz baseband + 1.0001 MHz IF + 2.412 GHz LO + intermods.
+    let freqs = [
+        0.0_f64,
+        1.0e3,
+        2.0e3,
+        1.000_1e6,
+        1.001_1e6,
+        2.411e9,
+        2.412e9,
+        2.412_001e9,
+        2.413_000_1e9,
+        4.824e9,
+    ];
+    let Some(ctx) = require_hip() else {
+        assert!(matches!(
+            HipApftPlan::<f64>::new(&freqs),
+            Err(HipFftError::Hip(HipError::Unavailable))
+        ));
+        return;
+    };
+
+    let plan = HipApftPlan::<f64>::with_context_and_precision(ctx, &freqs, HipFftPrecision::Auto)
+        .expect("APFT plan");
+    assert_eq!(plan.num_tones(), freqs.len());
+    assert_eq!(plan.num_dof(), 2 * freqs.len() - 1);
+    assert_eq!(plan.num_samples(), plan.num_dof());
+    assert!(
+        plan.condition_number() < 80.0,
+        "APFT basis should be well-conditioned, got {}",
+        plan.condition_number()
+    );
+
+    let mut ws = HipWorkspace::with_context(ctx).expect("workspace");
+    let batch = 24usize;
+    let k = plan.num_tones();
+    let n = plan.num_samples();
+
+    // Generate deterministic single-sided complex spectra (DC strictly real).
+    let mut spec_batch = deterministic_complex64(batch * k, 1401);
+    for b in 0..batch {
+        spec_batch[b * k].im = 0.0;
+    }
+
+    // Exact analytic time-domain reference using cycle-reduced phase.
+    let mut ref_time = vec![0.0_f64; batch * n];
+    for b in 0..batch {
+        for (ti, &t) in plan.sample_times().iter().enumerate() {
+            let mut val = spec_batch[b * k].re;
+            for (fi, &fk) in freqs.iter().enumerate().skip(1) {
+                let cycles = fk * t;
+                let (s, c) = (std::f64::consts::TAU * (cycles - cycles.round())).sin_cos();
+                let ck = spec_batch[b * k + fi];
+                val += 2.0 * (ck.re * c - ck.im * s);
+            }
+            ref_time[b * n + ti] = val;
+        }
+    }
+
+    let mut gpu_time = vec![0.0_f64; batch * n];
+    plan.inverse_real_batch_with(&spec_batch, &mut gpu_time, &mut ws)
+        .unwrap();
+    let inv_err = rel_l2_f64(&gpu_time, &ref_time);
+    assert!(
+        inv_err < 1e-13,
+        "HipApftPlan ds_float2 inverse error {inv_err:.3e}"
+    );
+
+    let mut gpu_spec = vec![Complex64::new(0.0, 0.0); batch * k];
+    plan.forward_real_batch_with(&gpu_time, &mut gpu_spec, &mut ws)
+        .unwrap();
+    let fwd_err = rel_l2_c64(&gpu_spec, &spec_batch);
+    assert!(
+        fwd_err < 1e-12,
+        "HipApftPlan ds_float2 round-trip error {fwd_err:.3e}"
+    );
+
+    // Verify double-buffered HipFlight pinned-host pipelined paths match bit-close.
+    let mut pipe_time = vec![0.0_f64; batch * n];
+    plan.inverse_real_batch_pipelined(&spec_batch, &mut pipe_time, 7)
+        .unwrap();
+    assert!(rel_l2_f64(&pipe_time, &ref_time) < 1e-13);
+
+    let mut pipe_spec = vec![Complex64::new(0.0, 0.0); batch * k];
+    plan.forward_real_batch_pipelined(&pipe_time, &mut pipe_spec, 7)
+        .unwrap();
+    assert!(rel_l2_c64(&pipe_spec, &spec_batch) < 1e-12);
+
+    // Verify oversampled least-squares APFT (`N = 2 * M`) with custom sample times.
+    let mut over_times = plan.sample_times().to_vec();
+    let base_len = over_times.len();
+    for i in 0..base_len {
+        over_times.push(over_times[i] + 1.37e-7 * ((i + 1) as f64));
+    }
+    let over_plan = HipApftPlan::<f64>::with_context_and_sample_times(
+        ctx,
+        &freqs,
+        &over_times,
+        HipFftPrecision::Auto,
+    )
+    .expect("oversampled APFT plan");
+    assert_eq!(over_plan.num_samples(), 2 * base_len);
+    let s0 = &spec_batch[..k];
+    let t_over = over_plan.inverse_real(s0).unwrap();
+    let s_back = over_plan.forward_real(&t_over).unwrap();
+    assert!(rel_l2_c64(&s_back, s0) < 1e-12);
+
+    // Native FP32 check
+    let plan32 = HipApftPlan::<f32>::new(&freqs).unwrap();
+    let spec32: Vec<Complex32> = s0
+        .iter()
+        .map(|z| Complex32::new(z.re as f32, z.im as f32))
+        .collect();
+    let t32 = plan32.inverse_real(&spec32).unwrap();
+    let s32_back = plan32.forward_real(&t32).unwrap();
+    assert!(rel_l2_c32(&s32_back, s0) < 2e-5);
 }

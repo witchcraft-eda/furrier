@@ -131,6 +131,34 @@ struct NufftInterp2dParams {
     unsigned int width;
     double beta;
 };
+
+struct NufftDeconv3dParams {
+    unsigned int m1;
+    unsigned int m2;
+    unsigned int m3;
+    unsigned int g1;
+    unsigned int g2;
+    unsigned int g3;
+    unsigned int sign_pos;
+    unsigned int _pad;
+};
+
+struct NufftInterp3dParams {
+    unsigned int n_pts;
+    unsigned int g1;
+    unsigned int g2;
+    unsigned int g3;
+    unsigned int width;
+    unsigned int _pad;
+    double beta;
+};
+
+struct ApftBatchParams {
+    unsigned int num_samples;
+    unsigned int num_tones;
+    unsigned int num_dof;
+    unsigned int batch;
+};
 "#;
 
 const PREAMBLE_F32: &str = r#"
@@ -1167,6 +1195,185 @@ extern "C" __global__ void nufft_interp_2d(
         acc = c_add(acc, c_scale(row_acc, r_from_f64(w1)));
     }
     out[j] = acc;
+}
+
+extern "C" __global__ void nufft_deconvolve_3d(
+    const Cplx* grid_fft,
+    const RealT* inv_phi1,
+    const RealT* inv_phi2,
+    const RealT* inv_phi3,
+    Cplx* modes_out,
+    NufftDeconv3dParams p)
+{
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int m23 = p.m2 * p.m3;
+    if (idx >= p.m1 * m23) { return; }
+    unsigned int i1 = idx / m23;
+    unsigned int rem = idx - i1 * m23;
+    unsigned int i2 = rem / p.m3;
+    unsigned int i3 = rem - i2 * p.m3;
+    int k1 = (int)i1 - (int)(p.m1 / 2u);
+    int k2 = (int)i2 - (int)(p.m2 / 2u);
+    int k3 = (int)i3 - (int)(p.m3 / 2u);
+    unsigned int gi1 = (k1 >= 0) ? (unsigned int)k1 : (unsigned int)((int)p.g1 + k1);
+    unsigned int gi2 = (k2 >= 0) ? (unsigned int)k2 : (unsigned int)((int)p.g2 + k2);
+    unsigned int gi3 = (k3 >= 0) ? (unsigned int)k3 : (unsigned int)((int)p.g3 + k3);
+    RealT s = r_mul(r_mul(inv_phi1[i1], inv_phi2[i2]), inv_phi3[i3]);
+    modes_out[idx] = c_scale(grid_fft[(gi1 * p.g2 + gi2) * p.g3 + gi3], s);
+}
+
+extern "C" __global__ void nufft_pad_deconvolve_3d(
+    const Cplx* modes_in,
+    const RealT* inv_phi1,
+    const RealT* inv_phi2,
+    const RealT* inv_phi3,
+    Cplx* grid_out,
+    NufftDeconv3dParams p)
+{
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int m23 = p.m2 * p.m3;
+    if (idx >= p.m1 * m23) { return; }
+    unsigned int i1 = idx / m23;
+    unsigned int rem = idx - i1 * m23;
+    unsigned int i2 = rem / p.m3;
+    unsigned int i3 = rem - i2 * p.m3;
+    int k1 = (int)i1 - (int)(p.m1 / 2u);
+    int k2 = (int)i2 - (int)(p.m2 / 2u);
+    int k3 = (int)i3 - (int)(p.m3 / 2u);
+    unsigned int gi1 = (k1 >= 0) ? (unsigned int)k1 : (unsigned int)((int)p.g1 + k1);
+    unsigned int gi2 = (k2 >= 0) ? (unsigned int)k2 : (unsigned int)((int)p.g2 + k2);
+    unsigned int gi3 = (k3 >= 0) ? (unsigned int)k3 : (unsigned int)((int)p.g3 + k3);
+    RealT s = r_mul(r_mul(inv_phi1[i1], inv_phi2[i2]), inv_phi3[i3]);
+    grid_out[(gi1 * p.g2 + gi2) * p.g3 + gi3] = c_scale(modes_in[idx], s);
+}
+
+extern "C" __global__ void nufft_interp_3d(
+    const Cplx* grid,
+    const double* x1_coords,
+    const double* x2_coords,
+    const double* x3_coords,
+    Cplx* out,
+    NufftInterp3dParams p)
+{
+    unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= p.n_pts) { return; }
+    const double TWO_PI = 6.28318530717958647692528676655900577;
+    double u1 = x1_coords[j] * ((double)p.g1 / TWO_PI);
+    double u2 = x2_coords[j] * ((double)p.g2 / TWO_PI);
+    double u3 = x3_coords[j] * ((double)p.g3 / TWO_PI);
+    u1 = u1 - floor(u1 / (double)p.g1) * (double)p.g1;
+    u2 = u2 - floor(u2 / (double)p.g2) * (double)p.g2;
+    u3 = u3 - floor(u3 / (double)p.g3) * (double)p.g3;
+    int half_w = (int)(p.width / 2u);
+    int i1_0 = (int)floor(u1) - half_w + 1;
+    int i2_0 = (int)floor(u2) - half_w + 1;
+    int i3_0 = (int)floor(u3) - half_w + 1;
+    double inv_hw = 2.0 / (double)p.width;
+
+    double w1_arr[16];
+    double w2_arr[16];
+    double w3_arr[16];
+    int idx1_arr[16];
+    int idx2_arr[16];
+    int idx3_arr[16];
+    for (unsigned int t = 0u; t < p.width; ++t) {
+        int g1i = i1_0 + (int)t;
+        double z1 = ((double)g1i - u1) * inv_hw;
+        double a1 = 1.0 - z1 * z1;
+        w1_arr[t] = (a1 > 0.0) ? exp(p.beta * (sqrt(a1) - 1.0)) : 0.0;
+        int w1m = g1i % (int)p.g1;
+        idx1_arr[t] = (w1m < 0) ? (w1m + (int)p.g1) : w1m;
+
+        int g2i = i2_0 + (int)t;
+        double z2 = ((double)g2i - u2) * inv_hw;
+        double a2 = 1.0 - z2 * z2;
+        w2_arr[t] = (a2 > 0.0) ? exp(p.beta * (sqrt(a2) - 1.0)) : 0.0;
+        int w2m = g2i % (int)p.g2;
+        idx2_arr[t] = (w2m < 0) ? (w2m + (int)p.g2) : w2m;
+
+        int g3i = i3_0 + (int)t;
+        double z3 = ((double)g3i - u3) * inv_hw;
+        double a3 = 1.0 - z3 * z3;
+        w3_arr[t] = (a3 > 0.0) ? exp(p.beta * (sqrt(a3) - 1.0)) : 0.0;
+        int w3m = g3i % (int)p.g3;
+        idx3_arr[t] = (w3m < 0) ? (w3m + (int)p.g3) : w3m;
+    }
+
+    Cplx acc = c_zero();
+    for (unsigned int t1 = 0u; t1 < p.width; ++t1) {
+        double w1 = w1_arr[t1];
+        if (w1 == 0.0) { continue; }
+        unsigned int plane_off = (unsigned int)idx1_arr[t1] * p.g2;
+        Cplx plane_acc = c_zero();
+        for (unsigned int t2 = 0u; t2 < p.width; ++t2) {
+            double w2 = w2_arr[t2];
+            if (w2 == 0.0) { continue; }
+            unsigned int row_off = (plane_off + (unsigned int)idx2_arr[t2]) * p.g3;
+            Cplx row_acc = c_zero();
+            for (unsigned int t3 = 0u; t3 < p.width; ++t3) {
+                double w3 = w3_arr[t3];
+                if (w3 == 0.0) { continue; }
+                row_acc = c_add(row_acc, c_scale(grid[row_off + (unsigned int)idx3_arr[t3]], r_from_f64(w3)));
+            }
+            plane_acc = c_add(plane_acc, c_scale(row_acc, r_from_f64(w2)));
+        }
+        acc = c_add(acc, c_scale(plane_acc, r_from_f64(w1)));
+    }
+    out[j] = acc;
+}
+
+extern "C" __global__ void apft_inverse_batch(
+    const RealT* synth,
+    const Cplx* spec_in,
+    RealT* time_out,
+    ApftBatchParams p)
+{
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.num_samples) { return; }
+    unsigned int b = gid / p.num_samples;
+    unsigned int n = gid - b * p.num_samples;
+    unsigned int row_off = n * p.num_dof;
+    unsigned int spec_off = b * p.num_tones;
+
+    RealT acc = r_mul(synth[row_off], c_re(spec_in[spec_off]));
+    for (unsigned int k = 1u; k < p.num_tones; ++k) {
+        Cplx ck = spec_in[spec_off + k];
+        acc = r_add(acc, r_mul(synth[row_off + 2u * k - 1u], c_re(ck)));
+        acc = r_add(acc, r_mul(synth[row_off + 2u * k], c_im(ck)));
+    }
+    time_out[gid] = acc;
+}
+
+extern "C" __global__ void apft_forward_batch(
+    const RealT* analysis,
+    const RealT* time_in,
+    Cplx* spec_out,
+    ApftBatchParams p)
+{
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.num_tones) { return; }
+    unsigned int b = gid / p.num_tones;
+    unsigned int k = gid - b * p.num_tones;
+    unsigned int time_off = b * p.num_samples;
+
+    if (k == 0u) {
+        RealT acc = r_zero();
+        for (unsigned int n = 0u; n < p.num_samples; ++n) {
+            acc = r_add(acc, r_mul(analysis[n], time_in[time_off + n]));
+        }
+        spec_out[gid] = c_make(acc, r_zero());
+    } else {
+        unsigned int re_row = (2u * k - 1u) * p.num_samples;
+        unsigned int im_row = (2u * k) * p.num_samples;
+        RealT acc_re = r_zero();
+        RealT acc_im = r_zero();
+        for (unsigned int n = 0u; n < p.num_samples; ++n) {
+            RealT xn = time_in[time_off + n];
+            acc_re = r_add(acc_re, r_mul(analysis[re_row + n], xn));
+            acc_im = r_add(acc_im, r_mul(analysis[im_row + n], xn));
+        }
+        spec_out[gid] = c_make(acc_re, acc_im);
+    }
 }
 "#;
 
