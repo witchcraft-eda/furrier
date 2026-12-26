@@ -13,12 +13,14 @@
 extern crate std;
 
 use std::fmt;
+use std::string::ToString;
+use std::time::Instant;
 use std::vec;
 use std::vec::Vec;
 
 use crate::core::{
-    Complex, Direction, FftError, FftPlan, FftWorkspace, Float, Normalization, NufftOptions,
-    NufftPlan1D, RfftPlan,
+    Complex, Direction, FftError, FftPlan, FftPlan2D, FftPlan3D, FftWisdom, FftWorkspace, Float,
+    GpuCrossoverHint, Normalization, NufftOptions, NufftPlan1D, RfftPlan, RfftPlan2D,
 };
 
 #[cfg(feature = "spectral")]
@@ -26,8 +28,8 @@ use crate::core::Complex64;
 
 #[cfg(feature = "spectral")]
 use crate::spectral::{
-    ApftConfig, ApftPlan, Detrend, PsdReport, RealTorusPlanNd, SpectralError, TorusConfigNd,
-    WelchOptions, WelchPlan,
+    ApftConfig, ApftPlan, ConvolveMode, Detrend, FftConvolver, PsdReport, RealTorusPlanNd,
+    SpectralError, TorusConfigNd, WelchOptions, WelchPlan,
 };
 
 #[cfg(all(feature = "spectral", feature = "metal"))]
@@ -35,8 +37,9 @@ use crate::spectral::{SpectrumScaling, SpectrumSides, TorusTruncation};
 
 #[cfg(feature = "parallel")]
 use crate::parallel::{
-    DispatchOptions, HardwareArbiter, ParallelFftError, WorkScheduler, par_fft_batch,
-    par_ifft_normalized_batch, par_irfft_batch, par_nufft_1d_type1, par_nufft_1d_type2,
+    DispatchOptions, HardwareArbiter, ParallelFftError, WorkScheduler, par_fft_2d, par_fft_3d,
+    par_fft_batch, par_ifft_2d_normalized, par_ifft_3d_normalized, par_ifft_normalized_batch,
+    par_irfft_2d, par_irfft_batch, par_nufft_1d_type1, par_nufft_1d_type2, par_rfft_2d,
     par_rfft_batch,
 };
 
@@ -45,15 +48,17 @@ use crate::parallel::{par_torus_nd_fft_batch, par_torus_nd_ifft_batch, par_welch
 
 #[cfg(feature = "metal")]
 use crate::metal::{
-    MetalApftPlan, MetalContext, MetalFftError, MetalFftPlan, MetalNufftPlan1D, MetalRfftPlan,
-    MetalScalar, MetalTorusPlanNd, MetalTorusTruncation, MetalWelchPlan, MetalWorkspace,
-    SharedMetalBuffer, metal_disabled_by_env,
+    MetalApftPlan, MetalContext, MetalConvolver, MetalFftError, MetalFftPlan, MetalFftPlan2D,
+    MetalFftPlan3D, MetalNufftPlan1D, MetalRfftPlan, MetalRfftPlan2D, MetalScalar,
+    MetalTorusPlanNd, MetalTorusTruncation, MetalWelchPlan, MetalWorkspace, SharedMetalBuffer,
+    metal_disabled_by_env,
 };
 
 #[cfg(feature = "hip")]
 use crate::hip::{
-    HipApftPlan, HipBuffer, HipContext, HipFftError, HipFftPlan, HipFftPrecision, HipNufftPlan1D,
-    HipRfftPlan, HipScalar, HipTorusPlanNd, HipWelchPlan, HipWorkspace, hip_disabled_by_env,
+    HipApftPlan, HipBuffer, HipContext, HipConvolver, HipFftError, HipFftPlan, HipFftPlan2D,
+    HipFftPlan3D, HipFftPrecision, HipNufftPlan1D, HipRfftPlan, HipRfftPlan2D, HipScalar,
+    HipTorusPlanNd, HipWelchPlan, HipWorkspace, hip_disabled_by_env,
 };
 
 // ============================================================================
@@ -312,6 +317,133 @@ impl SpectralEngine {
     #[inline]
     pub const fn policy(&self) -> AutoPolicy {
         self.policy
+    }
+
+    /// Configured minimum element count (`len * batch`) for GPU promotion under `Automatic`.
+    #[must_use]
+    #[inline]
+    pub const fn gpu_min_elements(&self) -> usize {
+        self.gpu_min_elements
+    }
+
+    /// Configured minimum element count for multi-core CPU `Parallel` promotion under `Automatic`.
+    #[must_use]
+    #[inline]
+    pub const fn parallel_min_elements(&self) -> usize {
+        self.parallel_min_elements
+    }
+
+    /// Return the active GPU backend label (`"metal"`, `"hip"`, or `"none"`) on this host.
+    #[must_use]
+    pub fn active_gpu_label() -> &'static str {
+        if Self::metal_available() {
+            "metal"
+        } else if Self::hip_available() {
+            "hip"
+        } else {
+            "none"
+        }
+    }
+
+    /// Construct a [`SpectralEngine`] initialized from host-calibrated crossover thresholds
+    /// stored inside `wisdom` (falling back to defaults if no matching hint is present).
+    #[must_use]
+    pub fn from_wisdom(wisdom: &FftWisdom) -> Self {
+        let mut eng = Self::new();
+        if let Some(hint) = wisdom.gpu_crossover()
+            && hint.gpu_backend == Self::active_gpu_label()
+        {
+            eng.gpu_min_elements = hint.gpu_min_elements.max(1);
+            eng.parallel_min_elements = hint.parallel_min_elements.max(1);
+        }
+        eng
+    }
+
+    /// Empirically calibrate CPU-vs-Parallel and CPU-vs-GPU crossover thresholds on the current
+    /// host using representative batched 1D `f32` FFT workloads, persist the resulting
+    /// [`GpuCrossoverHint`] into `wisdom`, and return the calibrated [`SpectralEngine`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError`] if a benchmark plan fails to initialize or execute.
+    pub fn calibrate(wisdom: &mut FftWisdom) -> Result<Self, AutoError> {
+        const FFT_LEN: usize = 1024;
+        const BATCHES: &[usize] = &[2, 4, 8, 16, 32, 64, 128];
+
+        let cpu_eng = Self::with_policy(AutoPolicy::ForceCpu);
+        let par_eng = Self::with_policy(AutoPolicy::ForceParallel);
+        let gpu_label = Self::active_gpu_label();
+        let gpu_eng = match gpu_label {
+            "metal" => Some(Self::with_policy(AutoPolicy::ForceMetal)),
+            "hip" => Some(Self::with_policy(AutoPolicy::ForceHip)),
+            _ => None,
+        };
+
+        let cpu_plan = AutoFftPlan::<f32>::new(FFT_LEN, &cpu_eng)?;
+        let par_plan = if cfg!(feature = "parallel") {
+            Some(AutoFftPlan::<f32>::new(FFT_LEN, &par_eng)?)
+        } else {
+            None
+        };
+        let gpu_plan = match &gpu_eng {
+            Some(eng) => Some(AutoFftPlan::<f32>::new(FFT_LEN, eng)?),
+            None => None,
+        };
+
+        let time_batch = |plan: &AutoFftPlan<f32>, batch: usize| -> Result<u128, AutoError> {
+            let mut buf = vec![Complex::new(0.25_f32, -0.125_f32); batch * FFT_LEN];
+            // Warm-up run
+            plan.forward_batch(&mut buf)?;
+            let t0 = Instant::now();
+            for _ in 0..3 {
+                plan.forward_batch(&mut buf)?;
+            }
+            Ok(t0.elapsed().as_nanos())
+        };
+
+        let mut parallel_min = Self::new().parallel_min_elements;
+        let mut found_par = false;
+        let mut gpu_min = Self::new().gpu_min_elements;
+        let mut found_gpu = false;
+
+        for &batch in BATCHES {
+            let elems = batch * FFT_LEN;
+            let t_cpu = time_batch(&cpu_plan, batch)?;
+            let mut best_cpu = t_cpu;
+
+            if let Some(ref pplan) = par_plan {
+                let t_par = time_batch(pplan, batch)?;
+                if !found_par && t_par < t_cpu {
+                    parallel_min = elems;
+                    found_par = true;
+                }
+                if t_par < best_cpu {
+                    best_cpu = t_par;
+                }
+            }
+
+            if let Some(ref gplan) = gpu_plan {
+                let t_gpu = time_batch(gplan, batch)?;
+                if !found_gpu && t_gpu < best_cpu {
+                    gpu_min = elems;
+                    found_gpu = true;
+                }
+            }
+        }
+
+        if gpu_plan.is_some() && !found_gpu {
+            gpu_min = BATCHES[BATCHES.len() - 1] * FFT_LEN;
+        }
+
+        wisdom.set_gpu_crossover(GpuCrossoverHint {
+            gpu_backend: gpu_label.to_string(),
+            gpu_min_elements: gpu_min,
+            parallel_min_elements: parallel_min,
+        });
+
+        Ok(Self::new()
+            .with_parallel_min_elements(parallel_min)
+            .with_gpu_min_elements(gpu_min))
     }
 
     /// Probe all live, enabled backends available in the current process (respecting
@@ -2439,6 +2571,905 @@ impl<F: AutoScalar> AutoWelchPlan<F> {
             }
             #[cfg(feature = "hip")]
             AutoWelchInner::Hip(p) => Ok(p.welch(samples, sample_rate_hz)?),
+        }
+    }
+}
+
+// ============================================================================
+// AutoFftPlan2D<F>: Backend-neutral 2D Complex FFT
+// ============================================================================
+
+enum AutoFft2dInner<F: AutoScalar> {
+    Cpu(FftPlan2D<F>),
+    #[cfg(feature = "parallel")]
+    Parallel(FftPlan2D<F>, DispatchOptions),
+    #[cfg(feature = "metal")]
+    Metal(MetalFftPlan2D<F>),
+    #[cfg(feature = "hip")]
+    Hip(HipFftPlan2D<F>),
+}
+
+/// Unified backend-neutral 2D complex FFT plan (`FftPlan2D` / `par_fft_2d` /
+/// `MetalFftPlan2D` / `HipFftPlan2D`) with zero-copy GPU [`AutoDeviceBuffer`] execution.
+pub struct AutoFftPlan2D<F: AutoScalar> {
+    rows: usize,
+    cols: usize,
+    backend: AutoBackend,
+    inner: AutoFft2dInner<F>,
+}
+
+impl<F: AutoScalar> fmt::Debug for AutoFftPlan2D<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AutoFftPlan2D")
+            .field("rows", &self.rows)
+            .field("cols", &self.cols)
+            .field("backend", &self.backend)
+            .finish()
+    }
+}
+
+impl<F: AutoScalar> AutoFftPlan2D<F> {
+    /// Construct a 2D complex FFT plan of shape `(rows, cols)` routed by `engine`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError`] if either dimension is zero or the selected backend fails to build.
+    pub fn new(rows: usize, cols: usize, engine: &SpectralEngine) -> Result<Self, AutoError> {
+        let total = rows.checked_mul(cols).ok_or(FftError::SizeOverflow)?;
+        let backend = engine.select_backend(total)?;
+
+        let inner = match backend {
+            AutoBackend::Cpu => AutoFft2dInner::Cpu(FftPlan2D::<F>::new(rows, cols)?),
+            #[cfg(feature = "parallel")]
+            AutoBackend::Parallel => AutoFft2dInner::Parallel(
+                FftPlan2D::<F>::new(rows, cols)?,
+                engine.dispatch_options(),
+            ),
+            #[cfg(not(feature = "parallel"))]
+            AutoBackend::Parallel => unreachable!("validated by select_backend"),
+            #[cfg(feature = "metal")]
+            AutoBackend::Metal => AutoFft2dInner::Metal(MetalFftPlan2D::<F>::new(rows, cols)?),
+            #[cfg(not(feature = "metal"))]
+            AutoBackend::Metal => unreachable!("validated by select_backend"),
+            #[cfg(feature = "hip")]
+            AutoBackend::Hip => AutoFft2dInner::Hip(HipFftPlan2D::<F>::with_precision(
+                rows,
+                cols,
+                HipFftPrecision::Auto,
+            )?),
+            #[cfg(not(feature = "hip"))]
+            AutoBackend::Hip => unreachable!("validated by select_backend"),
+        };
+
+        Ok(Self {
+            rows,
+            cols,
+            backend,
+            inner,
+        })
+    }
+
+    /// Grid dimensions `(rows, cols)`.
+    #[must_use]
+    #[inline]
+    pub const fn shape(&self) -> (usize, usize) {
+        (self.rows, self.cols)
+    }
+
+    /// Active execution backend.
+    #[must_use]
+    #[inline]
+    pub const fn backend(&self) -> AutoBackend {
+        self.backend
+    }
+
+    /// Execute an in-place forward 2D complex FFT on row-major `data` (`rows * cols`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError`] on length mismatch or backend execution failure.
+    pub fn forward_in_place(&self, data: &mut [Complex<F>]) -> Result<(), AutoError> {
+        match &self.inner {
+            AutoFft2dInner::Cpu(p) => {
+                let mut ws = FftWorkspace::new();
+                p.forward_with(data, &mut ws)?;
+                Ok(())
+            }
+            #[cfg(feature = "parallel")]
+            AutoFft2dInner::Parallel(p, opts) => {
+                par_fft_2d(
+                    WorkScheduler::global(),
+                    p,
+                    data,
+                    Direction::Forward,
+                    opts.clone(),
+                )?;
+                Ok(())
+            }
+            #[cfg(feature = "metal")]
+            AutoFft2dInner::Metal(p) => {
+                let mut ws = MetalWorkspace::with_context(p.context());
+                p.forward_in_place_with(data, &mut ws)?;
+                Ok(())
+            }
+            #[cfg(feature = "hip")]
+            AutoFft2dInner::Hip(p) => {
+                let mut ws = HipWorkspace::with_context(p.context())?;
+                p.forward_with(data, &mut ws)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Execute an in-place normalized (`1 / (rows * cols)`) inverse 2D complex FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError`] on length mismatch or backend execution failure.
+    pub fn inverse_normalized_in_place(&self, data: &mut [Complex<F>]) -> Result<(), AutoError> {
+        match &self.inner {
+            AutoFft2dInner::Cpu(p) => {
+                let mut ws = FftWorkspace::new();
+                p.inverse_normalized_with(data, &mut ws)?;
+                Ok(())
+            }
+            #[cfg(feature = "parallel")]
+            AutoFft2dInner::Parallel(p, opts) => {
+                par_ifft_2d_normalized(WorkScheduler::global(), p, data, opts.clone())?;
+                Ok(())
+            }
+            #[cfg(feature = "metal")]
+            AutoFft2dInner::Metal(p) => {
+                let mut ws = MetalWorkspace::with_context(p.context());
+                p.inverse_normalized_in_place_with(data, &mut ws)?;
+                Ok(())
+            }
+            #[cfg(feature = "hip")]
+            AutoFft2dInner::Hip(p) => {
+                let mut ws = HipWorkspace::with_context(p.context())?;
+                p.inverse_normalized_with(data, &mut ws)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Execute `batch` 2D complex FFTs directly in place on a resident GPU [`AutoDeviceBuffer`]
+    /// with zero host copies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError::UnsupportedBackend`] if plan/buffer backends do not match, or the
+    /// underlying GPU error.
+    pub fn process_device(
+        &self,
+        buf: &mut AutoDeviceBuffer,
+        batch: usize,
+        direction: Direction,
+        normalization: Normalization,
+    ) -> Result<(), AutoError> {
+        #[cfg(not(feature = "metal"))]
+        let _ = (batch, direction, normalization);
+
+        match (&self.inner, buf) {
+            #[cfg(feature = "metal")]
+            (AutoFft2dInner::Metal(p), AutoDeviceBuffer::Metal(mbuf)) => {
+                let sb = p.scratch_bytes(batch);
+                let mut scratch = if sb > 0 {
+                    Some(
+                        p.context()
+                            .alloc_shared_bytes(sb)
+                            .map_err(MetalFftError::from)?,
+                    )
+                } else {
+                    None
+                };
+                p.process_shared(mbuf, scratch.as_mut(), batch, direction, normalization)?;
+                Ok(())
+            }
+            _ => Err(AutoError::UnsupportedBackend {
+                message: std::format!(
+                    "AutoFftPlan2D::process_device requires matching GPU plan ({:?}) and GPU buffer",
+                    self.backend
+                ),
+            }),
+        }
+    }
+}
+
+// ============================================================================
+// AutoFftPlan3D<F>: Backend-neutral 3D Complex FFT
+// ============================================================================
+
+enum AutoFft3dInner<F: AutoScalar> {
+    Cpu(FftPlan3D<F>),
+    #[cfg(feature = "parallel")]
+    Parallel(FftPlan3D<F>, DispatchOptions),
+    #[cfg(feature = "metal")]
+    Metal(MetalFftPlan3D<F>),
+    #[cfg(feature = "hip")]
+    Hip(HipFftPlan3D<F>),
+}
+
+/// Unified backend-neutral 3D complex FFT plan (`FftPlan3D` / `par_fft_3d` /
+/// `MetalFftPlan3D` / `HipFftPlan3D`) with zero-copy GPU [`AutoDeviceBuffer`] execution.
+pub struct AutoFftPlan3D<F: AutoScalar> {
+    shape: (usize, usize, usize),
+    backend: AutoBackend,
+    inner: AutoFft3dInner<F>,
+}
+
+impl<F: AutoScalar> fmt::Debug for AutoFftPlan3D<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AutoFftPlan3D")
+            .field("shape", &self.shape)
+            .field("backend", &self.backend)
+            .finish()
+    }
+}
+
+impl<F: AutoScalar> AutoFftPlan3D<F> {
+    /// Construct a 3D complex FFT plan of shape `(d0, d1, d2)` routed by `engine`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError`] if any dimension is zero, total elements overflow, or backend fails.
+    pub fn new(
+        d0: usize,
+        d1: usize,
+        d2: usize,
+        engine: &SpectralEngine,
+    ) -> Result<Self, AutoError> {
+        let total = d0
+            .checked_mul(d1)
+            .and_then(|v| v.checked_mul(d2))
+            .ok_or(FftError::SizeOverflow)?;
+        let backend = engine.select_backend(total)?;
+
+        let inner = match backend {
+            AutoBackend::Cpu => AutoFft3dInner::Cpu(FftPlan3D::<F>::new(d0, d1, d2)?),
+            #[cfg(feature = "parallel")]
+            AutoBackend::Parallel => AutoFft3dInner::Parallel(
+                FftPlan3D::<F>::new(d0, d1, d2)?,
+                engine.dispatch_options(),
+            ),
+            #[cfg(not(feature = "parallel"))]
+            AutoBackend::Parallel => unreachable!("validated by select_backend"),
+            #[cfg(feature = "metal")]
+            AutoBackend::Metal => AutoFft3dInner::Metal(MetalFftPlan3D::<F>::new(d0, d1, d2)?),
+            #[cfg(not(feature = "metal"))]
+            AutoBackend::Metal => unreachable!("validated by select_backend"),
+            #[cfg(feature = "hip")]
+            AutoBackend::Hip => AutoFft3dInner::Hip(HipFftPlan3D::<F>::with_precision(
+                d0,
+                d1,
+                d2,
+                HipFftPrecision::Auto,
+            )?),
+            #[cfg(not(feature = "hip"))]
+            AutoBackend::Hip => unreachable!("validated by select_backend"),
+        };
+
+        Ok(Self {
+            shape: (d0, d1, d2),
+            backend,
+            inner,
+        })
+    }
+
+    /// 3D grid dimensions `(d0, d1, d2)`.
+    #[must_use]
+    #[inline]
+    pub const fn shape(&self) -> (usize, usize, usize) {
+        self.shape
+    }
+
+    /// Active execution backend.
+    #[must_use]
+    #[inline]
+    pub const fn backend(&self) -> AutoBackend {
+        self.backend
+    }
+
+    /// Execute an in-place forward 3D complex FFT on row-major `data` (`d0 * d1 * d2`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError`] on length mismatch or backend execution failure.
+    pub fn forward_in_place(&self, data: &mut [Complex<F>]) -> Result<(), AutoError> {
+        match &self.inner {
+            AutoFft3dInner::Cpu(p) => {
+                let mut ws = FftWorkspace::new();
+                p.forward_with(data, &mut ws)?;
+                Ok(())
+            }
+            #[cfg(feature = "parallel")]
+            AutoFft3dInner::Parallel(p, opts) => {
+                par_fft_3d(
+                    WorkScheduler::global(),
+                    p,
+                    data,
+                    Direction::Forward,
+                    opts.clone(),
+                )?;
+                Ok(())
+            }
+            #[cfg(feature = "metal")]
+            AutoFft3dInner::Metal(p) => {
+                let mut ws = MetalWorkspace::with_context(p.context());
+                p.process_batch_with(
+                    data,
+                    Direction::Forward,
+                    Normalization::Unnormalized,
+                    &mut ws,
+                )?;
+                Ok(())
+            }
+            #[cfg(feature = "hip")]
+            AutoFft3dInner::Hip(p) => {
+                let mut ws = HipWorkspace::with_context(p.context())?;
+                p.forward_with(data, &mut ws)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Execute an in-place normalized (`1 / (d0 * d1 * d2)`) inverse 3D complex FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError`] on length mismatch or backend execution failure.
+    pub fn inverse_normalized_in_place(&self, data: &mut [Complex<F>]) -> Result<(), AutoError> {
+        match &self.inner {
+            AutoFft3dInner::Cpu(p) => {
+                let mut ws = FftWorkspace::new();
+                p.inverse_normalized_with(data, &mut ws)?;
+                Ok(())
+            }
+            #[cfg(feature = "parallel")]
+            AutoFft3dInner::Parallel(p, opts) => {
+                par_ifft_3d_normalized(WorkScheduler::global(), p, data, opts.clone())?;
+                Ok(())
+            }
+            #[cfg(feature = "metal")]
+            AutoFft3dInner::Metal(p) => {
+                let mut ws = MetalWorkspace::with_context(p.context());
+                p.process_batch_with(data, Direction::Inverse, Normalization::Normalized, &mut ws)?;
+                Ok(())
+            }
+            #[cfg(feature = "hip")]
+            AutoFft3dInner::Hip(p) => {
+                let mut ws = HipWorkspace::with_context(p.context())?;
+                p.inverse_normalized_with(data, &mut ws)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Execute `batch` 3D complex FFTs directly in place on a resident GPU [`AutoDeviceBuffer`]
+    /// with zero host copies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError::UnsupportedBackend`] if plan/buffer backends do not match, or the
+    /// underlying GPU error.
+    pub fn process_device(
+        &self,
+        buf: &mut AutoDeviceBuffer,
+        batch: usize,
+        direction: Direction,
+        normalization: Normalization,
+    ) -> Result<(), AutoError> {
+        #[cfg(not(feature = "metal"))]
+        let _ = (batch, direction, normalization);
+
+        match (&self.inner, buf) {
+            #[cfg(feature = "metal")]
+            (AutoFft3dInner::Metal(p), AutoDeviceBuffer::Metal(mbuf)) => {
+                let sb = p.scratch_bytes(batch);
+                let mut scratch = if sb > 0 {
+                    Some(
+                        p.context()
+                            .alloc_shared_bytes(sb)
+                            .map_err(MetalFftError::from)?,
+                    )
+                } else {
+                    None
+                };
+                p.process_shared(mbuf, scratch.as_mut(), batch, direction, normalization)?;
+                Ok(())
+            }
+            _ => Err(AutoError::UnsupportedBackend {
+                message: std::format!(
+                    "AutoFftPlan3D::process_device requires matching GPU plan ({:?}) and GPU buffer",
+                    self.backend
+                ),
+            }),
+        }
+    }
+}
+
+// ============================================================================
+// AutoRfftPlan2D<F>: Backend-neutral 2D Real-to-Complex FFT
+// ============================================================================
+
+enum AutoRfft2dInner<F: AutoScalar> {
+    Cpu(RfftPlan2D<F>),
+    #[cfg(feature = "parallel")]
+    Parallel(RfftPlan2D<F>, DispatchOptions),
+    #[cfg(feature = "metal")]
+    Metal(MetalRfftPlan2D<F>),
+    #[cfg(feature = "hip")]
+    Hip(HipRfftPlan2D<F>),
+}
+
+/// Unified backend-neutral 2D real-to-complex FFT plan (`RfftPlan2D` / `par_rfft_2d` /
+/// `MetalRfftPlan2D` / `HipRfftPlan2D`) with zero-copy GPU [`AutoDeviceBuffer`] execution.
+pub struct AutoRfftPlan2D<F: AutoScalar> {
+    rows: usize,
+    cols: usize,
+    backend: AutoBackend,
+    inner: AutoRfft2dInner<F>,
+}
+
+impl<F: AutoScalar> fmt::Debug for AutoRfftPlan2D<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AutoRfftPlan2D")
+            .field("rows", &self.rows)
+            .field("cols", &self.cols)
+            .field("backend", &self.backend)
+            .finish()
+    }
+}
+
+impl<F: AutoScalar> AutoRfftPlan2D<F> {
+    /// Construct a 2D real-to-complex FFT plan of shape `(rows, cols)` routed by `engine`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError`] if either dimension is zero or backend initialization fails.
+    pub fn new(rows: usize, cols: usize, engine: &SpectralEngine) -> Result<Self, AutoError> {
+        let total = rows.checked_mul(cols).ok_or(FftError::SizeOverflow)?;
+        let backend = engine.select_backend(total)?;
+
+        let inner = match backend {
+            AutoBackend::Cpu => AutoRfft2dInner::Cpu(RfftPlan2D::<F>::new(rows, cols)?),
+            #[cfg(feature = "parallel")]
+            AutoBackend::Parallel => AutoRfft2dInner::Parallel(
+                RfftPlan2D::<F>::new(rows, cols)?,
+                engine.dispatch_options(),
+            ),
+            #[cfg(not(feature = "parallel"))]
+            AutoBackend::Parallel => unreachable!("validated by select_backend"),
+            #[cfg(feature = "metal")]
+            AutoBackend::Metal => AutoRfft2dInner::Metal(MetalRfftPlan2D::<F>::new(rows, cols)?),
+            #[cfg(not(feature = "metal"))]
+            AutoBackend::Metal => unreachable!("validated by select_backend"),
+            #[cfg(feature = "hip")]
+            AutoBackend::Hip => AutoRfft2dInner::Hip(HipRfftPlan2D::<F>::with_precision(
+                rows,
+                cols,
+                HipFftPrecision::Auto,
+            )?),
+            #[cfg(not(feature = "hip"))]
+            AutoBackend::Hip => unreachable!("validated by select_backend"),
+        };
+
+        Ok(Self {
+            rows,
+            cols,
+            backend,
+            inner,
+        })
+    }
+
+    /// Real grid dimensions `(rows, cols)`.
+    #[must_use]
+    #[inline]
+    pub const fn shape(&self) -> (usize, usize) {
+        (self.rows, self.cols)
+    }
+
+    /// Complex Hermitian spectrum dimensions `(rows, cols / 2 + 1)`.
+    #[must_use]
+    #[inline]
+    pub const fn spectrum_shape(&self) -> (usize, usize) {
+        (self.rows, self.cols / 2 + 1)
+    }
+
+    /// Total complex Hermitian spectrum elements (`rows * (cols / 2 + 1)`).
+    #[must_use]
+    #[inline]
+    pub const fn spectrum_len(&self) -> usize {
+        self.rows * (self.cols / 2 + 1)
+    }
+
+    /// Active execution backend.
+    #[must_use]
+    #[inline]
+    pub const fn backend(&self) -> AutoBackend {
+        self.backend
+    }
+
+    /// Compute the forward 2D RFFT of row-major `input` (`rows * cols`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError`] on length mismatch or backend error.
+    pub fn forward(&self, input: &[F]) -> Result<Vec<Complex<F>>, AutoError> {
+        let mut out = vec![Complex::new(F::ZERO, F::ZERO); self.spectrum_len()];
+
+        match &self.inner {
+            AutoRfft2dInner::Cpu(p) => {
+                let mut ws = FftWorkspace::new();
+                p.forward_with(input, &mut out, &mut ws)?;
+            }
+            #[cfg(feature = "parallel")]
+            AutoRfft2dInner::Parallel(p, opts) => {
+                par_rfft_2d(WorkScheduler::global(), p, input, &mut out, opts.clone())?;
+            }
+            #[cfg(feature = "metal")]
+            AutoRfft2dInner::Metal(p) => {
+                let mut ws = MetalWorkspace::with_context(p.context());
+                p.forward_batch_with(input, &mut out, &mut ws)?;
+            }
+            #[cfg(feature = "hip")]
+            AutoRfft2dInner::Hip(p) => {
+                let mut ws = HipWorkspace::with_context(p.context())?;
+                p.forward_with(input, &mut out, &mut ws)?;
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Compute the normalized (`1 / (rows * cols)`) inverse 2D IRFFT of `spectrum`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError`] on length mismatch or backend error.
+    pub fn inverse_normalized(&self, spectrum: &[Complex<F>]) -> Result<Vec<F>, AutoError> {
+        let mut out = vec![F::ZERO; self.rows * self.cols];
+
+        match &self.inner {
+            AutoRfft2dInner::Cpu(p) => {
+                let mut ws = FftWorkspace::new();
+                p.inverse_normalized_with(spectrum, &mut out, &mut ws)?;
+            }
+            #[cfg(feature = "parallel")]
+            AutoRfft2dInner::Parallel(p, opts) => {
+                par_irfft_2d(
+                    WorkScheduler::global(),
+                    p,
+                    spectrum,
+                    &mut out,
+                    Normalization::Normalized,
+                    opts.clone(),
+                )?;
+            }
+            #[cfg(feature = "metal")]
+            AutoRfft2dInner::Metal(p) => {
+                let mut ws = MetalWorkspace::with_context(p.context());
+                p.inverse_batch_with(spectrum, &mut out, Normalization::Normalized, &mut ws)?;
+            }
+            #[cfg(feature = "hip")]
+            AutoRfft2dInner::Hip(p) => {
+                let mut ws = HipWorkspace::with_context(p.context())?;
+                p.inverse_normalized_with(spectrum, &mut out, &mut ws)?;
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Execute `batch` forward 2D RFFTs directly on resident GPU [`AutoDeviceBuffer`]s with zero
+    /// host copies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError::UnsupportedBackend`] if plan/buffer backends do not match, or the
+    /// underlying GPU error.
+    pub fn forward_device(
+        &self,
+        real_work: &mut AutoDeviceBuffer,
+        spectrum: &mut AutoDeviceBuffer,
+        batch: usize,
+    ) -> Result<(), AutoError> {
+        #[cfg(not(feature = "metal"))]
+        let _ = batch;
+
+        match (&self.inner, real_work, spectrum) {
+            #[cfg(feature = "metal")]
+            (
+                AutoRfft2dInner::Metal(p),
+                AutoDeviceBuffer::Metal(rbuf),
+                AutoDeviceBuffer::Metal(sbuf),
+            ) => {
+                let sb = p.scratch_bytes(batch);
+                let mut scratch = if sb > 0 {
+                    Some(
+                        p.context()
+                            .alloc_shared_bytes(sb)
+                            .map_err(MetalFftError::from)?,
+                    )
+                } else {
+                    None
+                };
+                p.forward_shared(rbuf, sbuf, scratch.as_mut(), batch)?;
+                Ok(())
+            }
+            _ => Err(AutoError::UnsupportedBackend {
+                message: std::format!(
+                    "AutoRfftPlan2D::forward_device requires matching GPU plan ({:?}) and GPU buffers",
+                    self.backend
+                ),
+            }),
+        }
+    }
+
+    /// Execute `batch` normalized inverse 2D IRFFTs directly on resident GPU [`AutoDeviceBuffer`]s
+    /// with zero host copies.
+    ///
+    /// `spectrum_work` may be overwritten in place as working storage during GPU execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError::UnsupportedBackend`] if plan/buffer backends do not match, or the
+    /// underlying GPU error.
+    pub fn inverse_normalized_device(
+        &self,
+        spectrum_work: &mut AutoDeviceBuffer,
+        real_out: &mut AutoDeviceBuffer,
+        batch: usize,
+    ) -> Result<(), AutoError> {
+        #[cfg(not(feature = "metal"))]
+        let _ = batch;
+
+        match (&self.inner, spectrum_work, real_out) {
+            #[cfg(feature = "metal")]
+            (
+                AutoRfft2dInner::Metal(p),
+                AutoDeviceBuffer::Metal(sbuf),
+                AutoDeviceBuffer::Metal(rbuf),
+            ) => {
+                let sb = p.scratch_bytes(batch);
+                let mut scratch = if sb > 0 {
+                    Some(
+                        p.context()
+                            .alloc_shared_bytes(sb)
+                            .map_err(MetalFftError::from)?,
+                    )
+                } else {
+                    None
+                };
+                p.inverse_shared(
+                    sbuf,
+                    rbuf,
+                    scratch.as_mut(),
+                    batch,
+                    Normalization::Normalized,
+                )?;
+                Ok(())
+            }
+            _ => Err(AutoError::UnsupportedBackend {
+                message: std::format!(
+                    "AutoRfftPlan2D::inverse_normalized_device requires matching GPU plan ({:?}) and GPU buffers",
+                    self.backend
+                ),
+            }),
+        }
+    }
+}
+
+// ============================================================================
+// AutoConvolver<F>: Backend-neutral 1D Real Linear FIR Convolver
+// ============================================================================
+
+#[cfg(feature = "spectral")]
+enum AutoConvolverInner<F: AutoScalar> {
+    Cpu(FftConvolver<F>),
+    #[cfg(feature = "metal")]
+    Metal(MetalConvolver<F>),
+    #[cfg(feature = "hip")]
+    Hip(HipConvolver<F>),
+}
+
+/// Unified backend-neutral 1D real linear FIR convolver (`FftConvolver` / `MetalConvolver` /
+/// `HipConvolver`) with zero-copy GPU [`AutoDeviceBuffer`] execution.
+#[cfg(feature = "spectral")]
+pub struct AutoConvolver<F: AutoScalar> {
+    signal_len: usize,
+    kernel_len: usize,
+    backend: AutoBackend,
+    inner: AutoConvolverInner<F>,
+}
+
+#[cfg(feature = "spectral")]
+impl<F: AutoScalar> fmt::Debug for AutoConvolver<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AutoConvolver")
+            .field("signal_len", &self.signal_len)
+            .field("kernel_len", &self.kernel_len)
+            .field("backend", &self.backend)
+            .finish()
+    }
+}
+
+#[cfg(feature = "spectral")]
+impl<F: AutoScalar> AutoConvolver<F> {
+    /// Construct a backend-neutral linear convolver for `signal_len` inputs and FIR `kernel`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError`] if `signal_len == 0`, `kernel` is empty, or backend creation fails.
+    pub fn new(
+        signal_len: usize,
+        kernel: &[F],
+        engine: &SpectralEngine,
+    ) -> Result<Self, AutoError> {
+        if signal_len == 0 || kernel.is_empty() {
+            return Err(FftError::ZeroLength.into());
+        }
+
+        let work = signal_len
+            .checked_add(kernel.len())
+            .ok_or(FftError::SizeOverflow)?;
+        let mut backend = engine.select_backend(work)?;
+        if backend == AutoBackend::Parallel {
+            backend = AutoBackend::Cpu;
+        }
+
+        let inner = match backend {
+            AutoBackend::Cpu | AutoBackend::Parallel => {
+                AutoConvolverInner::Cpu(FftConvolver::<F>::new(kernel, None)?)
+            }
+            #[cfg(feature = "metal")]
+            AutoBackend::Metal => {
+                AutoConvolverInner::Metal(MetalConvolver::<F>::new(signal_len, kernel)?)
+            }
+            #[cfg(not(feature = "metal"))]
+            AutoBackend::Metal => unreachable!("validated by select_backend"),
+            #[cfg(feature = "hip")]
+            AutoBackend::Hip => AutoConvolverInner::Hip(HipConvolver::<F>::with_precision(
+                kernel,
+                None,
+                HipFftPrecision::Auto,
+            )?),
+            #[cfg(not(feature = "hip"))]
+            AutoBackend::Hip => unreachable!("validated by select_backend"),
+        };
+
+        Ok(Self {
+            signal_len,
+            kernel_len: kernel.len(),
+            backend,
+            inner,
+        })
+    }
+
+    /// Configured input signal length.
+    #[must_use]
+    #[inline]
+    pub const fn signal_len(&self) -> usize {
+        self.signal_len
+    }
+
+    /// Configured FIR kernel length.
+    #[must_use]
+    #[inline]
+    pub const fn kernel_len(&self) -> usize {
+        self.kernel_len
+    }
+
+    /// Full linear convolution output length (`signal_len + kernel_len - 1`).
+    #[must_use]
+    #[inline]
+    pub const fn full_len(&self) -> usize {
+        self.signal_len + self.kernel_len - 1
+    }
+
+    /// Zero-padded FFT length used for in-place GPU [`Self::convolve_device`] buffers (equals
+    /// `MetalConvolver::nfft()` when GPU-backed, or `full_len()` on CPU).
+    #[must_use]
+    pub fn device_fft_len(&self) -> usize {
+        match &self.inner {
+            AutoConvolverInner::Cpu(_) => self.full_len(),
+            #[cfg(feature = "metal")]
+            AutoConvolverInner::Metal(p) => p.nfft(),
+            #[cfg(feature = "hip")]
+            AutoConvolverInner::Hip(_) => self.full_len(),
+        }
+    }
+
+    /// Active execution backend.
+    #[must_use]
+    #[inline]
+    pub const fn backend(&self) -> AutoBackend {
+        self.backend
+    }
+
+    /// Convolve real `signal` (length `self.signal_len()`) with the precomputed FIR kernel under
+    /// `mode` (`Full`, `Same`, or `Valid`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError`] on signal length mismatch or backend error.
+    pub fn convolve(&self, signal: &[F], mode: ConvolveMode) -> Result<Vec<F>, AutoError> {
+        if signal.len() != self.signal_len {
+            return Err(FftError::LengthMismatch {
+                expected: self.signal_len,
+                actual: signal.len(),
+            }
+            .into());
+        }
+
+        match &self.inner {
+            AutoConvolverInner::Cpu(p) => Ok(p.convolve(signal, mode)?),
+            #[cfg(feature = "metal")]
+            AutoConvolverInner::Metal(p) => {
+                let full = p.convolve(signal)?;
+                Ok(slice_convolve_mode(
+                    &full,
+                    self.signal_len,
+                    self.kernel_len,
+                    mode,
+                ))
+            }
+            #[cfg(feature = "hip")]
+            AutoConvolverInner::Hip(p) => Ok(p.convolve(signal, mode)?),
+        }
+    }
+
+    /// Execute `batch` linear convolutions directly in place on a resident GPU
+    /// [`AutoDeviceBuffer`] (`padded_io`, stride `self.device_fft_len()` real elements per batch
+    /// lane, zero-padded past `signal_len`) with zero host copies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError::UnsupportedBackend`] if plan/buffer backends do not match, or the
+    /// underlying GPU error.
+    pub fn convolve_device(
+        &self,
+        padded_io: &mut AutoDeviceBuffer,
+        batch: usize,
+    ) -> Result<(), AutoError> {
+        #[cfg(not(feature = "metal"))]
+        let _ = batch;
+
+        match (&self.inner, padded_io) {
+            #[cfg(feature = "metal")]
+            (AutoConvolverInner::Metal(p), AutoDeviceBuffer::Metal(buf)) => {
+                let sb = p.scratch_bytes(batch).max(16);
+                let mut scratch = p
+                    .context()
+                    .alloc_shared_bytes(sb)
+                    .map_err(MetalFftError::from)?;
+                p.convolve_shared(buf, &mut scratch, batch)?;
+                Ok(())
+            }
+            _ => Err(AutoError::UnsupportedBackend {
+                message: std::format!(
+                    "AutoConvolver::convolve_device requires matching GPU plan ({:?}) and GPU buffer",
+                    self.backend
+                ),
+            }),
+        }
+    }
+}
+
+#[cfg(all(feature = "spectral", feature = "metal"))]
+fn slice_convolve_mode<F: Copy>(full: &[F], na: usize, nb: usize, mode: ConvolveMode) -> Vec<F> {
+    match mode {
+        ConvolveMode::Full => full.to_vec(),
+        ConvolveMode::Same => {
+            let start = (nb - 1) / 2;
+            full[start..start + na].to_vec()
+        }
+        ConvolveMode::Valid => {
+            let min_len = na.min(nb);
+            let max_len = na.max(nb);
+            let start = min_len - 1;
+            let len = max_len - min_len + 1;
+            full[start..start + len].to_vec()
         }
     }
 }

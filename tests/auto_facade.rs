@@ -436,3 +436,251 @@ fn auto_torus_apft_welch_and_zero_copy_device_buffers() {
         }
     }
 }
+
+#[test]
+fn auto_2d_3d_convolver_and_wisdom_gpu_calibration() {
+    // 1. Calibrate GPU/parallel crossovers into FftWisdom, round-trip JSON, and restore engine.
+    let mut wisdom = FftWisdom::new();
+    let cal_eng = SpectralEngine::calibrate(&mut wisdom).unwrap();
+    let hint = wisdom
+        .gpu_crossover()
+        .expect("calibrate should populate GpuCrossoverHint");
+    assert_eq!(hint.gpu_backend, SpectralEngine::active_gpu_label());
+    assert_eq!(cal_eng.gpu_min_elements(), hint.gpu_min_elements);
+    assert_eq!(cal_eng.parallel_min_elements(), hint.parallel_min_elements);
+
+    let json = wisdom.export_json();
+    let restored_w = FftWisdom::import_json(&json).unwrap();
+    assert_eq!(restored_w.gpu_crossover(), Some(hint));
+
+    let from_w = SpectralEngine::from_wisdom(&restored_w);
+    assert_eq!(from_w.gpu_min_elements(), cal_eng.gpu_min_elements());
+    assert_eq!(
+        from_w.parallel_min_elements(),
+        cal_eng.parallel_min_elements()
+    );
+
+    let mut policies = vec![AutoPolicy::ForceCpu];
+    #[cfg(feature = "parallel")]
+    policies.push(AutoPolicy::ForceParallel);
+    if SpectralEngine::metal_available() {
+        policies.push(AutoPolicy::ForceMetal);
+    }
+    if SpectralEngine::hip_available() {
+        policies.push(AutoPolicy::ForceHip);
+    }
+
+    // 2. AutoFftPlan2D<f64> cross-backend parity.
+    let (rows, cols) = (16usize, 24usize);
+    let data2: Vec<Complex64> = (0..rows * cols)
+        .map(|i| Complex64::new(((i as f64) * 0.13).sin(), ((i as f64) * 0.21).cos()))
+        .collect();
+    let cpu2 = AutoFftPlan2D::<f64>::new(
+        rows,
+        cols,
+        &SpectralEngine::with_policy(AutoPolicy::ForceCpu),
+    )
+    .unwrap();
+    let mut ref2 = data2.clone();
+    cpu2.forward_in_place(&mut ref2).unwrap();
+
+    for &pol in &policies {
+        let eng = SpectralEngine::with_policy(pol);
+        let plan = AutoFftPlan2D::<f64>::new(rows, cols, &eng).unwrap();
+        let mut buf = data2.clone();
+        plan.forward_in_place(&mut buf).unwrap();
+        assert!(rel_l2_c64(&buf, &ref2) < 1e-10);
+
+        plan.inverse_normalized_in_place(&mut buf).unwrap();
+        assert!(rel_l2_c64(&buf, &data2) < 1e-10);
+    }
+
+    // 3. AutoFftPlan3D<f64> cross-backend parity.
+    let (d0, d1, d2) = (8usize, 8usize, 12usize);
+    let data3: Vec<Complex64> = (0..d0 * d1 * d2)
+        .map(|i| Complex64::new(((i as f64) * 0.19).cos(), ((i as f64) * 0.07).sin()))
+        .collect();
+    let cpu3 = AutoFftPlan3D::<f64>::new(
+        d0,
+        d1,
+        d2,
+        &SpectralEngine::with_policy(AutoPolicy::ForceCpu),
+    )
+    .unwrap();
+    let mut ref3 = data3.clone();
+    cpu3.forward_in_place(&mut ref3).unwrap();
+
+    for &pol in &policies {
+        let eng = SpectralEngine::with_policy(pol);
+        let plan = AutoFftPlan3D::<f64>::new(d0, d1, d2, &eng).unwrap();
+        let mut buf = data3.clone();
+        plan.forward_in_place(&mut buf).unwrap();
+        assert!(rel_l2_c64(&buf, &ref3) < 1e-10);
+
+        plan.inverse_normalized_in_place(&mut buf).unwrap();
+        assert!(rel_l2_c64(&buf, &data3) < 1e-10);
+    }
+
+    // 4. AutoRfftPlan2D<f64> cross-backend parity.
+    let real2: Vec<f64> = (0..rows * cols)
+        .map(|i| ((i as f64) * 0.23).sin() + 0.3 * ((i as f64) * 0.11).cos())
+        .collect();
+    let cpur2 = AutoRfftPlan2D::<f64>::new(
+        rows,
+        cols,
+        &SpectralEngine::with_policy(AutoPolicy::ForceCpu),
+    )
+    .unwrap();
+    let ref_r2 = cpur2.forward(&real2).unwrap();
+
+    for &pol in &policies {
+        let eng = SpectralEngine::with_policy(pol);
+        let plan = AutoRfftPlan2D::<f64>::new(rows, cols, &eng).unwrap();
+        let spec = plan.forward(&real2).unwrap();
+        assert!(rel_l2_c64(&spec, &ref_r2) < 1e-10);
+
+        let back = plan.inverse_normalized(&spec).unwrap();
+        for (&a, &b) in back.iter().zip(real2.iter()) {
+            assert!((a - b).abs() < 1e-10);
+        }
+    }
+
+    // 5. AutoConvolver<f64> cross-backend parity (`Full`, `Same`, `Valid`).
+    #[cfg(feature = "spectral")]
+    {
+        let sig: Vec<f64> = (0..256).map(|i| ((i as f64) * 0.17).sin()).collect();
+        let ker: Vec<f64> = (0..31).map(|i| ((i as f64) * 0.25).cos() * 0.05).collect();
+        let cpuc = AutoConvolver::<f64>::new(
+            sig.len(),
+            &ker,
+            &SpectralEngine::with_policy(AutoPolicy::ForceCpu),
+        )
+        .unwrap();
+
+        for mode in [ConvolveMode::Full, ConvolveMode::Same, ConvolveMode::Valid] {
+            let ref_c = cpuc.convolve(&sig, mode).unwrap();
+
+            for &pol in &policies {
+                let eng = SpectralEngine::with_policy(pol);
+                let conv = AutoConvolver::<f64>::new(sig.len(), &ker, &eng).unwrap();
+                let got = conv.convolve(&sig, mode).unwrap();
+                assert_eq!(got.len(), ref_c.len());
+                for (&a, &b) in got.iter().zip(ref_c.iter()) {
+                    assert!((a - b).abs() < 1e-10);
+                }
+            }
+        }
+    }
+
+    // 6. Zero-copy Metal UMA device-buffer execution for 2D/3D/RFFT2D/Convolver.
+    #[cfg(feature = "metal")]
+    if SpectralEngine::metal_available() {
+        let eng = SpectralEngine::with_policy(AutoPolicy::ForceMetal);
+
+        // 2D FFT device round-trip
+        let p2 = AutoFftPlan2D::<f32>::new(16, 16, &eng).unwrap();
+        let mut d2 = AutoDeviceBuffer::alloc_complex::<f32>(AutoBackend::Metal, 256).unwrap();
+        let init2: Vec<[f32; 2]> = (0..256)
+            .map(|i| {
+                [
+                    ((i as f64) * 0.1).sin() as f32,
+                    ((i as f64) * 0.2).cos() as f32,
+                ]
+            })
+            .collect();
+        d2.as_metal_mut()
+            .unwrap()
+            .as_mut_slice::<[f32; 2]>(256)
+            .copy_from_slice(&init2);
+        p2.process_device(&mut d2, 1, Direction::Forward, Normalization::Unnormalized)
+            .unwrap();
+        p2.process_device(&mut d2, 1, Direction::Inverse, Normalization::Normalized)
+            .unwrap();
+        for (a, b) in d2
+            .as_metal()
+            .unwrap()
+            .as_slice::<[f32; 2]>(256)
+            .iter()
+            .zip(init2.iter())
+        {
+            assert!((a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4);
+        }
+
+        // 3D FFT device round-trip
+        let p3 = AutoFftPlan3D::<f32>::new(8, 8, 8, &eng).unwrap();
+        let mut d3 = AutoDeviceBuffer::alloc_complex::<f32>(AutoBackend::Metal, 512).unwrap();
+        let init3: Vec<[f32; 2]> = (0..512)
+            .map(|i| {
+                [
+                    ((i as f64) * 0.11).cos() as f32,
+                    ((i as f64) * 0.13).sin() as f32,
+                ]
+            })
+            .collect();
+        d3.as_metal_mut()
+            .unwrap()
+            .as_mut_slice::<[f32; 2]>(512)
+            .copy_from_slice(&init3);
+        p3.process_device(&mut d3, 1, Direction::Forward, Normalization::Unnormalized)
+            .unwrap();
+        p3.process_device(&mut d3, 1, Direction::Inverse, Normalization::Normalized)
+            .unwrap();
+        for (a, b) in d3
+            .as_metal()
+            .unwrap()
+            .as_slice::<[f32; 2]>(512)
+            .iter()
+            .zip(init3.iter())
+        {
+            assert!((a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4);
+        }
+
+        // 2D RFFT device round-trip
+        let pr2 = AutoRfftPlan2D::<f32>::new(16, 16, &eng).unwrap();
+        let mut r2_in = AutoDeviceBuffer::alloc_real::<f32>(AutoBackend::Metal, 256).unwrap();
+        let mut r2_spec =
+            AutoDeviceBuffer::alloc_complex::<f32>(AutoBackend::Metal, pr2.spectrum_len()).unwrap();
+        let mut r2_out = AutoDeviceBuffer::alloc_real::<f32>(AutoBackend::Metal, 256).unwrap();
+        let init_r2: Vec<f32> = (0..256).map(|i| ((i as f64) * 0.15).sin() as f32).collect();
+        r2_in
+            .as_metal_mut()
+            .unwrap()
+            .as_mut_slice::<f32>(256)
+            .copy_from_slice(&init_r2);
+        pr2.forward_device(&mut r2_in, &mut r2_spec, 1).unwrap();
+        pr2.inverse_normalized_device(&mut r2_spec, &mut r2_out, 1)
+            .unwrap();
+        for (&a, &b) in r2_out
+            .as_metal()
+            .unwrap()
+            .as_slice::<f32>(256)
+            .iter()
+            .zip(init_r2.iter())
+        {
+            assert!((a - b).abs() < 1e-4);
+        }
+
+        // Convolver device round-trip vs host convolve
+        #[cfg(feature = "spectral")]
+        {
+            let sig32: Vec<f32> = (0..128).map(|i| ((i as f64) * 0.2).sin() as f32).collect();
+            let ker32: Vec<f32> = (0..17)
+                .map(|i| ((i as f64) * 0.3).cos() as f32 * 0.1)
+                .collect();
+            let conv32 = AutoConvolver::<f32>::new(128, &ker32, &eng).unwrap();
+            let ref_full = conv32.convolve(&sig32, ConvolveMode::Full).unwrap();
+            let nfft = conv32.device_fft_len();
+            let mut io = AutoDeviceBuffer::alloc_real::<f32>(AutoBackend::Metal, nfft).unwrap();
+            {
+                let sl = io.as_metal_mut().unwrap().as_mut_slice::<f32>(nfft);
+                sl.fill(0.0);
+                sl[..128].copy_from_slice(&sig32);
+            }
+            conv32.convolve_device(&mut io, 1).unwrap();
+            let got_full = &io.as_metal().unwrap().as_slice::<f32>(nfft)[..conv32.full_len()];
+            for (&a, &b) in got_full.iter().zip(ref_full.iter()) {
+                assert!((a - b).abs() < 1e-4);
+            }
+        }
+    }
+}

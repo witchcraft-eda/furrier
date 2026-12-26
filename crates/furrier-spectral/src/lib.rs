@@ -21,6 +21,7 @@ pub mod multitaper;
 pub mod out_of_core;
 pub mod phase;
 pub mod phase_noise;
+pub mod pnoise;
 pub mod psd;
 pub mod rf_metrics;
 pub mod serdes;
@@ -82,9 +83,15 @@ pub use phase::{
     unwrap_phase_deg, unwrap_phase_deg_in_place, unwrap_phase_in_place,
 };
 pub use phase_noise::{
-    AllanPoint, CrossingSlope, PhaseNoiseMethod, TransientPhaseNoiseOptions,
-    TransientPhaseNoiseReport, analyze_transient_phase_noise, extract_crossings_cubic,
+    AllanPoint, CrossingSlope, NonUniformPhaseNoiseOptions, PhaseNoiseMethod,
+    TransientPhaseNoiseOptions, TransientPhaseNoiseReport, analyze_nonuniform_phase_noise,
+    analyze_transient_phase_noise, extract_crossings_cubic, extract_crossings_nonuniform,
     overlapping_allan_deviation,
+};
+pub use pnoise::{
+    AmPmNoiseReport, CyclicPsdReport, CyclostationaryOptions, CyclostationaryPlan,
+    LptvFoldingReport, SidebandCorrelationReport, am_pm_decomposition, fold_lptv_correlated_noise,
+    fold_lptv_sideband_noise,
 };
 pub use psd::{
     CoherenceReport, CsdReport, Detrend, PsdReport, SpectrumScaling, SpectrumSides,
@@ -97,9 +104,10 @@ pub use rf_metrics::{
     papr_ccdf, papr_ccdf_real,
 };
 pub use serdes::{
-    BathtubPoint, EyeMask, EyeMaskMargin, JitterDecomposition, SerdesEyeAccumulator,
-    SerdesEyeOptions, SerdesEyeReport, analyze_serdes_eye, ber_from_q_factor, erfc_exact,
-    fit_dual_dirac_q_scale, q_factor_from_ber,
+    BathtubPoint, EyeMask, EyeMaskMargin, JitterDecomposition, Pam4EyeAccumulator, Pam4EyeOptions,
+    Pam4EyeReport, Pam4SubEyeReport, SerdesEyeAccumulator, SerdesEyeOptions, SerdesEyeReport,
+    analyze_pam4_eye, analyze_serdes_eye, ber_from_q_factor, erfc_exact, fit_dual_dirac_q_scale,
+    q_factor_from_ber,
 };
 
 #[doc(hidden)]

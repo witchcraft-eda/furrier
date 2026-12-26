@@ -65,6 +65,22 @@ enum FuzzCase {
     WisdomJson {
         payload: String,
     },
+    NonUniformPhaseNoise {
+        times: Vec<f64>,
+        samples: Vec<f64>,
+        threshold: Option<f64>,
+    },
+    Pam4 {
+        samples: Vec<f64>,
+        fs: f64,
+        symbol_rate: f64,
+    },
+    Cyclostationary {
+        samples: Vec<f64>,
+        fs: f64,
+        seg_len: u8,
+        alpha_bin: i8,
+    },
 }
 
 fuzz_target!(|case: FuzzCase| {
@@ -242,6 +258,44 @@ fuzz_target!(|case: FuzzCase| {
 
         FuzzCase::WisdomJson { payload } => {
             let _ = FftWisdom::import_json(&payload);
+        }
+
+        FuzzCase::NonUniformPhaseNoise {
+            mut times,
+            mut samples,
+            threshold,
+        } => {
+            times.truncate(2048);
+            samples.truncate(2048);
+            let mut opts = NonUniformPhaseNoiseOptions::new();
+            if let Some(th) = threshold {
+                opts = opts.with_threshold(th);
+            }
+            let _ = analyze_nonuniform_phase_noise(&times, &samples, &opts);
+        }
+
+        FuzzCase::Pam4 {
+            mut samples,
+            fs,
+            symbol_rate,
+        } => {
+            samples.truncate(2048);
+            let opts = Pam4EyeOptions::new(fs, symbol_rate);
+            let _ = analyze_pam4_eye(&samples, &opts);
+        }
+
+        FuzzCase::Cyclostationary {
+            mut samples,
+            fs,
+            seg_len,
+            alpha_bin,
+        } => {
+            samples.truncate(1024);
+            let seg = ((seg_len as usize) % 128).max(4);
+            if let Ok(plan) = CyclostationaryPlan::<f64>::new(CyclostationaryOptions::new(seg)) {
+                let _ = plan.cyclic_psd(&samples, fs, alpha_bin as isize);
+                let _ = plan.sideband_correlation_matrix(&samples, fs, 4, 1, 2);
+            }
         }
     }
 });

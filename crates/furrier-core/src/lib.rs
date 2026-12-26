@@ -70,7 +70,9 @@ pub use shift::{
     fftshift, fftshift_2d, fftshift_2d_view, fftshift_3d, ifftshift, ifftshift_2d,
     ifftshift_2d_view, ifftshift_3d,
 };
-pub use wisdom::{FftWisdom, PlanEffort, PlanStrategy, WisdomEntry, WisdomPrecision};
+pub use wisdom::{
+    FftWisdom, GpuCrossoverHint, PlanEffort, PlanStrategy, WisdomEntry, WisdomPrecision,
+};
 pub use workspace::FftWorkspace;
 
 #[doc(hidden)]

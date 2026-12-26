@@ -169,6 +169,20 @@ pub struct WisdomEntry {
     pub measured_ns: u64,
 }
 
+/// Host-calibrated CPU-vs-Parallel-vs-GPU crossover thresholds persisted inside [`FftWisdom`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct GpuCrossoverHint {
+    /// Active GPU backend label measured during calibration (e.g. `"metal"`, `"hip"`, `"none"`).
+    pub gpu_backend: String,
+
+    /// Minimum element count (`len * batch`) at which GPU execution beat CPU/Parallel.
+    pub gpu_min_elements: usize,
+
+    /// Minimum element count at which multi-core `Parallel` beat single-threaded SIMD CPU.
+    pub parallel_min_elements: usize,
+}
+
 /// Host-calibrated FFT plan wisdom table with canonical JSON import/export.
 ///
 /// Stores empirically measured best decompositions per `(precision, len)` so subsequent
@@ -195,6 +209,8 @@ pub struct FftWisdom {
     schema_version: u32,
     arch: String,
     entries: BTreeMap<(WisdomPrecision, usize), WisdomEntry>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    gpu_crossover: Option<GpuCrossoverHint>,
 }
 
 impl Default for FftWisdom {
@@ -212,7 +228,21 @@ impl FftWisdom {
             schema_version: WISDOM_SCHEMA_VERSION,
             arch: current_arch().to_string(),
             entries: BTreeMap::new(),
+            gpu_crossover: None,
         }
+    }
+
+    /// Borrow the optional host-calibrated GPU/parallel crossover thresholds.
+    #[must_use]
+    #[inline]
+    pub fn gpu_crossover(&self) -> Option<&GpuCrossoverHint> {
+        self.gpu_crossover.as_ref()
+    }
+
+    /// Record host-calibrated GPU and multi-core CPU crossover thresholds in this wisdom table.
+    #[inline]
+    pub fn set_gpu_crossover(&mut self, hint: GpuCrossoverHint) {
+        self.gpu_crossover = Some(hint);
     }
 
     /// Schema version of this wisdom table (`1`).
@@ -341,6 +371,15 @@ impl FftWisdom {
         out.push_str("  \"arch\": \"");
         push_json_escaped(&mut out, &self.arch);
         out.push_str("\",\n");
+        if let Some(hint) = &self.gpu_crossover {
+            out.push_str("  \"gpu_crossover\": {\"gpu_backend\":\"");
+            push_json_escaped(&mut out, &hint.gpu_backend);
+            let _ = writeln!(
+                out,
+                "\",\"gpu_min_elements\":{},\"parallel_min_elements\":{}}},",
+                hint.gpu_min_elements, hint.parallel_min_elements
+            );
+        }
         out.push_str("  \"entries\": [");
 
         let total = self.entries.len();
@@ -696,12 +735,50 @@ impl<'a> JsonParser<'a> {
         })
     }
 
+    fn parse_gpu_crossover(&mut self) -> Result<GpuCrossoverHint, FftError> {
+        self.expect_byte(b'{')?;
+
+        let mut gpu_backend: Option<String> = None;
+        let mut gpu_min_elements: Option<usize> = None;
+        let mut parallel_min_elements: Option<usize> = None;
+
+        if self.peek() != Some(b'}') {
+            loop {
+                let key = self.parse_string()?;
+                self.expect_byte(b':')?;
+
+                match key.as_str() {
+                    "gpu_backend" => gpu_backend = Some(self.parse_string()?),
+                    "gpu_min_elements" => gpu_min_elements = Some(self.parse_usize()?),
+                    "parallel_min_elements" => parallel_min_elements = Some(self.parse_usize()?),
+                    _ => return Err(self.err(&format!("unknown gpu_crossover field `{key}`"))),
+                }
+
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b'}') => break,
+                    _ => return Err(self.err("expected `,` or `}` in gpu_crossover object")),
+                }
+            }
+        }
+        self.expect_byte(b'}')?;
+
+        Ok(GpuCrossoverHint {
+            gpu_backend: gpu_backend.ok_or_else(|| self.err("missing `gpu_backend`"))?,
+            gpu_min_elements: gpu_min_elements
+                .ok_or_else(|| self.err("missing `gpu_min_elements`"))?,
+            parallel_min_elements: parallel_min_elements
+                .ok_or_else(|| self.err("missing `parallel_min_elements`"))?,
+        })
+    }
+
     fn parse_wisdom(&mut self) -> Result<FftWisdom, FftError> {
         self.expect_byte(b'{')?;
 
         let mut schema_version: Option<u32> = None;
         let mut arch: Option<String> = None;
         let mut entries = BTreeMap::new();
+        let mut gpu_crossover: Option<GpuCrossoverHint> = None;
 
         if self.peek() != Some(b'}') {
             loop {
@@ -716,6 +793,7 @@ impl<'a> JsonParser<'a> {
                         );
                     }
                     "arch" => arch = Some(self.parse_string()?),
+                    "gpu_crossover" => gpu_crossover = Some(self.parse_gpu_crossover()?),
                     "entries" => {
                         self.expect_byte(b'[')?;
                         if self.peek() != Some(b']') {
@@ -759,6 +837,7 @@ impl<'a> JsonParser<'a> {
             schema_version: ver,
             arch,
             entries,
+            gpu_crossover,
         })
     }
 }

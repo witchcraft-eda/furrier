@@ -335,6 +335,8 @@ fn adversarial_fuzz_smoke_spectral_nufft_and_wisdom_never_panic() {
         r#"{"version":999,"arch":"mars","entries":[]}"#,
         r#"{"version":1,"arch":"aarch64","entries":[{"len":0,"precision":"F64","strategy":"Stockham"}]}"#,
         r#"{"version":1,"arch":"aarch64","entries":[{"len":18446744073709551615,"precision":"F64","strategy":"Unknown"}]}"#,
+        r#"{"schema_version":1,"arch":"aarch64","gpu_crossover":{"gpu_backend":"metal"},"entries":[]}"#,
+        r#"{"schema_version":1,"arch":"aarch64","gpu_crossover":{"gpu_backend":"metal","gpu_min_elements":999999999999999999999999},"entries":[]}"#,
         r#"{"entries":[1,2,3]}"#,
         "\0\x01\x02\x7f{}",
     ];
@@ -351,5 +353,97 @@ fn adversarial_fuzz_smoke_spectral_nufft_and_wisdom_never_panic() {
         if let Ok(s) = std::str::from_utf8(&bytes) {
             let _ = FftWisdom::import_json(s);
         }
+    }
+
+    // 9. Non-uniform adaptive `.tran` phase noise: unsorted/duplicate/NaN timestamps & values.
+    for iter in 0..80 {
+        let len = (rng.next_u64() as usize) % 256;
+        let mut t = 0.0_f64;
+        let mut times = Vec::with_capacity(len);
+        let mut vals = Vec::with_capacity(len);
+        for _ in 0..len {
+            if iter % 3 == 0 {
+                times.push(rng.next_hostile_f64());
+                vals.push(rng.next_hostile_f64());
+            } else {
+                t += rng.next_finite_f64(1e-9, 1e-7);
+                times.push(t);
+                vals.push(rng.next_finite_f64(-2.0, 2.0));
+            }
+        }
+        let opts = NonUniformPhaseNoiseOptions::new().with_hysteresis(if iter % 4 == 0 {
+            rng.next_hostile_f64()
+        } else {
+            0.05
+        });
+        let _ = extract_crossings_nonuniform(&times, &vals, 0.0, CrossingSlope::Rising, 0.0);
+        let _ = analyze_nonuniform_phase_noise(&times, &vals, &opts);
+    }
+
+    // 10. PAM-4 SerDes eye & TDECQ: collapsed levels, NaN/Inf, out-of-order levels.
+    for iter in 0..80 {
+        let len = (rng.next_u64() as usize) % 256;
+        let samples: Vec<f64> = (0..len)
+            .map(|_| {
+                if iter % 3 == 0 {
+                    rng.next_hostile_f64()
+                } else {
+                    rng.next_finite_f64(-3.5, 3.5)
+                }
+            })
+            .collect();
+        let mut opts = Pam4EyeOptions::new(
+            if iter % 4 == 0 {
+                rng.next_hostile_f64()
+            } else {
+                128.0e9
+            },
+            if iter % 5 == 0 {
+                rng.next_hostile_f64()
+            } else {
+                16.0e9
+            },
+        )
+        .with_tdecq_target_ser(if iter % 4 == 0 {
+            rng.next_hostile_f64()
+        } else {
+            4.8e-4
+        });
+        if iter % 3 == 0 {
+            opts = opts.with_levels([
+                rng.next_hostile_f64(),
+                rng.next_hostile_f64(),
+                rng.next_hostile_f64(),
+                rng.next_hostile_f64(),
+            ]);
+        }
+        let _ = analyze_pam4_eye(&samples, &opts);
+    }
+
+    // 11. Cyclostationary sideband folding & AM/PM decomposition: zero carrier, NaN/Inf, negative PSD.
+    for iter in 0..80 {
+        let seg = ((rng.next_u64() as usize) % 64).max(2);
+        let opts = CyclostationaryOptions::new(seg);
+        if let Ok(plan) = CyclostationaryPlan::<f64>::new(opts) {
+            let len = (rng.next_u64() as usize) % 256;
+            let sig: Vec<f64> = (0..len)
+                .map(|_| {
+                    if iter % 3 == 0 {
+                        rng.next_hostile_f64()
+                    } else {
+                        rng.next_finite_f64(-1.0, 1.0)
+                    }
+                })
+                .collect();
+            let _ = plan.cyclic_psd(&sig, 4096.0, (iter as isize) - 40);
+            let _ = plan.sideband_correlation_matrix(&sig, 4096.0, (iter % 8) + 1, 2, 2);
+        }
+
+        let _ = am_pm_decomposition(
+            Complex64::new(rng.next_hostile_f64(), rng.next_hostile_f64()),
+            rng.next_hostile_f64(),
+            rng.next_hostile_f64(),
+            Complex64::new(rng.next_hostile_f64(), rng.next_hostile_f64()),
+        );
     }
 }

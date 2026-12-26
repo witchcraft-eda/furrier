@@ -7,11 +7,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use furrier_core::{Complex64, FftError, FftWorkspace, MemBuffer, MemStack, StackReq};
 use furrier_spectral::{
     ApftConfig, ApftPlan, ApftTruncation, ColoredNoiseFilter, ColoredNoiseGenerator,
-    ColoredNoiseOptions, ConvolveMode, CqtOptions, CqtPlan, Detrend, FftConvolver, FilterBand,
-    FrfOptions, FrfPlan, PartitionedConvolver, PolyphaseResampler, RealTorusPlan, RealTorusPlanNd,
-    SosFilter, SpectralError, SpectrumScaling, SpectrumSides, StftOptions, StftPlan,
-    StreamingIstft, StreamingStft, StreamingWelch, TorusConfig, TorusConfigNd, TorusTruncation,
-    WelchOptions, WelchPlan, Window,
+    ColoredNoiseOptions, ConvolveMode, CqtOptions, CqtPlan, CyclostationaryOptions,
+    CyclostationaryPlan, Detrend, FftConvolver, FilterBand, FrfOptions, FrfPlan,
+    PartitionedConvolver, PolyphaseResampler, RealTorusPlan, RealTorusPlanNd, SosFilter,
+    SpectralError, SpectrumScaling, SpectrumSides, StftOptions, StftPlan, StreamingIstft,
+    StreamingStft, StreamingWelch, TorusConfig, TorusConfigNd, TorusTruncation, WelchOptions,
+    WelchPlan, Window,
 };
 
 struct CountingAllocator;
@@ -438,4 +439,31 @@ fn spectral_hot_paths_perform_zero_warm_heap_allocations() {
                 .unwrap();
         }
     });
+
+    // 12. CyclostationaryPlan (cyclic PSD & sideband covariance matrix) zero-allocation hot path
+    let pnoise_plan =
+        CyclostationaryPlan::<f64>::new(CyclostationaryOptions::new(128).with_overlap(64)).unwrap();
+    let mut cyc_out = vec![Complex64::new(0.0, 0.0); pnoise_plan.nfft()];
+    let mut sb_mat = vec![Complex64::new(0.0, 0.0); 5 * 5];
+
+    let _ = pnoise_plan
+        .cyclic_psd_into_with(&sig_a, fs, 16, &mut cyc_out, &mut ws)
+        .unwrap();
+    let _ = pnoise_plan
+        .sideband_correlation_into_with(&sig_a, fs, 8, 2, 2, &mut sb_mat, &mut ws)
+        .unwrap();
+
+    assert_zero_allocs(
+        "CyclostationaryPlan::cyclic_psd_into_with & sideband_correlation_into_with",
+        || {
+            for _ in 0..3 {
+                let _ = pnoise_plan
+                    .cyclic_psd_into_with(&sig_a, fs, 16, &mut cyc_out, &mut ws)
+                    .unwrap();
+                let _ = pnoise_plan
+                    .sideband_correlation_into_with(&sig_a, fs, 8, 2, 2, &mut sb_mat, &mut ws)
+                    .unwrap();
+            }
+        },
+    );
 }
