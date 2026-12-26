@@ -30,6 +30,9 @@ pub(crate) trait SimdVec: Copy {
     /// Fused multiply-add: `self * b + c`.
     unsafe fn fmadd(self, b: Self, c: Self) -> Self;
 
+    /// Fused multiply-subtract: `self * b - c`.
+    unsafe fn fmsub(self, b: Self, c: Self) -> Self;
+
     /// Load `LANES` contiguous real scalars.
     unsafe fn load_real(ptr: *const Self::Scalar) -> Self;
 
@@ -173,6 +176,11 @@ mod arch_neon {
         #[inline(always)]
         unsafe fn fmadd(self, b: Self, c: Self) -> Self {
             Self(unsafe { vfmaq_f64(c.0, self.0, b.0) })
+        }
+
+        #[inline(always)]
+        unsafe fn fmsub(self, b: Self, c: Self) -> Self {
+            Self(unsafe { vfmaq_f64(vnegq_f64(c.0), self.0, b.0) })
         }
 
         #[inline(always)]
@@ -466,6 +474,11 @@ mod arch_neon {
         }
 
         #[inline(always)]
+        unsafe fn fmsub(self, b: Self, c: Self) -> Self {
+            Self(unsafe { vfmaq_f32(vnegq_f32(c.0), self.0, b.0) })
+        }
+
+        #[inline(always)]
         unsafe fn load_real(ptr: *const f32) -> Self {
             Self(unsafe { vld1q_f32(ptr) })
         }
@@ -747,13 +760,13 @@ mod arch_avx2 {
         _mm256_castpd_ps, _mm256_castpd_si256, _mm256_castpd256_pd128, _mm256_castps_pd,
         _mm256_castps_si256, _mm256_castps256_ps128, _mm256_castsi256_pd, _mm256_castsi256_ps,
         _mm256_cmp_pd, _mm256_cmp_ps, _mm256_extractf128_pd, _mm256_extractf128_ps,
-        _mm256_fmadd_pd, _mm256_fmadd_ps, _mm256_fnmadd_pd, _mm256_fnmadd_ps, _mm256_loadu_pd,
-        _mm256_loadu_ps, _mm256_max_pd, _mm256_max_ps, _mm256_mul_pd, _mm256_mul_ps,
-        _mm256_permute2f128_pd, _mm256_permute2f128_ps, _mm256_permute4x64_pd,
-        _mm256_permutevar8x32_ps, _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_set1_pd,
-        _mm256_set1_ps, _mm256_setr_epi32, _mm256_shuffle_ps, _mm256_slli_epi32, _mm256_slli_epi64,
-        _mm256_sqrt_pd, _mm256_sqrt_ps, _mm256_storeu_pd, _mm256_storeu_ps, _mm256_sub_pd,
-        _mm256_sub_ps, _mm256_unpackhi_pd, _mm256_unpackhi_ps, _mm256_unpacklo_pd,
+        _mm256_fmadd_pd, _mm256_fmadd_ps, _mm256_fmsub_pd, _mm256_fmsub_ps, _mm256_fnmadd_pd,
+        _mm256_fnmadd_ps, _mm256_loadu_pd, _mm256_loadu_ps, _mm256_max_pd, _mm256_max_ps,
+        _mm256_mul_pd, _mm256_mul_ps, _mm256_permute2f128_pd, _mm256_permute2f128_ps,
+        _mm256_permute4x64_pd, _mm256_permutevar8x32_ps, _mm256_set1_epi32, _mm256_set1_epi64x,
+        _mm256_set1_pd, _mm256_set1_ps, _mm256_setr_epi32, _mm256_shuffle_ps, _mm256_slli_epi32,
+        _mm256_slli_epi64, _mm256_sqrt_pd, _mm256_sqrt_ps, _mm256_storeu_pd, _mm256_storeu_ps,
+        _mm256_sub_pd, _mm256_sub_ps, _mm256_unpackhi_pd, _mm256_unpackhi_ps, _mm256_unpacklo_pd,
         _mm256_unpacklo_ps, _mm256_xor_pd, _mm256_xor_ps,
     };
     use core::mem::MaybeUninit;
@@ -817,7 +830,7 @@ mod arch_avx2 {
     }
 
     #[derive(Clone, Copy)]
-    pub(crate) struct Avx2F64x4(__m256d);
+    pub(crate) struct Avx2F64x4(pub(crate) __m256d);
 
     impl SimdVec for Avx2F64x4 {
         type Scalar = f64;
@@ -857,6 +870,12 @@ mod arch_avx2 {
         #[target_feature(enable = "avx2,fma")]
         unsafe fn fmadd(self, b: Self, c: Self) -> Self {
             Self(_mm256_fmadd_pd(self.0, b.0, c.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn fmsub(self, b: Self, c: Self) -> Self {
+            Self(_mm256_fmsub_pd(self.0, b.0, c.0))
         }
 
         #[inline]
@@ -1186,7 +1205,7 @@ mod arch_avx2 {
     }
 
     #[derive(Clone, Copy)]
-    pub(crate) struct Avx2F32x8(__m256);
+    pub(crate) struct Avx2F32x8(pub(crate) __m256);
 
     impl SimdVec for Avx2F32x8 {
         type Scalar = f32;
@@ -1226,6 +1245,12 @@ mod arch_avx2 {
         #[target_feature(enable = "avx2,fma")]
         unsafe fn fmadd(self, b: Self, c: Self) -> Self {
             Self(_mm256_fmadd_ps(self.0, b.0, c.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn fmsub(self, b: Self, c: Self) -> Self {
+            Self(_mm256_fmsub_ps(self.0, b.0, c.0))
         }
 
         #[inline]
@@ -1571,7 +1596,7 @@ mod arch_avx2 {
 }
 
 #[cfg(target_arch = "x86_64")]
-mod arch_avx512 {
+pub(crate) mod arch_avx512 {
     use core::arch::x86_64::{
         __m512, __m512d, _CMP_GT_OQ, _mm_add_pd, _mm_add_ps, _mm_add_sd, _mm_add_ss, _mm_cvtsd_f64,
         _mm_cvtss_f32, _mm_movehdup_ps, _mm_movehl_ps, _mm_unpackhi_pd, _mm256_add_pd,
@@ -1580,14 +1605,15 @@ mod arch_avx512 {
         _mm512_add_pd, _mm512_add_ps, _mm512_castpd_si512, _mm512_castpd512_pd256,
         _mm512_castps_pd, _mm512_castps_si512, _mm512_castps512_ps256, _mm512_castsi512_pd,
         _mm512_castsi512_ps, _mm512_cmp_pd_mask, _mm512_cmp_ps_mask, _mm512_extractf64x4_pd,
-        _mm512_fmadd_pd, _mm512_fmadd_ps, _mm512_fnmadd_pd, _mm512_fnmadd_ps, _mm512_loadu_pd,
-        _mm512_loadu_ps, _mm512_maskz_mov_pd, _mm512_maskz_mov_ps, _mm512_max_pd, _mm512_max_ps,
-        _mm512_mul_pd, _mm512_mul_ps, _mm512_permutex2var_pd, _mm512_permutex2var_ps,
-        _mm512_set1_epi32, _mm512_set1_epi64, _mm512_set1_pd, _mm512_set1_ps, _mm512_setr_epi32,
-        _mm512_setr_epi64, _mm512_shuffle_f32x4, _mm512_shuffle_f64x2, _mm512_shuffle_ps,
-        _mm512_slli_epi32, _mm512_slli_epi64, _mm512_sqrt_pd, _mm512_sqrt_ps, _mm512_storeu_pd,
-        _mm512_storeu_ps, _mm512_sub_pd, _mm512_sub_ps, _mm512_unpackhi_pd, _mm512_unpackhi_ps,
-        _mm512_unpacklo_pd, _mm512_unpacklo_ps, _mm512_xor_epi32, _mm512_xor_epi64,
+        _mm512_fmadd_pd, _mm512_fmadd_ps, _mm512_fmsub_pd, _mm512_fmsub_ps, _mm512_fnmadd_pd,
+        _mm512_fnmadd_ps, _mm512_loadu_pd, _mm512_loadu_ps, _mm512_maskz_mov_pd,
+        _mm512_maskz_mov_ps, _mm512_max_pd, _mm512_max_ps, _mm512_mul_pd, _mm512_mul_ps,
+        _mm512_permutex2var_pd, _mm512_permutex2var_ps, _mm512_set1_epi32, _mm512_set1_epi64,
+        _mm512_set1_pd, _mm512_set1_ps, _mm512_setr_epi32, _mm512_setr_epi64, _mm512_shuffle_f32x4,
+        _mm512_shuffle_f64x2, _mm512_shuffle_ps, _mm512_slli_epi32, _mm512_slli_epi64,
+        _mm512_sqrt_pd, _mm512_sqrt_ps, _mm512_storeu_pd, _mm512_storeu_ps, _mm512_sub_pd,
+        _mm512_sub_ps, _mm512_unpackhi_pd, _mm512_unpackhi_ps, _mm512_unpacklo_pd,
+        _mm512_unpacklo_ps, _mm512_xor_epi32, _mm512_xor_epi64,
     };
     use core::mem::MaybeUninit;
 
@@ -1597,7 +1623,7 @@ mod arch_avx512 {
 
     #[inline]
     #[target_feature(enable = "avx512f")]
-    unsafe fn transpose_8x8_f64(r: [__m512d; 8]) -> [__m512d; 8] {
+    pub(crate) unsafe fn transpose_8x8_f64(r: [__m512d; 8]) -> [__m512d; 8] {
         let t0 = _mm512_unpacklo_pd(r[0], r[1]);
         let t1 = _mm512_unpackhi_pd(r[0], r[1]);
         let t2 = _mm512_unpacklo_pd(r[2], r[3]);
@@ -1646,7 +1672,7 @@ mod arch_avx512 {
 
     #[inline]
     #[target_feature(enable = "avx512f")]
-    unsafe fn transpose_16x16_f32(r: [__m512; 16]) -> [__m512; 16] {
+    pub(crate) unsafe fn transpose_16x16_f32(r: [__m512; 16]) -> [__m512; 16] {
         let b0 = unsafe { transpose_4_f32_rows(r[0], r[1], r[2], r[3]) };
         let b1 = unsafe { transpose_4_f32_rows(r[4], r[5], r[6], r[7]) };
         let b2 = unsafe { transpose_4_f32_rows(r[8], r[9], r[10], r[11]) };
@@ -1668,7 +1694,7 @@ mod arch_avx512 {
     }
 
     #[derive(Clone, Copy)]
-    pub(crate) struct Avx512F64x8(__m512d);
+    pub(crate) struct Avx512F64x8(pub(crate) __m512d);
 
     impl SimdVec for Avx512F64x8 {
         type Scalar = f64;
@@ -1715,6 +1741,12 @@ mod arch_avx512 {
 
         #[inline]
         #[target_feature(enable = "avx512f")]
+        unsafe fn fmsub(self, b: Self, c: Self) -> Self {
+            Self(_mm512_fmsub_pd(self.0, b.0, c.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f")]
         unsafe fn load_real(ptr: *const f64) -> Self {
             Self(unsafe { _mm512_loadu_pd(ptr) })
         }
@@ -1742,13 +1774,21 @@ mod arch_avx512 {
         #[inline]
         #[target_feature(enable = "avx512f")]
         unsafe fn load_strided3(ptr: *const f64) -> [Self; 3] {
-            unsafe {
-                [
-                    Self::gather_real::<3>(ptr),
-                    Self::gather_real::<3>(ptr.add(1)),
-                    Self::gather_real::<3>(ptr.add(2)),
-                ]
-            }
+            // SAFETY: caller guarantees `ptr` is valid for `24` contiguous `f64`s.
+            let a = unsafe { _mm512_loadu_pd(ptr) };
+            let b = unsafe { _mm512_loadu_pd(ptr.add(8)) };
+            let c = unsafe { _mm512_loadu_pd(ptr.add(16)) };
+
+            let t0 = _mm512_permutex2var_pd(a, _mm512_setr_epi64(0, 3, 6, 9, 12, 15, 0, 0), b);
+            let v0 = _mm512_permutex2var_pd(t0, _mm512_setr_epi64(0, 1, 2, 3, 4, 5, 10, 13), c);
+
+            let t1 = _mm512_permutex2var_pd(a, _mm512_setr_epi64(1, 4, 7, 10, 13, 0, 0, 0), b);
+            let v1 = _mm512_permutex2var_pd(t1, _mm512_setr_epi64(0, 1, 2, 3, 4, 8, 11, 14), c);
+
+            let t2 = _mm512_permutex2var_pd(a, _mm512_setr_epi64(2, 5, 8, 11, 14, 0, 0, 0), b);
+            let v2 = _mm512_permutex2var_pd(t2, _mm512_setr_epi64(0, 1, 2, 3, 4, 9, 12, 15), c);
+
+            [Self(v0), Self(v1), Self(v2)]
         }
 
         #[inline]
@@ -2069,7 +2109,7 @@ mod arch_avx512 {
     }
 
     #[derive(Clone, Copy)]
-    pub(crate) struct Avx512F32x16(__m512);
+    pub(crate) struct Avx512F32x16(pub(crate) __m512);
 
     impl SimdVec for Avx512F32x16 {
         type Scalar = f32;
@@ -2116,6 +2156,12 @@ mod arch_avx512 {
 
         #[inline]
         #[target_feature(enable = "avx512f")]
+        unsafe fn fmsub(self, b: Self, c: Self) -> Self {
+            Self(_mm512_fmsub_ps(self.0, b.0, c.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f")]
         unsafe fn load_real(ptr: *const f32) -> Self {
             Self(unsafe { _mm512_loadu_ps(ptr) })
         }
@@ -2145,13 +2191,45 @@ mod arch_avx512 {
         #[inline]
         #[target_feature(enable = "avx512f")]
         unsafe fn load_strided3(ptr: *const f32) -> [Self; 3] {
-            unsafe {
-                [
-                    Self::gather_real::<3>(ptr),
-                    Self::gather_real::<3>(ptr.add(1)),
-                    Self::gather_real::<3>(ptr.add(2)),
-                ]
-            }
+            // SAFETY: caller guarantees `ptr` is valid for `48` contiguous `f32`s.
+            let a = unsafe { _mm512_loadu_ps(ptr) };
+            let b = unsafe { _mm512_loadu_ps(ptr.add(16)) };
+            let c = unsafe { _mm512_loadu_ps(ptr.add(32)) };
+
+            let t0 = _mm512_permutex2var_ps(
+                a,
+                _mm512_setr_epi32(0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 0, 0, 0, 0, 0),
+                b,
+            );
+            let v0 = _mm512_permutex2var_ps(
+                t0,
+                _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 17, 20, 23, 26, 29),
+                c,
+            );
+
+            let t1 = _mm512_permutex2var_ps(
+                a,
+                _mm512_setr_epi32(1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 0, 0, 0, 0, 0),
+                b,
+            );
+            let v1 = _mm512_permutex2var_ps(
+                t1,
+                _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 18, 21, 24, 27, 30),
+                c,
+            );
+
+            let t2 = _mm512_permutex2var_ps(
+                a,
+                _mm512_setr_epi32(2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 0, 0, 0, 0, 0, 0),
+                b,
+            );
+            let v2 = _mm512_permutex2var_ps(
+                t2,
+                _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 19, 22, 25, 28, 31),
+                c,
+            );
+
+            [Self(v0), Self(v1), Self(v2)]
         }
 
         #[inline]
@@ -2558,6 +2636,11 @@ mod arch_wasm {
         }
 
         #[inline(always)]
+        unsafe fn fmsub(self, b: Self, c: Self) -> Self {
+            Self(f64x2_sub(f64x2_mul(self.0, b.0), c.0))
+        }
+
+        #[inline(always)]
         unsafe fn load_real(ptr: *const f64) -> Self {
             Self(unsafe { v128_load(ptr.cast::<v128>()) })
         }
@@ -2889,6 +2972,11 @@ mod arch_wasm {
         }
 
         #[inline(always)]
+        unsafe fn fmsub(self, b: Self, c: Self) -> Self {
+            Self(f32x4_sub(f32x4_mul(self.0, b.0), c.0))
+        }
+
+        #[inline(always)]
         unsafe fn load_real(ptr: *const f32) -> Self {
             Self(unsafe { v128_load(ptr.cast::<v128>()) })
         }
@@ -3190,6 +3278,7 @@ mod arch_wasm {
 
 macro_rules! define_simd_backend {
     ($mod_name:ident, $vec:ident, $scalar:ty $(, #[target_feature(enable = $feat:literal)])?) => {
+        #[cfg_attr(target_arch = "x86_64", allow(dead_code))]
         mod $mod_name {
             use core::mem::MaybeUninit;
 
@@ -3210,11 +3299,11 @@ macro_rules! define_simd_backend {
                     if inverse {
                         // a * conj(b) = (ar*br + ai*bi) + i*(ai*br - ar*bi)
                         let re = ar.fmadd(br, ai.mul(bi));
-                        let im = ai.fmadd(br, ar.mul(bi).neg());
+                        let im = ai.fmsub(br, ar.mul(bi));
                         (re, im)
                     } else {
                         // a * b = (ar*br - ai*bi) + i*(ar*bi + ai*br)
-                        let re = ar.fmadd(br, ai.mul(bi).neg());
+                        let re = ar.fmsub(br, ai.mul(bi));
                         let im = ar.fmadd(bi, ai.mul(br));
                         (re, im)
                     }
@@ -3237,18 +3326,21 @@ macro_rules! define_simd_backend {
                     let t3r = v1r.sub(v3r);
                     let t3i = v1i.sub(v3i);
 
-                    let (rot_r, rot_i) = if inverse {
-                        (t3i.neg(), t3r)
+                    if inverse {
+                        [
+                            (t0r.add(t2r), t0i.add(t2i)),
+                            (t1r.sub(t3i), t1i.add(t3r)),
+                            (t0r.sub(t2r), t0i.sub(t2i)),
+                            (t1r.add(t3i), t1i.sub(t3r)),
+                        ]
                     } else {
-                        (t3i, t3r.neg())
-                    };
-
-                    [
-                        (t0r.add(t2r), t0i.add(t2i)),
-                        (t1r.add(rot_r), t1i.add(rot_i)),
-                        (t0r.sub(t2r), t0i.sub(t2i)),
-                        (t1r.sub(rot_r), t1i.sub(rot_i)),
-                    ]
+                        [
+                            (t0r.add(t2r), t0i.add(t2i)),
+                            (t1r.add(t3i), t1i.sub(t3r)),
+                            (t0r.sub(t2r), t0i.sub(t2i)),
+                            (t1r.sub(t3i), t1i.add(t3r)),
+                        ]
+                    }
                 }
             }
 
@@ -3300,20 +3392,16 @@ macro_rules! define_simd_backend {
 
                     let u1r = s2.fmadd(t4r, s1.mul(t3r));
                     let u1i = s2.fmadd(t4i, s1.mul(t3i));
-                    let i1r = u1i.neg();
-                    let i1i = u1r;
 
                     let u2r = neg_s1.fmadd(t4r, s2.mul(t3r));
                     let u2i = neg_s1.fmadd(t4i, s2.mul(t3i));
-                    let i2r = u2i.neg();
-                    let i2i = u2r;
 
                     [
                         (v[0].0.add(t1r.add(t2r)), v[0].1.add(t1i.add(t2i))),
-                        (r1r.add(i1r), r1i.add(i1i)),
-                        (r2r.add(i2r), r2i.add(i2i)),
-                        (r2r.sub(i2r), r2i.sub(i2i)),
-                        (r1r.sub(i1r), r1i.sub(i1i)),
+                        (r1r.sub(u1i), r1i.add(u1r)),
+                        (r2r.sub(u2i), r2i.add(u2r)),
+                        (r2r.add(u2i), r2i.sub(u2r)),
+                        (r1r.add(u1i), r1i.sub(u1r)),
                     ]
                 }
             }
@@ -3354,21 +3442,17 @@ macro_rules! define_simd_backend {
                     let u3r = s2.fmadd(d3r, neg_s1.fmadd(d2r, s3.mul(d1r)));
                     let u3i = s2.fmadd(d3i, neg_s1.fmadd(d2i, s3.mul(d1i)));
 
-                    let i1r = u1i.neg();
-                    let i2r = u2i.neg();
-                    let i3r = u3i.neg();
-
                     [
                         (
                             v[0].0.add(t1r.add(t2r).add(t3r)),
                             v[0].1.add(t1i.add(t2i).add(t3i)),
                         ),
-                        (r1r.add(i1r), r1i.add(u1r)),
-                        (r2r.add(i2r), r2i.add(u2r)),
-                        (r3r.add(i3r), r3i.add(u3r)),
-                        (r3r.sub(i3r), r3i.sub(u3r)),
-                        (r2r.sub(i2r), r2i.sub(u2r)),
-                        (r1r.sub(i1r), r1i.sub(u1r)),
+                        (r1r.sub(u1i), r1i.add(u1r)),
+                        (r2r.sub(u2i), r2i.add(u2r)),
+                        (r3r.sub(u3i), r3i.add(u3r)),
+                        (r3r.add(u3i), r3i.sub(u3r)),
+                        (r2r.add(u2i), r2i.sub(u2r)),
+                        (r1r.add(u1i), r1i.sub(u1r)),
                     ]
                 }
             }
@@ -3384,30 +3468,33 @@ macro_rules! define_simd_backend {
                         v[1].0, v[1].1, v[3].0, v[3].1, v[5].0, v[5].1, v[7].0, v[7].1, inverse,
                     );
 
-                    let (u1, u2, u3) = if inverse {
-                        (
-                            (c.mul(o[1].0.sub(o[1].1)), c.mul(o[1].1.add(o[1].0))),
-                            (o[2].1.neg(), o[2].0),
-                            (neg_c.mul(o[3].0.add(o[3].1)), c.mul(o[3].0.sub(o[3].1))),
-                        )
+                    if inverse {
+                        let u1 = (c.mul(o[1].0.sub(o[1].1)), c.mul(o[1].1.add(o[1].0)));
+                        let u3 = (neg_c.mul(o[3].0.add(o[3].1)), c.mul(o[3].0.sub(o[3].1)));
+                        [
+                            (e[0].0.add(o[0].0), e[0].1.add(o[0].1)),
+                            (e[1].0.add(u1.0), e[1].1.add(u1.1)),
+                            (e[2].0.sub(o[2].1), e[2].1.add(o[2].0)),
+                            (e[3].0.add(u3.0), e[3].1.add(u3.1)),
+                            (e[0].0.sub(o[0].0), e[0].1.sub(o[0].1)),
+                            (e[1].0.sub(u1.0), e[1].1.sub(u1.1)),
+                            (e[2].0.add(o[2].1), e[2].1.sub(o[2].0)),
+                            (e[3].0.sub(u3.0), e[3].1.sub(u3.1)),
+                        ]
                     } else {
-                        (
-                            (c.mul(o[1].0.add(o[1].1)), c.mul(o[1].1.sub(o[1].0))),
-                            (o[2].1, o[2].0.neg()),
-                            (c.mul(o[3].1.sub(o[3].0)), neg_c.mul(o[3].0.add(o[3].1))),
-                        )
-                    };
-
-                    [
-                        (e[0].0.add(o[0].0), e[0].1.add(o[0].1)),
-                        (e[1].0.add(u1.0), e[1].1.add(u1.1)),
-                        (e[2].0.add(u2.0), e[2].1.add(u2.1)),
-                        (e[3].0.add(u3.0), e[3].1.add(u3.1)),
-                        (e[0].0.sub(o[0].0), e[0].1.sub(o[0].1)),
-                        (e[1].0.sub(u1.0), e[1].1.sub(u1.1)),
-                        (e[2].0.sub(u2.0), e[2].1.sub(u2.1)),
-                        (e[3].0.sub(u3.0), e[3].1.sub(u3.1)),
-                    ]
+                        let u1 = (c.mul(o[1].0.add(o[1].1)), c.mul(o[1].1.sub(o[1].0)));
+                        let u3 = (c.mul(o[3].1.sub(o[3].0)), neg_c.mul(o[3].0.add(o[3].1)));
+                        [
+                            (e[0].0.add(o[0].0), e[0].1.add(o[0].1)),
+                            (e[1].0.add(u1.0), e[1].1.add(u1.1)),
+                            (e[2].0.add(o[2].1), e[2].1.sub(o[2].0)),
+                            (e[3].0.add(u3.0), e[3].1.add(u3.1)),
+                            (e[0].0.sub(o[0].0), e[0].1.sub(o[0].1)),
+                            (e[1].0.sub(u1.0), e[1].1.sub(u1.1)),
+                            (e[2].0.sub(o[2].1), e[2].1.add(o[2].0)),
+                            (e[3].0.sub(u3.0), e[3].1.sub(u3.1)),
+                        ]
+                    }
                 }
             }
 
@@ -5161,7 +5248,7 @@ macro_rules! define_simd_backend {
                 ($aos_fn:ident, $split_fn:ident, $n1:tt, $n2:tt) => {
                     #[allow(clippy::too_many_arguments)]
                     $(#[target_feature(enable = $feat)])?
-                    unsafe fn $aos_fn(
+                    unsafe fn $aos_fn<const INVERSE: bool>(
                         input: *const Complex<S>,
                         output: *mut Complex<S>,
                         scr_re: &mut [MaybeUninit<S>],
@@ -5169,8 +5256,8 @@ macro_rules! define_simd_backend {
                         s_stride: usize,
                         tw1: &[Complex<S>],
                         tw2: &[Complex<S>],
-                        tw_inter: &[Complex<S>],
-                        inverse: bool,
+                        tw_inter_re: &[S],
+                        tw_inter_im: &[S],
                         scale: Option<S>,
                     ) {
                         const N1: usize = $n1;
@@ -5180,7 +5267,8 @@ macro_rules! define_simd_backend {
 
                         let sr_mut = scr_re.as_mut_ptr();
                         let si_mut = scr_im.as_mut_ptr();
-                        let tp = tw_inter.as_ptr();
+                        let tpr = tw_inter_re.as_ptr();
+                        let tpi = tw_inter_im.as_ptr();
 
                         unsafe {
                             let mut c = 0usize;
@@ -5188,15 +5276,17 @@ macro_rules! define_simd_backend {
                                 vfft_fused!(
                                     $n1,
                                     tw1,
-                                    inverse,
+                                    INVERSE,
                                     |i1| V::load_complex(input.add(i1 * N2 + c)),
                                     |k1, val| {
                                         if k1 == 0 {
                                             V::store_real(sr_mut.add(c), val.0);
                                             V::store_real(si_mut.add(c), val.1);
                                         } else {
-                                            let (wr, wi) = V::load_complex(tp.add(k1 * N2 + c));
-                                            let (zr, zi) = cmul_v(val.0, val.1, wr, wi, inverse);
+                                            let off = k1 * N2 + c;
+                                            let wr = V::load_real(tpr.add(off));
+                                            let wi = V::load_real(tpi.add(off));
+                                            let (zr, zi) = cmul_v(val.0, val.1, wr, wi, INVERSE);
                                             V::store_real(sr_mut.add(k1 * s_stride + c), zr);
                                             V::store_real(si_mut.add(k1 * s_stride + c), zi);
                                         }
@@ -5243,7 +5333,7 @@ macro_rules! define_simd_backend {
                                     vfft_fused!(
                                         $n2,
                                         tw2,
-                                        inverse,
+                                        INVERSE,
                                         |idx| row_buf[idx].assume_init(),
                                         |k2, val| {
                                             V::store_complex(
@@ -5283,7 +5373,7 @@ macro_rules! define_simd_backend {
                                     vfft_fused!(
                                         $n2,
                                         tw2,
-                                        inverse,
+                                        INVERSE,
                                         |idx| row_buf[idx].assume_init(),
                                         |k2, val| {
                                             V::store_complex(out_u.add(k2 * N1 + r), val.0, val.1);
@@ -5298,7 +5388,7 @@ macro_rules! define_simd_backend {
 
                     #[allow(clippy::too_many_arguments)]
                     $(#[target_feature(enable = $feat)])?
-                    unsafe fn $split_fn(
+                    unsafe fn $split_fn<const INVERSE: bool>(
                         re: &mut [S],
                         im: &mut [S],
                         scr_re: &mut [MaybeUninit<S>],
@@ -5306,8 +5396,8 @@ macro_rules! define_simd_backend {
                         s_stride: usize,
                         tw1: &[Complex<S>],
                         tw2: &[Complex<S>],
-                        tw_inter: &[Complex<S>],
-                        inverse: bool,
+                        tw_inter_re: &[S],
+                        tw_inter_im: &[S],
                         scale: Option<S>,
                     ) {
                         const N1: usize = $n1;
@@ -5319,7 +5409,8 @@ macro_rules! define_simd_backend {
                         let ip = im.as_ptr();
                         let sr_mut = scr_re.as_mut_ptr();
                         let si_mut = scr_im.as_mut_ptr();
-                        let tp = tw_inter.as_ptr();
+                        let tpr = tw_inter_re.as_ptr();
+                        let tpi = tw_inter_im.as_ptr();
 
                         unsafe {
                             let mut c = 0usize;
@@ -5327,7 +5418,7 @@ macro_rules! define_simd_backend {
                                 vfft_fused!(
                                     $n1,
                                     tw1,
-                                    inverse,
+                                    INVERSE,
                                     |i1| {
                                         let off = i1 * N2 + c;
                                         (V::load_real(rp.add(off)), V::load_real(ip.add(off)))
@@ -5337,8 +5428,10 @@ macro_rules! define_simd_backend {
                                             V::store_real(sr_mut.add(c), val.0);
                                             V::store_real(si_mut.add(c), val.1);
                                         } else {
-                                            let (wr, wi) = V::load_complex(tp.add(k1 * N2 + c));
-                                            let (zr, zi) = cmul_v(val.0, val.1, wr, wi, inverse);
+                                            let off = k1 * N2 + c;
+                                            let wr = V::load_real(tpr.add(off));
+                                            let wi = V::load_real(tpi.add(off));
+                                            let (zr, zi) = cmul_v(val.0, val.1, wr, wi, INVERSE);
                                             V::store_real(sr_mut.add(k1 * s_stride + c), zr);
                                             V::store_real(si_mut.add(k1 * s_stride + c), zi);
                                         }
@@ -5386,7 +5479,7 @@ macro_rules! define_simd_backend {
                                     vfft_fused!(
                                         $n2,
                                         tw2,
-                                        inverse,
+                                        INVERSE,
                                         |idx| row_buf[idx].assume_init(),
                                         |k2, val| {
                                             let off = k2 * N1 + r;
@@ -5424,7 +5517,7 @@ macro_rules! define_simd_backend {
                                     vfft_fused!(
                                         $n2,
                                         tw2,
-                                        inverse,
+                                        INVERSE,
                                         |idx| row_buf[idx].assume_init(),
                                         |k2, val| {
                                             let off = k2 * N1 + r;
@@ -5460,40 +5553,71 @@ macro_rules! define_simd_backend {
                 s_stride: usize,
                 tw1: &[Complex<S>],
                 tw2: &[Complex<S>],
-                tw_inter: &[Complex<S>],
+                tw_inter_re: &[S],
+                tw_inter_im: &[S],
                 inverse: bool,
                 scale: Option<S>,
             ) {
                 debug_assert!(scr_re.len() >= n1 * s_stride && scr_im.len() >= n1 * s_stride);
-                debug_assert!(tw_inter.len() >= n1 * n2);
+                debug_assert!(tw_inter_re.len() >= n1 * n2 && tw_inter_im.len() >= n1 * n2);
 
                 unsafe {
-                    match (n1, n2) {
-                        (16, 16) => v4s_aos_16x16(
-                            input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse,
-                            scale,
-                        ),
-                        (16, 32) => v4s_aos_16x32(
-                            input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse,
-                            scale,
-                        ),
-                        (32, 32) => v4s_aos_32x32(
-                            input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse,
-                            scale,
-                        ),
-                        (32, 64) => v4s_aos_32x64(
-                            input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse,
-                            scale,
-                        ),
-                        (64, 64) => v4s_aos_64x64(
-                            input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse,
-                            scale,
-                        ),
-                        (64, 128) => v4s_aos_64x128(
-                            input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse,
-                            scale,
-                        ),
-                        _ => unreachable!(),
+                    if inverse {
+                        match (n1, n2) {
+                            (16, 16) => v4s_aos_16x16::<true>(
+                                input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            (16, 32) => v4s_aos_16x32::<true>(
+                                input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            (32, 32) => v4s_aos_32x32::<true>(
+                                input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            (32, 64) => v4s_aos_32x64::<true>(
+                                input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            (64, 64) => v4s_aos_64x64::<true>(
+                                input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            (64, 128) => v4s_aos_64x128::<true>(
+                                input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        match (n1, n2) {
+                            (16, 16) => v4s_aos_16x16::<false>(
+                                input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            (16, 32) => v4s_aos_16x32::<false>(
+                                input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            (32, 32) => v4s_aos_32x32::<false>(
+                                input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            (32, 64) => v4s_aos_32x64::<false>(
+                                input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            (64, 64) => v4s_aos_64x64::<false>(
+                                input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            (64, 128) => v4s_aos_64x128::<false>(
+                                input, output, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            _ => unreachable!(),
+                        }
                     }
                 }
             }
@@ -5510,35 +5634,72 @@ macro_rules! define_simd_backend {
                 s_stride: usize,
                 tw1: &[Complex<S>],
                 tw2: &[Complex<S>],
-                tw_inter: &[Complex<S>],
+                tw_inter_re: &[S],
+                tw_inter_im: &[S],
                 inverse: bool,
                 scale: Option<S>,
             ) {
                 debug_assert!(re.len() >= n1 * n2 && im.len() >= n1 * n2);
                 debug_assert!(scr_re.len() >= n1 * s_stride && scr_im.len() >= n1 * s_stride);
-                debug_assert!(tw_inter.len() >= n1 * n2);
+                debug_assert!(tw_inter_re.len() >= n1 * n2 && tw_inter_im.len() >= n1 * n2);
 
                 unsafe {
-                    match (n1, n2) {
-                        (16, 16) => v4s_split_16x16(
-                            re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse, scale,
-                        ),
-                        (16, 32) => v4s_split_16x32(
-                            re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse, scale,
-                        ),
-                        (32, 32) => v4s_split_32x32(
-                            re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse, scale,
-                        ),
-                        (32, 64) => v4s_split_32x64(
-                            re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse, scale,
-                        ),
-                        (64, 64) => v4s_split_64x64(
-                            re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse, scale,
-                        ),
-                        (64, 128) => v4s_split_64x128(
-                            re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter, inverse, scale,
-                        ),
-                        _ => unreachable!(),
+                    if inverse {
+                        match (n1, n2) {
+                            (16, 16) => v4s_split_16x16::<true>(
+                                re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            (16, 32) => v4s_split_16x32::<true>(
+                                re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            (32, 32) => v4s_split_32x32::<true>(
+                                re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            (32, 64) => v4s_split_32x64::<true>(
+                                re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            (64, 64) => v4s_split_64x64::<true>(
+                                re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            (64, 128) => v4s_split_64x128::<true>(
+                                re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        match (n1, n2) {
+                            (16, 16) => v4s_split_16x16::<false>(
+                                re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            (16, 32) => v4s_split_16x32::<false>(
+                                re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            (32, 32) => v4s_split_32x32::<false>(
+                                re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            (32, 64) => v4s_split_32x64::<false>(
+                                re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            (64, 64) => v4s_split_64x64::<false>(
+                                re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            (64, 128) => v4s_split_64x128::<false>(
+                                re, im, scr_re, scr_im, s_stride, tw1, tw2, tw_inter_re,
+                                tw_inter_im, scale,
+                            ),
+                            _ => unreachable!(),
+                        }
                     }
                 }
             }
@@ -5705,7 +5866,7 @@ define_simd_backend!(backend_f32, WasmF32x4, f32);
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-pub(super) fn avx512f_available() -> bool {
+pub(crate) fn avx512f_available() -> bool {
     #[cfg(feature = "std")]
     {
         std::arch::is_x86_feature_detected!("avx512f")
@@ -5774,6 +5935,40 @@ macro_rules! call_backend_f32 {
     }};
 }
 
+macro_rules! call_backend_aos_f64 {
+    ($fn_name:ident ( $($arg:expr),* $(,)? )) => {{
+        #[cfg(target_arch = "x86_64")]
+        {
+            if avx512f_available() {
+                crate::kernels::avx512_aos::backend_aos_f64::$fn_name($($arg),*)
+            } else {
+                backend_f64::$fn_name($($arg),*)
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            backend_f64::$fn_name($($arg),*)
+        }
+    }};
+}
+
+macro_rules! call_backend_aos_f32 {
+    ($fn_name:ident ( $($arg:expr),* $(,)? )) => {{
+        #[cfg(target_arch = "x86_64")]
+        {
+            if avx512f_available() {
+                crate::kernels::avx512_aos::backend_aos_f32::$fn_name($($arg),*)
+            } else {
+                backend_f32::$fn_name($($arg),*)
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            backend_f32::$fn_name($($arg),*)
+        }
+    }};
+}
+
 macro_rules! dispatch_stage {
     ($fn_name:ident, $backend_fn:ident) => {
         #[inline]
@@ -5803,7 +5998,7 @@ macro_rules! dispatch_stage {
                         twiddles.len(),
                     );
 
-                    call_backend_f64!($backend_fn(src, dst, m, q, tw, inverse));
+                    call_backend_aos_f64!($backend_fn(src, dst, m, q, tw, inverse));
                 }
                 return true;
             }
@@ -5822,7 +6017,7 @@ macro_rules! dispatch_stage {
                         twiddles.len(),
                     );
 
-                    call_backend_f32!($backend_fn(src, dst, m, q, tw, inverse));
+                    call_backend_aos_f32!($backend_fn(src, dst, m, q, tw, inverse));
                 }
                 return true;
             }
@@ -5863,7 +6058,7 @@ pub(crate) fn try_rfft_unpack_even_in_place<F: Float>(
                 twiddles_fwd.len(),
             );
 
-            call_backend_f64!(rfft_unpack_even_in_place(d, tw));
+            call_backend_aos_f64!(rfft_unpack_even_in_place(d, tw));
         }
         return true;
     }
@@ -5880,7 +6075,7 @@ pub(crate) fn try_rfft_unpack_even_in_place<F: Float>(
                 twiddles_fwd.len(),
             );
 
-            call_backend_f32!(rfft_unpack_even_in_place(d, tw));
+            call_backend_aos_f32!(rfft_unpack_even_in_place(d, tw));
         }
         return true;
     }
@@ -5915,7 +6110,7 @@ pub(crate) fn try_rfft_pack_even<F: Float>(
                 buf.len(),
             );
 
-            call_backend_f64!(rfft_pack_even(s, tw, b, scale.map(Float::to_f64)));
+            call_backend_aos_f64!(rfft_pack_even(s, tw, b, scale.map(Float::to_f64)));
         }
         return true;
     }
@@ -5936,7 +6131,7 @@ pub(crate) fn try_rfft_pack_even<F: Float>(
                 buf.len(),
             );
 
-            call_backend_f32!(rfft_pack_even(s, tw, b, scale.map(|v| v.to_f64() as f32)));
+            call_backend_aos_f32!(rfft_pack_even(s, tw, b, scale.map(|v| v.to_f64() as f32)));
         }
         return true;
     }
@@ -5966,7 +6161,7 @@ pub(crate) fn try_cmul_slice_dir<F: Float>(
                 twiddles.len(),
             );
 
-            call_backend_f64!(cmul_slice_dir(d, tw, inverse));
+            call_backend_aos_f64!(cmul_slice_dir(d, tw, inverse));
         }
         return true;
     }
@@ -5983,7 +6178,7 @@ pub(crate) fn try_cmul_slice_dir<F: Float>(
                 twiddles.len(),
             );
 
-            call_backend_f32!(cmul_slice_dir(d, tw, inverse));
+            call_backend_aos_f32!(cmul_slice_dir(d, tw, inverse));
         }
         return true;
     }
@@ -6005,7 +6200,7 @@ pub(crate) fn try_scale_slice<F: Float>(data: &mut [Complex<F>], scale: F) -> bo
                 data.len(),
             );
 
-            call_backend_f64!(scale_slice(d, scale.to_f64()));
+            call_backend_aos_f64!(scale_slice(d, scale.to_f64()));
         }
         return true;
     }
@@ -6018,7 +6213,7 @@ pub(crate) fn try_scale_slice<F: Float>(data: &mut [Complex<F>], scale: F) -> bo
                 data.len(),
             );
 
-            call_backend_f32!(scale_slice(d, scale.to_f64() as f32));
+            call_backend_aos_f32!(scale_slice(d, scale.to_f64() as f32));
         }
         return true;
     }
@@ -6037,7 +6232,8 @@ pub(crate) fn try_vertical_four_step_aos_in_place<F: Float>(
     s_stride: usize,
     tw1: &[Complex<F>],
     tw2: &[Complex<F>],
-    tw_inter: &[Complex<F>],
+    tw_inter_re: &[F],
+    tw_inter_im: &[F],
     inverse: bool,
     scale: Option<F>,
 ) -> bool {
@@ -6061,10 +6257,10 @@ pub(crate) fn try_vertical_four_step_aos_in_place<F: Float>(
             );
             let t1 = core::slice::from_raw_parts(tw1.as_ptr().cast::<Complex<f64>>(), tw1.len());
             let t2 = core::slice::from_raw_parts(tw2.as_ptr().cast::<Complex<f64>>(), tw2.len());
-            let ti = core::slice::from_raw_parts(
-                tw_inter.as_ptr().cast::<Complex<f64>>(),
-                tw_inter.len(),
-            );
+            let tir =
+                core::slice::from_raw_parts(tw_inter_re.as_ptr().cast::<f64>(), tw_inter_re.len());
+            let tii =
+                core::slice::from_raw_parts(tw_inter_im.as_ptr().cast::<f64>(), tw_inter_im.len());
 
             call_backend_f64!(vertical_four_step_aos(
                 bp,
@@ -6076,7 +6272,8 @@ pub(crate) fn try_vertical_four_step_aos_in_place<F: Float>(
                 s_stride,
                 t1,
                 t2,
-                ti,
+                tir,
+                tii,
                 inverse,
                 scale.map(Float::to_f64),
             ));
@@ -6098,10 +6295,10 @@ pub(crate) fn try_vertical_four_step_aos_in_place<F: Float>(
             );
             let t1 = core::slice::from_raw_parts(tw1.as_ptr().cast::<Complex<f32>>(), tw1.len());
             let t2 = core::slice::from_raw_parts(tw2.as_ptr().cast::<Complex<f32>>(), tw2.len());
-            let ti = core::slice::from_raw_parts(
-                tw_inter.as_ptr().cast::<Complex<f32>>(),
-                tw_inter.len(),
-            );
+            let tir =
+                core::slice::from_raw_parts(tw_inter_re.as_ptr().cast::<f32>(), tw_inter_re.len());
+            let tii =
+                core::slice::from_raw_parts(tw_inter_im.as_ptr().cast::<f32>(), tw_inter_im.len());
 
             call_backend_f32!(vertical_four_step_aos(
                 bp,
@@ -6113,7 +6310,8 @@ pub(crate) fn try_vertical_four_step_aos_in_place<F: Float>(
                 s_stride,
                 t1,
                 t2,
-                ti,
+                tir,
+                tii,
                 inverse,
                 scale.map(|v| v.to_f64() as f32),
             ));
@@ -6136,7 +6334,8 @@ pub(crate) fn try_vertical_four_step_aos_out_of_place<F: Float>(
     s_stride: usize,
     tw1: &[Complex<F>],
     tw2: &[Complex<F>],
-    tw_inter: &[Complex<F>],
+    tw_inter_re: &[F],
+    tw_inter_im: &[F],
     inverse: bool,
     scale: Option<F>,
 ) -> bool {
@@ -6161,10 +6360,10 @@ pub(crate) fn try_vertical_four_step_aos_out_of_place<F: Float>(
             );
             let t1 = core::slice::from_raw_parts(tw1.as_ptr().cast::<Complex<f64>>(), tw1.len());
             let t2 = core::slice::from_raw_parts(tw2.as_ptr().cast::<Complex<f64>>(), tw2.len());
-            let ti = core::slice::from_raw_parts(
-                tw_inter.as_ptr().cast::<Complex<f64>>(),
-                tw_inter.len(),
-            );
+            let tir =
+                core::slice::from_raw_parts(tw_inter_re.as_ptr().cast::<f64>(), tw_inter_re.len());
+            let tii =
+                core::slice::from_raw_parts(tw_inter_im.as_ptr().cast::<f64>(), tw_inter_im.len());
 
             call_backend_f64!(vertical_four_step_aos(
                 ip,
@@ -6176,7 +6375,8 @@ pub(crate) fn try_vertical_four_step_aos_out_of_place<F: Float>(
                 s_stride,
                 t1,
                 t2,
-                ti,
+                tir,
+                tii,
                 inverse,
                 scale.map(Float::to_f64),
             ));
@@ -6199,10 +6399,10 @@ pub(crate) fn try_vertical_four_step_aos_out_of_place<F: Float>(
             );
             let t1 = core::slice::from_raw_parts(tw1.as_ptr().cast::<Complex<f32>>(), tw1.len());
             let t2 = core::slice::from_raw_parts(tw2.as_ptr().cast::<Complex<f32>>(), tw2.len());
-            let ti = core::slice::from_raw_parts(
-                tw_inter.as_ptr().cast::<Complex<f32>>(),
-                tw_inter.len(),
-            );
+            let tir =
+                core::slice::from_raw_parts(tw_inter_re.as_ptr().cast::<f32>(), tw_inter_re.len());
+            let tii =
+                core::slice::from_raw_parts(tw_inter_im.as_ptr().cast::<f32>(), tw_inter_im.len());
 
             call_backend_f32!(vertical_four_step_aos(
                 ip,
@@ -6214,7 +6414,8 @@ pub(crate) fn try_vertical_four_step_aos_out_of_place<F: Float>(
                 s_stride,
                 t1,
                 t2,
-                ti,
+                tir,
+                tii,
                 inverse,
                 scale.map(|v| v.to_f64() as f32),
             ));
@@ -6237,7 +6438,8 @@ pub(crate) fn try_vertical_four_step_split_in_place<F: Float>(
     s_stride: usize,
     tw1: &[Complex<F>],
     tw2: &[Complex<F>],
-    tw_inter: &[Complex<F>],
+    tw_inter_re: &[F],
+    tw_inter_im: &[F],
     inverse: bool,
     scale: Option<F>,
 ) -> bool {
@@ -6260,10 +6462,10 @@ pub(crate) fn try_vertical_four_step_split_in_place<F: Float>(
             );
             let t1 = core::slice::from_raw_parts(tw1.as_ptr().cast::<Complex<f64>>(), tw1.len());
             let t2 = core::slice::from_raw_parts(tw2.as_ptr().cast::<Complex<f64>>(), tw2.len());
-            let ti = core::slice::from_raw_parts(
-                tw_inter.as_ptr().cast::<Complex<f64>>(),
-                tw_inter.len(),
-            );
+            let tir =
+                core::slice::from_raw_parts(tw_inter_re.as_ptr().cast::<f64>(), tw_inter_re.len());
+            let tii =
+                core::slice::from_raw_parts(tw_inter_im.as_ptr().cast::<f64>(), tw_inter_im.len());
 
             call_backend_f64!(vertical_four_step_split(
                 r,
@@ -6275,7 +6477,8 @@ pub(crate) fn try_vertical_four_step_split_in_place<F: Float>(
                 s_stride,
                 t1,
                 t2,
-                ti,
+                tir,
+                tii,
                 inverse,
                 scale.map(Float::to_f64),
             ));
@@ -6298,10 +6501,10 @@ pub(crate) fn try_vertical_four_step_split_in_place<F: Float>(
             );
             let t1 = core::slice::from_raw_parts(tw1.as_ptr().cast::<Complex<f32>>(), tw1.len());
             let t2 = core::slice::from_raw_parts(tw2.as_ptr().cast::<Complex<f32>>(), tw2.len());
-            let ti = core::slice::from_raw_parts(
-                tw_inter.as_ptr().cast::<Complex<f32>>(),
-                tw_inter.len(),
-            );
+            let tir =
+                core::slice::from_raw_parts(tw_inter_re.as_ptr().cast::<f32>(), tw_inter_re.len());
+            let tii =
+                core::slice::from_raw_parts(tw_inter_im.as_ptr().cast::<f32>(), tw_inter_im.len());
 
             call_backend_f32!(vertical_four_step_split(
                 r,
@@ -6313,7 +6516,8 @@ pub(crate) fn try_vertical_four_step_split_in_place<F: Float>(
                 s_stride,
                 t1,
                 t2,
-                ti,
+                tir,
+                tii,
                 inverse,
                 scale.map(|v| v.to_f64() as f32),
             ));
@@ -7086,6 +7290,306 @@ mod tests {
                             (a.re.to_bits(), a.im.to_bits()),
                             (b.re.to_bits(), b.im.to_bits()),
                             "f32 AVX2 vs AVX-512F r={radix} m={m} q={q} inv={inverse} i={i}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Also verify native interleaved `avx512_aos` backend is bit-identical to AVX2/portable.
+        for &(m, q) in &[(1usize, 33usize), (32, 1), (17, 17)] {
+            for inverse in [false, true] {
+                for &radix in &[2usize, 3, 4, 5, 7, 8, 16] {
+                    let n = radix * m * q;
+                    let src64 = make_input::<f64>(n);
+                    let tw64 = make_twiddles::<f64>(radix, m, q);
+                    let mut avx2_64 = vec![MaybeUninit::uninit(); n];
+                    let mut aos_64 = vec![MaybeUninit::uninit(); n];
+                    // SAFETY: runtime checks verified both `avx2+fma` and `avx512f`.
+                    unsafe {
+                        match radix {
+                            2 => {
+                                backend_f64::stage_radix2(
+                                    &src64,
+                                    &mut avx2_64,
+                                    m,
+                                    q,
+                                    &tw64,
+                                    inverse,
+                                );
+                                crate::kernels::avx512_aos::backend_aos_f64::stage_radix2(
+                                    &src64,
+                                    &mut aos_64,
+                                    m,
+                                    q,
+                                    &tw64,
+                                    inverse,
+                                );
+                            }
+                            3 => {
+                                backend_f64::stage_radix3(
+                                    &src64,
+                                    &mut avx2_64,
+                                    m,
+                                    q,
+                                    &tw64,
+                                    inverse,
+                                );
+                                crate::kernels::avx512_aos::backend_aos_f64::stage_radix3(
+                                    &src64,
+                                    &mut aos_64,
+                                    m,
+                                    q,
+                                    &tw64,
+                                    inverse,
+                                );
+                            }
+                            4 => {
+                                backend_f64::stage_radix4(
+                                    &src64,
+                                    &mut avx2_64,
+                                    m,
+                                    q,
+                                    &tw64,
+                                    inverse,
+                                );
+                                crate::kernels::avx512_aos::backend_aos_f64::stage_radix4(
+                                    &src64,
+                                    &mut aos_64,
+                                    m,
+                                    q,
+                                    &tw64,
+                                    inverse,
+                                );
+                            }
+                            5 => {
+                                backend_f64::stage_radix5(
+                                    &src64,
+                                    &mut avx2_64,
+                                    m,
+                                    q,
+                                    &tw64,
+                                    inverse,
+                                );
+                                crate::kernels::avx512_aos::backend_aos_f64::stage_radix5(
+                                    &src64,
+                                    &mut aos_64,
+                                    m,
+                                    q,
+                                    &tw64,
+                                    inverse,
+                                );
+                            }
+                            7 => {
+                                backend_f64::stage_radix7(
+                                    &src64,
+                                    &mut avx2_64,
+                                    m,
+                                    q,
+                                    &tw64,
+                                    inverse,
+                                );
+                                crate::kernels::avx512_aos::backend_aos_f64::stage_radix7(
+                                    &src64,
+                                    &mut aos_64,
+                                    m,
+                                    q,
+                                    &tw64,
+                                    inverse,
+                                );
+                            }
+                            8 => {
+                                backend_f64::stage_radix8(
+                                    &src64,
+                                    &mut avx2_64,
+                                    m,
+                                    q,
+                                    &tw64,
+                                    inverse,
+                                );
+                                crate::kernels::avx512_aos::backend_aos_f64::stage_radix8(
+                                    &src64,
+                                    &mut aos_64,
+                                    m,
+                                    q,
+                                    &tw64,
+                                    inverse,
+                                );
+                            }
+                            16 => {
+                                backend_f64::stage_radix16(
+                                    &src64,
+                                    &mut avx2_64,
+                                    m,
+                                    q,
+                                    &tw64,
+                                    inverse,
+                                );
+                                crate::kernels::avx512_aos::backend_aos_f64::stage_radix16(
+                                    &src64,
+                                    &mut aos_64,
+                                    m,
+                                    q,
+                                    &tw64,
+                                    inverse,
+                                );
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    for i in 0..n {
+                        let a = unsafe { avx2_64[i].assume_init() };
+                        let b = unsafe { aos_64[i].assume_init() };
+                        assert_eq!(
+                            (a.re.to_bits(), a.im.to_bits()),
+                            (b.re.to_bits(), b.im.to_bits()),
+                            "f64 AVX2 vs AVX-512F AoS r={radix} m={m} q={q} inv={inverse} i={i}"
+                        );
+                    }
+
+                    let src32 = make_input::<f32>(n);
+                    let tw32 = make_twiddles::<f32>(radix, m, q);
+                    let mut avx2_32 = vec![MaybeUninit::uninit(); n];
+                    let mut aos_32 = vec![MaybeUninit::uninit(); n];
+                    // SAFETY: runtime checks verified both `avx2+fma` and `avx512f`.
+                    unsafe {
+                        match radix {
+                            2 => {
+                                backend_f32::stage_radix2(
+                                    &src32,
+                                    &mut avx2_32,
+                                    m,
+                                    q,
+                                    &tw32,
+                                    inverse,
+                                );
+                                crate::kernels::avx512_aos::backend_aos_f32::stage_radix2(
+                                    &src32,
+                                    &mut aos_32,
+                                    m,
+                                    q,
+                                    &tw32,
+                                    inverse,
+                                );
+                            }
+                            3 => {
+                                backend_f32::stage_radix3(
+                                    &src32,
+                                    &mut avx2_32,
+                                    m,
+                                    q,
+                                    &tw32,
+                                    inverse,
+                                );
+                                crate::kernels::avx512_aos::backend_aos_f32::stage_radix3(
+                                    &src32,
+                                    &mut aos_32,
+                                    m,
+                                    q,
+                                    &tw32,
+                                    inverse,
+                                );
+                            }
+                            4 => {
+                                backend_f32::stage_radix4(
+                                    &src32,
+                                    &mut avx2_32,
+                                    m,
+                                    q,
+                                    &tw32,
+                                    inverse,
+                                );
+                                crate::kernels::avx512_aos::backend_aos_f32::stage_radix4(
+                                    &src32,
+                                    &mut aos_32,
+                                    m,
+                                    q,
+                                    &tw32,
+                                    inverse,
+                                );
+                            }
+                            5 => {
+                                backend_f32::stage_radix5(
+                                    &src32,
+                                    &mut avx2_32,
+                                    m,
+                                    q,
+                                    &tw32,
+                                    inverse,
+                                );
+                                crate::kernels::avx512_aos::backend_aos_f32::stage_radix5(
+                                    &src32,
+                                    &mut aos_32,
+                                    m,
+                                    q,
+                                    &tw32,
+                                    inverse,
+                                );
+                            }
+                            7 => {
+                                backend_f32::stage_radix7(
+                                    &src32,
+                                    &mut avx2_32,
+                                    m,
+                                    q,
+                                    &tw32,
+                                    inverse,
+                                );
+                                crate::kernels::avx512_aos::backend_aos_f32::stage_radix7(
+                                    &src32,
+                                    &mut aos_32,
+                                    m,
+                                    q,
+                                    &tw32,
+                                    inverse,
+                                );
+                            }
+                            8 => {
+                                backend_f32::stage_radix8(
+                                    &src32,
+                                    &mut avx2_32,
+                                    m,
+                                    q,
+                                    &tw32,
+                                    inverse,
+                                );
+                                crate::kernels::avx512_aos::backend_aos_f32::stage_radix8(
+                                    &src32,
+                                    &mut aos_32,
+                                    m,
+                                    q,
+                                    &tw32,
+                                    inverse,
+                                );
+                            }
+                            16 => {
+                                backend_f32::stage_radix16(
+                                    &src32,
+                                    &mut avx2_32,
+                                    m,
+                                    q,
+                                    &tw32,
+                                    inverse,
+                                );
+                                crate::kernels::avx512_aos::backend_aos_f32::stage_radix16(
+                                    &src32,
+                                    &mut aos_32,
+                                    m,
+                                    q,
+                                    &tw32,
+                                    inverse,
+                                );
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    for i in 0..n {
+                        let a = unsafe { avx2_32[i].assume_init() };
+                        let b = unsafe { aos_32[i].assume_init() };
+                        assert_eq!(
+                            (a.re.to_bits(), a.im.to_bits()),
+                            (b.re.to_bits(), b.im.to_bits()),
+                            "f32 AVX2 vs AVX-512F AoS r={radix} m={m} q={q} inv={inverse} i={i}"
                         );
                     }
                 }

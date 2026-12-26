@@ -11,10 +11,23 @@ use cauldrun_hip::{
     HipPipeline, HipPod,
 };
 
-use crate::hip_src::{source_ds, source_f32, source_f64};
+use crate::graph::DispatchTarget;
+use crate::hip_src::{source_ds, source_f16, source_f32, source_f64};
 
 /// Maximum stages supported in a single-pass LDS mixed-radix FFT (`2^10 = 1024`, `8^3 * 4 = 2048`).
 pub(crate) const MAX_LDS_MIXED_STAGES: usize = 10;
+
+/// 32-bank conflict-free LDS padding matching `pad32(i)` in `hip_src.rs`.
+#[inline]
+pub(crate) const fn pad32(i: usize) -> usize {
+    i + (i >> 5) + (i >> 10)
+}
+
+/// 16-element-aligned SoA LDS stride for `elems` logical elements.
+#[inline]
+pub(crate) const fn lds_padded_cap(elems: usize) -> usize {
+    (pad32(elems) + 15) & !15
+}
 
 /// Resolved on-GPU numeric representation for a `furrier-hip` plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -43,7 +56,7 @@ impl GpuPrecision {
 
     #[inline]
     pub(crate) const fn lds_mixed_max_len(self) -> usize {
-        // Ping-pong LDS uses `2 * N * complex_bytes <= 32 KiB`, allowing 2 workgroups/CU on 64 KiB LDS.
+        // Ping-pong SoA pad32 LDS uses `lds_padded_cap(2 * N) * complex_bytes <= 34 KiB`.
         match self {
             Self::Fp32 => 2048,
             Self::DoubleSingle | Self::Fp64 => 1024,
@@ -65,6 +78,32 @@ pub(crate) struct LdsMixedParams {
     pub ms: [u32; MAX_LDS_MIXED_STAGES],
     pub qs: [u32; MAX_LDS_MIXED_STAGES],
     pub tw_offsets: [u32; MAX_LDS_MIXED_STAGES],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Wave32FftParams {
+    pub n: u32,
+    pub batch: u32,
+    pub inverse: u32,
+    pub p_cap: u32,
+    pub scale_hi: f32,
+    pub scale_lo: f32,
+    pub scale_f64: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FourStepPassParams {
+    pub n1: u32,
+    pub n2: u32,
+    pub batch: u32,
+    pub inverse: u32,
+    pub p_cap: u32,
+    pub need_scale: u32,
+    pub scale_hi: f32,
+    pub scale_lo: f32,
+    pub scale_f64: f64,
 }
 
 #[repr(C)]
@@ -125,6 +164,18 @@ pub(crate) struct RfftParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
+pub(crate) struct RfftWave32Params {
+    pub half_n: u32,
+    pub spec_len: u32,
+    pub batch: u32,
+    pub p_cap: u32,
+    pub scale_hi: f32,
+    pub scale_lo: f32,
+    pub scale_f64: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct TransposeParams {
     pub rows: u32,
     pub cols: u32,
@@ -137,6 +188,28 @@ pub(crate) struct TransposeParams {
 pub(crate) struct PointwiseMulParams {
     pub spec_len: u32,
     pub batch: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ConvolveBlocksParams {
+    pub sig_len: u32,
+    pub full_len: u32,
+    pub block_len: u32,
+    pub fft_len: u32,
+    pub num_blocks: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IstftOverlapParams {
+    pub target_len: u32,
+    pub win_len: u32,
+    pub hop_len: u32,
+    pub nfft: u32,
+    pub num_frames: u32,
+    pub pad_left: u32,
 }
 
 #[repr(C)]
@@ -160,6 +233,27 @@ pub(crate) struct WindowFrameParams {
     pub pad_left: u32,
     pub detrend_mode: u32,
     pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TorusToneMapEntry {
+    pub pos_idx: u32,
+    pub conj_idx: u32,
+    pub kind: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TorusMapParams {
+    pub num_tones: u32,
+    pub spec_buf_len: u32,
+    pub batch: u32,
+    pub _pad: u32,
+    pub scale_hi: f32,
+    pub scale_lo: f32,
+    pub scale_f64: f64,
 }
 
 #[repr(C)]
@@ -236,18 +330,32 @@ pub(crate) struct ApftBatchParams {
     pub batch: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ZeroU32Params {
+    pub count_u32: u32,
+    pub _pad: u32,
+}
+
 // SAFETY: All parameter structs above are `#[repr(C)]`, `Copy`, and contain only `u32`/`f32`/`f64`
-// scalars and arrays matching the exact HIP C++ struct definitions in `hip_src.rs`.
+// scalars and arrays matching the exact HIP C++ struct definitions in `hip_src.rs` with zero padding.
 unsafe impl HipPod for LdsMixedParams {}
+unsafe impl HipPod for Wave32FftParams {}
+unsafe impl HipPod for FourStepPassParams {}
 unsafe impl HipPod for StockhamParams {}
 unsafe impl HipPod for FourStepTwiddleParams {}
 unsafe impl HipPod for ScaleCopyParams {}
 unsafe impl HipPod for BluesteinParams {}
 unsafe impl HipPod for RfftParams {}
+unsafe impl HipPod for RfftWave32Params {}
 unsafe impl HipPod for TransposeParams {}
 unsafe impl HipPod for PointwiseMulParams {}
+unsafe impl HipPod for ConvolveBlocksParams {}
+unsafe impl HipPod for IstftOverlapParams {}
 unsafe impl HipPod for PsdAccumParams {}
 unsafe impl HipPod for WindowFrameParams {}
+unsafe impl HipPod for TorusToneMapEntry {}
+unsafe impl HipPod for TorusMapParams {}
 unsafe impl HipPod for NufftDeconvParams {}
 unsafe impl HipPod for NufftDeconv2dParams {}
 unsafe impl HipPod for NufftInterp1dParams {}
@@ -255,9 +363,32 @@ unsafe impl HipPod for NufftInterp2dParams {}
 unsafe impl HipPod for NufftDeconv3dParams {}
 unsafe impl HipPod for NufftInterp3dParams {}
 unsafe impl HipPod for ApftBatchParams {}
+unsafe impl HipPod for ZeroU32Params {}
 
 /// Compiled HIP pipeline bundle for one precision (`FP32`, `ds_float2`, or native `FP64`).
 pub(crate) struct PrecisionKernels {
+    pub fft_w32_32: Arc<HipPipeline>,
+    pub fft_w32_64: Arc<HipPipeline>,
+    pub fft_w32_128: Arc<HipPipeline>,
+    pub fft_w32_256: Arc<HipPipeline>,
+    pub fft_w32_512: Arc<HipPipeline>,
+    pub fft_w32_1024: Arc<HipPipeline>,
+    pub fft_w32_2048: Arc<HipPipeline>,
+    pub fft_w32_4096: Option<Arc<HipPipeline>>,
+    pub rfft_even_w32_512: Arc<HipPipeline>,
+    pub rfft_even_w32_1024: Arc<HipPipeline>,
+    pub rfft_even_w32_2048: Arc<HipPipeline>,
+    pub rfft_even_w32_4096: Option<Arc<HipPipeline>>,
+    pub irfft_even_w32_512: Arc<HipPipeline>,
+    pub irfft_even_w32_1024: Arc<HipPipeline>,
+    pub irfft_even_w32_2048: Arc<HipPipeline>,
+    pub irfft_even_w32_4096: Option<Arc<HipPipeline>>,
+    pub fft_fs_p1_64: Arc<HipPipeline>,
+    pub fft_fs_p1_128: Arc<HipPipeline>,
+    pub fft_fs_p1_256: Arc<HipPipeline>,
+    pub fft_fs_p2_64: Arc<HipPipeline>,
+    pub fft_fs_p2_128: Arc<HipPipeline>,
+    pub fft_fs_p2_256: Arc<HipPipeline>,
     pub fft_lds_mixed: Arc<HipPipeline>,
     pub stockham_r2: Arc<HipPipeline>,
     pub stockham_r3: Arc<HipPipeline>,
@@ -265,6 +396,7 @@ pub(crate) struct PrecisionKernels {
     pub stockham_r5: Arc<HipPipeline>,
     pub stockham_r7: Arc<HipPipeline>,
     pub stockham_r8: Arc<HipPipeline>,
+    pub zero_u32: Arc<HipPipeline>,
     pub scale_copy: Arc<HipPipeline>,
     pub four_step_twiddle: Arc<HipPipeline>,
     pub transpose_2d: Arc<HipPipeline>,
@@ -278,8 +410,17 @@ pub(crate) struct PrecisionKernels {
     pub expand_hermitian: Arc<HipPipeline>,
     pub complex_to_real: Arc<HipPipeline>,
     pub convolve_pointwise_mul: Arc<HipPipeline>,
+    pub convolve_pad_blocks: Arc<HipPipeline>,
+    pub convolve_overlap_add: Arc<HipPipeline>,
+    pub stft_istft_overlap_add: Arc<HipPipeline>,
     pub psd_accum_real: Arc<HipPipeline>,
     pub window_frame_real: Arc<HipPipeline>,
+    pub torus_scatter_tones: Arc<HipPipeline>,
+    pub torus_gather_tones: Arc<HipPipeline>,
+    pub nufft_double2_to_ds: Arc<HipPipeline>,
+    pub nufft_spread_1d: Arc<HipPipeline>,
+    pub nufft_spread_2d: Arc<HipPipeline>,
+    pub nufft_spread_3d: Arc<HipPipeline>,
     pub nufft_deconvolve_1d: Arc<HipPipeline>,
     pub nufft_pad_deconvolve_1d: Arc<HipPipeline>,
     pub nufft_interp_1d: Arc<HipPipeline>,
@@ -293,9 +434,25 @@ pub(crate) struct PrecisionKernels {
     pub apft_forward_batch: Arc<HipPipeline>,
 }
 
+/// Compiled HIP pipeline bundle for `FP16` (`half2` storage, `FP32` compute accumulation) FFTs.
+pub(crate) struct Fp16Kernels {
+    pub fft_f16_w32_32: Arc<HipPipeline>,
+    pub fft_f16_w32_64: Arc<HipPipeline>,
+    pub fft_f16_w32_128: Arc<HipPipeline>,
+    pub fft_f16_w32_256: Arc<HipPipeline>,
+    pub fft_f16_w32_512: Arc<HipPipeline>,
+    pub fft_f16_w32_1024: Arc<HipPipeline>,
+    pub fft_f16_w32_2048: Arc<HipPipeline>,
+    pub fft_f16_w32_4096: Arc<HipPipeline>,
+    pub fft_f16_w32_8192: Arc<HipPipeline>,
+    pub fft_f16_lds_mixed: Arc<HipPipeline>,
+    pub scale_copy_f16: Arc<HipPipeline>,
+}
+
 static KERNELS_F32: OnceLock<Result<PrecisionKernels, HipError>> = OnceLock::new();
 static KERNELS_DS: OnceLock<Result<PrecisionKernels, HipError>> = OnceLock::new();
 static KERNELS_F64: OnceLock<Result<PrecisionKernels, HipError>> = OnceLock::new();
+static KERNELS_F16: OnceLock<Result<Fp16Kernels, HipError>> = OnceLock::new();
 
 impl PrecisionKernels {
     /// Lazily compile (or load from SHA-256 disk HSACO cache) all FFT & DSP kernels for `prec`.
@@ -311,25 +468,47 @@ impl PrecisionKernels {
 
     fn compile(prec: GpuPrecision) -> Result<Self, HipError> {
         let ctx = HipContext::global().ok_or(HipError::Unavailable)?;
-        let (label, src, opts) = match prec {
+        let (label, src, opts, has_4096) = match prec {
             GpuPrecision::Fp32 => (
-                "furrier_hip_f32",
+                "furrier_hip_f32_v2",
                 source_f32(),
                 HipCompileOptions::fast_math(),
+                true,
             ),
             GpuPrecision::DoubleSingle => (
-                "furrier_hip_ds",
+                "furrier_hip_ds_v2",
                 source_ds(),
                 HipCompileOptions::strict_ieee(),
+                false,
             ),
             GpuPrecision::Fp64 => (
-                "furrier_hip_f64",
+                "furrier_hip_f64_v2",
                 source_f64(),
                 HipCompileOptions::fast_math(),
+                false,
             ),
         };
 
-        let names = [
+        let mut names = vec![
+            "fft_w32_32",
+            "fft_w32_64",
+            "fft_w32_128",
+            "fft_w32_256",
+            "fft_w32_512",
+            "fft_w32_1024",
+            "fft_w32_2048",
+            "rfft_even_w32_512",
+            "rfft_even_w32_1024",
+            "rfft_even_w32_2048",
+            "irfft_even_w32_512",
+            "irfft_even_w32_1024",
+            "irfft_even_w32_2048",
+            "fft_fs_p1_64",
+            "fft_fs_p1_128",
+            "fft_fs_p1_256",
+            "fft_fs_p2_64",
+            "fft_fs_p2_128",
+            "fft_fs_p2_256",
             "fft_lds_mixed",
             "stockham_r2",
             "stockham_r3",
@@ -337,6 +516,7 @@ impl PrecisionKernels {
             "stockham_r5",
             "stockham_r7",
             "stockham_r8",
+            "zero_u32",
             "scale_copy",
             "four_step_twiddle",
             "transpose_2d",
@@ -350,8 +530,17 @@ impl PrecisionKernels {
             "expand_hermitian",
             "complex_to_real",
             "convolve_pointwise_mul",
+            "convolve_pad_blocks",
+            "convolve_overlap_add",
+            "stft_istft_overlap_add",
             "psd_accum_real",
             "window_frame_real",
+            "torus_scatter_tones",
+            "torus_gather_tones",
+            "nufft_double2_to_ds",
+            "nufft_spread_1d",
+            "nufft_spread_2d",
+            "nufft_spread_3d",
             "nufft_deconvolve_1d",
             "nufft_pad_deconvolve_1d",
             "nufft_interp_1d",
@@ -364,46 +553,228 @@ impl PrecisionKernels {
             "apft_inverse_batch",
             "apft_forward_batch",
         ];
+        if has_4096 {
+            names.push("fft_w32_4096");
+            names.push("rfft_even_w32_4096");
+            names.push("irfft_even_w32_4096");
+        }
+
         let mut iter = ctx
             .compile_module_kernels(label, &src, &names, &opts)?
             .into_iter();
 
+        let fft_w32_32 = iter.next().expect("fft_w32_32");
+        let fft_w32_64 = iter.next().expect("fft_w32_64");
+        let fft_w32_128 = iter.next().expect("fft_w32_128");
+        let fft_w32_256 = iter.next().expect("fft_w32_256");
+        let fft_w32_512 = iter.next().expect("fft_w32_512");
+        let fft_w32_1024 = iter.next().expect("fft_w32_1024");
+        let fft_w32_2048 = iter.next().expect("fft_w32_2048");
+        let rfft_even_w32_512 = iter.next().expect("rfft_even_w32_512");
+        let rfft_even_w32_1024 = iter.next().expect("rfft_even_w32_1024");
+        let rfft_even_w32_2048 = iter.next().expect("rfft_even_w32_2048");
+        let irfft_even_w32_512 = iter.next().expect("irfft_even_w32_512");
+        let irfft_even_w32_1024 = iter.next().expect("irfft_even_w32_1024");
+        let irfft_even_w32_2048 = iter.next().expect("irfft_even_w32_2048");
+        let fft_fs_p1_64 = iter.next().expect("fft_fs_p1_64");
+        let fft_fs_p1_128 = iter.next().expect("fft_fs_p1_128");
+        let fft_fs_p1_256 = iter.next().expect("fft_fs_p1_256");
+        let fft_fs_p2_64 = iter.next().expect("fft_fs_p2_64");
+        let fft_fs_p2_128 = iter.next().expect("fft_fs_p2_128");
+        let fft_fs_p2_256 = iter.next().expect("fft_fs_p2_256");
+        let fft_lds_mixed = iter.next().expect("fft_lds_mixed");
+        let stockham_r2 = iter.next().expect("stockham_r2");
+        let stockham_r3 = iter.next().expect("stockham_r3");
+        let stockham_r4 = iter.next().expect("stockham_r4");
+        let stockham_r5 = iter.next().expect("stockham_r5");
+        let stockham_r7 = iter.next().expect("stockham_r7");
+        let stockham_r8 = iter.next().expect("stockham_r8");
+        let zero_u32 = iter.next().expect("zero_u32");
+        let scale_copy = iter.next().expect("scale_copy");
+        let four_step_twiddle = iter.next().expect("four_step_twiddle");
+        let transpose_2d = iter.next().expect("transpose_2d");
+        let bluestein_prep = iter.next().expect("bluestein_prep");
+        let bluestein_mul = iter.next().expect("bluestein_mul");
+        let bluestein_finish = iter.next().expect("bluestein_finish");
+        let rfft_unpack_even = iter.next().expect("rfft_unpack_even");
+        let irfft_pack_even = iter.next().expect("irfft_pack_even");
+        let real_to_complex = iter.next().expect("real_to_complex");
+        let slice_spectrum = iter.next().expect("slice_spectrum");
+        let expand_hermitian = iter.next().expect("expand_hermitian");
+        let complex_to_real = iter.next().expect("complex_to_real");
+        let convolve_pointwise_mul = iter.next().expect("convolve_pointwise_mul");
+        let convolve_pad_blocks = iter.next().expect("convolve_pad_blocks");
+        let convolve_overlap_add = iter.next().expect("convolve_overlap_add");
+        let stft_istft_overlap_add = iter.next().expect("stft_istft_overlap_add");
+        let psd_accum_real = iter.next().expect("psd_accum_real");
+        let window_frame_real = iter.next().expect("window_frame_real");
+        let torus_scatter_tones = iter.next().expect("torus_scatter_tones");
+        let torus_gather_tones = iter.next().expect("torus_gather_tones");
+        let nufft_double2_to_ds = iter.next().expect("nufft_double2_to_ds");
+        let nufft_spread_1d = iter.next().expect("nufft_spread_1d");
+        let nufft_spread_2d = iter.next().expect("nufft_spread_2d");
+        let nufft_spread_3d = iter.next().expect("nufft_spread_3d");
+        let nufft_deconvolve_1d = iter.next().expect("nufft_deconvolve_1d");
+        let nufft_pad_deconvolve_1d = iter.next().expect("nufft_pad_deconvolve_1d");
+        let nufft_interp_1d = iter.next().expect("nufft_interp_1d");
+        let nufft_deconvolve_2d = iter.next().expect("nufft_deconvolve_2d");
+        let nufft_pad_deconvolve_2d = iter.next().expect("nufft_pad_deconvolve_2d");
+        let nufft_interp_2d = iter.next().expect("nufft_interp_2d");
+        let nufft_deconvolve_3d = iter.next().expect("nufft_deconvolve_3d");
+        let nufft_pad_deconvolve_3d = iter.next().expect("nufft_pad_deconvolve_3d");
+        let nufft_interp_3d = iter.next().expect("nufft_interp_3d");
+        let apft_inverse_batch = iter.next().expect("apft_inverse_batch");
+        let apft_forward_batch = iter.next().expect("apft_forward_batch");
+        let (fft_w32_4096, rfft_even_w32_4096, irfft_even_w32_4096) = if has_4096 {
+            (
+                Some(iter.next().expect("fft_w32_4096")),
+                Some(iter.next().expect("rfft_even_w32_4096")),
+                Some(iter.next().expect("irfft_even_w32_4096")),
+            )
+        } else {
+            (None, None, None)
+        };
+
         Ok(Self {
-            fft_lds_mixed: iter.next().expect("fft_lds_mixed"),
-            stockham_r2: iter.next().expect("stockham_r2"),
-            stockham_r3: iter.next().expect("stockham_r3"),
-            stockham_r4: iter.next().expect("stockham_r4"),
-            stockham_r5: iter.next().expect("stockham_r5"),
-            stockham_r7: iter.next().expect("stockham_r7"),
-            stockham_r8: iter.next().expect("stockham_r8"),
-            scale_copy: iter.next().expect("scale_copy"),
-            four_step_twiddle: iter.next().expect("four_step_twiddle"),
-            transpose_2d: iter.next().expect("transpose_2d"),
-            bluestein_prep: iter.next().expect("bluestein_prep"),
-            bluestein_mul: iter.next().expect("bluestein_mul"),
-            bluestein_finish: iter.next().expect("bluestein_finish"),
-            rfft_unpack_even: iter.next().expect("rfft_unpack_even"),
-            irfft_pack_even: iter.next().expect("irfft_pack_even"),
-            real_to_complex: iter.next().expect("real_to_complex"),
-            slice_spectrum: iter.next().expect("slice_spectrum"),
-            expand_hermitian: iter.next().expect("expand_hermitian"),
-            complex_to_real: iter.next().expect("complex_to_real"),
-            convolve_pointwise_mul: iter.next().expect("convolve_pointwise_mul"),
-            psd_accum_real: iter.next().expect("psd_accum_real"),
-            window_frame_real: iter.next().expect("window_frame_real"),
-            nufft_deconvolve_1d: iter.next().expect("nufft_deconvolve_1d"),
-            nufft_pad_deconvolve_1d: iter.next().expect("nufft_pad_deconvolve_1d"),
-            nufft_interp_1d: iter.next().expect("nufft_interp_1d"),
-            nufft_deconvolve_2d: iter.next().expect("nufft_deconvolve_2d"),
-            nufft_pad_deconvolve_2d: iter.next().expect("nufft_pad_deconvolve_2d"),
-            nufft_interp_2d: iter.next().expect("nufft_interp_2d"),
-            nufft_deconvolve_3d: iter.next().expect("nufft_deconvolve_3d"),
-            nufft_pad_deconvolve_3d: iter.next().expect("nufft_pad_deconvolve_3d"),
-            nufft_interp_3d: iter.next().expect("nufft_interp_3d"),
-            apft_inverse_batch: iter.next().expect("apft_inverse_batch"),
-            apft_forward_batch: iter.next().expect("apft_forward_batch"),
+            fft_w32_32,
+            fft_w32_64,
+            fft_w32_128,
+            fft_w32_256,
+            fft_w32_512,
+            fft_w32_1024,
+            fft_w32_2048,
+            fft_w32_4096,
+            rfft_even_w32_512,
+            rfft_even_w32_1024,
+            rfft_even_w32_2048,
+            rfft_even_w32_4096,
+            irfft_even_w32_512,
+            irfft_even_w32_1024,
+            irfft_even_w32_2048,
+            irfft_even_w32_4096,
+            fft_fs_p1_64,
+            fft_fs_p1_128,
+            fft_fs_p1_256,
+            fft_fs_p2_64,
+            fft_fs_p2_128,
+            fft_fs_p2_256,
+            fft_lds_mixed,
+            stockham_r2,
+            stockham_r3,
+            stockham_r4,
+            stockham_r5,
+            stockham_r7,
+            stockham_r8,
+            zero_u32,
+            scale_copy,
+            four_step_twiddle,
+            transpose_2d,
+            bluestein_prep,
+            bluestein_mul,
+            bluestein_finish,
+            rfft_unpack_even,
+            irfft_pack_even,
+            real_to_complex,
+            slice_spectrum,
+            expand_hermitian,
+            complex_to_real,
+            convolve_pointwise_mul,
+            convolve_pad_blocks,
+            convolve_overlap_add,
+            stft_istft_overlap_add,
+            psd_accum_real,
+            window_frame_real,
+            torus_scatter_tones,
+            torus_gather_tones,
+            nufft_double2_to_ds,
+            nufft_spread_1d,
+            nufft_spread_2d,
+            nufft_spread_3d,
+            nufft_deconvolve_1d,
+            nufft_pad_deconvolve_1d,
+            nufft_interp_1d,
+            nufft_deconvolve_2d,
+            nufft_pad_deconvolve_2d,
+            nufft_interp_2d,
+            nufft_deconvolve_3d,
+            nufft_pad_deconvolve_3d,
+            nufft_interp_3d,
+            apft_inverse_batch,
+            apft_forward_batch,
         })
     }
+}
+
+impl Fp16Kernels {
+    /// Lazily compile (or load from SHA-256 disk HSACO cache) all FP16 FFT kernels.
+    pub(crate) fn global() -> Result<&'static Self, HipError> {
+        let res = KERNELS_F16.get_or_init(Self::compile);
+        res.as_ref().map_err(Clone::clone)
+    }
+
+    fn compile() -> Result<Self, HipError> {
+        let ctx = HipContext::global().ok_or(HipError::Unavailable)?;
+        let src = source_f16();
+        let names = [
+            "fft_f16_w32_32",
+            "fft_f16_w32_64",
+            "fft_f16_w32_128",
+            "fft_f16_w32_256",
+            "fft_f16_w32_512",
+            "fft_f16_w32_1024",
+            "fft_f16_w32_2048",
+            "fft_f16_w32_4096",
+            "fft_f16_w32_8192",
+            "fft_f16_lds_mixed",
+            "scale_copy_f16",
+        ];
+        let mut iter = ctx
+            .compile_module_kernels(
+                "furrier_hip_f16_v1",
+                &src,
+                &names,
+                &HipCompileOptions::fast_math(),
+            )?
+            .into_iter();
+        Ok(Self {
+            fft_f16_w32_32: iter.next().expect("fft_f16_w32_32"),
+            fft_f16_w32_64: iter.next().expect("fft_f16_w32_64"),
+            fft_f16_w32_128: iter.next().expect("fft_f16_w32_128"),
+            fft_f16_w32_256: iter.next().expect("fft_f16_w32_256"),
+            fft_f16_w32_512: iter.next().expect("fft_f16_w32_512"),
+            fft_f16_w32_1024: iter.next().expect("fft_f16_w32_1024"),
+            fft_f16_w32_2048: iter.next().expect("fft_f16_w32_2048"),
+            fft_f16_w32_4096: iter.next().expect("fft_f16_w32_4096"),
+            fft_f16_w32_8192: iter.next().expect("fft_f16_w32_8192"),
+            fft_f16_lds_mixed: iter.next().expect("fft_f16_lds_mixed"),
+            scale_copy_f16: iter.next().expect("scale_copy_f16"),
+        })
+    }
+}
+
+/// Enqueue a GPU zero-fill of `byte_len` bytes (must be multiple of 4) on `target` via `zero_u32`.
+///
+/// # Safety
+/// Caller must ensure `buf` at `offset` covers `byte_len` bytes and remains alive until completion.
+pub(crate) unsafe fn encode_zero_bytes(
+    target: &mut DispatchTarget<'_>,
+    kernels: &PrecisionKernels,
+    buf: &HipBuffer,
+    offset: usize,
+    byte_len: usize,
+) -> Result<(), HipError> {
+    if byte_len == 0 {
+        return Ok(());
+    }
+    let count_u32 = byte_len.div_ceil(4);
+    let params = ZeroU32Params {
+        count_u32: u32::try_from(count_u32).map_err(|_| HipError::InvalidArgument {
+            message: "HIP zero_u32 count exceeds u32".into(),
+        })?,
+        _pad: 0,
+    };
+    // SAFETY: Caller guarantees buffer capacity and lifetime.
+    unsafe { target.launch_1d(&kernels.zero_u32, &[(buf, offset)], &params, count_u32) }
 }
 
 /// Launch a 1D kernel with `total_threads` global threads and `(bufs, param)` arguments.

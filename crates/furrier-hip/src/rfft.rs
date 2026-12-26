@@ -1,19 +1,27 @@
 //! Generic 1D & batched AMD HIP GPU real-to-complex (`RFFT`) and complex-to-real (`IRFFT`) plan.
 //!
-//! Even transform lengths use the zero-copy `N / 2`-complex GPU packing trick directly inside
-//! one [`HipFlight`]; odd transform lengths promote to full length `N` and slice/expand on GPU.
+//! Even power-of-2 lengths `N = 1024..8192` (`f32`) / `1024..4096` (`f64`) run as a **single
+//! fused `wave32` + 32-bank conflict-free SoA `64 KiB` LDS kernel** (zero global scratch, read-only
+//! input). Larger even lengths use zero-copy `N/2`-complex packing with 2-pass 4-step FFTs and
+//! `HipGraph` replay; odd lengths promote to length `N` and slice/expand on GPU.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::fmt;
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use broomstick_complex::Complex;
 use broomstick_core::Float;
-use cauldrun_hip::{HipBuffer, HipContext, HipError, HipFlight};
+use cauldrun_hip::{
+    Dim3, HipBuffer, HipContext, HipError, HipFlight, HipPipeline, HipPipelineTelemetry,
+};
 use furrier_core::{FftError, Normalization};
 
 use crate::HipFftError;
-use crate::kernels::{GpuPrecision, PrecisionKernels, RfftParams, launch_1d};
+use crate::graph::{DispatchTarget, GraphCacheKey, HipCapturedPlan, PlanGraphCache};
+use crate::kernels::{
+    GpuPrecision, PrecisionKernels, RfftParams, RfftWave32Params, ScaleCopyParams,
+};
 use crate::plan1d::{HipFftPlan, SUB_BUFFER_ALIGN, checked_align_up, to_u32};
 use crate::scalar::{HipFftPrecision, HipScalar};
 use crate::workspace::HipWorkspace;
@@ -24,6 +32,8 @@ enum HipRfftInner<S: HipScalar> {
         half: usize,
         half_plan: HipFftPlan<S>,
         half_twiddles: HipBuffer,
+        fused_fwd: Option<(Arc<HipPipeline>, u32, usize)>,
+        fused_inv: Option<(Arc<HipPipeline>, u32, usize)>,
     },
     Odd {
         full_plan: HipFftPlan<S>,
@@ -41,6 +51,7 @@ pub struct HipRfftPlan<S: HipScalar> {
     prec: GpuPrecision,
     kernels: &'static PrecisionKernels,
     inner: HipRfftInner<S>,
+    graph_cache: PlanGraphCache,
     _scalar: PhantomData<S>,
 }
 
@@ -100,6 +111,7 @@ impl<S: HipScalar> HipRfftPlan<S> {
                 prec,
                 kernels,
                 inner: HipRfftInner::Trivial,
+                graph_cache: PlanGraphCache::new(),
                 _scalar: PhantomData,
             });
         }
@@ -115,6 +127,39 @@ impl<S: HipScalar> HipRfftPlan<S> {
                 })
                 .collect();
             let half_twiddles = S::upload_complex_table(ctx, prec, &host_tw)?;
+
+            // Wire single-pass fused RFFT/IRFFT wave32 LDS kernels when `half` uses Wave32Lds.
+            let (fused_fwd, fused_inv) =
+                if let Some((_, p_cap, smem_bytes)) = half_plan.wave32_lds_twiddles() {
+                    match (half, prec) {
+                        (512, _) => (
+                            Some((Arc::clone(&kernels.rfft_even_w32_512), p_cap, smem_bytes)),
+                            Some((Arc::clone(&kernels.irfft_even_w32_512), p_cap, smem_bytes)),
+                        ),
+                        (1024, _) => (
+                            Some((Arc::clone(&kernels.rfft_even_w32_1024), p_cap, smem_bytes)),
+                            Some((Arc::clone(&kernels.irfft_even_w32_1024), p_cap, smem_bytes)),
+                        ),
+                        (2048, _) => (
+                            Some((Arc::clone(&kernels.rfft_even_w32_2048), p_cap, smem_bytes)),
+                            Some((Arc::clone(&kernels.irfft_even_w32_2048), p_cap, smem_bytes)),
+                        ),
+                        (4096, GpuPrecision::Fp32) => match (
+                            kernels.rfft_even_w32_4096.as_ref(),
+                            kernels.irfft_even_w32_4096.as_ref(),
+                        ) {
+                            (Some(f), Some(i)) => (
+                                Some((Arc::clone(f), p_cap, smem_bytes)),
+                                Some((Arc::clone(i), p_cap, smem_bytes)),
+                            ),
+                            _ => (None, None),
+                        },
+                        _ => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+
             Ok(Self {
                 len,
                 ctx,
@@ -124,7 +169,10 @@ impl<S: HipScalar> HipRfftPlan<S> {
                     half,
                     half_plan,
                     half_twiddles,
+                    fused_fwd,
+                    fused_inv,
                 },
+                graph_cache: PlanGraphCache::new(),
                 _scalar: PhantomData,
             })
         } else {
@@ -135,6 +183,7 @@ impl<S: HipScalar> HipRfftPlan<S> {
                 prec,
                 kernels,
                 inner: HipRfftInner::Odd { full_plan },
+                graph_cache: PlanGraphCache::new(),
                 _scalar: PhantomData,
             })
         }
@@ -182,6 +231,19 @@ impl<S: HipScalar> HipRfftPlan<S> {
         self.prec == GpuPrecision::Fp64
     }
 
+    /// Return `true` if this plan executes forward/inverse RFFT in a single fused `wave32` LDS kernel.
+    #[must_use]
+    #[inline]
+    pub fn uses_fused_lds(&self) -> bool {
+        matches!(
+            self.inner,
+            HipRfftInner::Even {
+                fused_fwd: Some(_),
+                ..
+            }
+        )
+    }
+
     #[inline]
     pub(crate) fn gpu_precision(&self) -> GpuPrecision {
         self.prec
@@ -192,6 +254,12 @@ impl<S: HipScalar> HipRfftPlan<S> {
         self.kernels
     }
 
+    /// Required VRAM scratch buffer size in bytes for a batch of `batch` RFFT/IRFFT transforms.
+    #[must_use]
+    pub fn scratch_bytes(&self, batch: usize) -> usize {
+        self.checked_scratch_bytes(batch).unwrap_or(usize::MAX)
+    }
+
     pub(crate) fn checked_scratch_bytes(&self, batch: usize) -> Result<usize, HipFftError> {
         if batch == 0 {
             return Ok(0);
@@ -200,9 +268,14 @@ impl<S: HipScalar> HipRfftPlan<S> {
         match &self.inner {
             HipRfftInner::Trivial => Ok(0),
             HipRfftInner::Even {
-                half, half_plan, ..
+                half,
+                half_plan,
+                fused_fwd,
+                ..
             } => {
-                // We copy/pack into `scratch[0..z_span]` so `dev_in` is never mutated by forward.
+                if fused_fwd.is_some() {
+                    return Ok(0);
+                }
                 let z_raw = batch
                     .checked_mul(*half)
                     .and_then(|v| v.checked_mul(cbytes))
@@ -229,15 +302,14 @@ impl<S: HipScalar> HipRfftPlan<S> {
         }
     }
 
-    /// Encode forward RFFT (`dev_real` -> `dev_spec`) onto `flight` without mutating `dev_real`.
+    /// Encode forward RFFT (`dev_real` -> `dev_spec`) onto `target` without mutating `dev_real`.
     ///
     /// # Safety
-    /// Buffers must be disjoint (`dev_real`, `dev_spec`, `scratch`), in-bounds, and kept alive
-    /// until `flight.synchronize()`.
+    /// Buffers must be disjoint, in-bounds, and kept alive until execution completes.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn encode_forward(
+    pub(crate) unsafe fn encode_forward_target(
         &self,
-        flight: &HipFlight,
+        target: &mut DispatchTarget<'_>,
         dev_real: &HipBuffer,
         real_offset: usize,
         dev_spec: &HipBuffer,
@@ -273,8 +345,7 @@ impl<S: HipScalar> HipRfftPlan<S> {
             HipRfftInner::Trivial => {
                 // SAFETY: Caller guarantees buffer bounds and lifetimes.
                 unsafe {
-                    launch_1d(
-                        flight,
+                    target.launch_1d(
                         &self.kernels.real_to_complex,
                         &[(dev_real, real_offset), (dev_spec, spec_offset)],
                         &params,
@@ -287,11 +358,40 @@ impl<S: HipScalar> HipRfftPlan<S> {
                 half,
                 half_plan,
                 half_twiddles,
+                fused_fwd,
+                ..
             } => {
-                // Note: for even N, N reals have identical layout to N/2 complexes; we copy into
-                // scratch[0..z_span] or run in-place when dev_real is safe to overwrite. To keep
-                // `encode_forward` read-only on `dev_real` (needed by STFT/Welch/Convolver), copy
-                // via `scale_copy` (scale=1.0) into `scratch[scratch_offset..]`.
+                if let Some((fused_pipe, p_cap, smem_bytes)) = fused_fwd
+                    && let Some((fft_tw, _, _)) = half_plan.wave32_lds_twiddles()
+                {
+                    let w_params = RfftWave32Params {
+                        half_n: to_u32(*half)?,
+                        spec_len: spec_u32,
+                        batch: batch_u32,
+                        p_cap: *p_cap,
+                        scale_hi: 1.0,
+                        scale_lo: 0.0,
+                        scale_f64: 1.0,
+                    };
+                    // SAFETY: Single fused kernel reads `dev_real` read-only and writes `dev_spec`.
+                    unsafe {
+                        target.launch_explicit(
+                            fused_pipe,
+                            &[
+                                (dev_real, real_offset),
+                                (dev_spec, spec_offset),
+                                (fft_tw, 0),
+                                (half_twiddles, 0),
+                            ],
+                            &w_params,
+                            Dim3::new_1d(batch_u32),
+                            Dim3::new_1d(256),
+                            *smem_bytes,
+                        )?;
+                    }
+                    return Ok(());
+                }
+
                 let scr = scratch.ok_or_else(|| {
                     HipFftError::Hip(HipError::InvalidArgument {
                         message: "missing VRAM scratch for even HipRfftPlan::encode_forward".into(),
@@ -307,7 +407,7 @@ impl<S: HipScalar> HipRfftPlan<S> {
                     .checked_add(z_span)
                     .ok_or(FftError::SizeOverflow)?;
 
-                let copy_params = crate::kernels::ScaleCopyParams {
+                let copy_params = ScaleCopyParams {
                     count: to_u32(total_half)?,
                     _pad0: 0,
                     scale_hi: 1.0,
@@ -316,15 +416,14 @@ impl<S: HipScalar> HipRfftPlan<S> {
                 };
                 // SAFETY: `N` real elements match `N/2` complex elements identically for all 3 precisions.
                 unsafe {
-                    launch_1d(
-                        flight,
+                    target.launch_1d(
                         &self.kernels.scale_copy,
                         &[(dev_real, real_offset), (scr, scratch_offset)],
                         &copy_params,
                         total_half,
                     )?;
-                    half_plan.encode_passes(
-                        flight,
+                    half_plan.encode_passes_target(
+                        target,
                         scr,
                         scratch_offset,
                         Some(scr),
@@ -333,8 +432,7 @@ impl<S: HipScalar> HipRfftPlan<S> {
                         false,
                         1.0,
                     )?;
-                    launch_1d(
-                        flight,
+                    target.launch_1d(
                         &self.kernels.rfft_unpack_even,
                         &[
                             (scr, scratch_offset),
@@ -364,15 +462,14 @@ impl<S: HipScalar> HipRfftPlan<S> {
 
                 // SAFETY: Disjoint scratch and I/O regions with verified lengths.
                 unsafe {
-                    launch_1d(
-                        flight,
+                    target.launch_1d(
                         &self.kernels.real_to_complex,
                         &[(dev_real, real_offset), (scr, scratch_offset)],
                         &params,
                         total_real,
                     )?;
-                    full_plan.encode_passes(
-                        flight,
+                    full_plan.encode_passes_target(
+                        target,
                         scr,
                         scratch_offset,
                         Some(scr),
@@ -381,8 +478,7 @@ impl<S: HipScalar> HipRfftPlan<S> {
                         false,
                         1.0,
                     )?;
-                    launch_1d(
-                        flight,
+                    target.launch_1d(
                         &self.kernels.slice_spectrum,
                         &[(scr, scratch_offset), (dev_spec, spec_offset)],
                         &params,
@@ -394,17 +490,46 @@ impl<S: HipScalar> HipRfftPlan<S> {
         }
     }
 
-    /// Encode inverse IRFFT (`dev_spec` -> `dev_real`) onto `flight` with explicit `scale`.
-    ///
-    /// For unnormalized IRFFT pass `scale = 1.0`; for normalized pass `scale = 1.0 / N` (or
-    /// `1.0 / (rows * cols)` when invoked as the final stage of 2D/3D IRFFT).
+    /// Encode forward RFFT (`dev_real` -> `dev_spec`) onto `flight` without mutating `dev_real`.
     ///
     /// # Safety
     /// Buffers must be disjoint, in-bounds, and kept alive until `flight.synchronize()`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn encode_inverse_scaled(
+    pub(crate) unsafe fn encode_forward(
         &self,
         flight: &HipFlight,
+        dev_real: &HipBuffer,
+        real_offset: usize,
+        dev_spec: &HipBuffer,
+        spec_offset: usize,
+        scratch: Option<&HipBuffer>,
+        scratch_offset: usize,
+        batch: usize,
+    ) -> Result<(), HipFftError> {
+        let mut target = DispatchTarget::Flight(flight);
+        // SAFETY: Caller guarantees buffer bounds and lifetimes through `flight.synchronize()`.
+        unsafe {
+            self.encode_forward_target(
+                &mut target,
+                dev_real,
+                real_offset,
+                dev_spec,
+                spec_offset,
+                scratch,
+                scratch_offset,
+                batch,
+            )
+        }
+    }
+
+    /// Encode inverse IRFFT (`dev_spec` -> `dev_real`) onto `target` with explicit `scale`.
+    ///
+    /// # Safety
+    /// Buffers must be disjoint, in-bounds, and kept alive until execution completes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn encode_inverse_scaled_target(
+        &self,
+        target: &mut DispatchTarget<'_>,
         dev_spec: &HipBuffer,
         spec_offset: usize,
         dev_real: &HipBuffer,
@@ -440,8 +565,7 @@ impl<S: HipScalar> HipRfftPlan<S> {
             HipRfftInner::Trivial => {
                 // SAFETY: Caller guarantees buffer bounds and lifetimes.
                 unsafe {
-                    launch_1d(
-                        flight,
+                    target.launch_1d(
                         &self.kernels.complex_to_real,
                         &[(dev_spec, spec_offset), (dev_real, real_offset)],
                         &params,
@@ -454,16 +578,44 @@ impl<S: HipScalar> HipRfftPlan<S> {
                 half,
                 half_plan,
                 half_twiddles,
+                fused_inv,
+                ..
             } => {
-                // Pack directly into `dev_real` (reinterpreted as `batch * half` complexes), then
-                // run `half_plan` inverse in-place with `scale` directly on `dev_real`!
+                if let Some((fused_pipe, p_cap, smem_bytes)) = fused_inv
+                    && let Some((fft_tw, _, _)) = half_plan.wave32_lds_twiddles()
+                {
+                    let w_params = RfftWave32Params {
+                        half_n: to_u32(*half)?,
+                        spec_len: spec_u32,
+                        batch: batch_u32,
+                        p_cap: *p_cap,
+                        scale_hi,
+                        scale_lo,
+                        scale_f64,
+                    };
+                    // SAFETY: Single fused kernel reads `dev_spec` and writes `dev_real` with scale.
+                    unsafe {
+                        target.launch_explicit(
+                            fused_pipe,
+                            &[
+                                (dev_spec, spec_offset),
+                                (dev_real, real_offset),
+                                (fft_tw, 0),
+                                (half_twiddles, 0),
+                            ],
+                            &w_params,
+                            Dim3::new_1d(batch_u32),
+                            Dim3::new_1d(256),
+                            *smem_bytes,
+                        )?;
+                    }
+                    return Ok(());
+                }
+
                 let total_half = batch.checked_mul(*half).ok_or(FftError::SizeOverflow)?;
-                // Note: `half_plan` uses scratch starting at `scratch_offset` directly (we didn't
-                // consume `z_span` because `dev_real` holds `z` in-place!).
                 // SAFETY: `batch * half` complexes have exact byte size `batch * len` reals.
                 unsafe {
-                    launch_1d(
-                        flight,
+                    target.launch_1d(
                         &self.kernels.irfft_pack_even,
                         &[
                             (dev_spec, spec_offset),
@@ -473,8 +625,8 @@ impl<S: HipScalar> HipRfftPlan<S> {
                         &params,
                         total_half,
                     )?;
-                    half_plan.encode_passes(
-                        flight,
+                    half_plan.encode_passes_target(
+                        target,
                         dev_real,
                         real_offset,
                         scratch,
@@ -503,15 +655,14 @@ impl<S: HipScalar> HipRfftPlan<S> {
 
                 // SAFETY: Disjoint scratch and I/O regions with verified lengths.
                 unsafe {
-                    launch_1d(
-                        flight,
+                    target.launch_1d(
                         &self.kernels.expand_hermitian,
                         &[(dev_spec, spec_offset), (scr, scratch_offset)],
                         &params,
                         total_real,
                     )?;
-                    full_plan.encode_passes(
-                        flight,
+                    full_plan.encode_passes_target(
+                        target,
                         scr,
                         scratch_offset,
                         Some(scr),
@@ -520,8 +671,7 @@ impl<S: HipScalar> HipRfftPlan<S> {
                         true,
                         1.0,
                     )?;
-                    launch_1d(
-                        flight,
+                    target.launch_1d(
                         &self.kernels.complex_to_real,
                         &[(scr, scratch_offset), (dev_real, real_offset)],
                         &params,
@@ -531,6 +681,520 @@ impl<S: HipScalar> HipRfftPlan<S> {
                 Ok(())
             }
         }
+    }
+
+    /// Encode inverse IRFFT (`dev_spec` -> `dev_real`) onto `flight` with explicit `scale`.
+    ///
+    /// # Safety
+    /// Buffers must be disjoint, in-bounds, and kept alive until `flight.synchronize()`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn encode_inverse_scaled(
+        &self,
+        flight: &HipFlight,
+        dev_spec: &HipBuffer,
+        spec_offset: usize,
+        dev_real: &HipBuffer,
+        real_offset: usize,
+        scratch: Option<&HipBuffer>,
+        scratch_offset: usize,
+        batch: usize,
+        scale: f64,
+    ) -> Result<(), HipFftError> {
+        let mut target = DispatchTarget::Flight(flight);
+        // SAFETY: Caller guarantees buffer bounds and lifetimes through `flight.synchronize()`.
+        unsafe {
+            self.encode_inverse_scaled_target(
+                &mut target,
+                dev_spec,
+                spec_offset,
+                dev_real,
+                real_offset,
+                scratch,
+                scratch_offset,
+                batch,
+                scale,
+            )
+        }
+    }
+
+    fn validate_device_io(
+        &self,
+        dev_real: &HipBuffer,
+        dev_spec: &HipBuffer,
+        scratch: Option<&HipBuffer>,
+        batch: usize,
+        op: &str,
+    ) -> Result<(), HipFftError> {
+        let need_real = batch
+            .checked_mul(self.len)
+            .and_then(|v| v.checked_mul(self.prec.real_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+        let need_spec = batch
+            .checked_mul(self.spectrum_len())
+            .and_then(|v| v.checked_mul(self.prec.complex_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+        if dev_real.logical_bytes() < need_real {
+            return Err(HipError::InvalidArgument {
+                message: format!(
+                    "HipRfftPlan::{op} real buffer too small ({} < {need_real})",
+                    dev_real.logical_bytes()
+                ),
+            }
+            .into());
+        }
+        if dev_spec.logical_bytes() < need_spec {
+            return Err(HipError::InvalidArgument {
+                message: format!(
+                    "HipRfftPlan::{op} spec buffer too small ({} < {need_spec})",
+                    dev_spec.logical_bytes()
+                ),
+            }
+            .into());
+        }
+        let need_scratch = self.checked_scratch_bytes(batch)?;
+        if need_scratch > 0 {
+            let avail = scratch.map_or(0, HipBuffer::logical_bytes);
+            if avail < need_scratch {
+                return Err(HipError::InvalidArgument {
+                    message: format!(
+                        "HipRfftPlan::{op} scratch buffer too small ({avail} < {need_scratch})"
+                    ),
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Execute `batch` forward RFFTs directly on VRAM-resident buffers (zero PCIe DMA),
+    /// auto-caching multi-pass dispatches in `HipGraphExec` when supported.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if buffer capacities are insufficient or execution fails.
+    pub fn forward_device(
+        &self,
+        dev_real: &HipBuffer,
+        dev_spec: &mut HipBuffer,
+        scratch: Option<&mut HipBuffer>,
+        batch: usize,
+        flight: &HipFlight,
+    ) -> Result<Option<f32>, HipFftError> {
+        if batch == 0 {
+            return Ok(Some(0.0));
+        }
+        self.validate_device_io(
+            dev_real,
+            dev_spec,
+            scratch.as_deref(),
+            batch,
+            "forward_device",
+        )?;
+        let scratch_ref = scratch.as_deref();
+        if !self.uses_fused_lds() && self.len > 1 {
+            let key = GraphCacheKey {
+                op_tag: 1,
+                batch,
+                addr0: dev_real.device_addr(),
+                addr1: dev_spec.device_addr(),
+                addr2: scratch_ref.map_or(0, HipBuffer::device_addr),
+                flags: 0,
+            };
+            // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
+            if let Some(ms) = unsafe {
+                self.graph_cache
+                    .launch_or_capture_sync(self.ctx, flight, key, |cap_flight| {
+                        self.encode_forward(
+                            cap_flight,
+                            dev_real,
+                            0,
+                            dev_spec,
+                            0,
+                            scratch_ref,
+                            0,
+                            batch,
+                        )
+                    })?
+            } {
+                return Ok(ms);
+            }
+        }
+        flight.record_start()?;
+        // SAFETY: Validated buffers stay live through `flight.synchronize()`.
+        unsafe {
+            self.encode_forward(flight, dev_real, 0, dev_spec, 0, scratch_ref, 0, batch)?;
+        }
+        flight.record_end()?;
+        flight.synchronize()?;
+        Ok(flight.elapsed_ms().ok())
+    }
+
+    /// Execute `batch` inverse IRFFTs directly on VRAM-resident buffers (zero PCIe DMA),
+    /// auto-caching multi-pass dispatches in `HipGraphExec` when supported.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if buffer capacities are insufficient or execution fails.
+    pub fn inverse_device(
+        &self,
+        dev_spec: &HipBuffer,
+        dev_real: &mut HipBuffer,
+        scratch: Option<&mut HipBuffer>,
+        batch: usize,
+        norm: Normalization,
+        flight: &HipFlight,
+    ) -> Result<Option<f32>, HipFftError> {
+        if batch == 0 {
+            return Ok(Some(0.0));
+        }
+        self.validate_device_io(
+            dev_real,
+            dev_spec,
+            scratch.as_deref(),
+            batch,
+            "inverse_device",
+        )?;
+        let scale = match norm {
+            Normalization::Unnormalized => 1.0,
+            Normalization::Normalized => 1.0 / (self.len as f64),
+        };
+        let scratch_ref = scratch.as_deref();
+        if !self.uses_fused_lds() && self.len > 1 {
+            let key = GraphCacheKey {
+                op_tag: 2,
+                batch,
+                addr0: dev_spec.device_addr(),
+                addr1: dev_real.device_addr(),
+                addr2: scratch_ref.map_or(0, HipBuffer::device_addr),
+                flags: u64::from(matches!(norm, Normalization::Normalized)),
+            };
+            // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
+            if let Some(ms) = unsafe {
+                self.graph_cache
+                    .launch_or_capture_sync(self.ctx, flight, key, |cap_flight| {
+                        self.encode_inverse_scaled(
+                            cap_flight,
+                            dev_spec,
+                            0,
+                            dev_real,
+                            0,
+                            scratch_ref,
+                            0,
+                            batch,
+                            scale,
+                        )
+                    })?
+            } {
+                return Ok(ms);
+            }
+        }
+        flight.record_start()?;
+        // SAFETY: Validated buffers stay live through `flight.synchronize()`.
+        unsafe {
+            self.encode_inverse_scaled(
+                flight,
+                dev_spec,
+                0,
+                dev_real,
+                0,
+                scratch_ref,
+                0,
+                batch,
+                scale,
+            )?;
+        }
+        flight.record_end()?;
+        flight.synchronize()?;
+        Ok(flight.elapsed_ms().ok())
+    }
+
+    /// Capture forward RFFT (`dev_real` -> `dev_spec`) into a replayable [`HipCapturedPlan`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] on insufficient buffer sizes or capture failure.
+    pub fn capture_forward_graph(
+        &self,
+        dev_real: &HipBuffer,
+        dev_spec: &HipBuffer,
+        scratch: Option<&HipBuffer>,
+        batch: usize,
+    ) -> Result<HipCapturedPlan, HipFftError> {
+        self.validate_device_io(dev_real, dev_spec, scratch, batch, "capture_forward_graph")?;
+        HipCapturedPlan::capture(self.ctx, |target| {
+            // SAFETY: Caller upholds plan and buffer lifetimes across replays of the returned graph.
+            unsafe {
+                self.encode_forward_target(target, dev_real, 0, dev_spec, 0, scratch, 0, batch)
+            }
+        })
+    }
+
+    /// Capture inverse IRFFT (`dev_spec` -> `dev_real`) into a replayable [`HipCapturedPlan`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] on insufficient buffer sizes or capture failure.
+    pub fn capture_inverse_graph(
+        &self,
+        dev_spec: &HipBuffer,
+        dev_real: &HipBuffer,
+        scratch: Option<&HipBuffer>,
+        batch: usize,
+        norm: Normalization,
+    ) -> Result<HipCapturedPlan, HipFftError> {
+        self.validate_device_io(dev_real, dev_spec, scratch, batch, "capture_inverse_graph")?;
+        let scale = match norm {
+            Normalization::Unnormalized => 1.0,
+            Normalization::Normalized => 1.0 / (self.len as f64),
+        };
+        HipCapturedPlan::capture(self.ctx, |target| {
+            // SAFETY: Caller upholds plan and buffer lifetimes across replays of the returned graph.
+            unsafe {
+                self.encode_inverse_scaled_target(
+                    target, dev_spec, 0, dev_real, 0, scratch, 0, batch, scale,
+                )
+            }
+        })
+    }
+
+    /// Execute a large batch of forward RFFTs via a 3-stream triple-buffered pinned-host
+    /// [`cauldrun_hip::HipTripleBufferedPipeline`] overlapping H2D, GPU compute, and D2H across `chunk_batch` chunks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`].
+    /// Execute a large batch of forward RFFTs via a 3-stream triple-buffered pinned-host
+    /// [`cauldrun_hip::HipTripleBufferedPipeline`] pooled in `ws`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`].
+    pub fn forward_batch_streaming_with(
+        &self,
+        input: &[S],
+        output: &mut [Complex<S>],
+        chunk_batch: usize,
+        ws: &mut HipWorkspace,
+    ) -> Result<HipPipelineTelemetry, HipFftError> {
+        if input.is_empty() && output.is_empty() {
+            return Ok(HipPipelineTelemetry::default());
+        }
+        if !input.len().is_multiple_of(self.len) {
+            return Err(FftError::BatchLengthMismatch {
+                stride: self.len,
+                actual: input.len(),
+            }
+            .into());
+        }
+        let total_batch = input.len() / self.len;
+        let spec_len = self.spectrum_len();
+        let expected_out = total_batch
+            .checked_mul(spec_len)
+            .ok_or(FftError::SizeOverflow)?;
+        if output.len() != expected_out {
+            return Err(FftError::LengthMismatch {
+                expected: expected_out,
+                actual: output.len(),
+            }
+            .into());
+        }
+
+        let chunk = chunk_batch.max(1).min(total_batch);
+        let num_chunks = total_batch.div_ceil(chunk);
+        let rbytes = self.prec.real_bytes();
+        let cbytes = self.prec.complex_bytes();
+        let max_in = chunk
+            .checked_mul(self.len)
+            .and_then(|v| v.checked_mul(rbytes))
+            .ok_or(FftError::SizeOverflow)?;
+        let max_out = chunk
+            .checked_mul(spec_len)
+            .and_then(|v| v.checked_mul(cbytes))
+            .ok_or(FftError::SizeOverflow)?;
+        let scratch_bytes = self.checked_scratch_bytes(chunk)?;
+
+        let (pipe, scratch) = ws.acquire_streaming(max_in, max_out, scratch_bytes)?;
+        let len = self.len;
+        let prec = self.prec;
+
+        let telemetry = pipe.run_batches(
+            num_chunks,
+            |c_idx, pin_in| {
+                let b0 = c_idx * chunk;
+                let cur_b = (total_batch - b0).min(chunk);
+                S::pack_real_pinned(prec, &input[b0 * len..(b0 + cur_b) * len], pin_in);
+                Ok(cur_b * len * rbytes)
+            },
+            |c_idx, compute_flight, dev_in, dev_out| {
+                let b0 = c_idx * chunk;
+                let cur_b = (total_batch - b0).min(chunk);
+                // SAFETY: Pipeline owns disjoint `dev_in` and `dev_out`; `scratch` outlives pipeline.
+                unsafe {
+                    self.encode_forward(
+                        compute_flight,
+                        dev_in,
+                        0,
+                        dev_out,
+                        0,
+                        scratch.as_deref(),
+                        0,
+                        cur_b,
+                    )
+                    .map_err(|e| match e {
+                        HipFftError::Hip(h) => h,
+                        other => HipError::InvalidArgument {
+                            message: other.to_string(),
+                        },
+                    })?;
+                }
+                Ok(cur_b * spec_len * cbytes)
+            },
+            |c_idx, pin_out, _out_bytes| {
+                let b0 = c_idx * chunk;
+                let cur_b = (total_batch - b0).min(chunk);
+                S::unpack_complex_pinned(
+                    prec,
+                    pin_out,
+                    &mut output[b0 * spec_len..(b0 + cur_b) * spec_len],
+                );
+                Ok(())
+            },
+        )?;
+        Ok(telemetry)
+    }
+
+    /// Execute a large batch of forward RFFTs via a 3-stream triple-buffered pinned-host
+    /// [`cauldrun_hip::HipTripleBufferedPipeline`] (convenience wrapper allocating a temporary workspace).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`].
+    pub fn forward_batch_streaming(
+        &self,
+        input: &[S],
+        output: &mut [Complex<S>],
+        chunk_batch: usize,
+    ) -> Result<HipPipelineTelemetry, HipFftError> {
+        let mut ws = HipWorkspace::with_context(self.ctx)?;
+        self.forward_batch_streaming_with(input, output, chunk_batch, &mut ws)
+    }
+
+    /// Execute a large batch of normalized inverse IRFFTs via a 3-stream triple-buffered
+    /// pinned-host [`cauldrun_hip::HipTripleBufferedPipeline`] pooled in `ws`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`].
+    pub fn inverse_normalized_batch_streaming_with(
+        &self,
+        input: &[Complex<S>],
+        output: &mut [S],
+        chunk_batch: usize,
+        ws: &mut HipWorkspace,
+    ) -> Result<HipPipelineTelemetry, HipFftError> {
+        if input.is_empty() && output.is_empty() {
+            return Ok(HipPipelineTelemetry::default());
+        }
+        let spec_len = self.spectrum_len();
+        if !input.len().is_multiple_of(spec_len) {
+            return Err(FftError::BatchLengthMismatch {
+                stride: spec_len,
+                actual: input.len(),
+            }
+            .into());
+        }
+        let total_batch = input.len() / spec_len;
+        let expected_out = total_batch
+            .checked_mul(self.len)
+            .ok_or(FftError::SizeOverflow)?;
+        if output.len() != expected_out {
+            return Err(FftError::LengthMismatch {
+                expected: expected_out,
+                actual: output.len(),
+            }
+            .into());
+        }
+
+        let chunk = chunk_batch.max(1).min(total_batch);
+        let num_chunks = total_batch.div_ceil(chunk);
+        let rbytes = self.prec.real_bytes();
+        let cbytes = self.prec.complex_bytes();
+        let max_in = chunk
+            .checked_mul(spec_len)
+            .and_then(|v| v.checked_mul(cbytes))
+            .ok_or(FftError::SizeOverflow)?;
+        let max_out = chunk
+            .checked_mul(self.len)
+            .and_then(|v| v.checked_mul(rbytes))
+            .ok_or(FftError::SizeOverflow)?;
+        let scratch_bytes = self.checked_scratch_bytes(chunk)?;
+
+        let (pipe, scratch) = ws.acquire_streaming(max_in, max_out, scratch_bytes)?;
+        let len = self.len;
+        let prec = self.prec;
+        let scale = 1.0 / (len as f64);
+
+        let telemetry = pipe.run_batches(
+            num_chunks,
+            |c_idx, pin_in| {
+                let b0 = c_idx * chunk;
+                let cur_b = (total_batch - b0).min(chunk);
+                S::pack_complex_pinned(
+                    prec,
+                    &input[b0 * spec_len..(b0 + cur_b) * spec_len],
+                    pin_in,
+                );
+                Ok(cur_b * spec_len * cbytes)
+            },
+            |c_idx, compute_flight, dev_in, dev_out| {
+                let b0 = c_idx * chunk;
+                let cur_b = (total_batch - b0).min(chunk);
+                // SAFETY: Disjoint pipeline slot buffers; `scratch` outlives pipeline.
+                unsafe {
+                    self.encode_inverse_scaled(
+                        compute_flight,
+                        dev_in,
+                        0,
+                        dev_out,
+                        0,
+                        scratch.as_deref(),
+                        0,
+                        cur_b,
+                        scale,
+                    )
+                    .map_err(|e| match e {
+                        HipFftError::Hip(h) => h,
+                        other => HipError::InvalidArgument {
+                            message: other.to_string(),
+                        },
+                    })?;
+                }
+                Ok(cur_b * len * rbytes)
+            },
+            |c_idx, pin_out, _out_bytes| {
+                let b0 = c_idx * chunk;
+                let cur_b = (total_batch - b0).min(chunk);
+                S::unpack_real_pinned(prec, pin_out, &mut output[b0 * len..(b0 + cur_b) * len]);
+                Ok(())
+            },
+        )?;
+        Ok(telemetry)
+    }
+
+    /// Execute a large batch of normalized inverse IRFFTs via a 3-stream triple-buffered
+    /// pinned-host [`cauldrun_hip::HipTripleBufferedPipeline`] (convenience wrapper allocating a workspace).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`].
+    pub fn inverse_normalized_batch_streaming(
+        &self,
+        input: &[Complex<S>],
+        output: &mut [S],
+        chunk_batch: usize,
+    ) -> Result<HipPipelineTelemetry, HipFftError> {
+        let mut ws = HipWorkspace::with_context(self.ctx)?;
+        self.inverse_normalized_batch_streaming_with(input, output, chunk_batch, &mut ws)
     }
 
     fn forward_batch_internal(

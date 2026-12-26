@@ -7,6 +7,8 @@
 
 mod apft;
 mod convolve;
+mod f16;
+mod graph;
 mod hip_src;
 mod kernels;
 mod nufft;
@@ -21,19 +23,25 @@ mod welch;
 mod workspace;
 
 pub use cauldrun_hip::{
-    HIP_BUFFER_ALIGN, HipBuffer, HipContext, HipDeviceInfo, HipError, HipEvent, HipFlight,
-    HipFp64Preference, PinnedHostBuffer, c64_to_dsc, ds_to_f64, dsc_to_c64, f64_to_ds,
-    hip_disabled_by_env,
+    HIP_BUFFER_ALIGN, HipArena, HipArenaStats, HipBuffer, HipBufferLease, HipContext,
+    HipDeviceInfo, HipError, HipEvent, HipFlight, HipFp64Preference, HipGraph, HipGraphExec,
+    HipPipelineTelemetry, HipTripleBufferedPipeline, PinnedBufferLease, PinnedHostBuffer,
+    c64_to_dsc, ds_to_f64, dsc_to_c64, f64_to_ds, hip_disabled_by_env,
 };
 
 pub use apft::HipApftPlan;
 pub use convolve::HipConvolver;
+pub use f16::HipFftPlanF16;
+pub use graph::HipCapturedPlan;
 pub use nufft::{HipNufftPlan1D, HipNufftPlan2D, HipNufftPlan3D};
 pub use plan1d::HipFftPlan;
 pub use plan2d::{HipFftPlan2D, HipRfftPlan2D};
 pub use plan3d::{HipFftPlan3D, HipRfftPlan3D};
 pub use rfft::HipRfftPlan;
-pub use scalar::{HipFftPrecision, HipScalar};
+pub use scalar::{
+    HipFftPrecision, HipScalar, complex32_to_f16_bits, f16_bits_to_complex32, f16_bits_to_f32,
+    f32_to_f16_bits,
+};
 pub use stft::HipStftPlan;
 pub use torus::{HipTorusPlan, HipTorusPlanNd};
 pub use welch::HipWelchPlan;

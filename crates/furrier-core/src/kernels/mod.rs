@@ -1,5 +1,7 @@
 //! Butterfly stage dispatch (portable baseline + unified NEON / AVX2 / WASM SIMD kernels).
 
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+pub(crate) mod avx512_aos;
 pub(crate) mod codelets;
 pub(crate) mod generated;
 pub(crate) mod portable;
@@ -187,7 +189,8 @@ pub(crate) fn try_vertical_four_step_aos_in_place<F: Float>(
     s_stride: usize,
     tw1: &[Complex<F>],
     tw2: &[Complex<F>],
-    tw_inter: &[Complex<F>],
+    tw_inter_re: &[F],
+    tw_inter_im: &[F],
     inverse: bool,
     scale: Option<F>,
 ) -> bool {
@@ -201,7 +204,18 @@ pub(crate) fn try_vertical_four_step_aos_in_place<F: Float>(
     ))]
     {
         simd::try_vertical_four_step_aos_in_place(
-            buf, scr_re, scr_im, n1, n2, s_stride, tw1, tw2, tw_inter, inverse, scale,
+            buf,
+            scr_re,
+            scr_im,
+            n1,
+            n2,
+            s_stride,
+            tw1,
+            tw2,
+            tw_inter_re,
+            tw_inter_im,
+            inverse,
+            scale,
         )
     }
 
@@ -215,7 +229,18 @@ pub(crate) fn try_vertical_four_step_aos_in_place<F: Float>(
     )))]
     {
         let _ = (
-            buf, scr_re, scr_im, n1, n2, s_stride, tw1, tw2, tw_inter, inverse, scale,
+            buf,
+            scr_re,
+            scr_im,
+            n1,
+            n2,
+            s_stride,
+            tw1,
+            tw2,
+            tw_inter_re,
+            tw_inter_im,
+            inverse,
+            scale,
         );
         false
     }
@@ -233,7 +258,8 @@ pub(crate) fn try_vertical_four_step_aos_out_of_place<F: Float>(
     s_stride: usize,
     tw1: &[Complex<F>],
     tw2: &[Complex<F>],
-    tw_inter: &[Complex<F>],
+    tw_inter_re: &[F],
+    tw_inter_im: &[F],
     inverse: bool,
     scale: Option<F>,
 ) -> bool {
@@ -247,7 +273,19 @@ pub(crate) fn try_vertical_four_step_aos_out_of_place<F: Float>(
     ))]
     {
         simd::try_vertical_four_step_aos_out_of_place(
-            input, output, scr_re, scr_im, n1, n2, s_stride, tw1, tw2, tw_inter, inverse, scale,
+            input,
+            output,
+            scr_re,
+            scr_im,
+            n1,
+            n2,
+            s_stride,
+            tw1,
+            tw2,
+            tw_inter_re,
+            tw_inter_im,
+            inverse,
+            scale,
         )
     }
 
@@ -261,7 +299,19 @@ pub(crate) fn try_vertical_four_step_aos_out_of_place<F: Float>(
     )))]
     {
         let _ = (
-            input, output, scr_re, scr_im, n1, n2, s_stride, tw1, tw2, tw_inter, inverse, scale,
+            input,
+            output,
+            scr_re,
+            scr_im,
+            n1,
+            n2,
+            s_stride,
+            tw1,
+            tw2,
+            tw_inter_re,
+            tw_inter_im,
+            inverse,
+            scale,
         );
         false
     }
@@ -279,7 +329,8 @@ pub(crate) fn try_vertical_four_step_split_in_place<F: Float>(
     s_stride: usize,
     tw1: &[Complex<F>],
     tw2: &[Complex<F>],
-    tw_inter: &[Complex<F>],
+    tw_inter_re: &[F],
+    tw_inter_im: &[F],
     inverse: bool,
     scale: Option<F>,
 ) -> bool {
@@ -293,7 +344,19 @@ pub(crate) fn try_vertical_four_step_split_in_place<F: Float>(
     ))]
     {
         simd::try_vertical_four_step_split_in_place(
-            re, im, scr_re, scr_im, n1, n2, s_stride, tw1, tw2, tw_inter, inverse, scale,
+            re,
+            im,
+            scr_re,
+            scr_im,
+            n1,
+            n2,
+            s_stride,
+            tw1,
+            tw2,
+            tw_inter_re,
+            tw_inter_im,
+            inverse,
+            scale,
         )
     }
 
@@ -307,7 +370,19 @@ pub(crate) fn try_vertical_four_step_split_in_place<F: Float>(
     )))]
     {
         let _ = (
-            re, im, scr_re, scr_im, n1, n2, s_stride, tw1, tw2, tw_inter, inverse, scale,
+            re,
+            im,
+            scr_re,
+            scr_im,
+            n1,
+            n2,
+            s_stride,
+            tw1,
+            tw2,
+            tw_inter_re,
+            tw_inter_im,
+            inverse,
+            scale,
         );
         false
     }
