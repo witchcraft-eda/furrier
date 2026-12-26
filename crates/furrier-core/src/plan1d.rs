@@ -12,9 +12,9 @@ use dyn_stack::{MemBuffer, MemStack, StackReq};
 
 use crate::kernels::{self, as_uninit_slice_mut, assume_init_slice_mut};
 use crate::plan2d::{
-    padded_trans_stride, transpose_complex_square_in_place, transpose_complex_strided_from_uninit,
-    transpose_complex_strided_uninit, transpose_real_square_in_place,
-    transpose_real_strided_from_uninit, transpose_real_strided_uninit,
+    padded_trans_stride, transpose_complex_strided_from_uninit, transpose_complex_strided_uninit,
+    transpose_complex_strided_uninit_to_uninit, transpose_real_strided_from_uninit,
+    transpose_real_strided_uninit, transpose_real_strided_uninit_to_uninit,
 };
 use crate::planner::next_fast_len;
 use crate::twiddle::{bluestein_chirp, twiddle};
@@ -55,6 +55,64 @@ const fn vertical_four_step_factors<F: Float>(len: usize) -> Option<(usize, usiz
 const fn vertical_s_stride<F: Float>(n2: usize) -> usize {
     let pad = if size_of::<F>() == 4 { 16 } else { 8 };
     if n2 >= 64 { n2 + pad } else { n2 }
+}
+
+/// Cache-line-aligned real-plane stride padding avoiding 4 KiB L1d set-associativity aliasing.
+#[inline]
+const fn padded_real_stride<F: Float>(rows: usize) -> usize {
+    let pad = if size_of::<F>() == 4 { 16 } else { 8 };
+    if rows >= 64 && rows.is_multiple_of(16) {
+        rows + pad
+    } else {
+        rows
+    }
+}
+
+/// Zen 5 L2-sized panel width for AoS 2-sweep 4-step FFT:
+/// keeps panels at most 266 KiB (well inside Zen 5's 1 MiB L2) while keeping every transpose
+/// micro-block at least 32 rows/cols so strided column sweeps stay inside Zen 5's 72-entry
+/// L1 DTLB with 4–8 sequential cache lines per row for full hardware stream prefetching.
+#[inline]
+const fn four_step_aos_panel_width<F: Float>(sub_len: usize, limit: usize) -> usize {
+    let target = if size_of::<F>() == 4 {
+        if sub_len <= 512 {
+            64
+        } else if sub_len <= 1_024 {
+            32
+        } else {
+            16
+        }
+    } else if sub_len <= 512 {
+        32
+    } else if sub_len <= 1_024 {
+        16
+    } else {
+        8
+    };
+    let clamped = if target < limit { target } else { limit };
+    if clamped == 0 { 1 } else { clamped }
+}
+
+/// Zen 5 L2-sized panel width for SoA 2-sweep 4-step FFT (`<= 270 KiB << 1 MiB L2`).
+#[inline]
+const fn four_step_split_panel_width<F: Float>(sub_len: usize, limit: usize) -> usize {
+    let target = if size_of::<F>() == 4 {
+        if sub_len <= 512 {
+            64
+        } else if sub_len <= 1_024 {
+            32
+        } else {
+            16
+        }
+    } else if sub_len <= 512 {
+        32
+    } else if sub_len <= 1_024 {
+        16
+    } else {
+        8
+    };
+    let clamped = if target < limit { target } else { limit };
+    if clamped == 0 { 1 } else { clamped }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,7 +189,10 @@ struct VerticalFourStepData<F: Float> {
     n2: usize,
     tw1: Vec<Complex<F>>,
     tw2: Vec<Complex<F>>,
-    tw_inter: Vec<Complex<F>>,
+    /// Single contiguous allocation storing `[re_0..len, pad..., im_0..len]` to avoid
+    /// 4 KiB L1d set-aliasing between `re` and `im` twiddle planes.
+    tw_inter_soa: Vec<F>,
+    tw_inter_im_off: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -409,11 +470,19 @@ fn build_stockham_stages<F: Float>(len: usize, radices: &[Radix]) -> Vec<Stockha
 
 fn build_four_step<F: Float>(n1: usize, n2: usize) -> Result<FourStepData<F>, FftError> {
     let len = n1.checked_mul(n2).ok_or(FftError::SizeOverflow)?;
-    let _ = n2
-        .checked_mul(padded_trans_stride(n1))
+    let s1_aos = padded_trans_stride(n1);
+    let s2_aos = padded_trans_stride(n2);
+    let _ = n2.checked_mul(s1_aos).ok_or(FftError::SizeOverflow)?;
+    let _ = n1.checked_mul(s2_aos).ok_or(FftError::SizeOverflow)?;
+    let _ = four_step_aos_panel_width::<F>(n1, n2)
+        .checked_mul(s1_aos)
         .ok_or(FftError::SizeOverflow)?;
-    let _ = n1
-        .checked_mul(padded_trans_stride(n2))
+
+    let s1_real = padded_real_stride::<F>(n1);
+    let s2_real = padded_real_stride::<F>(n2);
+    let _ = n1.checked_mul(s2_real).ok_or(FftError::SizeOverflow)?;
+    let _ = four_step_split_panel_width::<F>(n1, n2)
+        .checked_mul(s1_real)
         .ok_or(FftError::SizeOverflow)?;
 
     let plan1 = Box::new(FftPlan::<F>::new(n1)?);
@@ -451,10 +520,14 @@ fn build_vertical_four_step<F: Float>(n1: usize, n2: usize) -> VerticalFourStepD
     let tw1 = build_vfft_twiddles(n1);
     let tw2 = build_vfft_twiddles(n2);
 
-    let mut tw_inter = Vec::with_capacity(len);
+    let tw_inter_im_off = split_plane_len(len);
+    let mut tw_inter_soa = vec![F::ZERO; tw_inter_im_off + len];
     for k1 in 0..n1 {
         for i2 in 0..n2 {
-            tw_inter.push(twiddle(k1 * i2, len, false));
+            let idx = k1 * n2 + i2;
+            let w = twiddle(k1 * i2, len, false);
+            tw_inter_soa[idx] = w.re;
+            tw_inter_soa[tw_inter_im_off + idx] = w.im;
         }
     }
 
@@ -463,7 +536,8 @@ fn build_vertical_four_step<F: Float>(n1: usize, n2: usize) -> VerticalFourStepD
         n2,
         tw1,
         tw2,
-        tw_inter,
+        tw_inter_soa,
+        tw_inter_im_off,
     }
 }
 
@@ -600,35 +674,48 @@ fn build_rader<F: Float>(p: usize) -> Result<RaderData<F>, FftError> {
     })
 }
 
-/// Padded plane stride for split-complex Stockham/DIF scratch avoiding power-of-two L1D aliasing
-/// between the real and imaginary scratch planes.
+/// Padded plane stride for split-complex Stockham/DIF/V4S scratch avoiding 4 KiB L1d aliasing
+/// between the real and imaginary planes (including `512` `f64` = `4096 B`!).
 #[inline]
 const fn split_plane_len(len: usize) -> usize {
-    if len >= 1024 && len.is_multiple_of(256) {
+    if len >= 256 && len.is_multiple_of(256) {
         len + 32
     } else {
         len
     }
 }
 
-/// Padded row stride for `DifSplit` scratch avoiding power-of-two L1D cache-set conflicts.
+/// Padded row stride for AoS `DifSplit` scratch avoiding 4 KiB L1d cache-set conflicts.
 #[inline]
 const fn dif_padded_stride(m: usize) -> usize {
-    if m >= 2048 && m.is_multiple_of(64) {
+    if m >= 256 && m.is_multiple_of(64) {
         m + 8
     } else {
         m
     }
 }
 
+/// Padded row stride for split-complex `DifSplit` scratch avoiding 4 KiB L1d cache-set conflicts.
+#[inline]
+const fn dif_padded_stride_real<F: Float>(m: usize) -> usize {
+    let pad = if size_of::<F>() == 4 { 16 } else { 8 };
+    if m >= 256 && m.is_multiple_of(64) {
+        m + pad
+    } else {
+        m
+    }
+}
+
 /// Build a cache-blocked DIF radix-4 or radix-8 split for medium L2-resident smooth lengths
-/// below [`FOUR_STEP_SMOOTH_THRESHOLD`] so each contiguous sub-FFT executes hot inside L1D.
+/// below [`FOUR_STEP_SMOOTH_THRESHOLD`] so each contiguous sub-FFT stays hot inside Zen 5's
+/// 48 KiB L1d (`m <= 2048` = 32 KiB for `f64`, `m <= 4096` = 32 KiB for `f32`).
 fn try_build_dif_split<F: Float>(len: usize) -> Result<Option<DifSplitData<F>>, FftError> {
     if !(8_192..FOUR_STEP_SMOOTH_THRESHOLD).contains(&len) {
         return Ok(None);
     }
 
-    let radix = if len <= 16_384 && len.is_multiple_of(4) {
+    let max_l1_sub = if size_of::<F>() == 4 { 4_096 } else { 2_048 };
+    let radix = if len.is_multiple_of(4) && len / 4 <= max_l1_sub {
         4
     } else if len.is_multiple_of(8) && len / 8 <= 4_096 {
         8
@@ -1356,7 +1443,7 @@ impl<F: Float> FftPlan<F> {
             PlanKind::Fixed64 { .. } => own + 56 * elem,
             PlanKind::Fixed128 { .. } => own + 112 * elem,
             PlanKind::VerticalFourStep(v) => {
-                own + (v.tw1.len() + v.tw2.len() + v.tw_inter.len()) * elem
+                own + (v.tw1.len() + v.tw2.len()) * elem + v.tw_inter_soa.len() * size_of::<F>()
             }
             PlanKind::Stockham(stages) => {
                 own + stages
@@ -1410,11 +1497,15 @@ impl<F: Float> FftPlan<F> {
                 StackReq::new::<Complex<F>>(d.radix * stride).and(d.sub.scratch_req())
             }
             PlanKind::FourStep(fs) => {
-                let trans_elems = fs.n2 * padded_trans_stride(fs.n1);
-                StackReq::new::<Complex<F>>(trans_elems).and(StackReq::any_of(&[
-                    fs.plan1.scratch_req(),
-                    fs.plan2.scratch_req(),
-                ]))
+                let mid_elems = fs.n1 * padded_trans_stride(fs.n2);
+                let panel_elems =
+                    four_step_aos_panel_width::<F>(fs.n1, fs.n2) * padded_trans_stride(fs.n1);
+                StackReq::new::<Complex<F>>(mid_elems)
+                    .and(StackReq::new::<Complex<F>>(panel_elems))
+                    .and(StackReq::any_of(&[
+                        fs.plan1.scratch_req(),
+                        fs.plan2.scratch_req(),
+                    ]))
             }
             PlanKind::Rader(r) => {
                 StackReq::new::<Complex<F>>(self.len - 1).and(r.inner.scratch_req())
@@ -1502,18 +1593,7 @@ impl<F: Float> FftPlan<F> {
                 return;
             }
             PlanKind::FourStep(fs) => {
-                let trans_elems = fs.n2 * padded_trans_stride(fs.n1);
-                let (scratch_uninit, rest) = stack.make_uninit::<Complex<F>>(trans_elems);
-
-                transpose_complex_strided_uninit(
-                    buffer,
-                    fs.n2,
-                    scratch_uninit,
-                    padded_trans_stride(fs.n1),
-                    fs.n1,
-                    fs.n2,
-                );
-                run_four_step_after_step1(fs, scratch_uninit, buffer, direction, scale, rest);
+                run_four_step_aos(fs, None, buffer, direction, scale, stack);
                 return;
             }
             PlanKind::Rader(r) => {
@@ -2070,18 +2150,7 @@ impl<F: Float> FftPlan<F> {
             }
 
             PlanKind::FourStep(fs) => {
-                let trans_elems = fs.n2 * padded_trans_stride(fs.n1);
-                let (scratch_uninit, rest) = stack.make_uninit::<Complex<F>>(trans_elems);
-
-                transpose_complex_strided_uninit(
-                    input,
-                    fs.n2,
-                    scratch_uninit,
-                    padded_trans_stride(fs.n1),
-                    fs.n1,
-                    fs.n2,
-                );
-                run_four_step_after_step1(fs, scratch_uninit, output, direction, None, rest);
+                run_four_step_aos(fs, Some(input), output, direction, None, stack);
             }
 
             PlanKind::Rader(r) => {
@@ -2161,17 +2230,22 @@ impl<F: Float> FftPlan<F> {
                 StackReq::new::<F>(plane).and(StackReq::new::<F>(self.len))
             }
             PlanKind::DifSplit(d) => {
-                let elems = d.radix * dif_padded_stride(d.m);
+                let elems = d.radix * dif_padded_stride_real::<F>(d.m);
                 let plane = split_plane_len(elems);
                 StackReq::new::<F>(plane)
                     .and(StackReq::new::<F>(elems))
                     .and(d.sub.split_scratch_req())
             }
             PlanKind::FourStep(fs) => {
-                let trans_elems = fs.n2 * padded_trans_stride(fs.n1);
-                let plane = split_plane_len(trans_elems);
-                StackReq::new::<F>(plane)
-                    .and(StackReq::new::<F>(trans_elems))
+                let mid_elems = fs.n1 * padded_real_stride::<F>(fs.n2);
+                let mid_plane = split_plane_len(mid_elems);
+                let pan_elems =
+                    four_step_split_panel_width::<F>(fs.n1, fs.n2) * padded_real_stride::<F>(fs.n1);
+                let pan_plane = split_plane_len(pan_elems);
+                StackReq::new::<F>(mid_plane)
+                    .and(StackReq::new::<F>(mid_elems))
+                    .and(StackReq::new::<F>(pan_plane))
+                    .and(StackReq::new::<F>(pan_elems))
                     .and(StackReq::any_of(&[
                         fs.plan1.split_scratch_req(),
                         fs.plan2.split_scratch_req(),
@@ -2781,6 +2855,7 @@ fn run_vertical_four_step_aos_in_place<F: Float>(
     let s_stride = vertical_s_stride::<F>(v.n2);
     let elems = v.n1 * s_stride;
     let plane = split_plane_len(elems);
+    let len = v.n1 * v.n2;
 
     let (scr_re_pad, rest) = stack.make_uninit::<F>(plane);
     let scr_re = &mut scr_re_pad[..elems];
@@ -2795,7 +2870,8 @@ fn run_vertical_four_step_aos_in_place<F: Float>(
         s_stride,
         &v.tw1,
         &v.tw2,
-        &v.tw_inter,
+        &v.tw_inter_soa[..len],
+        &v.tw_inter_soa[v.tw_inter_im_off..v.tw_inter_im_off + len],
         inverse,
         scale,
     ) {
@@ -2816,6 +2892,7 @@ fn run_vertical_four_step_aos_out_of_place<F: Float>(
     let s_stride = vertical_s_stride::<F>(v.n2);
     let elems = v.n1 * s_stride;
     let plane = split_plane_len(elems);
+    let len = v.n1 * v.n2;
 
     let (scr_re_pad, rest) = stack.make_uninit::<F>(plane);
     let scr_re = &mut scr_re_pad[..elems];
@@ -2831,7 +2908,8 @@ fn run_vertical_four_step_aos_out_of_place<F: Float>(
         s_stride,
         &v.tw1,
         &v.tw2,
-        &v.tw_inter,
+        &v.tw_inter_soa[..len],
+        &v.tw_inter_soa[v.tw_inter_im_off..v.tw_inter_im_off + len],
         inverse,
         scale,
     ) {
@@ -2853,6 +2931,7 @@ fn run_vertical_four_step_split_in_place<F: Float>(
     let s_stride = vertical_s_stride::<F>(v.n2);
     let elems = v.n1 * s_stride;
     let plane = split_plane_len(elems);
+    let len = v.n1 * v.n2;
 
     let (scr_re_pad, rest) = stack.make_uninit::<F>(plane);
     let scr_re = &mut scr_re_pad[..elems];
@@ -2868,7 +2947,8 @@ fn run_vertical_four_step_split_in_place<F: Float>(
         s_stride,
         &v.tw1,
         &v.tw2,
-        &v.tw_inter,
+        &v.tw_inter_soa[..len],
+        &v.tw_inter_soa[v.tw_inter_im_off..v.tw_inter_im_off + len],
         inverse,
         scale,
     ) {
@@ -2888,6 +2968,7 @@ fn run_vertical_four_step_portable_aos<F: Float>(
     scale: Option<F>,
 ) {
     let (n1, n2) = (v.n1, v.n2);
+    let im_off = v.tw_inter_im_off;
     let mut col_re = [F::ZERO; 128];
     let mut col_im = [F::ZERO; 128];
 
@@ -2904,11 +2985,9 @@ fn run_vertical_four_step_portable_aos<F: Float>(
         scr_im[c].write(col_im[0]);
 
         for k1 in 1..n1 {
-            let z = kernels::portable::cmul_dir(
-                Complex::new(col_re[k1], col_im[k1]),
-                v.tw_inter[k1 * n2 + c],
-                inverse,
-            );
+            let idx = k1 * n2 + c;
+            let tw = Complex::new(v.tw_inter_soa[idx], v.tw_inter_soa[im_off + idx]);
+            let z = kernels::portable::cmul_dir(Complex::new(col_re[k1], col_im[k1]), tw, inverse);
             scr_re[k1 * s_stride + c].write(z.re);
             scr_im[k1 * s_stride + c].write(z.im);
         }
@@ -2950,6 +3029,7 @@ fn run_vertical_four_step_portable_split<F: Float>(
     scale: Option<F>,
 ) {
     let (n1, n2) = (v.n1, v.n2);
+    let im_off = v.tw_inter_im_off;
     let mut col_re = [F::ZERO; 128];
     let mut col_im = [F::ZERO; 128];
 
@@ -2966,11 +3046,9 @@ fn run_vertical_four_step_portable_split<F: Float>(
         scr_im[c].write(col_im[0]);
 
         for k1 in 1..n1 {
-            let z = kernels::portable::cmul_dir(
-                Complex::new(col_re[k1], col_im[k1]),
-                v.tw_inter[k1 * n2 + c],
-                inverse,
-            );
+            let idx = k1 * n2 + c;
+            let tw = Complex::new(v.tw_inter_soa[idx], v.tw_inter_soa[im_off + idx]);
+            let z = kernels::portable::cmul_dir(Complex::new(col_re[k1], col_im[k1]), tw, inverse);
             scr_re[k1 * s_stride + c].write(z.re);
             scr_im[k1 * s_stride + c].write(z.im);
         }
@@ -3004,53 +3082,82 @@ fn run_vertical_four_step_portable_split<F: Float>(
     }
 }
 
-/// Complete Bailey 4-step FFT after Step 1 transposed `n1 x n2 -> n2 x padded_s1` into `scratch_uninit`.
-fn run_four_step_after_step1<F: Float>(
+/// Zen 5 2-sweep L1/L2 panel-fused Bailey 4-step FFT (AoS, in-place or out-of-place).
+///
+/// Cuts L2/L3 memory traffic from 10x–12x down to 4x (2 sweeps total) by fusing:
+/// - Sweep 1: panel transpose `input -> L1d panel` + `plan1` + twiddle multiply + transpose `panel -> mid`.
+/// - Sweep 2: `plan2` (with fused `scale`) on L1d row panels of `mid` + direct transpose `mid -> dst`.
+fn run_four_step_aos<F: Float>(
     fs: &FourStepData<F>,
-    scratch_uninit: &mut [MaybeUninit<Complex<F>>],
+    input: Option<&[Complex<F>]>,
     dst: &mut [Complex<F>],
     direction: Direction,
     scale: Option<F>,
-    rest: &mut MemStack,
+    stack: &mut MemStack,
 ) {
     let (n1, n2) = (fs.n1, fs.n2);
-    let padded_s1 = padded_trans_stride(n1);
+    let s1 = padded_trans_stride(n1);
+    let s2 = padded_trans_stride(n2);
+    let bw_max = four_step_aos_panel_width::<F>(n1, n2);
+    let bh_max = four_step_aos_panel_width::<F>(n2, n1);
     let inverse = direction == Direction::Inverse;
 
-    // 2. Transform `n2` L1-resident rows of length `n1` and fuse SIMD inter-factor twiddles.
-    for (i2, row_padded) in scratch_uninit.chunks_exact_mut(padded_s1).enumerate() {
-        // SAFETY: Step 1 initialized `row_padded[..n1]` for every `i2 in 0..n2`.
-        let row = unsafe { assume_init_slice_mut(&mut row_padded[..n1]) };
-        fs.plan1.process_unchecked(row, direction, rest);
+    let (mid, rest) = stack.make_uninit::<Complex<F>>(n1 * s2);
+    let (panel, rest) = rest.make_uninit::<Complex<F>>(bw_max * s1);
 
-        if i2 > 0 {
-            let base = i2 * n1;
-            kernels::cmul_slice_dir(&mut row[1..], &fs.twiddles[base + 1..base + n1], inverse);
+    // Sweep 1: L1d-hot column panels (`input -> panel -> plan1 + twiddle -> mid`).
+    let mut c0 = 0usize;
+    while c0 < n2 {
+        let bw = bw_max.min(n2 - c0);
+        let src = input.unwrap_or(dst);
+        transpose_complex_strided_uninit(&src[c0..], n2, &mut panel[..bw * s1], s1, n1, bw);
+
+        for dc in 0..bw {
+            let i2 = c0 + dc;
+            // SAFETY: transpose above initialized `panel[dc * s1 .. dc * s1 + n1]`.
+            let row = unsafe { assume_init_slice_mut(&mut panel[dc * s1..dc * s1 + n1]) };
+            fs.plan1.process_unchecked(row, direction, rest);
+
+            if i2 > 0 {
+                let base = i2 * n1;
+                kernels::cmul_slice_dir(&mut row[1..], &fs.twiddles[base + 1..base + n1], inverse);
+            }
         }
+
+        // SAFETY: `panel[dc * s1 + k1]` for `dc < bw, k1 < n1` is initialized.
+        unsafe {
+            transpose_complex_strided_uninit_to_uninit(
+                &panel[..bw * s1],
+                s1,
+                &mut mid[c0..],
+                s2,
+                bw,
+                n1,
+            );
+        }
+
+        c0 += bw;
     }
 
-    // 3. Transpose `n2 x n1 -> n1 x n2` into `dst`.
-    // SAFETY: `scratch_uninit[i2 * padded_s1 + k1]` for `i2 < n2, k1 < n1` is initialized.
-    unsafe {
-        transpose_complex_strided_from_uninit(scratch_uninit, padded_s1, dst, n2, n2, n1);
-    }
+    // Sweep 2: L1d-hot row panels (`mid -> plan2 (+ scale) -> direct transposed store into dst`).
+    let mut r0 = 0usize;
+    while r0 < n1 {
+        let bh = bh_max.min(n1 - r0);
 
-    // 4. Transform `n1` L1-resident rows of length `n2` (fusing optional `1/N` scale while hot in L1).
-    for row in dst.chunks_exact_mut(n2) {
-        fs.plan2
-            .process_scaled_unchecked(row, direction, scale, rest);
-    }
+        for dr in 0..bh {
+            let k1 = r0 + dr;
+            // SAFETY: Sweep 1 initialized `mid[k1 * s2 .. k1 * s2 + n2]` across all column panels.
+            let row = unsafe { assume_init_slice_mut(&mut mid[k1 * s2..k1 * s2 + n2]) };
+            fs.plan2
+                .process_scaled_unchecked(row, direction, scale, rest);
+        }
 
-    // 5. Final transpose `n1 x n2 -> n2 x n1`: zero-copy in-place for square `n1 == n2`.
-    if n1 == n2 {
-        transpose_complex_square_in_place(dst, n1);
-    } else {
-        let total = n1 * n2;
-        transpose_complex_strided_uninit(dst, n2, &mut scratch_uninit[..total], n1, n1, n2);
+        // SAFETY: `mid[(r0 + dr) * s2 + k2]` for `dr < bh, k2 < n2` is initialized.
+        unsafe {
+            transpose_complex_strided_from_uninit(&mid[r0 * s2..], s2, &mut dst[r0..], n1, bh, n2);
+        }
 
-        // SAFETY: `transpose_complex_strided_uninit` initialized all `total` elements.
-        let scratch = unsafe { assume_init_slice_mut(&mut scratch_uninit[..total]) };
-        dst.copy_from_slice(scratch);
+        r0 += bh;
     }
 }
 
@@ -3104,8 +3211,8 @@ fn run_stage_split<F: Float>(
     }
 }
 
-/// Native Split-Complex (SoA) Bailey 4-step FFT executing directly on separate `(re, im)` planes
-/// using SIMD real-plane tiled transposes and zero AoS packing.
+/// Native Split-Complex (SoA) Zen 5 2-sweep L1/L2 panel-fused Bailey 4-step FFT executing
+/// directly on separate `(re, im)` planes with full-cache-line SIMD transposes and zero AoS packing.
 fn run_four_step_split_in_place<F: Float>(
     fs: &FourStepData<F>,
     re: &mut [F],
@@ -3115,70 +3222,96 @@ fn run_four_step_split_in_place<F: Float>(
     stack: &mut MemStack,
 ) {
     let (n1, n2) = (fs.n1, fs.n2);
-    let padded_s1 = padded_trans_stride(n1);
-    let trans_elems = n2 * padded_s1;
-    let plane = split_plane_len(trans_elems);
+    let s1 = padded_real_stride::<F>(n1);
+    let s2 = padded_real_stride::<F>(n2);
+    let bw_max = four_step_split_panel_width::<F>(n1, n2);
+    let bh_max = four_step_split_panel_width::<F>(n2, n1);
+    let mid_elems = n1 * s2;
+    let mid_plane = split_plane_len(mid_elems);
+    let pan_elems = bw_max * s1;
+    let pan_plane = split_plane_len(pan_elems);
     let inverse = direction == Direction::Inverse;
 
-    let (scr_re_padded, rest) = stack.make_uninit::<F>(plane);
-    let scr_re_uninit = &mut scr_re_padded[..trans_elems];
-    let (scr_im_uninit, rest) = rest.make_uninit::<F>(trans_elems);
+    let (mid_re_pad, rest) = stack.make_uninit::<F>(mid_plane);
+    let mid_re = &mut mid_re_pad[..mid_elems];
+    let (mid_im, rest) = rest.make_uninit::<F>(mid_elems);
+    let (pan_re_pad, rest) = rest.make_uninit::<F>(pan_plane);
+    let pan_re = &mut pan_re_pad[..pan_elems];
+    let (pan_im, rest) = rest.make_uninit::<F>(pan_elems);
 
-    // 1. Transpose `n1 x n2 -> n2 x padded_s1` into SoA scratch planes.
-    transpose_real_strided_uninit(re, n2, scr_re_uninit, padded_s1, n1, n2);
-    transpose_real_strided_uninit(im, n2, scr_im_uninit, padded_s1, n1, n2);
+    // Sweep 1: L1d-hot column panels (`(re, im) -> panel -> plan1 + twiddle -> (mid_re, mid_im)`).
+    let mut c0 = 0usize;
+    while c0 < n2 {
+        let bw = bw_max.min(n2 - c0);
+        transpose_real_strided_uninit(&re[c0..], n2, &mut pan_re[..bw * s1], s1, n1, bw);
+        transpose_real_strided_uninit(&im[c0..], n2, &mut pan_im[..bw * s1], s1, n1, bw);
 
-    // 2. Transform `n2` L1-resident rows of length `n1` and fuse inter-factor twiddles in SoA.
-    for (i2, (row_re_pad, row_im_pad)) in scr_re_uninit
-        .chunks_exact_mut(padded_s1)
-        .zip(scr_im_uninit.chunks_exact_mut(padded_s1))
-        .enumerate()
-    {
-        // SAFETY: Step 1 initialized `row_{re,im}_pad[..n1]` for every `i2 in 0..n2`.
-        let row_re = unsafe { assume_init_slice_mut(&mut row_re_pad[..n1]) };
-        let row_im = unsafe { assume_init_slice_mut(&mut row_im_pad[..n1]) };
+        for dc in 0..bw {
+            let i2 = c0 + dc;
+            // SAFETY: transposes above initialized `pan_{re,im}[dc * s1 .. dc * s1 + n1]`.
+            let row_re = unsafe { assume_init_slice_mut(&mut pan_re[dc * s1..dc * s1 + n1]) };
+            let row_im = unsafe { assume_init_slice_mut(&mut pan_im[dc * s1..dc * s1 + n1]) };
 
-        fs.plan1
-            .process_split_scaled_unchecked(row_re, row_im, direction, None, rest);
+            fs.plan1
+                .process_split_scaled_unchecked(row_re, row_im, direction, None, rest);
 
-        if i2 > 0 {
-            let base = i2 * n1;
-            kernels::split::cmul_split_by_complex_dir(
-                &mut row_re[1..],
-                &mut row_im[1..],
-                &fs.twiddles[base + 1..base + n1],
-                inverse,
+            if i2 > 0 {
+                let base = i2 * n1;
+                kernels::split::cmul_split_by_complex_dir(
+                    &mut row_re[1..],
+                    &mut row_im[1..],
+                    &fs.twiddles[base + 1..base + n1],
+                    inverse,
+                );
+            }
+        }
+
+        // SAFETY: `pan_{re,im}[dc * s1 + k1]` for `dc < bw, k1 < n1` is initialized.
+        unsafe {
+            transpose_real_strided_uninit_to_uninit(
+                &pan_re[..bw * s1],
+                s1,
+                &mut mid_re[c0..],
+                s2,
+                bw,
+                n1,
+            );
+            transpose_real_strided_uninit_to_uninit(
+                &pan_im[..bw * s1],
+                s1,
+                &mut mid_im[c0..],
+                s2,
+                bw,
+                n1,
             );
         }
+
+        c0 += bw;
     }
 
-    // 3. Transpose `n2 x n1 -> n1 x n2` back into `(re, im)`.
-    // SAFETY: `scr_{re,im}_uninit[i2 * padded_s1 + k1]` for `i2 < n2, k1 < n1` is initialized.
-    unsafe {
-        transpose_real_strided_from_uninit(scr_re_uninit, padded_s1, re, n2, n2, n1);
-        transpose_real_strided_from_uninit(scr_im_uninit, padded_s1, im, n2, n2, n1);
-    }
+    // Sweep 2: L1d-hot row panels (`(mid_re, mid_im) -> plan2 (+ scale) -> direct transposed store`).
+    let mut r0 = 0usize;
+    while r0 < n1 {
+        let bh = bh_max.min(n1 - r0);
 
-    // 4. Transform `n1` L1-resident rows of length `n2` (fusing optional `1 / N` scale).
-    for (row_re, row_im) in re.chunks_exact_mut(n2).zip(im.chunks_exact_mut(n2)) {
-        fs.plan2
-            .process_split_scaled_unchecked(row_re, row_im, direction, scale, rest);
-    }
+        for dr in 0..bh {
+            let k1 = r0 + dr;
+            let range = k1 * s2..k1 * s2 + n2;
+            // SAFETY: Sweep 1 initialized `mid_{re,im}[k1 * s2 .. k1 * s2 + n2]`.
+            let row_re = unsafe { assume_init_slice_mut(&mut mid_re[range.clone()]) };
+            let row_im = unsafe { assume_init_slice_mut(&mut mid_im[range]) };
 
-    // 5. Final transpose `n1 x n2 -> n2 x n1`: zero-copy in-place for square `n1 == n2`.
-    if n1 == n2 {
-        transpose_real_square_in_place(re, n1);
-        transpose_real_square_in_place(im, n1);
-    } else {
-        let total = n1 * n2;
-        transpose_real_strided_uninit(re, n2, &mut scr_re_uninit[..total], n1, n1, n2);
-        transpose_real_strided_uninit(im, n2, &mut scr_im_uninit[..total], n1, n1, n2);
+            fs.plan2
+                .process_split_scaled_unchecked(row_re, row_im, direction, scale, rest);
+        }
 
-        // SAFETY: `transpose_real_strided_uninit` initialized all `total` elements in both planes.
-        let scr_re = unsafe { assume_init_slice_mut(&mut scr_re_uninit[..total]) };
-        let scr_im = unsafe { assume_init_slice_mut(&mut scr_im_uninit[..total]) };
-        re.copy_from_slice(scr_re);
-        im.copy_from_slice(scr_im);
+        // SAFETY: `mid_{re,im}[(r0 + dr) * s2 + k2]` for `dr < bh, k2 < n2` is initialized.
+        unsafe {
+            transpose_real_strided_from_uninit(&mid_re[r0 * s2..], s2, &mut re[r0..], n1, bh, n2);
+            transpose_real_strided_from_uninit(&mid_im[r0 * s2..], s2, &mut im[r0..], n1, bh, n2);
+        }
+
+        r0 += bh;
     }
 }
 
@@ -3228,7 +3361,7 @@ fn run_dif_split_split_in_place<F: Float>(
     stack: &mut MemStack,
 ) {
     let m = d.m;
-    let stride = dif_padded_stride(m);
+    let stride = dif_padded_stride_real::<F>(m);
     let elems = d.radix * stride;
     let plane = split_plane_len(elems);
     let inverse = direction == Direction::Inverse;

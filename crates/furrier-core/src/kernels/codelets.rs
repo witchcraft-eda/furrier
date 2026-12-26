@@ -201,6 +201,13 @@ pub(crate) fn fft_16<F: Float>(buf: &mut [Complex<F>], inverse: bool) {
         }
     }
 
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if super::avx512_aos::try_fft_16(buf, inverse) {
+            return;
+        }
+    }
+
     fft_16_portable(buf, inverse);
 }
 
@@ -299,6 +306,13 @@ pub(crate) fn fft_32<F: Float>(buf: &mut [Complex<F>], twiddles: &[Complex<F>; 2
         }
     }
 
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if super::avx512_aos::try_fft_32(buf, twiddles, inverse) {
+            return;
+        }
+    }
+
     fft_32_portable(buf, twiddles, inverse);
 }
 
@@ -344,6 +358,13 @@ pub(crate) fn fft_64<F: Float>(buf: &mut [Complex<F>], twiddles: &[Complex<F>; 5
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     {
         if neon_codelets::try_fft_64(buf, twiddles, inverse) {
+            return;
+        }
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if super::avx512_aos::try_fft_64(buf, twiddles, inverse) {
             return;
         }
     }
@@ -400,6 +421,13 @@ pub(crate) fn fft_128<F: Float>(
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     {
         if neon_codelets::try_fft_128(buf, twiddles, inverse) {
+            return;
+        }
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if super::avx512_aos::try_fft_128(buf, twiddles, inverse) {
             return;
         }
     }
@@ -628,6 +656,13 @@ pub(crate) fn rfft_forward_32<F: Float>(
         }
     }
 
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if super::avx512_aos::try_rfft_forward_32(input, output, twiddles_fwd) {
+            return;
+        }
+    }
+
     rfft_forward_32_portable(input, output, twiddles_fwd);
 }
 
@@ -657,6 +692,13 @@ pub(crate) fn irfft_inverse_32<F: Float>(
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     {
         if neon_codelets::try_irfft_inverse_32(spectrum, output, twiddles_fwd, scale) {
+            return;
+        }
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if super::avx512_aos::try_irfft_inverse_32(spectrum, output, twiddles_fwd, scale) {
             return;
         }
     }
@@ -692,6 +734,13 @@ pub(crate) fn rfft_forward_64<F: Float>(
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     {
         if neon_codelets::try_rfft_forward_64(input, output, tw32, twiddles_fwd) {
+            return;
+        }
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if super::avx512_aos::try_rfft_forward_64(input, output, tw32, twiddles_fwd) {
             return;
         }
     }
@@ -747,6 +796,13 @@ pub(crate) fn irfft_inverse_64<F: Float>(
         }
     }
 
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if super::avx512_aos::try_irfft_inverse_64(spectrum, output, tw32, twiddles_fwd, scale) {
+            return;
+        }
+    }
+
     irfft_inverse_64_portable(spectrum, output, tw32, twiddles_fwd, scale);
 }
 
@@ -779,6 +835,13 @@ pub(crate) fn rfft_forward_128<F: Float>(
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     {
         if neon_codelets::try_rfft_forward_128(input, output, tw64, twiddles_fwd) {
+            return;
+        }
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if super::avx512_aos::try_rfft_forward_128(input, output, tw64, twiddles_fwd) {
             return;
         }
     }
@@ -844,6 +907,13 @@ pub(crate) fn irfft_inverse_128<F: Float>(
         }
     }
 
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if super::avx512_aos::try_irfft_inverse_128(spectrum, output, tw64, twiddles_fwd, scale) {
+            return;
+        }
+    }
+
     irfft_inverse_128_portable(spectrum, output, tw64, twiddles_fwd, scale);
 }
 
@@ -876,6 +946,13 @@ pub(crate) fn rfft_forward_256<F: Float>(
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     {
         if neon_codelets::try_rfft_forward_256(input, output, tw128, twiddles_fwd) {
+            return;
+        }
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if super::avx512_aos::try_rfft_forward_256(input, output, tw128, twiddles_fwd) {
             return;
         }
     }
@@ -941,6 +1018,13 @@ pub(crate) fn irfft_inverse_256<F: Float>(
         }
     }
 
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if super::avx512_aos::try_irfft_inverse_256(spectrum, output, tw128, twiddles_fwd, scale) {
+            return;
+        }
+    }
+
     irfft_inverse_256_portable(spectrum, output, tw128, twiddles_fwd, scale);
 }
 
@@ -972,7 +1056,12 @@ pub(crate) fn supports_direct_cols<F: Float>(rows: usize, cols: usize) -> bool {
         neon_codelets::supports_direct_cols::<F>(rows, cols)
     }
 
-    #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        super::avx512_aos::supports_direct_cols::<F>(rows, cols)
+    }
+
+    #[cfg(not(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64"))))]
     {
         let _ = (rows, cols);
         false
@@ -997,7 +1086,12 @@ pub(crate) fn try_fft_cols_direct<F: Float>(
         neon_codelets::try_fft_cols_direct(data, rows, cols, tw32, tw64, inverse, scale)
     }
 
-    #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        super::avx512_aos::try_fft_cols_direct(data, rows, cols, tw32, tw64, inverse, scale)
+    }
+
+    #[cfg(not(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64"))))]
     {
         let _ = (data, rows, cols, tw32, tw64, inverse, scale);
         false
