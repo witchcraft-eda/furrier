@@ -446,4 +446,45 @@ fn adversarial_fuzz_smoke_spectral_nufft_and_wisdom_never_panic() {
             Complex64::new(rng.next_hostile_f64(), rng.next_hostile_f64()),
         );
     }
+
+    // 12. Higher-order spectra, GMP/Volterra/DPD, and QAM/OFDM/GFSK/mask: NaN/Inf/short inputs.
+    for iter in 0..40 {
+        let len = (rng.next_u64() as usize) % 128;
+        let real_sig: Vec<f64> = (0..len)
+            .map(|_| {
+                if iter % 3 == 0 {
+                    rng.next_hostile_f64()
+                } else {
+                    rng.next_finite_f64(-2.0, 2.0)
+                }
+            })
+            .collect();
+        let hos_opts = HigherOrderOptions::new(((rng.next_u64() as usize) % 32).max(2));
+        let _ = bispectrum(&real_sig, rng.next_hostile_f64(), &hos_opts);
+        let _ = trispectrum_query(
+            &real_sig,
+            &[TrispectrumQuery::imd3(3, 2)],
+            4096.0,
+            &hos_opts,
+        );
+
+        let iq_a: Vec<Complex64> = (0..len)
+            .map(|_| Complex64::new(rng.next_hostile_f64(), rng.next_hostile_f64()))
+            .collect();
+        let iq_b: Vec<Complex64> = (0..len)
+            .map(|_| Complex64::new(rng.next_hostile_f64(), rng.next_hostile_f64()))
+            .collect();
+        let gmp_cfg = GmpConfig::memory_polynomial(3, 2);
+        let _ = GmpModel::fit(&iq_a, &iq_b, &gmp_cfg);
+        let _ = extract_dpd_ila(&iq_a, &iq_b, &gmp_cfg, None);
+        let _ = VolterraModel::fit(&iq_a, &iq_b, &VolterraConfig::new(2, 2));
+
+        let qam_cfg = QamPacketConfig::new(Modulation::Qpsk, 1.0e6);
+        let pre = vec![Complex64::new(1.0, 0.0); qam_cfg.preamble_symbols];
+        let _ = demodulate_qam_packet(&iq_a, &qam_cfg, &pre, 4, None, None);
+        let ofdm_cfg = OfdmConfig::wifi_20mhz(Modulation::Qpsk);
+        let _ = demodulate_ofdm_packet(&iq_a, &ofdm_cfg, 1, None, None);
+        let _ = demodulate_gfsk(&iq_a, &GfskConfig::ble_1m(4));
+        let _ = verify_spectral_mask(&iq_a, 20.0e6, 32, &SpectralMask::wifi_20mhz());
+    }
 }

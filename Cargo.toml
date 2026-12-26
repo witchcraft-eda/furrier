@@ -12,11 +12,11 @@ repository = "https://github.com/witchcraft-eda/furrier"
 categories = ["algorithms", "mathematics", "science"]
 
 [workspace.dependencies]
-broomstick-core = { version = "0.3.0", default-features = false, features = ["alloc"] }
-broomstick-complex = "0.3.0"
-broomstick-interval = { version = "0.3.0", default-features = false, features = ["alloc"] }
-broomstick-sum = { version = "0.3.0", default-features = false }
-broomstick-views = "0.3.0"
+broomstick-core = { version = "0.4.0", default-features = false, features = ["alloc"] }
+broomstick-complex = "0.4.0"
+broomstick-interval = { version = "0.4.0", default-features = false, features = ["alloc"] }
+broomstick-sum = { version = "0.4.0", default-features = false }
+broomstick-views = "0.4.0"
 cauldrun-scheduler = "0.2.0"
 cauldrun-metal = "0.2.0"
 cauldrun-hip = { path = "../cauldrun/crates/cauldrun-hip", version = "0.3.0" }

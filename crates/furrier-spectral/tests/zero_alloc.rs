@@ -8,11 +8,11 @@ use furrier_core::{Complex64, FftError, FftWorkspace, MemBuffer, MemStack, Stack
 use furrier_spectral::{
     ApftConfig, ApftPlan, ApftTruncation, ColoredNoiseFilter, ColoredNoiseGenerator,
     ColoredNoiseOptions, ConvolveMode, CqtOptions, CqtPlan, CyclostationaryOptions,
-    CyclostationaryPlan, Detrend, FftConvolver, FilterBand, FrfOptions, FrfPlan,
-    PartitionedConvolver, PolyphaseResampler, RealTorusPlan, RealTorusPlanNd, SosFilter,
+    CyclostationaryPlan, Detrend, FftConvolver, FilterBand, FrfOptions, FrfPlan, GmpConfig,
+    GmpModel, PartitionedConvolver, PolyphaseResampler, RealTorusPlan, RealTorusPlanNd, SosFilter,
     SpectralError, SpectrumScaling, SpectrumSides, StftOptions, StftPlan, StreamingIstft,
-    StreamingStft, StreamingWelch, TorusConfig, TorusConfigNd, TorusTruncation, WelchOptions,
-    WelchPlan, Window,
+    StreamingStft, StreamingWelch, TorusConfig, TorusConfigNd, TorusTruncation, VolterraConfig,
+    VolterraModel, WelchOptions, WelchPlan, Window,
 };
 
 struct CountingAllocator;
@@ -466,4 +466,32 @@ fn spectral_hot_paths_perform_zero_warm_heap_allocations() {
             }
         },
     );
+
+    // 13. GmpModel & VolterraModel apply_into zero-allocation hot path
+    let iq_in: Vec<Complex64> = (0..512)
+        .map(|i| Complex64::new(sig_a[i] * 0.4, sig_b[i] * 0.4))
+        .collect();
+    let iq_out: Vec<Complex64> = iq_in
+        .iter()
+        .map(|&z| {
+            let p = z.norm_sqr();
+            Complex64::new(z.re * (1.0 - 0.1 * p), z.im * (1.0 - 0.1 * p))
+        })
+        .collect();
+    let gmp_fit = GmpModel::fit(
+        &iq_in,
+        &iq_out,
+        &GmpConfig::memory_polynomial(3, 2).with_lagging_cross(3, 2, 1),
+    )
+    .unwrap();
+    let vol_fit = VolterraModel::fit(&iq_in, &iq_out, &VolterraConfig::new(2, 2)).unwrap();
+    let mut gmp_pred = vec![Complex64::new(0.0, 0.0); iq_in.len()];
+    let mut vol_pred = vec![Complex64::new(0.0, 0.0); iq_in.len()];
+
+    assert_zero_allocs("GmpModel::apply_into & VolterraModel::apply_into", || {
+        for _ in 0..3 {
+            gmp_fit.model.apply_into(&iq_in, &mut gmp_pred).unwrap();
+            vol_fit.model.apply_into(&iq_in, &mut vol_pred).unwrap();
+        }
+    });
 }

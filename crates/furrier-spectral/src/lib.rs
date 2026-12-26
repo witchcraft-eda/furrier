@@ -10,6 +10,7 @@ use alloc::string::String;
 pub mod apft;
 pub mod cepstrum;
 pub mod colored_noise;
+pub mod comms;
 pub mod conv;
 pub mod cqt;
 pub mod filter;
@@ -18,6 +19,7 @@ pub mod hankel;
 pub mod lomb;
 pub mod metrics;
 pub mod multitaper;
+pub mod nonlinear;
 pub mod out_of_core;
 pub mod phase;
 pub mod phase_noise;
@@ -46,6 +48,13 @@ pub use colored_noise::{
     ColoredNoiseFilter, ColoredNoiseGenerator, ColoredNoiseOptions, NoiseTableShaper,
     eval_log_log_table, synthesize_noise_table_fir,
 };
+pub use comms::{
+    GfskConfig, MaskPoint, Modulation, OfdmConfig, OfdmDemodReport, OfdmPacket, PrbsGenerator,
+    QamDemodReport, QamPacket, QamPacketConfig, SpectralMask, SpectralMaskReport,
+    costas_carrier_recovery, demodulate_gfsk, demodulate_ofdm_packet, demodulate_qam_packet,
+    gardner_timing_recovery, generate_gfsk_packet, generate_ofdm_packet, generate_qam_packet,
+    rrc_taps, verify_spectral_mask,
+};
 pub use conv::{
     ConvolveMode, FftConvolver, autocorrelate_fft, autocorrelate_fft_complex, convolve_fft,
     convolve_fft_2d, convolve_fft_complex, convolve_overlap_add, correlate_fft,
@@ -72,6 +81,12 @@ pub use metrics::{
     refine_peak_parabolic, ssb_phase_noise_from_psd, two_tone_ip3,
 };
 pub use multitaper::{DpssResult, MultitaperOptions, dpss, multitaper_psd};
+pub use nonlinear::{
+    BispectrumReport, DpdReport, GmpConfig, GmpFitReport, GmpModel, GmpTerm, HigherOrderOptions,
+    TrispectrumPoint, TrispectrumQuery, TrispectrumSliceReport, VolterraConfig, VolterraFitReport,
+    VolterraModel, VolterraTerm, bispectrum, bispectrum_ensemble, extract_dpd_ila, nmse_db,
+    trispectrum_query, trispectrum_query_ensemble, trispectrum_slice,
+};
 pub use out_of_core::{
     GeneratorChunkSource, OutOfCoreSpectralReader, OutOfCoreStftSummary, SampleChunkSource,
     SliceChunkSource,
