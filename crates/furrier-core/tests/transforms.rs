@@ -1,3 +1,5 @@
+//! Integration tests for 1D, 2D, 3D, and ND FFT, RFFT, DCT, DST, and CZT transforms.
+
 use broomstick_core::Magnitude;
 use broomstick_views::{MatrixView, MatrixViewMut};
 #[cfg(feature = "std")]

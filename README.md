@@ -7,7 +7,7 @@ Fast Fourier transforms, non-uniform FFTs, spectral analysis, and Apple Silicon 
 furrier = "0.3"
 ```
 
-Default features enable `std`, `simd`, and `spectral`. Disable default features (`default-features = false`) for `no_std + alloc` core and spectral support, or use `features = ["full"]` to enable parallel CPU execution (`parallel`), Apple Silicon Metal GPU transforms (`metal`), and AMD ROCm HIP GPU transforms (`hip`).
+Default features enable `std`, `simd`, and `spectral`. Disable default features (`default-features = false`) for `no_std + alloc` core and spectral support, or use `features = ["full"]` to enable every optional capability (`parallel`, `metal`, `hip`, `distributed`, `interval`, `double-double`, and `serde`).
 
 | Feature | What it provides |
 |:--------|:-----------------|

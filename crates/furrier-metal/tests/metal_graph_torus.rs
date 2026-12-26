@@ -1,3 +1,5 @@
+//! Integration tests for `MetalFftGraph`, transient aliasing, STFT/Welch, and Harmonic Balance tori.
+
 use std::f64::consts::TAU;
 
 use broomstick_complex::{Complex32, Complex64};

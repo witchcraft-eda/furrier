@@ -1,3 +1,5 @@
+//! Core spectral analysis integration tests (windows, Welch, STFT, Hilbert, convolution, and tori).
+
 use broomstick_complex::{Complex64, Float, Magnitude};
 use furrier_core::{FftPlan, FftPlan2D, RfftPlan};
 use furrier_spectral::{

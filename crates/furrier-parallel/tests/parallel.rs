@@ -1,3 +1,5 @@
+//! Integration tests for parallel 1D/2D/3D/ND FFT/RFFT, DCT/DST, NUFFT, and spectral drivers.
+
 #[cfg(feature = "spectral")]
 use std::f64::consts::TAU;
 use std::sync::Arc;

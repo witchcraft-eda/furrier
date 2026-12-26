@@ -1,3 +1,5 @@
+//! Integration tests for 1D, 2D, and 3D Non-Uniform FFTs (Types 1, 2, and 3).
+
 use core::f64::consts::PI;
 
 use furrier_core::{

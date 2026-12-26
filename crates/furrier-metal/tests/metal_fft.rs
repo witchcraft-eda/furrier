@@ -1,3 +1,5 @@
+//! Integration tests for Apple Silicon Metal GPU 1D/2D/3D FFT, RFFT, DCT/DST, and convolution.
+
 use broomstick_complex::{Complex32, Complex64};
 use furrier_core::{Direction, FftPlan, FftPlan2D, Normalization, RfftPlan, RfftPlan2D};
 use furrier_metal::{
