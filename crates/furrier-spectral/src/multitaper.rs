@@ -11,14 +11,14 @@ use alloc::vec::Vec;
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use broomstick_sum::{Accumulator, Neumaier};
-use dyn_stack::{MemBuffer, MemStack};
-use furrier_core::RfftPlan;
+use dyn_stack::{MemBuffer, MemStack, StackReq};
+use furrier_core::{FftWorkspace, RfftPlan};
 
-use crate::SpectralError;
 use crate::conv::{ConvolveMode, autocorrelate_fft};
 use crate::psd::{
     Detrend, PsdReport, SpectrumScaling, SpectrumSides, build_psd_freqs, segment_detrend_params,
 };
+use crate::{SpectralError, check_stack};
 
 /// Discrete Prolate Spheroidal Sequences (Slepian tapers) returned by [`dpss`].
 #[derive(Clone, Debug, PartialEq)]
@@ -461,6 +461,356 @@ pub fn dpss<F: Float>(len: usize, nw: f64, kmax: usize) -> Result<DpssResult<F>,
     })
 }
 
+/// Reusable Thomson multitaper PSD plan caching precomputed Slepian DPSS tapers, concentration
+/// ratios `lambda_k`, and the internal [`RfftPlan`].
+///
+/// Amortizes the `O(K · N log N)` DPSS eigenvalue/tridiagonal solve across repeated frames or
+/// channels and supports zero-allocation execution via [`Self::psd_into_with_stack`] /
+/// [`Self::psd_into_with`].
+#[derive(Clone, Debug)]
+pub struct MultitaperPlan {
+    len: usize,
+    nfft: usize,
+    opts: MultitaperOptions,
+    slepian: DpssResult<f64>,
+    lam_sum: f64,
+    rfft: RfftPlan<f64>,
+}
+
+impl MultitaperPlan {
+    /// Construct a reusable multitaper PSD plan for signals of fixed length `len >= 2`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::InvalidParameter`] if `len < 2`, `opts.nfft < len`, or `opts.nw` /
+    /// `opts.kmax` are invalid, or [`SpectralError::Fft`] on internal FFT planning failure.
+    pub fn new(len: usize, opts: MultitaperOptions) -> Result<Self, SpectralError> {
+        if len < 2 {
+            return Err(SpectralError::InvalidParameter {
+                message: "MultitaperPlan requires at least 2 samples".into(),
+            });
+        }
+
+        let nfft = opts.nfft.unwrap_or(len);
+        if nfft < len {
+            return Err(SpectralError::InvalidParameter {
+                message: "multitaper nfft must be >= signal length".into(),
+            });
+        }
+
+        let default_k = ((2.0 * opts.nw).floor() as isize - 1).max(1) as usize;
+        let kmax = opts.kmax.unwrap_or(default_k).min(len);
+        let slepian = dpss::<f64>(len, opts.nw, kmax)?;
+        let lam_sum = slepian.concentrations.iter().sum::<f64>().max(1e-30);
+        let rfft = RfftPlan::<f64>::new(nfft)?;
+
+        Ok(Self {
+            len,
+            nfft,
+            opts,
+            slepian,
+            lam_sum,
+            rfft,
+        })
+    }
+
+    /// Expected input signal length `N`.
+    #[must_use]
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Always `false` for valid plans.
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Internal FFT length `nfft >= len`.
+    #[must_use]
+    #[inline]
+    pub const fn nfft(&self) -> usize {
+        self.nfft
+    }
+
+    /// Number of output PSD frequency bins (`nfft / 2 + 1` one-sided, `nfft` two-sided).
+    #[must_use]
+    #[inline]
+    pub const fn bins(&self) -> usize {
+        match self.opts.sides {
+            SpectrumSides::OneSided => self.nfft / 2 + 1,
+            SpectrumSides::TwoSided => self.nfft,
+        }
+    }
+
+    /// Number of precomputed Slepian tapers `K`.
+    #[must_use]
+    #[inline]
+    pub const fn num_tapers(&self) -> usize {
+        self.slepian.num_tapers
+    }
+
+    /// Precomputed DPSS Slepian tapers and concentration ratios.
+    #[must_use]
+    #[inline]
+    pub fn dpss(&self) -> &DpssResult<f64> {
+        &self.slepian
+    }
+
+    /// Configuration options used to construct this plan.
+    #[must_use]
+    #[inline]
+    pub const fn options(&self) -> MultitaperOptions {
+        self.opts
+    }
+
+    /// Minimum `dyn-stack` scratch requirement for [`Self::psd_into_with_stack`].
+    #[must_use]
+    pub fn scratch_req(&self) -> StackReq {
+        let spec_len = self.rfft.spectrum_len();
+        let kmax = self.slepian.num_tapers;
+
+        StackReq::all_of(&[
+            StackReq::new::<f64>(self.len),
+            StackReq::new::<f64>(self.nfft),
+            StackReq::new::<Complex<f64>>(spec_len),
+            StackReq::new::<f64>(kmax * spec_len),
+            self.rfft.forward_scratch_req(),
+        ])
+    }
+
+    /// Zero-allocation multitaper PSD evaluation writing `self.bins()` values into `out_values`
+    /// using caller-provided `MemStack`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `samples.len() != self.len()` or
+    /// `out_values.len() != self.bins()`, [`SpectralError::InvalidParameter`] if `sample_rate_hz`
+    /// is non-positive or non-finite, or [`SpectralError::Fft`] on scratch/FFT error.
+    pub fn psd_into_with_stack<F: Float>(
+        &self,
+        samples: &[F],
+        sample_rate_hz: F,
+        out_values: &mut [F],
+        stack: &mut MemStack,
+    ) -> Result<(), SpectralError> {
+        if samples.len() != self.len {
+            return Err(SpectralError::LengthMismatch {
+                expected: self.len,
+                actual: samples.len(),
+            });
+        }
+
+        if out_values.len() != self.bins() {
+            return Err(SpectralError::LengthMismatch {
+                expected: self.bins(),
+                actual: out_values.len(),
+            });
+        }
+
+        let fs = sample_rate_hz.to_f64();
+        if !fs.is_finite() || fs <= 0.0 {
+            return Err(SpectralError::InvalidParameter {
+                message: "sample_rate_hz must be positive and finite".into(),
+            });
+        }
+
+        check_stack(stack, self.scratch_req())?;
+
+        let n = self.len;
+        let nfft = self.nfft;
+        let spec_len = self.rfft.spectrum_len();
+        let kmax = self.slepian.num_tapers;
+        let even = nfft.is_multiple_of(2);
+
+        let (mean, slope, center) = segment_detrend_params(samples, self.opts.detrend);
+        let (mut detrended, rest) = stack.make_with(n, |_| 0.0_f64);
+        let mut var_acc = Accumulator::<f64, Neumaier>::new();
+
+        for (i, &s) in samples.iter().enumerate() {
+            let trend = mean + slope * ((i as f64) - center);
+            let d = s.to_f64() - trend;
+            detrended[i] = d;
+            var_acc.add_product(d, d);
+        }
+        let sigma2 = var_acc.total() / (n as f64);
+
+        let (mut buf, rest) = rest.make_with(nfft, |_| 0.0_f64);
+        let (mut half, rest) = rest.make_with(spec_len, |_| Complex::new(0.0_f64, 0.0_f64));
+        let (mut eig_specs, fft_stack) = rest.make_with(kmax * spec_len, |_| 0.0_f64);
+
+        for k in 0..kmax {
+            let taper = self.slepian.taper(k);
+            for i in 0..n {
+                buf[i] = detrended[i] * taper[i];
+            }
+            buf[n..].fill(0.0);
+
+            self.rfft.forward_with_stack(&buf, &mut half, fft_stack)?;
+
+            let dst = &mut eig_specs[k * spec_len..(k + 1) * spec_len];
+            for (slot, &z) in dst.iter_mut().zip(half.iter()) {
+                *slot = z.re * z.re + z.im * z.im;
+            }
+        }
+
+        let lam = &self.slepian.concentrations;
+        let base_scale = match self.opts.scaling {
+            SpectrumScaling::Density => 1.0 / fs,
+            SpectrumScaling::Power => 1.0 / (nfft as f64),
+        };
+
+        for bin in 0..spec_len {
+            let mut s_est = if kmax >= 2 {
+                f64::midpoint(eig_specs[bin], eig_specs[spec_len + bin])
+            } else {
+                eig_specs[bin]
+            };
+
+            if self.opts.adaptive && kmax >= 2 && sigma2 > 0.0 {
+                for _ in 0..15 {
+                    let mut num = 0.0_f64;
+                    let mut den = 0.0_f64;
+
+                    for k in 0..kmax {
+                        let lk = lam[k];
+                        let sk = eig_specs[k * spec_len + bin];
+                        let denom = lk * s_est + (1.0 - lk) * sigma2;
+                        let dk = if denom > 1e-300 {
+                            (lk.sqrt() * s_est) / denom
+                        } else {
+                            0.0
+                        };
+                        let w2 = dk * dk;
+                        num += w2 * sk;
+                        den += w2;
+                    }
+
+                    let next = if den > 1e-300 { num / den } else { s_est };
+                    if (next - s_est).abs() <= 1e-10 * s_est.max(1e-30) {
+                        s_est = next;
+                        break;
+                    }
+                    s_est = next;
+                }
+            } else {
+                let mut acc = 0.0_f64;
+                for k in 0..kmax {
+                    acc += lam[k] * eig_specs[k * spec_len + bin];
+                }
+                s_est = acc / self.lam_sum;
+            }
+
+            let factor = match self.opts.sides {
+                SpectrumSides::OneSided => {
+                    if bin == 0 || (even && bin == spec_len - 1) {
+                        1.0
+                    } else {
+                        2.0
+                    }
+                }
+                SpectrumSides::TwoSided => 1.0,
+            };
+
+            out_values[bin] = F::from_f64(s_est * factor * base_scale);
+        }
+
+        if self.opts.sides == SpectrumSides::TwoSided {
+            let mirror_end = nfft.div_ceil(2);
+            for k in 1..mirror_end {
+                out_values[nfft - k] = out_values[k];
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Zero-allocation multitaper PSD evaluation reusing a growable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::psd_into_with_stack`].
+    pub fn psd_into_with<F: Float>(
+        &self,
+        samples: &[F],
+        sample_rate_hz: F,
+        out_values: &mut [F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), SpectralError> {
+        let stack = workspace.stack_for(self.scratch_req());
+        self.psd_into_with_stack(samples, sample_rate_hz, out_values, stack)
+    }
+
+    /// Compute a full [`PsdReport`] reusing a growable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::psd_into_with_stack`].
+    pub fn psd_with<F: Float>(
+        &self,
+        samples: &[F],
+        sample_rate_hz: F,
+        workspace: &mut FftWorkspace,
+    ) -> Result<PsdReport<F>, SpectralError> {
+        let mut values = vec![F::ZERO; self.bins()];
+        self.psd_into_with(samples, sample_rate_hz, &mut values, workspace)?;
+
+        let fs = sample_rate_hz.to_f64();
+        let df = fs / (self.nfft as f64);
+        let freqs = build_psd_freqs(self.nfft, sample_rate_hz, self.opts.sides);
+        let enbw_hz = F::from_f64((2.0 * self.opts.nw) * fs / (self.len as f64));
+
+        Ok(PsdReport {
+            freqs,
+            values,
+            df: F::from_f64(df),
+            enbw_hz,
+            segments: self.slepian.num_tapers,
+            nfft: self.nfft,
+            scaling: self.opts.scaling,
+            sides: self.opts.sides,
+        })
+    }
+
+    /// Compute a full [`PsdReport`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::psd_into_with_stack`].
+    pub fn psd<F: Float>(
+        &self,
+        samples: &[F],
+        sample_rate_hz: F,
+    ) -> Result<PsdReport<F>, SpectralError> {
+        let mut values = vec![F::ZERO; self.bins()];
+        let mut mem = MemBuffer::new(self.scratch_req());
+        self.psd_into_with_stack(
+            samples,
+            sample_rate_hz,
+            &mut values,
+            MemStack::new(&mut mem),
+        )?;
+
+        let fs = sample_rate_hz.to_f64();
+        let df = fs / (self.nfft as f64);
+        let freqs = build_psd_freqs(self.nfft, sample_rate_hz, self.opts.sides);
+        let enbw_hz = F::from_f64((2.0 * self.opts.nw) * fs / (self.len as f64));
+
+        Ok(PsdReport {
+            freqs,
+            values,
+            df: F::from_f64(df),
+            enbw_hz,
+            segments: self.slepian.num_tapers,
+            nfft: self.nfft,
+            scaling: self.opts.scaling,
+            sides: self.opts.sides,
+        })
+    }
+}
+
 /// Compute Thomson's multitaper Power Spectral Density (`PSD`) estimate for a real signal,
 /// returning a standard [`PsdReport`].
 ///
@@ -487,161 +837,6 @@ pub fn multitaper_psd<F: Float>(
     sample_rate_hz: F,
     opts: MultitaperOptions,
 ) -> Result<PsdReport<F>, SpectralError> {
-    let n = samples.len();
-    if n < 2 {
-        return Err(SpectralError::InvalidParameter {
-            message: "multitaper_psd requires at least 2 samples".into(),
-        });
-    }
-
-    let fs = sample_rate_hz.to_f64();
-    if !fs.is_finite() || fs <= 0.0 {
-        return Err(SpectralError::InvalidParameter {
-            message: "sample_rate_hz must be positive and finite".into(),
-        });
-    }
-
-    let nfft = opts.nfft.unwrap_or(n);
-    if nfft < n {
-        return Err(SpectralError::InvalidParameter {
-            message: "multitaper nfft must be >= samples.len()".into(),
-        });
-    }
-
-    let default_k = ((2.0 * opts.nw).floor() as isize - 1).max(1) as usize;
-    let kmax = opts.kmax.unwrap_or(default_k).min(n);
-
-    let slepian = dpss::<f64>(n, opts.nw, kmax)?;
-    let (mean, slope, center) = segment_detrend_params(samples, opts.detrend);
-
-    let mut detrended = Vec::with_capacity(n);
-    let mut var_acc = Accumulator::<f64, Neumaier>::new();
-    for (i, &s) in samples.iter().enumerate() {
-        let trend = mean + slope * ((i as f64) - center);
-        let d = s.to_f64() - trend;
-        detrended.push(d);
-        var_acc.add_product(d, d);
-    }
-    let sigma2 = var_acc.total() / (n as f64);
-
-    let rfft = RfftPlan::<f64>::new(nfft)?;
-    let spec_len = rfft.spectrum_len();
-    let even = nfft.is_multiple_of(2);
-
-    let mut mem = MemBuffer::new(rfft.forward_scratch_req());
-    let mut buf = vec![0.0_f64; nfft];
-    let mut half = vec![Complex::new(0.0_f64, 0.0_f64); spec_len];
-
-    // Compute eigenspectra S_k(f) = |FFT(v_k * x)|^2 for k = 0..kmax
-    let mut eig_specs = vec![0.0_f64; kmax * spec_len];
-    for k in 0..kmax {
-        let taper = slepian.taper(k);
-        for i in 0..n {
-            buf[i] = detrended[i] * taper[i];
-        }
-        buf[n..].fill(0.0);
-
-        rfft.forward_with_stack(&buf, &mut half, MemStack::new(&mut mem))?;
-
-        let dst = &mut eig_specs[k * spec_len..(k + 1) * spec_len];
-        for (slot, &z) in dst.iter_mut().zip(half.iter()) {
-            *slot = z.re * z.re + z.im * z.im;
-        }
-    }
-
-    // Combine eigenspectra per half-spectrum bin
-    let mut combined_half = vec![0.0_f64; spec_len];
-    let lam = &slepian.concentrations;
-    let lam_sum: f64 = lam.iter().sum::<f64>().max(1e-30);
-
-    for bin in 0..spec_len {
-        let mut s_est = if kmax >= 2 {
-            f64::midpoint(eig_specs[bin], eig_specs[spec_len + bin])
-        } else {
-            eig_specs[bin]
-        };
-
-        if opts.adaptive && kmax >= 2 && sigma2 > 0.0 {
-            for _ in 0..15 {
-                let mut num = 0.0_f64;
-                let mut den = 0.0_f64;
-
-                for k in 0..kmax {
-                    let lk = lam[k];
-                    let sk = eig_specs[k * spec_len + bin];
-                    let denom = lk * s_est + (1.0 - lk) * sigma2;
-                    let dk = if denom > 1e-300 {
-                        (lk.sqrt() * s_est) / denom
-                    } else {
-                        0.0
-                    };
-                    let w2 = dk * dk;
-                    num += w2 * sk;
-                    den += w2;
-                }
-
-                let next = if den > 1e-300 { num / den } else { s_est };
-                if (next - s_est).abs() <= 1e-10 * s_est.max(1e-30) {
-                    s_est = next;
-                    break;
-                }
-                s_est = next;
-            }
-        } else {
-            let mut acc = 0.0_f64;
-            for k in 0..kmax {
-                acc += lam[k] * eig_specs[k * spec_len + bin];
-            }
-            s_est = acc / lam_sum;
-        }
-
-        combined_half[bin] = s_est;
-    }
-
-    // Scale to Density (unit^2/Hz) or Power (unit^2) matching Parseval on unit-L2 tapers
-    let df = fs / (nfft as f64);
-    let base_scale = match opts.scaling {
-        SpectrumScaling::Density => 1.0 / fs,
-        SpectrumScaling::Power => 1.0 / (nfft as f64),
-    };
-
-    let values: Vec<F> = match opts.sides {
-        SpectrumSides::OneSided => combined_half
-            .iter()
-            .enumerate()
-            .map(|(k, &p)| {
-                let factor = if k == 0 || (even && k == spec_len - 1) {
-                    1.0
-                } else {
-                    2.0
-                };
-                F::from_f64(p * factor * base_scale)
-            })
-            .collect(),
-        SpectrumSides::TwoSided => {
-            let mut two = vec![F::ZERO; nfft];
-            for (k, &p) in combined_half.iter().enumerate() {
-                two[k] = F::from_f64(p * base_scale);
-            }
-            let mirror_end = nfft.div_ceil(2);
-            for k in 1..mirror_end {
-                two[nfft - k] = two[k];
-            }
-            two
-        }
-    };
-
-    let freqs = build_psd_freqs(nfft, sample_rate_hz, opts.sides);
-    let enbw_hz = F::from_f64((2.0 * opts.nw) * fs / (n as f64));
-
-    Ok(PsdReport {
-        freqs,
-        values,
-        df: F::from_f64(df),
-        enbw_hz,
-        segments: kmax,
-        nfft,
-        scaling: opts.scaling,
-        sides: opts.sides,
-    })
+    let plan = MultitaperPlan::new(samples.len(), opts)?;
+    plan.psd(samples, sample_rate_hz)
 }

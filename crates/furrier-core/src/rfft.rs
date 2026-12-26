@@ -112,6 +112,80 @@ impl<F: Float> RfftPlan<F> {
         }
     }
 
+    /// Construct a reusable 1D real FFT plan consulting a host-calibrated [`crate::FftWisdom`]
+    /// table (works in `no_std + alloc` without [`crate::Planner`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] when `len == 0`.
+    pub fn with_wisdom(len: usize, wisdom: &crate::FftWisdom) -> Result<Self, FftError> {
+        if len == 0 {
+            return Err(FftError::ZeroLength);
+        }
+
+        if len == 1 {
+            return Ok(Self {
+                len,
+                inner: RfftInner::Trivial,
+            });
+        }
+
+        if len.is_multiple_of(2) {
+            let half = len / 2;
+            let plan = Arc::new(FftPlan::with_wisdom(half, wisdom)?);
+            Ok(Self::from_even_plan(len, plan))
+        } else {
+            let plan = Arc::new(FftPlan::with_wisdom(len, wisdom)?);
+            Ok(Self::from_odd_plan(len, plan))
+        }
+    }
+
+    /// Construct an even-length 1D RFFT plan sharing an existing half-length complex [`FftPlan`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::InvalidParameter`] if `len` is not even or `len == 0`, or
+    /// [`FftError::LengthMismatch`] if `plan.len() != len / 2`.
+    pub fn from_even_complex_plan(len: usize, plan: Arc<FftPlan<F>>) -> Result<Self, FftError> {
+        if len == 0 || !len.is_multiple_of(2) {
+            return Err(FftError::InvalidParameter {
+                message: "RfftPlan::from_even_complex_plan requires a positive even length".into(),
+            });
+        }
+
+        if plan.len() != len / 2 {
+            return Err(FftError::LengthMismatch {
+                expected: len / 2,
+                actual: plan.len(),
+            });
+        }
+
+        Ok(Self::from_even_plan(len, plan))
+    }
+
+    /// Construct an odd-length 1D RFFT plan sharing an existing full-length complex [`FftPlan`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::InvalidParameter`] if `len` is even, or [`FftError::LengthMismatch`]
+    /// if `plan.len() != len`.
+    pub fn from_odd_complex_plan(len: usize, plan: Arc<FftPlan<F>>) -> Result<Self, FftError> {
+        if len.is_multiple_of(2) {
+            return Err(FftError::InvalidParameter {
+                message: "RfftPlan::from_odd_complex_plan requires an odd length".into(),
+            });
+        }
+
+        if plan.len() != len {
+            return Err(FftError::LengthMismatch {
+                expected: len,
+                actual: plan.len(),
+            });
+        }
+
+        Ok(Self::from_odd_plan(len, plan))
+    }
+
     pub(crate) fn from_even_plan(len: usize, plan: Arc<FftPlan<F>>) -> Self {
         let half = len / 2;
         debug_assert_eq!(plan.len(), half);
@@ -522,6 +596,13 @@ impl<F: Float> RfftPlan<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn forward(&self, input: &[F]) -> Result<Vec<Complex<F>>, FftError> {
+        if input.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: input.len(),
+            });
+        }
+
         let mut out = vec![Complex::new(F::ZERO, F::ZERO); self.spectrum_len()];
         let mut mem = MemBuffer::new(self.forward_scratch_req());
         self.forward_with_stack(input, &mut out, MemStack::new(&mut mem))?;
@@ -534,6 +615,13 @@ impl<F: Float> RfftPlan<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `spectrum.len() != self.spectrum_len()`.
     pub fn inverse(&self, spectrum: &[Complex<F>]) -> Result<Vec<F>, FftError> {
+        if spectrum.len() != self.spectrum_len() {
+            return Err(FftError::LengthMismatch {
+                expected: self.spectrum_len(),
+                actual: spectrum.len(),
+            });
+        }
+
         let mut out = vec![F::ZERO; self.len];
         let mut mem = MemBuffer::new(self.inverse_scratch_req());
         self.inverse_with_stack(spectrum, &mut out, MemStack::new(&mut mem))?;
@@ -546,6 +634,13 @@ impl<F: Float> RfftPlan<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `spectrum.len() != self.spectrum_len()`.
     pub fn inverse_normalized(&self, spectrum: &[Complex<F>]) -> Result<Vec<F>, FftError> {
+        if spectrum.len() != self.spectrum_len() {
+            return Err(FftError::LengthMismatch {
+                expected: self.spectrum_len(),
+                actual: spectrum.len(),
+            });
+        }
+
         let mut out = vec![F::ZERO; self.len];
         let mut mem = MemBuffer::new(self.inverse_scratch_req());
         self.inverse_normalized_with_stack(spectrum, &mut out, MemStack::new(&mut mem))?;
@@ -633,6 +728,10 @@ impl<F: Float> RfftPlan<F> {
 
         check_stack(stack, self.inverse_scratch_req())?;
 
+        let ortho_scale = norm
+            .scale_factor(Direction::Inverse, self.len)
+            .map(F::from_f64);
+
         for (spec, out) in spectra
             .chunks_exact(spec_len)
             .zip(output.chunks_exact_mut(self.len))
@@ -641,6 +740,14 @@ impl<F: Float> RfftPlan<F> {
                 Normalization::Unnormalized => self.inverse_with_stack(spec, out, stack)?,
                 Normalization::Normalized => {
                     self.inverse_normalized_with_stack(spec, out, stack)?;
+                }
+                Normalization::Ortho => {
+                    self.inverse_with_stack(spec, out, stack)?;
+                    if let Some(s) = ortho_scale {
+                        for v in out.iter_mut() {
+                            *v *= s;
+                        }
+                    }
                 }
             }
         }

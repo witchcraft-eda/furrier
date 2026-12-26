@@ -557,6 +557,16 @@ impl<'a> FftExecutor<'a> {
                     Normalization::Unnormalized => {
                         plan.inverse_with(spectrum, output, workspace)?
                     }
+                    Normalization::Ortho => {
+                        plan.inverse_with(spectrum, output, workspace)?;
+                        if let Some(s) = normalization.scale_factor(Direction::Inverse, plan.len())
+                        {
+                            let sf = F::from_f64(s);
+                            for v in output.iter_mut() {
+                                *v *= sf;
+                            }
+                        }
+                    }
                 }
 
                 Ok(())
@@ -768,6 +778,16 @@ impl<'a> FftExecutor<'a> {
                     }
                     Normalization::Unnormalized => {
                         plan.inverse_with(spectrum, output, workspace)?
+                    }
+                    Normalization::Ortho => {
+                        plan.inverse_with(spectrum, output, workspace)?;
+                        if let Some(s) = normalization.scale_factor(Direction::Inverse, plan.len())
+                        {
+                            let sf = F::from_f64(s);
+                            for v in output.iter_mut() {
+                                *v *= sf;
+                            }
+                        }
                     }
                 }
 
@@ -1296,6 +1316,16 @@ impl<'a> FftExecutor<'a> {
                     }
                     Normalization::Unnormalized => {
                         plan.inverse_with(spectrum, output, workspace)?
+                    }
+                    Normalization::Ortho => {
+                        plan.inverse_with(spectrum, output, workspace)?;
+                        if let Some(s) = normalization.scale_factor(Direction::Inverse, plan.len())
+                        {
+                            let sf = F::from_f64(s);
+                            for v in output.iter_mut() {
+                                *v *= sf;
+                            }
+                        }
                     }
                 }
 

@@ -25,9 +25,10 @@ use core::f64::consts::{PI, TAU};
 
 use broomstick_complex::Complex64;
 use broomstick_core::Elementary;
-use furrier_core::{FftWorkspace, RfftPlan};
+use dyn_stack::{MemBuffer, MemStack, StackReq};
+use furrier_core::{FftError, FftWorkspace, RfftPlan, next_fast_len};
 
-use crate::SpectralError;
+use crate::{SpectralError, check_stack};
 
 /// Holmes–Featherstone rescaling factor `2^256` to prevent polar underflow in `P_m^m(x)`.
 const SCALE_UP: f64 = 1.157_920_892_373_162e77;
@@ -155,6 +156,59 @@ fn clenshaw_curtis_nodes_weights(m_even: usize) -> (Vec<f64>, Vec<f64>) {
     (x, w)
 }
 
+#[inline]
+fn unscale_hf(val: f64, scale: i32) -> f64 {
+    let mut v = val;
+    for _ in 0..scale {
+        v *= SCALE_DOWN;
+    }
+    v
+}
+
+/// Evaluate `P_bar_l^m(x)` for `l = m..=lmax` starting from an already-computed diagonal seed
+/// `(p_mm, exp_scale)` and precomputed `p1_factor = sqrt(2*m + 3)`, performing zero `sqrt`s.
+fn eval_orthonormal_plm_from_seed(
+    x: f64,
+    p_mm: f64,
+    exp_scale: i32,
+    p1_factor: f64,
+    a_lm: &[f64],
+    b_lm: &[f64],
+    out: &mut [f64],
+) {
+    let len = out.len();
+    out[0] = unscale_hf(p_mm, exp_scale);
+    if len == 1 {
+        return;
+    }
+
+    let mut p_prev = p_mm;
+    let mut p_curr = p1_factor * x * p_mm;
+    let mut cur_scale = exp_scale;
+
+    if cur_scale > 0 && p_curr.abs() > SCALE_UP * 0.25 {
+        p_prev *= SCALE_DOWN;
+        p_curr *= SCALE_DOWN;
+        cur_scale -= 1;
+    }
+
+    out[1] = unscale_hf(p_curr, cur_scale);
+
+    for idx in 2..len {
+        let p_next = a_lm[idx] * x * p_curr - b_lm[idx] * p_prev;
+        p_prev = p_curr;
+        p_curr = p_next;
+
+        if cur_scale > 0 && p_curr.abs() > SCALE_UP * 0.25 {
+            p_prev *= SCALE_DOWN;
+            p_curr *= SCALE_DOWN;
+            cur_scale -= 1;
+        }
+
+        out[idx] = unscale_hf(p_curr, cur_scale);
+    }
+}
+
 /// Evaluate the orthonormal associated Legendre sequence `P_bar_l^m(x)` for `l = m..=lmax` at a
 /// single latitude `(x = cos theta, sin_theta = sin theta >= 0)` using Holmes–Featherstone scaling.
 fn eval_orthonormal_plm_row(
@@ -169,7 +223,6 @@ fn eval_orthonormal_plm_row(
     let len = lmax - m + 1;
     debug_assert_eq!(out.len(), len);
 
-    // Compute scaled diagonal seed `P_m^m(x) * SCALE_UP^exp_scale`.
     let mut p_mm = 1.0 / Elementary::sqrt(4.0 * PI);
     let mut exp_scale = 0_i32;
 
@@ -191,44 +244,8 @@ fn eval_orthonormal_plm_row(
         }
     }
 
-    let unscale = |val: f64, scale: i32| -> f64 {
-        let mut v = val;
-        for _ in 0..scale {
-            v *= SCALE_DOWN;
-        }
-        v
-    };
-
-    out[0] = unscale(p_mm, exp_scale);
-    if len == 1 {
-        return;
-    }
-
-    let mut p_prev = p_mm;
-    let mut p_curr = Elementary::sqrt((2 * m + 3) as f64) * x * p_mm;
-    let mut cur_scale = exp_scale;
-
-    if cur_scale > 0 && p_curr.abs() > SCALE_UP * 0.25 {
-        p_prev *= SCALE_DOWN;
-        p_curr *= SCALE_DOWN;
-        cur_scale -= 1;
-    }
-
-    out[1] = unscale(p_curr, cur_scale);
-
-    for idx in 2..len {
-        let p_next = a_lm[idx] * x * p_curr - b_lm[idx] * p_prev;
-        p_prev = p_curr;
-        p_curr = p_next;
-
-        if cur_scale > 0 && p_curr.abs() > SCALE_UP * 0.25 {
-            p_prev *= SCALE_DOWN;
-            p_curr *= SCALE_DOWN;
-            cur_scale -= 1;
-        }
-
-        out[idx] = unscale(p_curr, cur_scale);
-    }
+    let p1_factor = Elementary::sqrt((2 * m + 3) as f64);
+    eval_orthonormal_plm_from_seed(x, p_mm, exp_scale, p1_factor, a_lm, b_lm, out);
 }
 
 /// Evaluate a single orthonormal complex spherical harmonic `Y_l^m(theta, phi)` (`0 <= m <= l`).
@@ -311,21 +328,27 @@ pub struct ShtPlan {
     m_offsets: Vec<usize>,
     a_lm: Vec<f64>,
     b_lm: Vec<f64>,
+    p00: f64,
+    /// Precomputed diagonal recurrence multipliers `diag_factors[m] = -sqrt((2m+1)/(2m))` (`m >= 1`).
+    diag_factors: Vec<f64>,
+    /// Precomputed first off-diagonal multipliers `p1_factors[m] = sqrt(2m + 3)`.
+    p1_factors: Vec<f64>,
     rfft: RfftPlan<f64>,
 }
 
 impl ShtPlan {
-    /// Construct an SHT plan with bandlimit `lmax` on `grid`, using default azimuthal resolution
-    /// `n_phi = 2 * lmax + 2` (Nyquist-safe even ring size).
+    /// Construct an SHT plan with bandlimit `lmax` on `grid`, choosing a Nyquist-safe even
+    /// 7-smooth azimuthal ring size `n_phi = 2 * next_fast_len(lmax + 1) >= 2 * lmax + 2`.
     ///
     /// # Errors
     ///
     /// Returns [`SpectralError::Fft`] if internal FFT planning or size calculations fail.
     pub fn new(lmax: usize, grid: ShtGrid) -> Result<Self, SpectralError> {
-        let n_phi = lmax
-            .checked_mul(2)
-            .and_then(|v| v.checked_add(2))
-            .ok_or(furrier_core::FftError::SizeOverflow)?;
+        let half = lmax
+            .checked_add(1)
+            .map(next_fast_len)
+            .ok_or(FftError::SizeOverflow)?;
+        let n_phi = half.checked_mul(2).ok_or(FftError::SizeOverflow)?;
 
         Self::with_n_phi(lmax, n_phi, grid)
     }
@@ -404,6 +427,18 @@ impl ShtPlan {
             }
         }
 
+        let p00 = 1.0 / Elementary::sqrt(4.0 * PI);
+        let mut diag_factors = Vec::with_capacity(lmax + 1);
+        let mut p1_factors = Vec::with_capacity(lmax + 1);
+        diag_factors.push(1.0);
+        p1_factors.push(Elementary::sqrt(3.0));
+
+        for m in 1..=lmax {
+            let mf = m as f64;
+            diag_factors.push(-Elementary::sqrt((2.0 * mf + 1.0) / (2.0 * mf)));
+            p1_factors.push(Elementary::sqrt((2 * m + 3) as f64));
+        }
+
         let rfft = RfftPlan::<f64>::new(n_phi)?;
 
         Ok(Self {
@@ -419,6 +454,9 @@ impl ShtPlan {
             m_offsets,
             a_lm,
             b_lm,
+            p00,
+            diag_factors,
+            p1_factors,
             rfft,
         })
     }
@@ -499,18 +537,34 @@ impl ShtPlan {
         Some(self.m_offsets[m] + (l - m))
     }
 
-    /// Forward Spherical Harmonic Transform (`spatial grid -> a_{l,m}` for `0 <= m <= l <= lmax`).
-    ///
-    /// `grid` is row-major `[n_theta, n_phi]` (`grid[j * n_phi + k] = f(theta_j, phi_k)`).
+    /// Minimum `dyn-stack` scratch requirement for [`Self::analyze_real_into_with_stack`] and
+    /// [`Self::synthesize_real_into_with_stack`].
+    #[must_use]
+    pub fn scratch_req(&self) -> StackReq {
+        let spec_len = self.rfft.spectrum_len();
+        let ring_req = StackReq::new::<Complex64>(self.n_theta * spec_len);
+        let plm_req = StackReq::new::<f64>(self.lmax + 1);
+        let fft_req = self
+            .rfft
+            .forward_scratch_req()
+            .or(self.rfft.inverse_scratch_req());
+
+        StackReq::all_of(&[ring_req, plm_req.or(fft_req)])
+    }
+
+    /// Zero-allocation forward Spherical Harmonic Transform (`spatial grid -> a_{l,m}`) using
+    /// caller-provided `MemStack`.
     ///
     /// # Errors
     ///
     /// Returns [`SpectralError::LengthMismatch`] if `grid.len() != self.grid_len()` or
-    /// `coeffs_out.len() != self.num_coeffs()`, or [`SpectralError::Fft`] on internal FFT error.
-    pub fn analyze_real_into(
+    /// `coeffs_out.len() != self.num_coeffs()`, or [`SpectralError::Fft`] on insufficient
+    /// scratch or internal FFT error.
+    pub fn analyze_real_into_with_stack(
         &self,
         grid: &[f64],
         coeffs_out: &mut [Complex64],
+        stack: &mut MemStack,
     ) -> Result<(), SpectralError> {
         if grid.len() != self.grid_len() {
             return Err(SpectralError::LengthMismatch {
@@ -526,23 +580,26 @@ impl ShtPlan {
             });
         }
 
+        check_stack(stack, self.scratch_req())?;
+
         coeffs_out.fill(Complex64::new(0.0, 0.0));
 
         // 1. Azimuthal RFFT on every latitude ring.
         let spec_len = self.rfft.spectrum_len();
-        let mut ring_specs = vec![Complex64::new(0.0, 0.0); self.n_theta * spec_len];
-        let mut ws = FftWorkspace::new();
+        let (mut ring_specs, rest) =
+            stack.make_with(self.n_theta * spec_len, |_| Complex64::new(0.0, 0.0));
 
         for j in 0..self.n_theta {
             let row = &grid[j * self.n_phi..(j + 1) * self.n_phi];
             let dst = &mut ring_specs[j * spec_len..(j + 1) * spec_len];
-            self.rfft.forward_with(row, dst, &mut ws)?;
+            self.rfft.forward_with_stack(row, dst, rest)?;
         }
 
-        // 2. Parity-reduced associated Legendre quadrature over northern hemisphere rings.
+        // 2. Parity-reduced associated Legendre quadrature over northern hemisphere rings,
+        // stepping diagonal seeds `P_m^m` incrementally in `O(1)` per `(j, m)` with zero `sqrt`s.
         let dphi = TAU / (self.n_phi as f64);
         let n_north = self.n_theta.div_ceil(2);
-        let mut plm = vec![0.0_f64; self.lmax + 1];
+        let (mut plm, _) = rest.make_with(self.lmax + 1, |_| 0.0_f64);
 
         for j in 0..n_north {
             let j_south = self.n_theta - 1 - j;
@@ -551,15 +608,30 @@ impl ShtPlan {
             let x = self.cos_thetas[j];
             let st = self.sin_thetas[j];
 
+            let mut p_mm = self.p00;
+            let mut exp_scale = 0_i32;
+
             for m in 0..=self.lmax {
+                if m > 0 {
+                    if st == 0.0 {
+                        break;
+                    }
+
+                    p_mm *= self.diag_factors[m] * st;
+                    if p_mm.abs() < SCALE_DOWN && p_mm != 0.0 {
+                        p_mm *= SCALE_UP;
+                        exp_scale += 1;
+                    }
+                }
+
                 let len = self.lmax - m + 1;
                 let base = self.m_offsets[m];
 
-                eval_orthonormal_plm_row(
-                    self.lmax,
-                    m,
+                eval_orthonormal_plm_from_seed(
                     x,
-                    st,
+                    p_mm,
+                    exp_scale,
+                    self.p1_factors[m],
                     &self.a_lm[base..base + len],
                     &self.b_lm[base..base + len],
                     &mut plm[..len],
@@ -597,27 +669,69 @@ impl ShtPlan {
         Ok(())
     }
 
+    /// Zero-allocation forward Spherical Harmonic Transform reusing a growable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::analyze_real_into_with_stack`].
+    pub fn analyze_real_into_with(
+        &self,
+        grid: &[f64],
+        coeffs_out: &mut [Complex64],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), SpectralError> {
+        let stack = workspace.stack_for(self.scratch_req());
+        self.analyze_real_into_with_stack(grid, coeffs_out, stack)
+    }
+
+    /// Forward Spherical Harmonic Transform (`spatial grid -> a_{l,m}` for `0 <= m <= l <= lmax`).
+    ///
+    /// `grid` is row-major `[n_theta, n_phi]` (`grid[j * n_phi + k] = f(theta_j, phi_k)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `grid.len() != self.grid_len()` or
+    /// `coeffs_out.len() != self.num_coeffs()`, or [`SpectralError::Fft`] on internal FFT error.
+    pub fn analyze_real_into(
+        &self,
+        grid: &[f64],
+        coeffs_out: &mut [Complex64],
+    ) -> Result<(), SpectralError> {
+        let mut mem = MemBuffer::new(self.scratch_req());
+        self.analyze_real_into_with_stack(grid, coeffs_out, MemStack::new(&mut mem))
+    }
+
     /// Allocating forward Spherical Harmonic Transform (`spatial grid -> a_{l,m}`).
     ///
     /// # Errors
     ///
     /// See [`Self::analyze_real_into`].
     pub fn analyze_real(&self, grid: &[f64]) -> Result<Vec<Complex64>, SpectralError> {
+        if grid.len() != self.grid_len() {
+            return Err(SpectralError::LengthMismatch {
+                expected: self.grid_len(),
+                actual: grid.len(),
+            });
+        }
+
         let mut out = vec![Complex64::new(0.0, 0.0); self.num_coeffs()];
         self.analyze_real_into(grid, &mut out)?;
         Ok(out)
     }
 
-    /// Inverse Spherical Harmonic Transform (`a_{l,m} -> spatial grid` in row-major `[n_theta, n_phi]`).
+    /// Zero-allocation inverse Spherical Harmonic Transform (`a_{l,m} -> spatial grid`) using
+    /// caller-provided `MemStack`.
     ///
     /// # Errors
     ///
     /// Returns [`SpectralError::LengthMismatch`] if `coeffs.len() != self.num_coeffs()` or
-    /// `grid_out.len() != self.grid_len()`, or [`SpectralError::Fft`] on internal FFT error.
-    pub fn synthesize_real_into(
+    /// `grid_out.len() != self.grid_len()`, or [`SpectralError::Fft`] on insufficient scratch or
+    /// internal FFT error.
+    pub fn synthesize_real_into_with_stack(
         &self,
         coeffs: &[Complex64],
         grid_out: &mut [f64],
+        stack: &mut MemStack,
     ) -> Result<(), SpectralError> {
         if coeffs.len() != self.num_coeffs() {
             return Err(SpectralError::LengthMismatch {
@@ -633,69 +747,120 @@ impl ShtPlan {
             });
         }
 
+        check_stack(stack, self.scratch_req())?;
+
         let spec_len = self.rfft.spectrum_len();
-        let mut ring_specs = vec![Complex64::new(0.0, 0.0); self.n_theta * spec_len];
+        let (mut ring_specs, rest) =
+            stack.make_with(self.n_theta * spec_len, |_| Complex64::new(0.0, 0.0));
         let n_north = self.n_theta.div_ceil(2);
-        let mut plm = vec![0.0_f64; self.lmax + 1];
 
-        for j in 0..n_north {
-            let j_south = self.n_theta - 1 - j;
-            let is_equator = j == j_south;
-            let x = self.cos_thetas[j];
-            let st = self.sin_thetas[j];
+        {
+            let (mut plm, _) = rest.make_with(self.lmax + 1, |_| 0.0_f64);
 
-            for m in 0..=self.lmax {
-                let len = self.lmax - m + 1;
-                let base = self.m_offsets[m];
+            for j in 0..n_north {
+                let j_south = self.n_theta - 1 - j;
+                let is_equator = j == j_south;
+                let x = self.cos_thetas[j];
+                let st = self.sin_thetas[j];
 
-                eval_orthonormal_plm_row(
-                    self.lmax,
-                    m,
-                    x,
-                    st,
-                    &self.a_lm[base..base + len],
-                    &self.b_lm[base..base + len],
-                    &mut plm[..len],
-                );
+                let mut p_mm = self.p00;
+                let mut exp_scale = 0_i32;
 
-                let src = &coeffs[base..base + len];
-                let mut even = Complex64::new(0.0, 0.0);
-                let mut odd = Complex64::new(0.0, 0.0);
+                for m in 0..=self.lmax {
+                    if m > 0 {
+                        if st == 0.0 {
+                            break;
+                        }
 
-                for (idx, &alm) in src.iter().enumerate() {
-                    let p = plm[idx];
-                    if idx.is_multiple_of(2) {
-                        even.re += p * alm.re;
-                        even.im += p * alm.im;
-                    } else {
-                        odd.re += p * alm.re;
-                        odd.im += p * alm.im;
+                        p_mm *= self.diag_factors[m] * st;
+                        if p_mm.abs() < SCALE_DOWN && p_mm != 0.0 {
+                            p_mm *= SCALE_UP;
+                            exp_scale += 1;
+                        }
                     }
-                }
 
-                if m == 0 {
-                    even.im = 0.0;
-                    odd.im = 0.0;
-                }
+                    let len = self.lmax - m + 1;
+                    let base = self.m_offsets[m];
 
-                ring_specs[j * spec_len + m] = Complex64::new(even.re + odd.re, even.im + odd.im);
+                    eval_orthonormal_plm_from_seed(
+                        x,
+                        p_mm,
+                        exp_scale,
+                        self.p1_factors[m],
+                        &self.a_lm[base..base + len],
+                        &self.b_lm[base..base + len],
+                        &mut plm[..len],
+                    );
 
-                if !is_equator {
-                    ring_specs[j_south * spec_len + m] =
-                        Complex64::new(even.re - odd.re, even.im - odd.im);
+                    let src = &coeffs[base..base + len];
+                    let mut even = Complex64::new(0.0, 0.0);
+                    let mut odd = Complex64::new(0.0, 0.0);
+
+                    for (idx, &alm) in src.iter().enumerate() {
+                        let p = plm[idx];
+                        if idx.is_multiple_of(2) {
+                            even.re += p * alm.re;
+                            even.im += p * alm.im;
+                        } else {
+                            odd.re += p * alm.re;
+                            odd.im += p * alm.im;
+                        }
+                    }
+
+                    if m == 0 {
+                        even.im = 0.0;
+                        odd.im = 0.0;
+                    }
+
+                    ring_specs[j * spec_len + m] =
+                        Complex64::new(even.re + odd.re, even.im + odd.im);
+
+                    if !is_equator {
+                        ring_specs[j_south * spec_len + m] =
+                            Complex64::new(even.re - odd.re, even.im - odd.im);
+                    }
                 }
             }
         }
 
         // Unnormalized azimuthal IRFFT: sum_{m=0}^L [F_m e^{i m phi} + (1 - delta_{m0}) conj(F_m) e^{-i m phi}].
-        let mut ws = FftWorkspace::new();
         for j in 0..self.n_theta {
             let spec = &ring_specs[j * spec_len..(j + 1) * spec_len];
             let dst = &mut grid_out[j * self.n_phi..(j + 1) * self.n_phi];
-            self.rfft.inverse_with(spec, dst, &mut ws)?;
+            self.rfft.inverse_with_stack(spec, dst, rest)?;
         }
 
         Ok(())
+    }
+
+    /// Zero-allocation inverse Spherical Harmonic Transform reusing a growable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::synthesize_real_into_with_stack`].
+    pub fn synthesize_real_into_with(
+        &self,
+        coeffs: &[Complex64],
+        grid_out: &mut [f64],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), SpectralError> {
+        let stack = workspace.stack_for(self.scratch_req());
+        self.synthesize_real_into_with_stack(coeffs, grid_out, stack)
+    }
+
+    /// Inverse Spherical Harmonic Transform (`a_{l,m} -> spatial grid` in row-major `[n_theta, n_phi]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `coeffs.len() != self.num_coeffs()` or
+    /// `grid_out.len() != self.grid_len()`, or [`SpectralError::Fft`] on internal FFT error.
+    pub fn synthesize_real_into(
+        &self,
+        coeffs: &[Complex64],
+        grid_out: &mut [f64],
+    ) -> Result<(), SpectralError> {
+        let mut mem = MemBuffer::new(self.scratch_req());
+        self.synthesize_real_into_with_stack(coeffs, grid_out, MemStack::new(&mut mem))
     }
 
     /// Allocating inverse Spherical Harmonic Transform (`a_{l,m} -> spatial grid`).
@@ -704,6 +869,13 @@ impl ShtPlan {
     ///
     /// See [`Self::synthesize_real_into`].
     pub fn synthesize_real(&self, coeffs: &[Complex64]) -> Result<Vec<f64>, SpectralError> {
+        if coeffs.len() != self.num_coeffs() {
+            return Err(SpectralError::LengthMismatch {
+                expected: self.num_coeffs(),
+                actual: coeffs.len(),
+            });
+        }
+
         let mut out = vec![0.0_f64; self.grid_len()];
         self.synthesize_real_into(coeffs, &mut out)?;
         Ok(out)

@@ -16,6 +16,16 @@ use cauldrun_hip::{
 };
 
 use crate::HipFftError;
+use furrier_core::Normalization;
+
+#[inline]
+pub(crate) const fn norm_tag(norm: Normalization) -> u64 {
+    match norm {
+        Normalization::Unnormalized => 0,
+        Normalization::Normalized => 1,
+        Normalization::Ortho => 2,
+    }
+}
 
 /// Per-device capture mutexes serializing HIP stream graph capture calls on the same GPU while
 /// allowing independent devices to capture concurrently.

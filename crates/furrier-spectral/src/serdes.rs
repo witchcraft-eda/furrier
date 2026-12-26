@@ -17,7 +17,7 @@ use crate::window::Window;
 
 /// Configuration for SerDes eye diagram and Dual-Dirac jitter analysis.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SerdesEyeOptions {
     /// Waveform sampling frequency in Hz (`> 2 * bit_rate_bps`).
@@ -431,7 +431,7 @@ impl SerdesEyeAccumulator {
             .ok_or(furrier_core::FftError::SizeOverflow)?;
 
         Ok(Self {
-            opts: opts.clone(),
+            opts: *opts,
             threshold,
             v_min,
             v_max,
@@ -1115,7 +1115,7 @@ fn validate_serdes_options(opts: &SerdesEyeOptions) -> Result<(), SpectralError>
 
 /// Configuration for PAM-4 multi-level SerDes eye, `RLM`, `VEC`, and `TDECQ` analysis.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Pam4EyeOptions {
     /// Waveform sampling frequency in Hz (`> 2 * symbol_rate_hz`).
@@ -1563,7 +1563,7 @@ impl Pam4EyeAccumulator {
         ];
 
         Ok(Self {
-            opts: opts.clone(),
+            opts: *opts,
             thresholds,
             v_min,
             v_max,

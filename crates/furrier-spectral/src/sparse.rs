@@ -21,9 +21,105 @@ use core::f64::consts::TAU;
 
 use broomstick_complex::Complex;
 use broomstick_core::Float;
+use furrier_core::{Direction, FftWorkspace, NufftOptions, NufftPlan1D};
 
 use crate::SpectralError;
 use crate::nonlinear::solve_complex_ls_qr;
+
+/// Matrix-free oversampled uniform-frequency dictionary operator `A` (`M x G`) backed by a
+/// 1D Type-1 / Type-2 NUFFT adjoint pair.
+///
+/// For `grid[idx] = f_min + idx * step` (`idx = 0..G`) and shifted timestamps `tau[j]`,
+/// `A[j, idx] = exp(+i * 2π * grid[idx] * tau[j])` factors around `f_center = grid[G / 2]` as:
+///
+/// `A[j, idx] = exp(+i * 2π * f_center * tau[j]) * exp(+i * k_mode(idx) * x[j])`,
+///
+/// where `k_mode(idx) = idx - (G / 2)` matches [`NufftPlan1D`] mode ordering and
+/// `x[j] = 2π * step * tau[j]`.
+struct SparseNufftOperator {
+    plan: NufftPlan1D<f64>,
+    x: Vec<f64>,
+    center_phase: Vec<Complex<f64>>,
+    demod: Vec<Complex<f64>>,
+    num_samples: usize,
+    num_grid: usize,
+}
+
+impl SparseNufftOperator {
+    fn new(tau: &[f64], grid: &[f64]) -> Result<Self, SpectralError> {
+        let num_samples = tau.len();
+        let num_grid = grid.len();
+        let step = if num_grid >= 2 {
+            grid[1] - grid[0]
+        } else {
+            0.0
+        };
+        let f_center = grid[num_grid / 2];
+
+        let plan = NufftPlan1D::<f64>::new(num_grid, NufftOptions::new(1e-12))?;
+
+        let mut x = Vec::with_capacity(num_samples);
+        let mut center_phase = Vec::with_capacity(num_samples);
+        let omega_step = TAU * step;
+        let omega_center = TAU * f_center;
+
+        for &t in tau {
+            x.push(omega_step * t);
+            let (s, c) = (omega_center * t).sin_cos();
+            center_phase.push(Complex::new(c, s));
+        }
+
+        let demod = vec![Complex::new(0.0, 0.0); num_samples];
+
+        Ok(Self {
+            plan,
+            x,
+            center_phase,
+            demod,
+            num_samples,
+            num_grid,
+        })
+    }
+
+    /// Forward multiply `out = A * coeff` (`G -> M`) in `O(M + G log G)`.
+    fn forward(
+        &self,
+        coeff: &[Complex<f64>],
+        out: &mut [Complex<f64>],
+        ws: &mut FftWorkspace,
+    ) -> Result<(), SpectralError> {
+        self.plan
+            .type2_with(&self.x, coeff, out, Direction::Inverse, ws)?;
+
+        for (dst, &ph) in out.iter_mut().zip(self.center_phase.iter()) {
+            *dst *= ph;
+        }
+
+        Ok(())
+    }
+
+    /// Adjoint multiply `out = A^H * r` (`M -> G`) in `O(M + G log G)`.
+    fn adjoint(
+        &mut self,
+        r: &[Complex<f64>],
+        out: &mut [Complex<f64>],
+        ws: &mut FftWorkspace,
+    ) -> Result<(), SpectralError> {
+        for ((dst, &rv), &ph) in self
+            .demod
+            .iter_mut()
+            .zip(r.iter())
+            .zip(self.center_phase.iter())
+        {
+            *dst = rv * ph.conj();
+        }
+
+        self.plan
+            .type1_with(&self.x, &self.demod, out, Direction::Forward, ws)?;
+
+        Ok(())
+    }
+}
 
 // ============================================================================
 // Common Result Types
@@ -509,6 +605,10 @@ fn run_nomp<F: Float>(
     let mut iterations = 0_usize;
     let mut converged = false;
 
+    let mut nufft_op = SparseNufftOperator::new(&tau, &grid)?;
+    let mut corr = vec![Complex::new(0.0, 0.0); grid.len()];
+    let mut ws = FftWorkspace::new();
+
     for iter in 0..opts.max_tones {
         let rel_res = residual.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt() / y_norm;
 
@@ -517,22 +617,14 @@ fn run_nomp<F: Float>(
             break;
         }
 
-        // 1. Coarse search over oversampled grid.
+        // 1. Coarse search over oversampled grid via O(M + G log G) NUFFT Type-1 correlation.
+        nufft_op.adjoint(&residual, &mut corr, &mut ws)?;
+
         let mut best_f = grid[0];
         let mut best_score = -1.0_f64;
 
-        for &f in &grid {
-            let omega = TAU * f;
-            let mut re = 0.0_f64;
-            let mut im = 0.0_f64;
-
-            for (&t, &r) in tau.iter().zip(residual.iter()) {
-                let (sn, cs) = (omega * t).sin_cos();
-                re += r.re * cs + r.im * sn;
-                im += r.im * cs - r.re * sn;
-            }
-
-            let score = re * re + im * im;
+        for (&f, &c) in grid.iter().zip(corr.iter()) {
+            let score = c.norm_sqr();
 
             if score > best_score {
                 best_score = score;
@@ -877,40 +969,27 @@ fn validate_fista_options(opts: &FistaOptions) -> Result<(), SpectralError> {
     Ok(())
 }
 
-/// Estimate spectral norm squared `L = ||A||_2^2` via power iteration on `A^H A`.
-fn estimate_lipschitz(dict_cols: &[Vec<Complex<f64>>], m: usize) -> f64 {
-    let g = dict_cols.len();
+/// Estimate spectral norm squared `L = ||A||_2^2` via matrix-free power iteration on `A^H A`.
+fn estimate_lipschitz(
+    op: &mut SparseNufftOperator,
+    ws: &mut FftWorkspace,
+) -> Result<f64, SpectralError> {
+    let g = op.num_grid;
+    let m = op.num_samples;
     let mut v = vec![Complex::new(1.0 / (g as f64).sqrt(), 0.0); g];
     let mut av = vec![Complex::new(0.0, 0.0); m];
     let mut next_v = vec![Complex::new(0.0, 0.0); g];
     let mut norm_sq = 1.0_f64;
 
     for _ in 0..20 {
-        av.fill(Complex::new(0.0, 0.0));
+        op.forward(&v, &mut av, ws)?;
+        op.adjoint(&av, &mut next_v, ws)?;
 
-        for (col, &vj) in dict_cols.iter().zip(v.iter()) {
-            for (dst, &a) in av.iter_mut().zip(col.iter()) {
-                *dst += a * vj;
-            }
-        }
-
-        norm_sq = 0.0;
-
-        for (j, col) in dict_cols.iter().enumerate() {
-            let mut dot = Complex::new(0.0, 0.0);
-
-            for (&a, &u) in col.iter().zip(av.iter()) {
-                dot += a.conj() * u;
-            }
-
-            next_v[j] = dot;
-            norm_sq += dot.norm_sqr();
-        }
-
+        norm_sq = next_v.iter().map(|c| c.norm_sqr()).sum::<f64>();
         let norm = norm_sq.sqrt();
 
         if norm <= 1e-30 {
-            return 1.0;
+            return Ok(1.0);
         }
 
         let inv = 1.0 / norm;
@@ -920,13 +999,13 @@ fn estimate_lipschitz(dict_cols: &[Vec<Complex<f64>>], m: usize) -> f64 {
         }
     }
 
-    norm_sq.sqrt() * 1.03
+    Ok(norm_sq.sqrt() * 1.03)
 }
 
-/// Core weighted complex FISTA with O'Donoghue–Candès adaptive gradient restart.
+/// Core matrix-free weighted complex FISTA with O'Donoghue–Candès adaptive gradient restart.
 #[allow(clippy::too_many_arguments)]
 fn solve_weighted_fista(
-    dict_cols: &[Vec<Complex<f64>>],
+    op: &mut SparseNufftOperator,
     y: &[Complex<f64>],
     weights: &[f64],
     lambda: f64,
@@ -934,9 +1013,10 @@ fn solve_weighted_fista(
     max_iterations: usize,
     tol: f64,
     init_x: Option<&[Complex<f64>]>,
-) -> (Vec<Complex<f64>>, usize, bool) {
+    ws: &mut FftWorkspace,
+) -> Result<(Vec<Complex<f64>>, usize, bool), SpectralError> {
     let m = y.len();
-    let g = dict_cols.len();
+    let g = op.num_grid;
     let step = 1.0 / lipschitz;
 
     let mut x = match init_x {
@@ -953,34 +1033,22 @@ fn solve_weighted_fista(
     let mut converged = false;
 
     for iter in 0..max_iterations {
-        // Compute residual r = A * z - y.
+        // Compute residual r = A * z - y via O(M + G log G) NUFFT Type-2.
+        op.forward(&z, &mut az, ws)?;
+
         for (dst, &yi) in az.iter_mut().zip(y.iter()) {
-            *dst = Complex::new(-yi.re, -yi.im);
+            *dst = Complex::new(dst.re - yi.re, dst.im - yi.im);
         }
 
-        for (col, &zj) in dict_cols.iter().zip(z.iter()) {
-            if zj.re == 0.0 && zj.im == 0.0 {
-                continue;
-            }
+        // Gradient g = A^H (A z - y) via O(M + G log G) NUFFT Type-1.
+        op.adjoint(&az, &mut grad, ws)?;
 
-            for (dst, &a) in az.iter_mut().zip(col.iter()) {
-                *dst += a * zj;
-            }
-        }
-
-        // Gradient g = A^H (A z - y) and proximal soft-thresholding step.
         let mut diff_norm_sq = 0.0_f64;
         let mut x_norm_sq = 0.0_f64;
         let mut restart_dot = 0.0_f64;
 
-        for (j, col) in dict_cols.iter().enumerate() {
-            let mut gj = Complex::new(0.0, 0.0);
-
-            for (&a, &r) in col.iter().zip(az.iter()) {
-                gj += a.conj() * r;
-            }
-
-            grad[j] = gj;
+        for j in 0..g {
+            let gj = grad[j];
             let u = Complex::new(z[j].re - step * gj.re, z[j].im - step * gj.im);
             let u_mag = u.norm_sqr().sqrt();
             let thresh = step * lambda * weights[j];
@@ -1028,7 +1096,7 @@ fn solve_weighted_fista(
         }
     }
 
-    (x, iterations, converged)
+    Ok((x, iterations, converged))
 }
 
 /// Extract distinct peak clusters from a sparse oversampled grid spectrum using power-weighted
@@ -1182,18 +1250,14 @@ pub fn sparse_fista_lasso<F: Float>(
         y.push(Complex::new(re, im));
     }
 
-    let dict_cols: Vec<Vec<Complex<f64>>> = grid.iter().map(|&f| eval_atom_col(&tau, f)).collect();
-    let max_corr = dict_cols
+    let mut op = SparseNufftOperator::new(&tau, &grid)?;
+    let mut ws = FftWorkspace::new();
+    let mut init_corr = vec![Complex::new(0.0, 0.0); grid.len()];
+    op.adjoint(&y, &mut init_corr, &mut ws)?;
+
+    let max_corr = init_corr
         .iter()
-        .map(|col| {
-            let mut dot = Complex::new(0.0, 0.0);
-
-            for (&a, &yi) in col.iter().zip(y.iter()) {
-                dot += a.conj() * yi;
-            }
-
-            dot.norm_sqr().sqrt()
-        })
+        .map(|c| c.norm_sqr().sqrt())
         .fold(0.0_f64, f64::max);
 
     if max_corr <= 1e-30 {
@@ -1211,10 +1275,10 @@ pub fn sparse_fista_lasso<F: Float>(
     }
 
     let lambda = opts.lambda_ratio * max_corr;
-    let lipschitz = estimate_lipschitz(&dict_cols, y.len());
+    let lipschitz = estimate_lipschitz(&mut op, &mut ws)?;
     let weights = vec![1.0_f64; grid.len()];
     let (x, iterations, converged) = solve_weighted_fista(
-        &dict_cols,
+        &mut op,
         &y,
         &weights,
         lambda,
@@ -1222,7 +1286,8 @@ pub fn sparse_fista_lasso<F: Float>(
         opts.max_iterations,
         opts.tol,
         None,
-    );
+        &mut ws,
+    )?;
 
     extract_peaks_and_debias(
         &grid, &x, &tau, &y, t_origin, span_s, opts, iterations, converged,
@@ -1289,18 +1354,14 @@ pub fn sparse_reweighted_l1<F: Float>(
         y.push(Complex::new(re, im));
     }
 
-    let dict_cols: Vec<Vec<Complex<f64>>> = grid.iter().map(|&f| eval_atom_col(&tau, f)).collect();
-    let max_corr = dict_cols
+    let mut op = SparseNufftOperator::new(&tau, &grid)?;
+    let mut ws = FftWorkspace::new();
+    let mut init_corr = vec![Complex::new(0.0, 0.0); grid.len()];
+    op.adjoint(&y, &mut init_corr, &mut ws)?;
+
+    let max_corr = init_corr
         .iter()
-        .map(|col| {
-            let mut dot = Complex::new(0.0, 0.0);
-
-            for (&a, &yi) in col.iter().zip(y.iter()) {
-                dot += a.conj() * yi;
-            }
-
-            dot.norm_sqr().sqrt()
-        })
+        .map(|c| c.norm_sqr().sqrt())
         .fold(0.0_f64, f64::max);
 
     if max_corr <= 1e-30 {
@@ -1318,7 +1379,7 @@ pub fn sparse_reweighted_l1<F: Float>(
     }
 
     let lambda = opts.fista.lambda_ratio * max_corr;
-    let lipschitz = estimate_lipschitz(&dict_cols, y.len());
+    let lipschitz = estimate_lipschitz(&mut op, &mut ws)?;
     let mut weights = vec![1.0_f64; grid.len()];
     let mut x = vec![Complex::new(0.0, 0.0); grid.len()];
     let mut total_iters = 0_usize;
@@ -1327,7 +1388,7 @@ pub fn sparse_reweighted_l1<F: Float>(
     for round in 0..opts.rounds {
         let init = if round == 0 { None } else { Some(x.as_slice()) };
         let (next_x, iters, conv) = solve_weighted_fista(
-            &dict_cols,
+            &mut op,
             &y,
             &weights,
             lambda,
@@ -1335,7 +1396,8 @@ pub fn sparse_reweighted_l1<F: Float>(
             opts.fista.max_iterations,
             opts.fista.tol,
             init,
-        );
+            &mut ws,
+        )?;
 
         x = next_x;
         total_iters += iters;

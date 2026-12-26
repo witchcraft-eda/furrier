@@ -62,12 +62,12 @@ pub use nufft::{
 };
 #[cfg(feature = "spectral")]
 pub use spectral::{
-    par_coherence, par_convolve_fft_2d, par_csd, par_out_of_core_welch, par_stft, par_tfestimate,
-    par_torus_fft_batch, par_torus_fft_batch_with, par_torus_fft_batch_with_stack,
-    par_torus_ifft_batch, par_torus_ifft_batch_with, par_torus_ifft_batch_with_stack,
-    par_torus_nd_fft_batch, par_torus_nd_fft_batch_with, par_torus_nd_fft_batch_with_stack,
-    par_torus_nd_ifft_batch, par_torus_nd_ifft_batch_with, par_torus_nd_ifft_batch_with_stack,
-    par_welch,
+    par_apft_freq_to_time_batch, par_apft_time_to_freq_batch, par_coherence, par_convolve_fft_2d,
+    par_csd, par_frf, par_out_of_core_welch, par_stft, par_tfestimate, par_torus_fft_batch,
+    par_torus_fft_batch_with, par_torus_fft_batch_with_stack, par_torus_ifft_batch,
+    par_torus_ifft_batch_with, par_torus_ifft_batch_with_stack, par_torus_nd_fft_batch,
+    par_torus_nd_fft_batch_with, par_torus_nd_fft_batch_with_stack, par_torus_nd_ifft_batch,
+    par_torus_nd_ifft_batch_with, par_torus_nd_ifft_batch_with_stack, par_welch,
 };
 
 /// Minimum single 1D FFT length to execute via multi-threaded Bailey 4-step / Bluestein.

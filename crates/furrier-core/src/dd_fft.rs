@@ -5,6 +5,7 @@
 //! octant-reduced 106-bit twiddle factors, mixed-radix Cooley–Tukey factorization, and ~106-bit
 //! Bluestein chirp-Z convolution for arbitrary lengths `N >= 1`.
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
@@ -255,105 +256,6 @@ fn dd_bluestein_chirp(k: usize, n: usize, direction: Direction) -> ComplexDd {
     dd_twiddle(sq_mod, 2 * n128, direction)
 }
 
-/// Iterative in-place radix-2 Cooley–Tukey FFT in ~106-bit `DoubleDouble` precision (`N` power of 2).
-fn dd_fft_pow2(buf: &mut [ComplexDd], direction: Direction) {
-    let n = buf.len();
-    if n <= 1 {
-        return;
-    }
-
-    // Bit-reversal permutation.
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            buf.swap(i, j);
-        }
-    }
-
-    let mut half = 1usize;
-    while half < n {
-        let step = half << 1;
-
-        // Precompute stage twiddles for this butterfly span.
-        let tw: Vec<ComplexDd> = (0..half)
-            .map(|k| dd_twiddle(k as u128, step as u128, direction))
-            .collect();
-
-        for chunk in buf.chunks_exact_mut(step) {
-            for (k, &w) in tw.iter().enumerate() {
-                let u = chunk[k];
-                let v = chunk[k + half] * w;
-                chunk[k] = u + v;
-                chunk[k + half] = u - v;
-            }
-        }
-
-        half = step;
-    }
-}
-
-/// Direct $O(N^2)$ ~106-bit DFT for small prime lengths (`N <= 16`).
-fn dd_dft_direct(buf: &mut [ComplexDd], direction: Direction) {
-    let n = buf.len();
-    let src = buf.to_vec();
-    let n128 = n as u128;
-
-    for (k, dst) in buf.iter_mut().enumerate() {
-        let mut acc = ComplexDd::ZERO;
-        let k128 = k as u128;
-
-        for (j, &x) in src.iter().enumerate() {
-            acc += x * dd_twiddle(k128 * (j as u128), n128, direction);
-        }
-
-        *dst = acc;
-    }
-}
-
-/// Bluestein ~106-bit FFT for arbitrary prime lengths `N > 16` via power-of-two convolution.
-fn dd_fft_bluestein(buf: &mut [ComplexDd], direction: Direction) {
-    let n = buf.len();
-    let m = (2 * n - 1).next_power_of_two();
-
-    let mut chirp = Vec::with_capacity(n);
-    for k in 0..n {
-        chirp.push(dd_bluestein_chirp(k, n, direction));
-    }
-
-    let mut a = vec![ComplexDd::ZERO; m];
-    for k in 0..n {
-        a[k] = buf[k] * chirp[k];
-    }
-
-    let mut b = vec![ComplexDd::ZERO; m];
-    b[0] = ComplexDd::ONE;
-    for k in 1..n {
-        let c_conj = chirp[k].conj();
-        b[k] = c_conj;
-        b[m - k] = c_conj;
-    }
-
-    dd_fft_pow2(&mut a, Direction::Forward);
-    dd_fft_pow2(&mut b, Direction::Forward);
-
-    for (ai, &bi) in a.iter_mut().zip(b.iter()) {
-        *ai = *ai * bi;
-    }
-
-    dd_fft_pow2(&mut a, Direction::Inverse);
-
-    let inv_m = DoubleDouble::ONE / DoubleDouble::from(m as f64);
-    for k in 0..n {
-        buf[k] = (a[k] * chirp[k]).scale(inv_m);
-    }
-}
-
 /// Find the smallest divisor `> 1` of `n` (returns `n` if prime).
 fn smallest_factor(n: usize) -> usize {
     for p in [2usize, 3, 5, 7, 11, 13] {
@@ -373,59 +275,259 @@ fn smallest_factor(n: usize) -> usize {
     n
 }
 
-/// General arbitrary-length ~106-bit Cooley–Tukey / Bluestein FFT in place.
-fn dd_fft_recursive(buf: &mut [ComplexDd], direction: Direction) {
-    let n = buf.len();
-    if n <= 1 {
-        return;
-    }
+/// Precomputed ~106-bit FFT kernel tree cached inside [`DoubleDoubleFftPlan`] so repeated
+/// transforms avoid recomputing ~106-bit trigonometric twiddles and Bluestein kernel FFTs.
+#[derive(Clone, Debug)]
+enum DdKernel {
+    Trivial,
+    Pow2 {
+        /// Forward stage twiddles flattened by stage: stage `s` (`half = 1 << s`) has `half`
+        /// entries; inverse takes `.conj()` on the fly.
+        stages: Vec<Vec<ComplexDd>>,
+    },
+    Direct {
+        /// Row-major `n x n` forward DFT matrix `W_n^{k * j}`; inverse takes `.conj()`.
+        table: Vec<ComplexDd>,
+    },
+    Bluestein {
+        m: usize,
+        chirp_fwd: Vec<ComplexDd>,
+        b_hat_fwd: Vec<ComplexDd>,
+        b_hat_inv: Vec<ComplexDd>,
+        inv_m: DoubleDouble,
+        pow2: Box<DdKernel>,
+    },
+    Composite {
+        r: usize,
+        m: usize,
+        /// Inter-factor forward twiddles `W_n^{q * k}` indexed as `q * m + k`; inverse takes `.conj()`.
+        twiddles_fwd: Vec<ComplexDd>,
+        sub_m: Box<DdKernel>,
+        sub_r: Box<DdKernel>,
+    },
+}
 
-    if n.is_power_of_two() {
-        dd_fft_pow2(buf, direction);
-        return;
-    }
-
-    let r = smallest_factor(n);
-    if r == n {
-        if n <= 16 {
-            dd_dft_direct(buf, direction);
-        } else {
-            dd_fft_bluestein(buf, direction);
+impl DdKernel {
+    fn build(n: usize) -> Self {
+        if n <= 1 {
+            return Self::Trivial;
         }
-        return;
-    }
 
-    // Cooley–Tukey split `n = r * m`:
-    //   1. `r` sub-FFTs of length `m` over strided slices `buf[q + r * j]`
-    //   2. Multiply by inter-factor twiddles `W_n^{q * k}`
-    //   3. Combine `r` outputs per frequency `k` with a radix-`r` DFT.
-    let m = n / r;
-    let mut sub = vec![ComplexDd::ZERO; m];
-    let mut cols = vec![ComplexDd::ZERO; n];
+        if n.is_power_of_two() {
+            let mut stages = Vec::new();
+            let mut half = 1usize;
 
-    for q in 0..r {
-        for j in 0..m {
-            sub[j] = buf[j * r + q];
+            while half < n {
+                let step = half << 1;
+                let tw: Vec<ComplexDd> = (0..half)
+                    .map(|k| dd_twiddle(k as u128, step as u128, Direction::Forward))
+                    .collect();
+                stages.push(tw);
+                half = step;
+            }
+
+            return Self::Pow2 { stages };
         }
 
-        dd_fft_recursive(&mut sub, direction);
+        let r = smallest_factor(n);
+        if r == n {
+            if n <= 16 {
+                let n128 = n as u128;
+                let mut table = Vec::with_capacity(n * n);
+                for k in 0..n {
+                    let k128 = k as u128;
+                    for j in 0..n {
+                        table.push(dd_twiddle(k128 * (j as u128), n128, Direction::Forward));
+                    }
+                }
+                return Self::Direct { table };
+            }
 
-        for k in 0..m {
-            let tw = dd_twiddle((q as u128) * (k as u128), n as u128, direction);
-            cols[q * m + k] = sub[k] * tw;
+            let m = (2 * n - 1).next_power_of_two();
+            let pow2 = Self::build(m);
+
+            let chirp_fwd: Vec<ComplexDd> = (0..n)
+                .map(|k| dd_bluestein_chirp(k, n, Direction::Forward))
+                .collect();
+
+            let mut b_hat_fwd = vec![ComplexDd::ZERO; m];
+            b_hat_fwd[0] = ComplexDd::ONE;
+            for k in 1..n {
+                let c_conj = chirp_fwd[k].conj();
+                b_hat_fwd[k] = c_conj;
+                b_hat_fwd[m - k] = c_conj;
+            }
+            pow2.execute(&mut b_hat_fwd, Direction::Forward);
+
+            let mut b_hat_inv = vec![ComplexDd::ZERO; m];
+            b_hat_inv[0] = ComplexDd::ONE;
+            for k in 1..n {
+                let c_fwd = chirp_fwd[k];
+                b_hat_inv[k] = c_fwd;
+                b_hat_inv[m - k] = c_fwd;
+            }
+            pow2.execute(&mut b_hat_inv, Direction::Forward);
+
+            let inv_m = DoubleDouble::ONE / dd_from_u128(m as u128);
+
+            return Self::Bluestein {
+                m,
+                chirp_fwd,
+                b_hat_fwd,
+                b_hat_inv,
+                inv_m,
+                pow2: Box::new(pow2),
+            };
         }
-    }
 
-    let mut col_tmp = vec![ComplexDd::ZERO; r];
-    for k in 0..m {
+        let m = n / r;
+        let n128 = n as u128;
+        let mut twiddles_fwd = Vec::with_capacity(n);
         for q in 0..r {
-            col_tmp[q] = cols[q * m + k];
+            let q128 = q as u128;
+            for k in 0..m {
+                twiddles_fwd.push(dd_twiddle(q128 * (k as u128), n128, Direction::Forward));
+            }
         }
 
-        dd_fft_recursive(&mut col_tmp, direction);
+        Self::Composite {
+            r,
+            m,
+            twiddles_fwd,
+            sub_m: Box::new(Self::build(m)),
+            sub_r: Box::new(Self::build(r)),
+        }
+    }
 
-        for p in 0..r {
-            buf[p * m + k] = col_tmp[p];
+    fn execute(&self, buf: &mut [ComplexDd], direction: Direction) {
+        let is_inv = direction == Direction::Inverse;
+
+        match self {
+            Self::Trivial => {}
+            Self::Pow2 { stages } => {
+                let n = buf.len();
+                let mut j = 0usize;
+                for i in 1..n {
+                    let mut bit = n >> 1;
+                    while j & bit != 0 {
+                        j ^= bit;
+                        bit >>= 1;
+                    }
+                    j ^= bit;
+                    if i < j {
+                        buf.swap(i, j);
+                    }
+                }
+
+                for tw in stages {
+                    let half = tw.len();
+                    let step = half << 1;
+
+                    for chunk in buf.chunks_exact_mut(step) {
+                        for (k, &w_fwd) in tw.iter().enumerate() {
+                            let w = if is_inv { w_fwd.conj() } else { w_fwd };
+                            let u = chunk[k];
+                            let v = chunk[k + half] * w;
+                            chunk[k] = u + v;
+                            chunk[k + half] = u - v;
+                        }
+                    }
+                }
+            }
+            Self::Direct { table } => {
+                let n = buf.len();
+                let src = buf.to_vec();
+
+                for (k, dst) in buf.iter_mut().enumerate() {
+                    let row = &table[k * n..(k + 1) * n];
+                    let mut acc = ComplexDd::ZERO;
+
+                    for (&x, &w_fwd) in src.iter().zip(row.iter()) {
+                        let w = if is_inv { w_fwd.conj() } else { w_fwd };
+                        acc += x * w;
+                    }
+
+                    *dst = acc;
+                }
+            }
+            Self::Bluestein {
+                m,
+                chirp_fwd,
+                b_hat_fwd,
+                b_hat_inv,
+                inv_m,
+                pow2,
+            } => {
+                let n = buf.len();
+                let b_hat = if is_inv { b_hat_inv } else { b_hat_fwd };
+                let mut a = vec![ComplexDd::ZERO; *m];
+
+                for k in 0..n {
+                    let c = if is_inv {
+                        chirp_fwd[k].conj()
+                    } else {
+                        chirp_fwd[k]
+                    };
+                    a[k] = buf[k] * c;
+                }
+
+                pow2.execute(&mut a, Direction::Forward);
+
+                for (ai, &bi) in a.iter_mut().zip(b_hat.iter()) {
+                    *ai = *ai * bi;
+                }
+
+                pow2.execute(&mut a, Direction::Inverse);
+
+                for k in 0..n {
+                    let c = if is_inv {
+                        chirp_fwd[k].conj()
+                    } else {
+                        chirp_fwd[k]
+                    };
+                    buf[k] = (a[k] * c).scale(*inv_m);
+                }
+            }
+            Self::Composite {
+                r,
+                m,
+                twiddles_fwd,
+                sub_m,
+                sub_r,
+            } => {
+                let r = *r;
+                let m = *m;
+                let n = r * m;
+                let mut sub = vec![ComplexDd::ZERO; m];
+                let mut cols = vec![ComplexDd::ZERO; n];
+
+                for q in 0..r {
+                    for j in 0..m {
+                        sub[j] = buf[j * r + q];
+                    }
+
+                    sub_m.execute(&mut sub, direction);
+
+                    let tw_row = &twiddles_fwd[q * m..(q + 1) * m];
+                    for k in 0..m {
+                        let tw = if is_inv { tw_row[k].conj() } else { tw_row[k] };
+                        cols[q * m + k] = sub[k] * tw;
+                    }
+                }
+
+                let mut col_tmp = vec![ComplexDd::ZERO; r];
+                for k in 0..m {
+                    for q in 0..r {
+                        col_tmp[q] = cols[q * m + k];
+                    }
+
+                    sub_r.execute(&mut col_tmp, direction);
+
+                    for p in 0..r {
+                        buf[p * m + k] = col_tmp[p];
+                    }
+                }
+            }
         }
     }
 }
@@ -434,6 +536,7 @@ fn dd_fft_recursive(buf: &mut [ComplexDd], direction: Direction) {
 ///
 /// Delivers `< 1e-30` relative $L_2$ accuracy and `> 220 dB` dynamic range (SFDR), suitable for
 /// certifying 200 dB RF/ADC distortion spectra and generating exact reference FFT oracles.
+/// All trigonometric twiddles and Bluestein convolution kernels are precomputed at plan creation.
 ///
 /// ```rust
 /// use furrier_core::{ComplexDd, DoubleDoubleFftPlan};
@@ -447,6 +550,8 @@ fn dd_fft_recursive(buf: &mut [ComplexDd], direction: Direction) {
 pub struct DoubleDoubleFftPlan {
     len: usize,
     inv_len: DoubleDouble,
+    inv_sqrt_len: DoubleDouble,
+    kernel: DdKernel,
 }
 
 impl DoubleDoubleFftPlan {
@@ -460,9 +565,24 @@ impl DoubleDoubleFftPlan {
             return Err(FftError::ZeroLength);
         }
 
-        let inv_len = DoubleDouble::ONE / dd_from_u128(len as u128);
+        let n_dd = dd_from_u128(len as u128);
+        let inv_len = DoubleDouble::ONE / n_dd;
+        // 106-bit inverse square root via 2 Newton iterations from f64 initial guess.
+        let mut y = DoubleDouble::new(1.0 / broomstick_core::Elementary::sqrt(len as f64), 0.0);
+        let half = DoubleDouble::new(0.5, 0.0);
+        let three = DoubleDouble::new(3.0, 0.0);
+        for _ in 0..2 {
+            y = y * (three - n_dd * y * y) * half;
+        }
+        let inv_sqrt_len = y;
+        let kernel = DdKernel::build(len);
 
-        Ok(Self { len, inv_len })
+        Ok(Self {
+            len,
+            inv_len,
+            inv_sqrt_len,
+            kernel,
+        })
     }
 
     /// Transform length `N`.
@@ -503,12 +623,20 @@ impl DoubleDoubleFftPlan {
             });
         }
 
-        dd_fft_recursive(data, direction);
+        self.kernel.execute(data, direction);
 
-        if direction == Direction::Inverse && normalization == Normalization::Normalized {
-            for z in data.iter_mut() {
-                *z = z.scale(self.inv_len);
+        match (direction, normalization) {
+            (Direction::Inverse, Normalization::Normalized) => {
+                for z in data.iter_mut() {
+                    *z = z.scale(self.inv_len);
+                }
             }
+            (_, Normalization::Ortho) => {
+                for z in data.iter_mut() {
+                    *z = z.scale(self.inv_sqrt_len);
+                }
+            }
+            _ => {}
         }
 
         Ok(())
@@ -547,6 +675,13 @@ impl DoubleDoubleFftPlan {
     ///
     /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn forward(&self, input: &[ComplexDd]) -> Result<Vec<ComplexDd>, FftError> {
+        if input.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: input.len(),
+            });
+        }
+
         let mut out = input.to_vec();
         self.forward_in_place(&mut out)?;
         Ok(out)
@@ -558,6 +693,13 @@ impl DoubleDoubleFftPlan {
     ///
     /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn inverse(&self, input: &[ComplexDd]) -> Result<Vec<ComplexDd>, FftError> {
+        if input.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: input.len(),
+            });
+        }
+
         let mut out = input.to_vec();
         self.inverse_in_place(&mut out)?;
         Ok(out)
@@ -569,6 +711,13 @@ impl DoubleDoubleFftPlan {
     ///
     /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn inverse_normalized(&self, input: &[ComplexDd]) -> Result<Vec<ComplexDd>, FftError> {
+        if input.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: input.len(),
+            });
+        }
+
         let mut out = input.to_vec();
         self.inverse_normalized_in_place(&mut out)?;
         Ok(out)
@@ -580,6 +729,13 @@ impl DoubleDoubleFftPlan {
     ///
     /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn forward_complex64(&self, input: &[Complex64]) -> Result<Vec<ComplexDd>, FftError> {
+        if input.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: input.len(),
+            });
+        }
+
         let mut buf: Vec<ComplexDd> = input
             .iter()
             .map(|&z| ComplexDd::from_complex64(z))
@@ -594,6 +750,13 @@ impl DoubleDoubleFftPlan {
     ///
     /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn forward_real_f64(&self, input: &[f64]) -> Result<Vec<ComplexDd>, FftError> {
+        if input.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: input.len(),
+            });
+        }
+
         let mut buf: Vec<ComplexDd> = input.iter().map(|&x| ComplexDd::from_f64(x, 0.0)).collect();
         self.forward_in_place(&mut buf)?;
         Ok(buf)

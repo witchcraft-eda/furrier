@@ -58,7 +58,20 @@ impl FftWorkspace {
         }
     }
 
-    /// Ensure the workspace can satisfy `req`, growing its backing buffer if needed.
+    /// Create a workspace pre-allocated with at least `bytes` of 64-byte-aligned scratch capacity.
+    #[must_use]
+    pub fn with_capacity_bytes(bytes: usize) -> Self {
+        const DEFAULT_ALIGN: usize = 64;
+
+        if bytes == 0 {
+            return Self::new();
+        }
+
+        Self::with_req(StackReq::new_aligned::<u8>(bytes, DEFAULT_ALIGN))
+    }
+
+    /// Ensure the workspace can satisfy `req`, growing its backing buffer geometrically if needed
+    /// so monotonically increasing sizes amortize to `O(1)` reallocations.
     pub fn ensure(&mut self, req: StackReq) {
         if req.size_bytes() == 0 {
             return;
@@ -66,7 +79,8 @@ impl FftWorkspace {
 
         let fits = MemStack::new(&mut self.buf).can_hold(req);
         if !fits {
-            let new_size = self.buf.len().max(req.size_bytes());
+            let grown = self.buf.len().saturating_mul(2);
+            let new_size = req.size_bytes().max(grown);
             let new_align = self.align.max(req.align_bytes());
             self.buf = MemBuffer::new(StackReq::new_aligned::<u8>(new_size, new_align));
             self.align = new_align;

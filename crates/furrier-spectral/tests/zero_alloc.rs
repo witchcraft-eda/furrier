@@ -9,13 +9,14 @@ use furrier_spectral::{
     ApftConfig, ApftPlan, ApftTruncation, BlockKalmanFilter, ChannelizerConfig, ColoredNoiseFilter,
     ColoredNoiseGenerator, ColoredNoiseOptions, ConvolveMode, CqtOptions, CqtPlan,
     CyclostationaryOptions, CyclostationaryPlan, DecisionFeedbackEqualizer, Detrend, DfeConfig,
-    EqualizerModulation, FftConvolver, FilterBand, FrfOptions, FrfPlan, GmpConfig, GmpModel,
-    LeF64ReaderSource, LmsFilter, NlmsFilter, NupolsConfig, NupolsConvolver, PartitionedConvolver,
+    EqualizerModulation, FftConvolver, FhtPlan, FilterBand, FrfOptions, FrfPlan, GmpConfig,
+    GmpModel, LeF64ReaderSource, LmsFilter, LombScargleNorm, LombScarglePlan, MultitaperOptions,
+    MultitaperPlan, NlmsFilter, NupolsConfig, NupolsConvolver, PartitionedConvolver,
     PolyphaseChannelizer, PolyphaseResampler, PolyphaseSynthesizer, RealTorusPlan, RealTorusPlanNd,
-    RlsFilter, SampleChunkSource, ScalarKalmanFilter, SosFilter, SpectralError, SpectrumScaling,
-    SpectrumSides, StftOptions, StftPlan, StreamingConvolver, StreamingIstft, StreamingStft,
-    StreamingWelch, TorusConfig, TorusConfigNd, TorusTruncation, VolterraConfig, VolterraModel,
-    WelchOptions, WelchPlan, Window,
+    RlsFilter, SampleChunkSource, ScalarKalmanFilter, ShtGrid, ShtPlan, SosFilter, SpectralError,
+    SpectrumScaling, SpectrumSides, StftOptions, StftPlan, StreamingConvolver, StreamingIstft,
+    StreamingStft, StreamingWelch, TorusConfig, TorusConfigNd, TorusTruncation, VolterraConfig,
+    VolterraModel, WelchOptions, WelchPlan, Window, fht_offset,
 };
 
 struct CountingAllocator;
@@ -647,4 +648,79 @@ fn spectral_hot_paths_perform_zero_warm_heap_allocations() {
         },
     );
     assert_eq!(ooc_welch.segments(), 15);
+
+    // 18. Wave 5 reusable plans: MultitaperPlan, LombScarglePlan, ShtPlan, FhtPlan zero-alloc
+    let mt_plan = MultitaperPlan::new(256, MultitaperOptions::new(3.5)).unwrap();
+    let mut mt_out = vec![0.0_f64; mt_plan.bins()];
+    mt_plan
+        .psd_into_with(&sig_a[..256], fs, &mut mt_out, &mut ws)
+        .unwrap();
+
+    assert_zero_allocs("MultitaperPlan::psd_into_with", || {
+        for _ in 0..3 {
+            mt_plan
+                .psd_into_with(&sig_a[..256], fs, &mut mt_out, &mut ws)
+                .unwrap();
+        }
+    });
+
+    let ls_times: Vec<f64> = (0..128)
+        .map(|i| (i as f64) * 0.004 + 0.0005 * ((i as f64) * 1.1).sin())
+        .collect();
+    let ls_vals: Vec<f64> = ls_times
+        .iter()
+        .map(|&t| 0.8 + (std::f64::consts::TAU * 15.0 * t).cos())
+        .collect();
+    let ls_plan = LombScarglePlan::new(1.0, 40, true, LombScargleNorm::Standard).unwrap();
+    let mut ls_out = vec![0.0_f64; ls_plan.num_freqs()];
+    ls_plan
+        .evaluate_into_with(&ls_times, &ls_vals, &mut ls_out, &mut ws)
+        .unwrap();
+
+    assert_zero_allocs("LombScarglePlan::evaluate_into_with", || {
+        for _ in 0..3 {
+            ls_plan
+                .evaluate_into_with(&ls_times, &ls_vals, &mut ls_out, &mut ws)
+                .unwrap();
+        }
+    });
+
+    let sht = ShtPlan::new(12, ShtGrid::GaussLegendre).unwrap();
+    let mut sht_alm = vec![Complex64::ZERO; sht.num_coeffs()];
+    sht_alm[sht.coeff_index(4, 2).unwrap()] = Complex64::new(0.75, -0.25);
+    let mut sht_grid = vec![0.0_f64; sht.grid_len()];
+    let mut sht_back = vec![Complex64::ZERO; sht.num_coeffs()];
+    sht.synthesize_real_into_with(&sht_alm, &mut sht_grid, &mut ws)
+        .unwrap();
+    sht.analyze_real_into_with(&sht_grid, &mut sht_back, &mut ws)
+        .unwrap();
+
+    assert_zero_allocs("ShtPlan::synthesize/analyze_real_into_with", || {
+        for _ in 0..3 {
+            sht.synthesize_real_into_with(&sht_alm, &mut sht_grid, &mut ws)
+                .unwrap();
+            sht.analyze_real_into_with(&sht_grid, &mut sht_back, &mut ws)
+                .unwrap();
+        }
+    });
+    assert!(
+        (sht_back[sht.coeff_index(4, 2).unwrap()] - Complex64::new(0.75, -0.25)).norm() < 1e-12
+    );
+
+    let off = fht_offset(0.05, 0.0, 0.0, 0.0).unwrap();
+    let fht = FhtPlan::new(256, 0.05, 0.0, 0.0, off).unwrap();
+    let fht_in = vec![0.5_f64; 256];
+    let mut fht_mid = vec![0.0_f64; 256];
+    let mut fht_back = vec![0.0_f64; 256];
+    fht.fht_into_with(&fht_in, &mut fht_mid, &mut ws).unwrap();
+    fht.ifht_into_with(&fht_mid, &mut fht_back, &mut ws)
+        .unwrap();
+
+    assert_zero_allocs("FhtPlan::fht/ifht_into_with", || {
+        for _ in 0..3 {
+            fht.fht_into_with(&fht_in, &mut fht_mid, &mut ws).unwrap();
+            fht.ifht_into_with(&fht_mid, &mut fht_back, &mut ws)
+                .unwrap();
+        }
+    });
 }

@@ -235,11 +235,10 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
         };
 
         let inverse = direction == Direction::Inverse;
-        let final_scale = if inverse && normalization == Normalization::Normalized {
-            S::scale_from_f64(1.0 / (vol as f64))
-        } else {
-            S::ONE_SCALE
-        };
+        let final_scale = normalization
+            .scale_factor(direction, vol)
+            .map(S::scale_from_f64)
+            .unwrap_or(S::ONE_SCALE);
 
         let scale_d0 = if self.d0 > 1 {
             final_scale
@@ -1443,10 +1442,10 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
             "MetalRfftPlan3D",
         )?;
 
-        let scale = match normalization {
-            Normalization::Normalized => S::scale_from_f64(1.0 / (real_vol as f64)),
-            Normalization::Unnormalized => S::ONE_SCALE,
-        };
+        let scale = normalization
+            .scale_factor(Direction::Inverse, real_vol)
+            .map(S::scale_from_f64)
+            .unwrap_or(S::ONE_SCALE);
 
         self.encode_inverse_at(
             spec_buf,

@@ -519,17 +519,14 @@ impl<S: HipScalar> HipFftPlan3D<S> {
         }
         self.validate_device_buffers(data, scratch, batch, "process_device")?;
         let inverse = matches!(dir, Direction::Inverse);
-        let scale = match (dir, norm) {
-            (Direction::Inverse, Normalization::Normalized) => 1.0 / (self.len() as f64),
-            _ => 1.0,
-        };
+        let scale = norm.scale_factor(dir, self.len()).unwrap_or(1.0);
         let key = GraphCacheKey::from_3(
             1,
             batch,
             data.device_addr(),
             scratch.device_addr(),
             0,
-            (u64::from(inverse) << 1) | u64::from(matches!(norm, Normalization::Normalized)),
+            (u64::from(inverse) << 2) | crate::graph::norm_tag(norm),
         );
         // SAFETY: `self`, `data`, and `scratch` remain live and exclusive through synchronous replay.
         if let Some(ms) = unsafe {
@@ -567,10 +564,7 @@ impl<S: HipScalar> HipFftPlan3D<S> {
     ) -> Result<HipCapturedPlan, HipFftError> {
         self.validate_device_buffers(data, scratch, batch, "capture_device_graph")?;
         let inverse = matches!(dir, Direction::Inverse);
-        let scale = match (dir, norm) {
-            (Direction::Inverse, Normalization::Normalized) => 1.0 / (self.len() as f64),
-            _ => 1.0,
-        };
+        let scale = norm.scale_factor(dir, self.len()).unwrap_or(1.0);
         HipCapturedPlan::capture(self.context(), |target| {
             // SAFETY: Caller guarantees `self`, `data`, and `scratch` outlive all launches.
             unsafe { self.encode_passes_target(target, data, 0, scratch, 0, batch, inverse, scale) }
@@ -597,10 +591,7 @@ impl<S: HipScalar> HipFftPlan3D<S> {
         }
         let batch = data.len() / vol;
         let inverse = matches!(dir, Direction::Inverse);
-        let scale = match (dir, norm) {
-            (Direction::Inverse, Normalization::Normalized) => 1.0 / (vol as f64),
-            _ => 1.0,
-        };
+        let scale = norm.scale_factor(dir, vol).unwrap_or(1.0);
         let prec = self.plan_z.gpu_precision();
         let data_bytes = data
             .len()
@@ -687,14 +678,83 @@ impl<S: HipScalar> HipFftPlan3D<S> {
         self.execute_batch_internal(buf, Direction::Inverse, Normalization::Normalized, ws)
     }
 
+    /// Execute a single allocating forward 3D FFT returning a new `Vec<Complex<S>>`
+    /// (matching [`furrier_core::FftPlan3D::forward`] and `MetalFftPlan3D::forward`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`].
+    pub fn forward(&self, input: &[Complex<S>]) -> Result<Vec<Complex<S>>, HipFftError> {
+        if input.len() != self.len() {
+            return Err(FftError::LengthMismatch {
+                expected: self.len(),
+                actual: input.len(),
+            }
+            .into());
+        }
+
+        let mut out = input.to_vec();
+        self.forward_in_place(&mut out)?;
+        Ok(out)
+    }
+
+    /// Execute a single allocating unnormalized inverse 3D FFT returning a new `Vec<Complex<S>>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`].
+    pub fn inverse(&self, input: &[Complex<S>]) -> Result<Vec<Complex<S>>, HipFftError> {
+        if input.len() != self.len() {
+            return Err(FftError::LengthMismatch {
+                expected: self.len(),
+                actual: input.len(),
+            }
+            .into());
+        }
+
+        let mut out = input.to_vec();
+        self.inverse_in_place(&mut out)?;
+        Ok(out)
+    }
+
+    /// Execute a single allocating normalized (`1 / (nx * ny * nz)`) inverse 3D FFT returning a
+    /// new `Vec<Complex<S>>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`].
+    pub fn inverse_normalized(&self, input: &[Complex<S>]) -> Result<Vec<Complex<S>>, HipFftError> {
+        if input.len() != self.len() {
+            return Err(FftError::LengthMismatch {
+                expected: self.len(),
+                actual: input.len(),
+            }
+            .into());
+        }
+
+        let mut out = input.to_vec();
+        self.inverse_normalized_in_place(&mut out)?;
+        Ok(out)
+    }
+
     /// Execute a single in-place forward 3D FFT.
     ///
     /// # Errors
     ///
     /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`].
-    pub fn forward(&self, buf: &mut [Complex<S>]) -> Result<(), HipFftError> {
+    pub fn forward_in_place(&self, buf: &mut [Complex<S>]) -> Result<(), HipFftError> {
         let mut ws = HipWorkspace::with_context(self.context())?;
         self.forward_with(buf, &mut ws)
+    }
+
+    /// Execute a single in-place unnormalized inverse 3D FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`].
+    pub fn inverse_in_place(&self, buf: &mut [Complex<S>]) -> Result<(), HipFftError> {
+        let mut ws = HipWorkspace::with_context(self.context())?;
+        self.inverse_with(buf, &mut ws)
     }
 
     /// Execute a single in-place normalized inverse 3D FFT.
@@ -702,9 +762,25 @@ impl<S: HipScalar> HipFftPlan3D<S> {
     /// # Errors
     ///
     /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`].
-    pub fn inverse_normalized(&self, buf: &mut [Complex<S>]) -> Result<(), HipFftError> {
+    pub fn inverse_normalized_in_place(&self, buf: &mut [Complex<S>]) -> Result<(), HipFftError> {
         let mut ws = HipWorkspace::with_context(self.context())?;
         self.inverse_normalized_with(buf, &mut ws)
+    }
+
+    /// Execute a contiguous batch of 3D FFTs in-place with explicit [`Direction`] and
+    /// [`Normalization`] using a reusable [`HipWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`].
+    pub fn process_batch_with(
+        &self,
+        batch_data: &mut [Complex<S>],
+        dir: Direction,
+        norm: Normalization,
+        ws: &mut HipWorkspace,
+    ) -> Result<(), HipFftError> {
+        self.execute_batch_internal(batch_data, dir, norm, ws)
     }
 }
 
@@ -1413,17 +1489,16 @@ impl<S: HipScalar> HipRfftPlan3D<S> {
             return Ok(Some(0.0));
         }
         self.validate_device_io(dev_real, dev_spec, scratch, batch, true, "inverse_device")?;
-        let scale = match norm {
-            Normalization::Unnormalized => 1.0,
-            Normalization::Normalized => 1.0 / (self.real_len() as f64),
-        };
+        let scale = norm
+            .scale_factor(Direction::Inverse, self.real_len())
+            .unwrap_or(1.0);
         let key = GraphCacheKey::from_3(
             2,
             batch,
             dev_spec.device_addr(),
             dev_real.device_addr(),
             scratch.device_addr(),
-            u64::from(matches!(norm, Normalization::Normalized)),
+            crate::graph::norm_tag(norm),
         );
         // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
         if let Some(ms) = unsafe {
@@ -1515,10 +1590,9 @@ impl<S: HipScalar> HipRfftPlan3D<S> {
             true,
             "capture_inverse_graph",
         )?;
-        let scale = match norm {
-            Normalization::Unnormalized => 1.0,
-            Normalization::Normalized => 1.0 / (self.real_len() as f64),
-        };
+        let scale = norm
+            .scale_factor(Direction::Inverse, self.real_len())
+            .unwrap_or(1.0);
         HipCapturedPlan::capture(self.context(), |target| {
             // SAFETY: Caller guarantees `self` and buffers outlive all launches.
             unsafe {
@@ -1628,10 +1702,7 @@ impl<S: HipScalar> HipRfftPlan3D<S> {
             .checked_mul(prec.real_bytes())
             .ok_or(FftError::SizeOverflow)?;
         let scratch_bytes = self.checked_scratch_bytes(batch, true)?;
-        let scale = match norm {
-            Normalization::Unnormalized => 1.0,
-            Normalization::Normalized => 1.0 / (r_vol as f64),
-        };
+        let scale = norm.scale_factor(Direction::Inverse, r_vol).unwrap_or(1.0);
 
         let (flight, pin_in, pin_out, dev_in, dev_out, scratch) =
             ws.acquire_io(in_bytes, out_bytes, in_bytes, out_bytes, scratch_bytes)?;

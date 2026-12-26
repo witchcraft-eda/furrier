@@ -474,6 +474,15 @@ pub fn par_irfft_2d_with_stack<F: Float>(
                 plan.inverse_normalized_with_stack(spectrum, output, stack)?
             }
             Normalization::Unnormalized => plan.inverse_with_stack(spectrum, output, stack)?,
+            Normalization::Ortho => {
+                plan.inverse_with_stack(spectrum, output, stack)?;
+                if let Some(s) = normalization.scale_factor(Direction::Inverse, real_len) {
+                    let sf = F::from_f64(s);
+                    for v in output.iter_mut() {
+                        *v *= sf;
+                    }
+                }
+            }
         }
 
         return Ok(());
@@ -526,10 +535,9 @@ pub fn par_irfft_2d_with_stack<F: Float>(
         std::slice::from_raw_parts(row_specs_uninit.as_ptr().cast::<Complex<F>>(), spec_len)
     };
 
-    let scale = match normalization {
-        Normalization::Normalized => Some(F::from_f64(1.0 / (real_len as f64))),
-        Normalization::Unnormalized => None,
-    };
+    let scale = normalization
+        .scale_factor(Direction::Inverse, real_len)
+        .map(F::from_f64);
 
     par_irfft_batch_scaled(scheduler, plan.row_plan(), row_specs, output, scale, opts)?;
 

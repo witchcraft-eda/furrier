@@ -1614,6 +1614,16 @@ impl<F: AutoScalar> AutoFftPlan<F> {
                     (Direction::Inverse, Normalization::Normalized) => {
                         p.inverse_normalized_batch_with(data, ws.cpu_mut())?;
                     }
+                    (_, Normalization::Ortho) => {
+                        p.process_batch_with(data, direction, ws.cpu_mut())?;
+                        if let Some(s) = normalization.scale_factor(direction, p.len()) {
+                            let sf = F::from_f64(s);
+                            for z in data.iter_mut() {
+                                z.re *= sf;
+                                z.im *= sf;
+                            }
+                        }
+                    }
                     _ => {
                         p.process_batch_with(data, direction, ws.cpu_mut())?;
                     }
@@ -1631,6 +1641,23 @@ impl<F: AutoScalar> AutoFftPlan<F> {
                             ws.cpu_mut(),
                             opts.clone(),
                         )?;
+                    }
+                    (_, Normalization::Ortho) => {
+                        par_fft_batch_with(
+                            WorkScheduler::global(),
+                            p,
+                            data,
+                            direction,
+                            ws.cpu_mut(),
+                            opts.clone(),
+                        )?;
+                        if let Some(s) = normalization.scale_factor(direction, p.len()) {
+                            let sf = F::from_f64(s);
+                            for z in data.iter_mut() {
+                                z.re *= sf;
+                                z.im *= sf;
+                            }
+                        }
                     }
                     _ => {
                         par_fft_batch_with(
@@ -1654,15 +1681,7 @@ impl<F: AutoScalar> AutoFftPlan<F> {
             #[cfg(feature = "hip")]
             AutoFftInner::Hip(p) => {
                 let hws = ws.hip_mut(p.context())?;
-                match (direction, normalization) {
-                    (Direction::Forward, _) => p.forward_batch_with(data, hws)?,
-                    (Direction::Inverse, Normalization::Unnormalized) => {
-                        p.inverse_batch_with(data, hws)?;
-                    }
-                    (Direction::Inverse, Normalization::Normalized) => {
-                        p.inverse_normalized_batch_with(data, hws)?;
-                    }
-                }
+                p.process_batch_with(data, direction, normalization, hws)?;
                 Ok(())
             }
         }
@@ -1983,12 +2002,7 @@ impl<F: AutoScalar> AutoRfftPlan<F> {
             #[cfg(feature = "hip")]
             AutoRfftInner::Hip(p) => {
                 let hws = ws.hip_mut(p.context())?;
-                match normalization {
-                    Normalization::Unnormalized => p.inverse_batch_with(spectrum, output, hws)?,
-                    Normalization::Normalized => {
-                        p.inverse_normalized_batch_with(spectrum, output, hws)?;
-                    }
-                }
+                p.inverse_batch_with_norm(spectrum, output, normalization, hws)?;
                 Ok(())
             }
         }
@@ -3316,7 +3330,7 @@ impl AutoApftPlan {
                 let ctx = MetalContext::global().ok_or_else(|| AutoError::UnsupportedBackend {
                     message: "Metal context unavailable for AutoApftPlan".into(),
                 })?;
-                let plan = MetalApftPlan::<f64>::new(
+                let plan = MetalApftPlan::<f64>::with_context(
                     ctx,
                     cpu.num_tones(),
                     cpu.num_samples(),
@@ -4109,6 +4123,16 @@ impl<F: AutoScalar> AutoFftPlan2D<F> {
                         (Direction::Inverse, Normalization::Normalized) => {
                             p.inverse_normalized_with(slice, cws)?;
                         }
+                        (_, Normalization::Ortho) => {
+                            p.process_with(slice, direction, cws)?;
+                            if let Some(s) = normalization.scale_factor(direction, plane) {
+                                let sf = F::from_f64(s);
+                                for z in slice.iter_mut() {
+                                    z.re *= sf;
+                                    z.im *= sf;
+                                }
+                            }
+                        }
                         _ => {
                             p.process_with(slice, direction, cws)?;
                         }
@@ -4129,6 +4153,23 @@ impl<F: AutoScalar> AutoFftPlan2D<F> {
                                 cws,
                                 opts.clone(),
                             )?;
+                        }
+                        (_, Normalization::Ortho) => {
+                            par_fft_2d_with(
+                                WorkScheduler::global(),
+                                p,
+                                slice,
+                                direction,
+                                cws,
+                                opts.clone(),
+                            )?;
+                            if let Some(s) = normalization.scale_factor(direction, plane) {
+                                let sf = F::from_f64(s);
+                                for z in slice.iter_mut() {
+                                    z.re *= sf;
+                                    z.im *= sf;
+                                }
+                            }
                         }
                         _ => {
                             par_fft_2d_with(
@@ -4153,15 +4194,7 @@ impl<F: AutoScalar> AutoFftPlan2D<F> {
             #[cfg(feature = "hip")]
             AutoFft2dInner::Hip(p) => {
                 let hws = ws.hip_mut(p.context())?;
-                match (direction, normalization) {
-                    (Direction::Forward, _) => p.forward_batch_with(data, hws)?,
-                    (Direction::Inverse, Normalization::Unnormalized) => {
-                        p.inverse_batch_with(data, hws)?;
-                    }
-                    (Direction::Inverse, Normalization::Normalized) => {
-                        p.inverse_normalized_batch_with(data, hws)?;
-                    }
-                }
+                p.process_batch_with(data, direction, normalization, hws)?;
                 Ok(())
             }
         }
@@ -4538,6 +4571,16 @@ impl<F: AutoScalar> AutoFftPlan3D<F> {
                         (Direction::Inverse, Normalization::Normalized) => {
                             p.inverse_normalized_with(slice, cws)?;
                         }
+                        (_, Normalization::Ortho) => {
+                            p.process_with(slice, direction, cws)?;
+                            if let Some(s) = normalization.scale_factor(direction, vol) {
+                                let sf = F::from_f64(s);
+                                for z in slice.iter_mut() {
+                                    z.re *= sf;
+                                    z.im *= sf;
+                                }
+                            }
+                        }
                         _ => p.process_with(slice, direction, cws)?,
                     }
                 }
@@ -4562,6 +4605,23 @@ impl<F: AutoScalar> AutoFftPlan3D<F> {
                                 cws,
                                 opts.clone(),
                             )?;
+                        }
+                        (_, Normalization::Ortho) => {
+                            par_fft_3d_with(
+                                WorkScheduler::global(),
+                                p,
+                                slice,
+                                direction,
+                                cws,
+                                opts.clone(),
+                            )?;
+                            if let Some(s) = normalization.scale_factor(direction, vol) {
+                                let sf = F::from_f64(s);
+                                for z in slice.iter_mut() {
+                                    z.re *= sf;
+                                    z.im *= sf;
+                                }
+                            }
                         }
                         _ => {
                             par_fft_3d_with(

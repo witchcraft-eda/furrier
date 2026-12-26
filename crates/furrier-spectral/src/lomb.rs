@@ -8,11 +8,13 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use broomstick_complex::Complex64;
 use broomstick_core::Float;
 use broomstick_sum::{Accumulator, Neumaier};
-use furrier_core::{RfftPlan, next_fast_len};
+use dyn_stack::{MemBuffer, MemStack, StackReq};
+use furrier_core::{FftWorkspace, RfftPlan, next_fast_len};
 
-use crate::SpectralError;
+use crate::{SpectralError, check_stack};
 
 /// Normalization convention for [`lomb_scargle`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -331,6 +333,339 @@ pub fn lomb_scargle_fast<F: Float>(
     )
 }
 
+/// Reusable Press–Rybicki fast Lomb–Scargle plan caching the extirpolation [`RfftPlan`]s for a
+/// fixed uniform positive frequency grid `f_k = k * df_hz` (`k = 1..=num_freqs`).
+///
+/// Eliminates repeated `RfftPlan` construction and heap allocations across repeated non-uniform
+/// waveform captures (such as SPICE corner sweeps or sliding transient windows).
+#[derive(Clone, Debug)]
+pub struct LombScarglePlan {
+    df_hz: f64,
+    n_freqs: usize,
+    fit_mean: bool,
+    norm: LombScargleNorm,
+    nfft_y: usize,
+    nfft_w: usize,
+    plan_y: RfftPlan<f64>,
+    plan_w: RfftPlan<f64>,
+}
+
+impl LombScarglePlan {
+    /// Construct a reusable fast Lomb–Scargle plan for frequency grid `f_k = k * df_hz`
+    /// (`k = 1..=n_freqs`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::InvalidParameter`] if `df_hz <= 0` or non-finite, or if the
+    /// internal FFT grid size overflows, or [`SpectralError::Fft`] on internal FFT plan failure.
+    pub fn new(
+        df_hz: f64,
+        n_freqs: usize,
+        fit_mean: bool,
+        norm: LombScargleNorm,
+    ) -> Result<Self, SpectralError> {
+        if !df_hz.is_finite() || df_hz <= 0.0 {
+            return Err(SpectralError::InvalidParameter {
+                message: "LombScarglePlan df_hz must be finite and positive".into(),
+            });
+        }
+
+        let half_target_y = n_freqs
+            .max(1)
+            .checked_mul(6)
+            .ok_or_else(|| SpectralError::InvalidParameter {
+                message: "LombScarglePlan FFT size overflow".into(),
+            })?
+            .max(8);
+        let half_y = next_fast_len(half_target_y);
+        let nfft_y = half_y
+            .checked_mul(2)
+            .ok_or_else(|| SpectralError::InvalidParameter {
+                message: "LombScarglePlan FFT size overflow".into(),
+            })?;
+        let nfft_w = nfft_y
+            .checked_mul(2)
+            .ok_or_else(|| SpectralError::InvalidParameter {
+                message: "LombScarglePlan FFT size overflow".into(),
+            })?;
+
+        let plan_y = RfftPlan::<f64>::new(nfft_y)?;
+        let plan_w = RfftPlan::<f64>::new(nfft_w)?;
+
+        Ok(Self {
+            df_hz,
+            n_freqs,
+            fit_mean,
+            norm,
+            nfft_y,
+            nfft_w,
+            plan_y,
+            plan_w,
+        })
+    }
+
+    /// Uniform frequency grid spacing `df_hz` in Hz.
+    #[must_use]
+    #[inline]
+    pub const fn df_hz(&self) -> f64 {
+        self.df_hz
+    }
+
+    /// Number of positive query frequencies `f_k = k * df_hz` (`k = 1..=n_freqs`).
+    #[must_use]
+    #[inline]
+    pub const fn num_freqs(&self) -> usize {
+        self.n_freqs
+    }
+
+    /// Whether floating-mean centering (Zechmeister–Kürster 2009) is enabled.
+    #[must_use]
+    #[inline]
+    pub const fn fit_mean(&self) -> bool {
+        self.fit_mean
+    }
+
+    /// Output periodogram normalization mode.
+    #[must_use]
+    #[inline]
+    pub const fn norm(&self) -> LombScargleNorm {
+        self.norm
+    }
+
+    /// Materialize the uniform frequency axis `[df, 2*df, ..., n_freqs*df]` in Hz.
+    #[must_use]
+    pub fn freqs<F: Float>(&self) -> Vec<F> {
+        (1..=self.n_freqs)
+            .map(|k| F::from_f64((k as f64) * self.df_hz))
+            .collect()
+    }
+
+    /// Minimum `dyn-stack` scratch requirement for [`Self::evaluate_into_with_stack`].
+    #[must_use]
+    pub fn scratch_req(&self) -> StackReq {
+        let grids = StackReq::all_of(&[
+            StackReq::new::<f64>(self.nfft_y),
+            StackReq::new::<f64>(self.nfft_w),
+            StackReq::new::<Complex64>(self.plan_y.spectrum_len()),
+            StackReq::new::<Complex64>(self.plan_w.spectrum_len()),
+        ]);
+        let ffts = self
+            .plan_y
+            .forward_scratch_req()
+            .or(self.plan_w.forward_scratch_req());
+
+        StackReq::all_of(&[grids, ffts])
+    }
+
+    /// Zero-allocation fast Lomb–Scargle evaluation writing `self.num_freqs()` power values into
+    /// `power_out` using caller-provided `MemStack`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `times.len() != values.len()` or
+    /// `power_out.len() != self.num_freqs()`, [`SpectralError::InvalidParameter`] if fewer than 2
+    /// samples are provided or any timestamp is non-finite, or [`SpectralError::Fft`] on
+    /// insufficient scratch or internal FFT error.
+    pub fn evaluate_into_with_stack<F: Float>(
+        &self,
+        times: &[F],
+        values: &[F],
+        power_out: &mut [F],
+        stack: &mut MemStack,
+    ) -> Result<(), SpectralError> {
+        if times.len() != values.len() {
+            return Err(SpectralError::LengthMismatch {
+                expected: times.len(),
+                actual: values.len(),
+            });
+        }
+
+        if power_out.len() != self.n_freqs {
+            return Err(SpectralError::LengthMismatch {
+                expected: self.n_freqs,
+                actual: power_out.len(),
+            });
+        }
+
+        let n = times.len();
+        if n < 2 {
+            return Err(SpectralError::InvalidParameter {
+                message: "LombScarglePlan requires at least 2 samples".into(),
+            });
+        }
+
+        let mut t_min = f64::INFINITY;
+        for &t in times {
+            let tv = t.to_f64();
+            if !tv.is_finite() {
+                return Err(SpectralError::InvalidParameter {
+                    message: "LombScarglePlan timestamps must be finite".into(),
+                });
+            }
+            if tv < t_min {
+                t_min = tv;
+            }
+        }
+
+        if self.n_freqs == 0 {
+            return Ok(());
+        }
+
+        check_stack(stack, self.scratch_req())?;
+
+        let mut mean_acc = Accumulator::<f64, Neumaier>::new();
+        if self.fit_mean {
+            for &v in values {
+                mean_acc.add(v.to_f64());
+            }
+        }
+
+        let mean = if self.fit_mean {
+            mean_acc.total() / (n as f64)
+        } else {
+            0.0
+        };
+
+        let mut yy_acc = Accumulator::<f64, Neumaier>::new();
+        for &v in values {
+            let yi = v.to_f64() - mean;
+            yy_acc.add_product(yi, yi);
+        }
+
+        let yy = yy_acc.total();
+        if yy <= 0.0 {
+            power_out.fill(F::ZERO);
+            return Ok(());
+        }
+
+        let (mut grid_y, rest) = stack.make_with(self.nfft_y, |_| 0.0_f64);
+        let (mut grid_w, rest) = rest.make_with(self.nfft_w, |_| 0.0_f64);
+        let (mut spec_y, rest) =
+            rest.make_with(self.plan_y.spectrum_len(), |_| Complex64::new(0.0, 0.0));
+        let (mut spec_w, fft_stack) =
+            rest.make_with(self.plan_w.spectrum_len(), |_| Complex64::new(0.0, 0.0));
+
+        let nfft_y_f = self.nfft_y as f64;
+        let nfft_w_f = self.nfft_w as f64;
+
+        for (&t, &v) in times.iter().zip(values.iter()) {
+            let yi = v.to_f64() - mean;
+            let phase = (t.to_f64() - t_min) * self.df_hz;
+            let mut u = phase - Float::floor(phase);
+            if u >= 1.0 || u < 0.0 {
+                u = 0.0;
+            }
+
+            extirpolate_periodic_8(&mut grid_y, u * nfft_y_f, yi);
+            extirpolate_periodic_8(&mut grid_w, u * nfft_w_f, 1.0);
+        }
+
+        self.plan_y
+            .forward_with_stack(&grid_y, &mut spec_y, fft_stack)?;
+        self.plan_w
+            .forward_with_stack(&grid_w, &mut spec_w, fft_stack)?;
+
+        let n_f = n as f64;
+        let inv_n = 1.0 / n_f;
+        let denom_floor = 1e-13 * n_f;
+
+        for k in 1..=self.n_freqs {
+            let yc_v = spec_y[k].re;
+            let ys_v = -spec_y[k].im;
+
+            let c2_v = spec_w[2 * k].re;
+            let s2_v = -spec_w[2 * k].im;
+
+            let cc_raw = f64::midpoint(n_f, c2_v);
+            let ss_raw = 0.5 * (n_f - c2_v);
+            let cs_raw = 0.5 * s2_v;
+
+            let (cc_v, ss_v, cs_v) = if self.fit_mean {
+                let cv = spec_w[k].re;
+                let sv = -spec_w[k].im;
+                (
+                    cc_raw - cv * cv * inv_n,
+                    ss_raw - sv * sv * inv_n,
+                    cs_raw - cv * sv * inv_n,
+                )
+            } else {
+                (cc_raw, ss_raw, cs_raw)
+            };
+
+            power_out[k - 1] = F::from_f64(eval_lomb_bin(
+                yc_v,
+                ys_v,
+                cc_v,
+                ss_v,
+                cs_v,
+                yy,
+                n,
+                denom_floor,
+                self.norm,
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Zero-allocation fast Lomb–Scargle evaluation reusing a growable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::evaluate_into_with_stack`].
+    pub fn evaluate_into_with<F: Float>(
+        &self,
+        times: &[F],
+        values: &[F],
+        power_out: &mut [F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), SpectralError> {
+        let stack = workspace.stack_for(self.scratch_req());
+        self.evaluate_into_with_stack(times, values, power_out, stack)
+    }
+
+    /// Evaluate the fast Lomb–Scargle periodogram returning a [`LombScargleReport`] and reusing
+    /// scratch in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::evaluate_into_with_stack`].
+    pub fn evaluate_with<F: Float>(
+        &self,
+        times: &[F],
+        values: &[F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<LombScargleReport<F>, SpectralError> {
+        let mut power = vec![F::ZERO; self.n_freqs];
+        self.evaluate_into_with(times, values, &mut power, workspace)?;
+
+        Ok(LombScargleReport {
+            freqs: self.freqs(),
+            power,
+        })
+    }
+
+    /// Evaluate the fast Lomb–Scargle periodogram returning a [`LombScargleReport`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::evaluate_into_with_stack`].
+    pub fn evaluate<F: Float>(
+        &self,
+        times: &[F],
+        values: &[F],
+    ) -> Result<LombScargleReport<F>, SpectralError> {
+        let mut power = vec![F::ZERO; self.n_freqs];
+        let mut mem = MemBuffer::new(self.scratch_req());
+        self.evaluate_into_with_stack(times, values, &mut power, MemStack::new(&mut mem))?;
+
+        Ok(LombScargleReport {
+            freqs: self.freqs(),
+            power,
+        })
+    }
+}
+
 /// Fast $O((N + M) \log M)$ Lomb–Scargle periodogram evaluated on an explicit uniform
 /// positive frequency grid `f_k = k * df_hz` for `k = 1..=n_freqs`.
 ///
@@ -351,166 +686,8 @@ pub fn lomb_scargle_fast_grid<F: Float>(
     fit_mean: bool,
     norm: LombScargleNorm,
 ) -> Result<LombScargleReport<F>, SpectralError> {
-    if times.len() != values.len() {
-        return Err(SpectralError::LengthMismatch {
-            expected: times.len(),
-            actual: values.len(),
-        });
-    }
-
-    let n = times.len();
-    if n < 2 {
-        return Err(SpectralError::InvalidParameter {
-            message: "lomb_scargle_fast_grid requires at least 2 samples".into(),
-        });
-    }
-
-    let df = df_hz.to_f64();
-    if !df.is_finite() || df <= 0.0 {
-        return Err(SpectralError::InvalidParameter {
-            message: "lomb_scargle_fast_grid df_hz must be finite and positive".into(),
-        });
-    }
-
-    let mut t_min = f64::INFINITY;
-    for &t in times {
-        let tv = t.to_f64();
-        if !tv.is_finite() {
-            return Err(SpectralError::InvalidParameter {
-                message: "lomb_scargle_fast_grid timestamps must be finite".into(),
-            });
-        }
-        if tv < t_min {
-            t_min = tv;
-        }
-    }
-
-    if n_freqs == 0 {
-        return Ok(LombScargleReport {
-            freqs: Vec::new(),
-            power: Vec::new(),
-        });
-    }
-
-    let mut mean_acc = Accumulator::<f64, Neumaier>::new();
-    if fit_mean {
-        for &v in values {
-            mean_acc.add(v.to_f64());
-        }
-    }
-
-    let mean = if fit_mean {
-        mean_acc.total() / (n as f64)
-    } else {
-        0.0
-    };
-
-    let mut y = Vec::with_capacity(n);
-    let mut yy_acc = Accumulator::<f64, Neumaier>::new();
-    for &v in values {
-        let yi = v.to_f64() - mean;
-        y.push(yi);
-        yy_acc.add_product(yi, yi);
-    }
-
-    let yy = yy_acc.total();
-    let freqs: Vec<F> = (1..=n_freqs)
-        .map(|k| F::from_f64((k as f64) * df))
-        .collect();
-
-    if yy <= 0.0 {
-        return Ok(LombScargleReport {
-            freqs,
-            power: vec![F::ZERO; n_freqs],
-        });
-    }
-
-    // Choose even 7-smooth FFT lengths keeping max queried bin <= Nyquist / 6
-    // (`n_freqs <= nfft_y / 12` and `2 * n_freqs <= nfft_w / 12`) so 8-point Lagrange
-    // extirpolation error stays below ~6e-6 even at the highest frequency bin.
-    let half_target_y = n_freqs
-        .checked_mul(6)
-        .ok_or_else(|| SpectralError::InvalidParameter {
-            message: "lomb_scargle_fast_grid FFT size overflow".into(),
-        })?
-        .max(8);
-    let half_y = next_fast_len(half_target_y);
-    let nfft_y = half_y
-        .checked_mul(2)
-        .ok_or_else(|| SpectralError::InvalidParameter {
-            message: "lomb_scargle_fast_grid FFT size overflow".into(),
-        })?;
-    let nfft_w = nfft_y
-        .checked_mul(2)
-        .ok_or_else(|| SpectralError::InvalidParameter {
-            message: "lomb_scargle_fast_grid FFT size overflow".into(),
-        })?;
-
-    let mut grid_y = vec![0.0_f64; nfft_y];
-    let mut grid_w = vec![0.0_f64; nfft_w];
-    let nfft_y_f = nfft_y as f64;
-    let nfft_w_f = nfft_w as f64;
-
-    for (&t, &yi) in times.iter().zip(y.iter()) {
-        let phase = (t.to_f64() - t_min) * df;
-        let mut u = phase - Float::floor(phase);
-        if u >= 1.0 || u < 0.0 {
-            u = 0.0;
-        }
-
-        extirpolate_periodic_8(&mut grid_y, u * nfft_y_f, yi);
-        extirpolate_periodic_8(&mut grid_w, u * nfft_w_f, 1.0);
-    }
-
-    let plan_y = RfftPlan::<f64>::new(nfft_y)?;
-    let spec_y = plan_y.forward(&grid_y)?;
-
-    let plan_w = RfftPlan::<f64>::new(nfft_w)?;
-    let spec_w = plan_w.forward(&grid_w)?;
-
-    let n_f = n as f64;
-    let inv_n = 1.0 / n_f;
-    let denom_floor = 1e-13 * n_f;
-    let mut power = Vec::with_capacity(n_freqs);
-
-    for k in 1..=n_freqs {
-        // Forward RFFT computes sum h[m] * exp(-i * 2*pi*k*m / N) = C(k) - i * S(k).
-        let yc_v = spec_y[k].re;
-        let ys_v = -spec_y[k].im;
-
-        let c2_v = spec_w[2 * k].re;
-        let s2_v = -spec_w[2 * k].im;
-
-        let cc_raw = f64::midpoint(n_f, c2_v);
-        let ss_raw = 0.5 * (n_f - c2_v);
-        let cs_raw = 0.5 * s2_v;
-
-        let (cc_v, ss_v, cs_v) = if fit_mean {
-            let cv = spec_w[k].re;
-            let sv = -spec_w[k].im;
-            (
-                cc_raw - cv * cv * inv_n,
-                ss_raw - sv * sv * inv_n,
-                cs_raw - cv * sv * inv_n,
-            )
-        } else {
-            (cc_raw, ss_raw, cs_raw)
-        };
-
-        power.push(F::from_f64(eval_lomb_bin(
-            yc_v,
-            ys_v,
-            cc_v,
-            ss_v,
-            cs_v,
-            yy,
-            n,
-            denom_floor,
-            norm,
-        )));
-    }
-
-    Ok(LombScargleReport { freqs, power })
+    let plan = LombScarglePlan::new(df_hz.to_f64(), n_freqs, fit_mean, norm)?;
+    plan.evaluate(times, values)
 }
 
 /// 8-point circular Lagrange extirpolation onto `grid[0..nfft]` for `x in [0, nfft)`.

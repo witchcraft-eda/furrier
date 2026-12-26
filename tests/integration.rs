@@ -314,7 +314,7 @@ fn root_metal_prelude_matches_cpu_core() {
             ApftTruncation::Diamond,
         ))
         .unwrap();
-        let apft_gpu = MetalApftPlan::<f64>::new(
+        let apft_gpu = MetalApftPlan::<f64>::with_context(
             ctx,
             apft_cpu.num_tones(),
             apft_cpu.num_samples(),
@@ -362,6 +362,229 @@ fn root_metal_prelude_matches_cpu_core() {
                 (g - w).norm() < 1e-10,
                 "MetalApftPlan DS round-trip mismatch"
             );
+        }
+
+        // Verify Normalization::Ortho unitary Parseval energy preservation on live Metal.
+        let m_fft = MetalFftPlan::<f64>::new(128).unwrap();
+        let m_in: Vec<Complex64> = (0..128)
+            .map(|i| Complex64::new(((i as f64) * 0.13).sin(), ((i as f64) * 0.27).cos()))
+            .collect();
+        let energy_in: f64 = m_in.iter().map(|z| z.norm_sqr()).sum();
+        let mut m_work = m_in.clone();
+        m_fft
+            .process_batch(&mut m_work, Direction::Forward, Normalization::Ortho)
+            .unwrap();
+        let energy_out: f64 = m_work.iter().map(|z| z.norm_sqr()).sum();
+        assert!((energy_out - energy_in).abs() / energy_in < 1e-11);
+
+        m_fft
+            .process_batch(&mut m_work, Direction::Inverse, Normalization::Ortho)
+            .unwrap();
+        for (a, b) in m_work.iter().zip(m_in.iter()) {
+            assert!((*a - *b).norm() < 1e-11);
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn wave5_api_unifications_ortho_planner_builder_and_parallel_wrappers() {
+    use std::sync::Arc;
+
+    // 1. PlannerBuilder + public from_plans / with_wisdom + FftWorkspace geometric growth.
+    let wisdom = FftWisdom::new();
+    let planner = PlannerBuilder::new()
+        .with_limits(64, 8 * 1024 * 1024)
+        .with_wisdom(wisdom.clone())
+        .with_effort(PlanEffort::Estimate)
+        .build::<f64>();
+    let p1 = planner.plan_fft_1d(32).unwrap();
+    let p2 = FftPlan2D::<f64>::from_plans(Arc::clone(&p1), Arc::clone(&p1)).unwrap();
+    assert_eq!(p2.shape(), (32, 32));
+
+    let r2 = RfftPlan2D::<f64>::with_wisdom(16, 24, &wisdom).unwrap();
+    assert_eq!(r2.spectrum_len(), 16 * 13);
+    let r3 = RfftPlan3D::<f64>::with_wisdom(4, 6, 8, &wisdom).unwrap();
+    assert_eq!(r3.spectrum_len(), 4 * 6 * 5);
+    let rnd = RfftPlanNd::<f64>::with_wisdom(&[2, 3, 4], &wisdom).unwrap();
+    assert_eq!(rnd.len(), 24);
+    assert!(!rnd.is_empty());
+
+    let mut ws = FftWorkspace::with_capacity_bytes(256);
+    assert!(ws.capacity_bytes() >= 256);
+    ws.ensure(StackReq::new::<u8>(300));
+    assert!(ws.capacity_bytes() >= 512);
+
+    // 2. Normalization::Ortho across DoubleDouble, Interval, and AutoFftPlan.
+    #[cfg(feature = "double-double")]
+    {
+        let dd = DoubleDoubleFftPlan::new(24).unwrap();
+        let mut buf: Vec<ComplexDd> = (0..24)
+            .map(|i| ComplexDd::from_f64(((i as f64) * 0.3).sin(), ((i as f64) * 0.2).cos()))
+            .collect();
+        let orig = buf.clone();
+        let e_in: f64 = orig
+            .iter()
+            .map(|z| z.re.rounded().powi(2) + z.im.rounded().powi(2))
+            .sum();
+
+        dd.process_in_place(&mut buf, Direction::Forward, Normalization::Ortho)
+            .unwrap();
+        let e_out: f64 = buf
+            .iter()
+            .map(|z| z.re.rounded().powi(2) + z.im.rounded().powi(2))
+            .sum();
+        assert!((e_out - e_in).abs() / e_in < 1e-14);
+
+        dd.process_in_place(&mut buf, Direction::Inverse, Normalization::Ortho)
+            .unwrap();
+        for (a, b) in buf.iter().zip(orig.iter()) {
+            assert!((a.re - b.re).rounded().abs() < 1e-28);
+            assert!((a.im - b.im).rounded().abs() < 1e-28);
+        }
+    }
+
+    #[cfg(feature = "interval")]
+    {
+        let iv = IntervalFftPlan::<f64>::new(16).unwrap();
+        let pts: Vec<Complex64> = (0..16)
+            .map(|i| Complex64::new(((i as f64) * 0.19).cos(), ((i as f64) * 0.41).sin()))
+            .collect();
+        let mut boxes: Vec<IntervalComplex<f64>> = pts
+            .iter()
+            .map(|&z| IntervalComplex::from_complex(z).unwrap())
+            .collect();
+
+        iv.process_in_place(&mut boxes, Direction::Forward, Normalization::Ortho)
+            .unwrap();
+        iv.process_in_place(&mut boxes, Direction::Inverse, Normalization::Ortho)
+            .unwrap();
+        for (b, &p) in boxes.iter().zip(pts.iter()) {
+            assert!(b.contains_complex(p));
+        }
+    }
+
+    let eng = SpectralEngine::with_policy(AutoPolicy::ForceCpu);
+    let auto_fft = AutoFftPlan::<f64>::new(64, &eng).unwrap();
+    let mut a_ws = AutoWorkspace::new();
+    let orig_a: Vec<Complex64> = (0..64)
+        .map(|i| Complex64::new(((i as f64) * 0.23).sin(), ((i as f64) * 0.11).cos()))
+        .collect();
+    let e_in: f64 = orig_a.iter().map(|z| z.norm_sqr()).sum();
+    let mut work_a = orig_a.clone();
+
+    auto_fft
+        .process_batch_with(
+            &mut work_a,
+            Direction::Forward,
+            Normalization::Ortho,
+            &mut a_ws,
+        )
+        .unwrap();
+    let e_out: f64 = work_a.iter().map(|z| z.norm_sqr()).sum();
+    assert!((e_out - e_in).abs() / e_in < 1e-12);
+
+    auto_fft
+        .process_batch_with(
+            &mut work_a,
+            Direction::Inverse,
+            Normalization::Ortho,
+            &mut a_ws,
+        )
+        .unwrap();
+    for (a, b) in work_a.iter().zip(orig_a.iter()) {
+        assert!((*a - *b).norm() < 1e-12);
+    }
+
+    // 3. par_frf and par_apft_*_batch parity against serial oracles.
+    #[cfg(all(feature = "parallel", feature = "spectral"))]
+    {
+        let fs = 8192.0_f64;
+        let x: Vec<f64> = (0..16_384)
+            .map(|i| {
+                let t = (i as f64) / fs;
+                (core::f64::consts::TAU * 256.0 * t).sin()
+                    + 0.4 * (core::f64::consts::TAU * 900.0 * t).cos()
+                    + 0.05 * ((i as f64) * 0.37).sin()
+            })
+            .collect();
+        let y: Vec<f64> = (0..16_384)
+            .map(|i| 0.8 * x[i] + 0.2 * x[i.saturating_sub(1)])
+            .collect();
+
+        let frf_plan = FrfPlan::<f64>::new(FrfOptions::new(256)).unwrap();
+        let serial_frf = frf_plan.estimate(&x, &y, fs).unwrap();
+        let parallel_frf = par_frf(
+            WorkScheduler::global(),
+            &frf_plan,
+            &x,
+            &y,
+            fs,
+            DispatchOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(parallel_frf.segments, serial_frf.segments);
+        for (a, b) in parallel_frf.h1.iter().zip(serial_frf.h1.iter()) {
+            assert!((*a - *b).norm() < 1e-11);
+        }
+        for (&a, &b) in parallel_frf
+            .coherence
+            .iter()
+            .zip(serial_frf.coherence.iter())
+        {
+            assert!((a - b).abs() < 1e-11);
+        }
+
+        let apft = ApftPlan::new(ApftConfig::new(
+            vec![1.0e9, 1.137e9, 1.1493e9],
+            vec![3, 2, 2],
+            ApftTruncation::Diamond,
+        ))
+        .unwrap();
+        let batch = 32usize;
+        let mut specs = vec![Complex64::ZERO; batch * apft.num_tones()];
+        for b in 0..batch {
+            specs[b * apft.num_tones()] = Complex64::new(0.2 + 0.01 * (b as f64), 0.0);
+            for m in 1..apft.num_tones() {
+                specs[b * apft.num_tones() + m] = Complex64::new(
+                    ((b * 11 + m) as f64 * 0.17).sin(),
+                    ((b * 7 + m) as f64 * 0.29).cos(),
+                );
+            }
+        }
+
+        let mut ser_time = vec![0.0_f64; batch * apft.num_samples()];
+        let mut par_time = vec![0.0_f64; batch * apft.num_samples()];
+        let mut ser_back = vec![Complex64::ZERO; batch * apft.num_tones()];
+        let mut par_back = vec![Complex64::ZERO; batch * apft.num_tones()];
+
+        apft.freq_to_time_batch_with(&specs, &mut ser_time, &mut ws)
+            .unwrap();
+        par_apft_freq_to_time_batch(
+            WorkScheduler::global(),
+            &apft,
+            &specs,
+            &mut par_time,
+            DispatchOptions::default(),
+        )
+        .unwrap();
+        for (&a, &b) in par_time.iter().zip(ser_time.iter()) {
+            assert!((a - b).abs() < 1e-12);
+        }
+
+        apft.time_to_freq_batch_with(&ser_time, &mut ser_back, &mut ws)
+            .unwrap();
+        par_apft_time_to_freq_batch(
+            WorkScheduler::global(),
+            &apft,
+            &par_time,
+            &mut par_back,
+            DispatchOptions::default(),
+        )
+        .unwrap();
+        for (a, b) in par_back.iter().zip(ser_back.iter()) {
+            assert!((*a - *b).norm() < 1e-12);
         }
     }
 }

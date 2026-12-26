@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use cauldrun_metal::{MetalContext, MetalError, MtlSize, SharedMetalBuffer};
-use furrier_core::{FftError, Normalization};
+use furrier_core::{Direction, FftError, Normalization};
 
 use crate::MetalFftError;
 use crate::graph::{GraphBuffer, GraphScratch, MetalFftGraph};
@@ -788,10 +788,10 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
             "MetalRfftPlan",
         )?;
 
-        let scale = match normalization {
-            Normalization::Normalized => S::scale_from_f64(1.0 / (self.len as f64)),
-            Normalization::Unnormalized => S::ONE_SCALE,
-        };
+        let scale = normalization
+            .scale_factor(Direction::Inverse, self.len)
+            .map(S::scale_from_f64)
+            .unwrap_or(S::ONE_SCALE);
 
         self.encode_inverse(
             spec_buf,

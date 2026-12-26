@@ -511,15 +511,23 @@ pub fn par_irfft_3d_with_stack<F: Float>(
                 plan.inverse_normalized_with_stack(spectrum, output, stack)?
             }
             Normalization::Unnormalized => plan.inverse_with_stack(spectrum, output, stack)?,
+            Normalization::Ortho => {
+                plan.inverse_with_stack(spectrum, output, stack)?;
+                if let Some(s) = normalization.scale_factor(Direction::Inverse, real_len) {
+                    let sf = F::from_f64(s);
+                    for v in output.iter_mut() {
+                        *v *= sf;
+                    }
+                }
+            }
         }
 
         return Ok(());
     }
 
-    let scale = match normalization {
-        Normalization::Normalized => Some(F::from_f64(1.0 / (real_len as f64))),
-        Normalization::Unnormalized => None,
-    };
+    let scale = normalization
+        .scale_factor(Direction::Inverse, real_len)
+        .map(F::from_f64);
 
     // 1. Copy spectrum into scratch working buffer & inverse 1D complex FFT along axis 0
     let (work_spec_uninit, rest) = stack.make_uninit::<Complex<F>>(spec_len);

@@ -68,14 +68,14 @@ pub mod auto;
 #[cfg(feature = "distributed")]
 pub mod distributed;
 
-#[cfg(feature = "std")]
-pub use furrier_core::Planner;
 #[cfg(feature = "double-double")]
 pub use furrier_core::{ComplexDd, DoubleDouble, DoubleDoubleFftPlan};
 #[cfg(feature = "interval")]
 pub use furrier_core::{
     EnclosureError, Interval, IntervalComplex, IntervalFftPlan, IntervalScalar,
 };
+#[cfg(feature = "std")]
+pub use furrier_core::{Planner, PlannerBuilder};
 
 pub use furrier_core::{
     Complex, Complex32, Complex64, CztPlan, DctNorm, DctPlan, DctPlan2D, DctPlanNd, DctType,
@@ -97,14 +97,14 @@ pub use furrier_core::{
 
 /// Convenient glob re-exports for enabled `furrier` features.
 pub mod prelude {
-    #[cfg(feature = "std")]
-    pub use crate::core::Planner;
     #[cfg(feature = "double-double")]
     pub use crate::core::{ComplexDd, DoubleDouble, DoubleDoubleFftPlan};
     #[cfg(feature = "interval")]
     pub use crate::core::{
         EnclosureError, Interval, IntervalComplex, IntervalFftPlan, IntervalScalar,
     };
+    #[cfg(feature = "std")]
+    pub use crate::core::{Planner, PlannerBuilder};
 
     pub use crate::core::{
         Complex, Complex32, Complex64, CztPlan, DctNorm, DctPlan, DctPlan2D, DctPlanNd, DctType,
@@ -139,50 +139,50 @@ pub mod prelude {
         FistaLassoReport, FistaOptions, FrfEstimator, FrfOptions, FrfPlan, FrfReport,
         GainCrossover, GeneratorChunkSource, GfskConfig, GmpConfig, GmpFitReport, GmpModel,
         GmpTerm, HarmonicDistortionReport, HigherOrderOptions, IirDesign, JitterDecomposition,
-        LmsFilter, LockFreeRingBuffer, LombScargleNorm, LombScargleReport, LptvFoldingReport,
-        MaskPoint, MinimumExcessPhaseReport, Modulation, Modwt1D, MultitaperOptions, MusicReport,
-        NlmsFilter, NoiseTableShaper, NonUniformPhaseNoiseOptions, NupolsConfig, NupolsConvolver,
-        OfdmConfig, OfdmDemodReport, OfdmPacket, OgataHankelPlan, OmpOptions,
-        OutOfCoreSpectralReader, OutOfCoreStftSummary, Pam4EyeAccumulator, Pam4EyeOptions,
-        Pam4EyeReport, Pam4SubEyeReport, PaprReport, PartitionedConvolver, PeakEstimate, PeakScale,
-        PhaseCrossover, PhaseNoiseMethod, PhaseNoiseReport, PolyphaseChannelizer,
-        PolyphaseResampler, PolyphaseSynthesizer, PrbsGenerator, PsdReport, QamDemodReport,
-        QamPacket, QamPacketConfig, RealTorusPlan, RealTorusPlanNd, ReassignedReport, RemezBand,
-        ReweightedL1Options, RlsFilter, SampleChunkSource, ScalarKalmanFilter,
-        SerdesEyeAccumulator, SerdesEyeOptions, SerdesEyeReport, ShtGrid, ShtPlan,
-        SidebandCorrelationReport, SliceChunkSource, SosFilter, SosSection, SparseRecoveryReport,
-        SparseTone, SpectralError, SpectralMask, SpectralMaskReport, SpectrumScaling,
-        SpectrumSides, StftOptions, StftPlan, StftReport, StreamingConvolver, StreamingIstft,
-        StreamingStft, StreamingWelch, SynchrosqueezedReport, ToneMetrics, ToneMetricsOptions,
-        TorusConfig, TorusConfigNd, TorusTruncation, TransferFunctionReport,
-        TransientPhaseNoiseOptions, TransientPhaseNoiseReport, TrispectrumPoint, TrispectrumQuery,
-        TrispectrumSliceReport, TwoToneIp3Report, VcoLockReport, VolterraConfig, VolterraFitReport,
-        VolterraModel, VolterraTerm, Wavedec1D, WaveletFamily, WelchOptions, WelchPlan, Window,
-        WindowCoefficients, WindowSymmetry, acpr, acpr_real, am_am_am_pm, am_pm_decomposition,
-        analyze_nonuniform_phase_noise, analyze_pam4_eye, analyze_serdes_eye,
-        analyze_tone_spectrum, analyze_transient_phase_noise, ar_burg, ar_psd, ar_yule_walker,
-        autocorrelate_fft, autocorrelate_fft_complex, ber_from_q_factor, bessel_i0, bessel_i0e,
-        bispectrum, bispectrum_ensemble, bode_stability_margins, coherence, complex_cepstrum,
-        convolve_fft, convolve_fft_2d, convolve_fft_complex, convolve_overlap_add, correlate_fft,
-        correlate_fft_complex, costas_carrier_recovery, csd, cwt, demodulate_gfsk,
-        demodulate_ofdm_packet, demodulate_qam_packet, design_channelizer_prototype, dpss, dwt_1d,
-        dwt_2d, erfc_exact, esprit, esprit_complex, estimate_flicker_corner_hz, estimate_frf,
-        eval_log_log_table, evm, extract_causal_impulse, extract_crossings_cubic,
-        extract_crossings_nonuniform, extract_dpd_ila, fht_offset, fit_dual_dirac_q_scale,
-        fold_lptv_correlated_noise, fold_lptv_sideband_noise, folded_frequency_hz, fourier_tone,
-        fourier_tone_steady_tail, fractional_delay, gardner_timing_recovery, generate_gfsk_packet,
-        generate_ofdm_packet, generate_qam_packet, goertzel, goertzel_freq, group_delay,
-        group_delay_deg_hz, group_delay_from_response, group_delay_hz, hankel_ogata,
-        harmonic_distortion_from_phasors, harmonic_distortion_from_series, hilbert, hilbert_padded,
-        idwt_1d, idwt_2d, imodwt_1d, integrate_ssb_rms_jitter_band_s, integrate_ssb_rms_jitter_s,
-        log_band_slope_db_per_decade, lomb_scargle, lomb_scargle_fast, lomb_scargle_fast_grid,
-        minimum_phase_from_magnitude, modwt_1d, multitaper_psd, music_pseudospectrum,
-        music_pseudospectrum_complex, nmse_db, overlapping_allan_deviation, papr_ccdf,
-        papr_ccdf_real, periodogram, periodogram_complex, q_factor_from_ber, real_cepstrum,
-        reassigned_spectrogram, refine_peak_jacobsen, refine_peak_parabolic, remez_fir,
-        resample_fft, resample_fft_complex, resample_poly, resample_uniform, rrc_taps,
-        separate_minimum_and_excess_phase, sparse_fista_lasso, sparse_omp_spectrum,
-        sparse_omp_spectrum_real, sparse_reweighted_l1, spherical_harmonic,
+        LmsFilter, LockFreeRingBuffer, LombScargleNorm, LombScarglePlan, LombScargleReport,
+        LptvFoldingReport, MaskPoint, MinimumExcessPhaseReport, Modulation, Modwt1D,
+        MultitaperOptions, MultitaperPlan, MusicReport, NlmsFilter, NoiseTableShaper,
+        NonUniformPhaseNoiseOptions, NupolsConfig, NupolsConvolver, OfdmConfig, OfdmDemodReport,
+        OfdmPacket, OgataHankelPlan, OmpOptions, OutOfCoreSpectralReader, OutOfCoreStftSummary,
+        Pam4EyeAccumulator, Pam4EyeOptions, Pam4EyeReport, Pam4SubEyeReport, PaprReport,
+        PartitionedConvolver, PeakEstimate, PeakScale, PhaseCrossover, PhaseNoiseMethod,
+        PhaseNoiseReport, PolyphaseChannelizer, PolyphaseResampler, PolyphaseSynthesizer,
+        PrbsGenerator, PsdReport, QamDemodReport, QamPacket, QamPacketConfig, RealTorusPlan,
+        RealTorusPlanNd, ReassignedReport, RemezBand, ReweightedL1Options, RlsFilter,
+        SampleChunkSource, ScalarKalmanFilter, SerdesEyeAccumulator, SerdesEyeOptions,
+        SerdesEyeReport, ShtGrid, ShtPlan, SidebandCorrelationReport, SliceChunkSource, SosFilter,
+        SosSection, SparseRecoveryReport, SparseTone, SpectralError, SpectralMask,
+        SpectralMaskReport, SpectrumScaling, SpectrumSides, StftOptions, StftPlan, StftReport,
+        StreamingConvolver, StreamingIstft, StreamingStft, StreamingWelch, SynchrosqueezedReport,
+        ToneMetrics, ToneMetricsOptions, TorusConfig, TorusConfigNd, TorusTruncation,
+        TransferFunctionReport, TransientPhaseNoiseOptions, TransientPhaseNoiseReport,
+        TrispectrumPoint, TrispectrumQuery, TrispectrumSliceReport, TwoToneIp3Report,
+        VcoLockReport, VolterraConfig, VolterraFitReport, VolterraModel, VolterraTerm, Wavedec1D,
+        WaveletFamily, WelchOptions, WelchPlan, Window, WindowCoefficients, WindowSymmetry, acpr,
+        acpr_real, am_am_am_pm, am_pm_decomposition, analyze_nonuniform_phase_noise,
+        analyze_pam4_eye, analyze_serdes_eye, analyze_tone_spectrum, analyze_transient_phase_noise,
+        ar_burg, ar_psd, ar_yule_walker, autocorrelate_fft, autocorrelate_fft_complex,
+        ber_from_q_factor, bessel_i0, bessel_i0e, bispectrum, bispectrum_ensemble,
+        bode_stability_margins, coherence, complex_cepstrum, convolve_fft, convolve_fft_2d,
+        convolve_fft_complex, convolve_overlap_add, correlate_fft, correlate_fft_complex,
+        costas_carrier_recovery, csd, cwt, demodulate_gfsk, demodulate_ofdm_packet,
+        demodulate_qam_packet, design_channelizer_prototype, dpss, dwt_1d, dwt_2d, erfc_exact,
+        esprit, esprit_complex, estimate_flicker_corner_hz, estimate_frf, eval_log_log_table, evm,
+        extract_causal_impulse, extract_crossings_cubic, extract_crossings_nonuniform,
+        extract_dpd_ila, fht_offset, fit_dual_dirac_q_scale, fold_lptv_correlated_noise,
+        fold_lptv_sideband_noise, folded_frequency_hz, fourier_tone, fourier_tone_steady_tail,
+        fractional_delay, gardner_timing_recovery, generate_gfsk_packet, generate_ofdm_packet,
+        generate_qam_packet, goertzel, goertzel_freq, group_delay, group_delay_deg_hz,
+        group_delay_from_response, group_delay_hz, hankel_ogata, harmonic_distortion_from_phasors,
+        harmonic_distortion_from_series, hilbert, hilbert_padded, idwt_1d, idwt_2d, imodwt_1d,
+        integrate_ssb_rms_jitter_band_s, integrate_ssb_rms_jitter_s, log_band_slope_db_per_decade,
+        lomb_scargle, lomb_scargle_fast, lomb_scargle_fast_grid, minimum_phase_from_magnitude,
+        modwt_1d, multitaper_psd, music_pseudospectrum, music_pseudospectrum_complex, nmse_db,
+        overlapping_allan_deviation, papr_ccdf, papr_ccdf_real, periodogram, periodogram_complex,
+        q_factor_from_ber, real_cepstrum, reassigned_spectrogram, refine_peak_jacobsen,
+        refine_peak_parabolic, remez_fir, resample_fft, resample_fft_complex, resample_poly,
+        resample_uniform, rrc_taps, separate_minimum_and_excess_phase, sparse_fista_lasso,
+        sparse_omp_spectrum, sparse_omp_spectrum_real, sparse_reweighted_l1, spherical_harmonic,
         ssb_phase_noise_from_psd, synchrosqueezed_stft, synthesize_noise_table_fir, tfestimate,
         trispectrum_query, trispectrum_query_ensemble, trispectrum_slice, two_tone_ip3,
         unwrap_phase, unwrap_phase_deg, unwrap_phase_deg_in_place, unwrap_phase_in_place,
@@ -228,12 +228,13 @@ pub mod prelude {
 
     #[cfg(all(feature = "parallel", feature = "spectral"))]
     pub use crate::parallel::{
-        par_coherence, par_convolve_fft_2d, par_csd, par_out_of_core_welch, par_stft,
-        par_tfestimate, par_torus_fft_batch, par_torus_fft_batch_with,
-        par_torus_fft_batch_with_stack, par_torus_ifft_batch, par_torus_ifft_batch_with,
-        par_torus_ifft_batch_with_stack, par_torus_nd_fft_batch, par_torus_nd_fft_batch_with,
-        par_torus_nd_fft_batch_with_stack, par_torus_nd_ifft_batch, par_torus_nd_ifft_batch_with,
-        par_torus_nd_ifft_batch_with_stack, par_welch,
+        par_apft_freq_to_time_batch, par_apft_time_to_freq_batch, par_coherence,
+        par_convolve_fft_2d, par_csd, par_frf, par_out_of_core_welch, par_stft, par_tfestimate,
+        par_torus_fft_batch, par_torus_fft_batch_with, par_torus_fft_batch_with_stack,
+        par_torus_ifft_batch, par_torus_ifft_batch_with, par_torus_ifft_batch_with_stack,
+        par_torus_nd_fft_batch, par_torus_nd_fft_batch_with, par_torus_nd_fft_batch_with_stack,
+        par_torus_nd_ifft_batch, par_torus_nd_ifft_batch_with, par_torus_nd_ifft_batch_with_stack,
+        par_welch,
     };
 
     #[cfg(feature = "metal")]

@@ -52,10 +52,26 @@ impl<S: MetalScalar> fmt::Debug for MetalApftPlan<S> {
 }
 
 impl<S: MetalScalar> MetalApftPlan<S> {
+    /// Upload pre-computed APFT matrices onto the default system Metal GPU.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] (`MetalError::Unavailable`) if no Metal GPU is available;
+    /// see [`Self::with_context`] for matrix validation errors.
+    pub fn new(
+        num_tones: usize,
+        num_samples: usize,
+        inverse_matrix: &[f64],
+        forward_matrix: &[f64],
+    ) -> Result<Self, MetalFftError> {
+        let ctx = MetalContext::global().ok_or(MetalError::Unavailable)?;
+        Self::with_context(ctx, num_tones, num_samples, inverse_matrix, forward_matrix)
+    }
+
     /// Upload pre-computed APFT synthesis matrix `inverse_matrix` (`num_samples x (2*num_tones - 1)`,
     /// row-major, from `ApftPlan::inverse_matrix()`) and analysis pseudoinverse `forward_matrix`
-    /// (`(2*num_tones - 1) x num_samples`, row-major, from `ApftPlan::forward_matrix()`) onto the
-    /// Metal GPU.
+    /// (`(2*num_tones - 1) x num_samples`, row-major, from `ApftPlan::forward_matrix()`) onto an
+    /// explicit [`MetalContext`].
     ///
     /// Pre-absorbs the `sqrt(2)` / `1/sqrt(2)` orthonormal tone basis scalings into the uploaded
     /// matrices so both GPU kernels execute in a single fused pass with zero scratch memory.
@@ -65,7 +81,7 @@ impl<S: MetalScalar> MetalApftPlan<S> {
     /// Returns [`MetalFftError::Fft`] if `num_tones == 0`, `num_samples < 2 * num_tones - 1`, or
     /// either matrix slice has mismatched length; [`MetalFftError::ExceedsGpuLimit`] if dimensions
     /// overflow `u32`; or [`MetalFftError::Metal`] if GPU allocation or pipeline init fails.
-    pub fn new(
+    pub fn with_context(
         ctx: &'static MetalContext,
         num_tones: usize,
         num_samples: usize,
@@ -188,10 +204,10 @@ impl<S: MetalScalar> MetalApftPlan<S> {
     /// if either buffer is too small or belongs to a different graph.
     pub fn encode_freq_to_time_shared<'b>(
         &'b self,
-        graph: &mut MetalFftGraph<'b>,
         spec_buf: impl Into<GraphBuffer<'b>>,
         samples_buf: impl Into<GraphBuffer<'b>>,
         batch: usize,
+        graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         let sbuf = spec_buf.into();
         let xbuf = samples_buf.into();
@@ -235,10 +251,10 @@ impl<S: MetalScalar> MetalApftPlan<S> {
     /// if either buffer is too small or belongs to a different graph.
     pub fn encode_time_to_freq_shared<'b>(
         &'b self,
-        graph: &mut MetalFftGraph<'b>,
         samples_buf: impl Into<GraphBuffer<'b>>,
         spec_buf: impl Into<GraphBuffer<'b>>,
         batch: usize,
+        graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         let xbuf = samples_buf.into();
         let sbuf = spec_buf.into();
@@ -352,7 +368,7 @@ impl<S: MetalScalar> MetalApftPlan<S> {
         batch: usize,
     ) -> Result<(), MetalFftError> {
         let mut graph = MetalFftGraph::with_context(self.ctx);
-        self.encode_freq_to_time_shared(&mut graph, spec, samples, batch)?;
+        self.encode_freq_to_time_shared(spec, samples, batch, &mut graph)?;
 
         // SAFETY: `samples` is exclusively borrowed and `spec` is read-only for the synchronized
         // command buffer execution.
@@ -373,7 +389,7 @@ impl<S: MetalScalar> MetalApftPlan<S> {
         batch: usize,
     ) -> Result<(), MetalFftError> {
         let mut graph = MetalFftGraph::with_context(self.ctx);
-        self.encode_time_to_freq_shared(&mut graph, samples, spec, batch)?;
+        self.encode_time_to_freq_shared(samples, spec, batch, &mut graph)?;
 
         // SAFETY: `spec` is exclusively borrowed and `samples` is read-only for the synchronized
         // command buffer execution.
@@ -586,7 +602,7 @@ impl<S: MetalScalar> MetalApftPlan<S> {
             encode = |slot, idx, graph| {
                 let b0 = idx * chunk_batch;
                 let cur_b = (total_batches - b0).min(chunk_batch);
-                self.encode_freq_to_time_shared(graph, &slot.0, &slot.1, cur_b)?;
+                self.encode_freq_to_time_shared(&slot.0, &slot.1, cur_b, graph)?;
             },
             download = |slot, idx| {
                 let x0 = idx * samp_stride;
@@ -672,7 +688,7 @@ impl<S: MetalScalar> MetalApftPlan<S> {
             encode = |slot, idx, graph| {
                 let b0 = idx * chunk_batch;
                 let cur_b = (total_batches - b0).min(chunk_batch);
-                self.encode_time_to_freq_shared(graph, &slot.0, &slot.1, cur_b)?;
+                self.encode_time_to_freq_shared(&slot.0, &slot.1, cur_b, graph)?;
             },
             download = |slot, idx| {
                 let s0 = idx * spec_stride;

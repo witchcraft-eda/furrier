@@ -82,7 +82,8 @@ pub use frf::{
 };
 pub use hankel::{FhtPlan, OgataHankelPlan, fht_offset, hankel_ogata};
 pub use lomb::{
-    LombScargleNorm, LombScargleReport, lomb_scargle, lomb_scargle_fast, lomb_scargle_fast_grid,
+    LombScargleNorm, LombScarglePlan, LombScargleReport, lomb_scargle, lomb_scargle_fast,
+    lomb_scargle_fast_grid,
 };
 pub use metrics::{
     HarmonicDistortionReport, PeakEstimate, PeakScale, PhaseNoiseReport, ToneMetrics,
@@ -91,7 +92,7 @@ pub use metrics::{
     integrate_ssb_rms_jitter_band_s, integrate_ssb_rms_jitter_s, refine_peak_jacobsen,
     refine_peak_parabolic, ssb_phase_noise_from_psd, two_tone_ip3,
 };
-pub use multitaper::{DpssResult, MultitaperOptions, dpss, multitaper_psd};
+pub use multitaper::{DpssResult, MultitaperOptions, MultitaperPlan, dpss, multitaper_psd};
 pub use nonlinear::{
     BispectrumReport, DpdReport, GmpConfig, GmpFitReport, GmpModel, GmpTerm, HigherOrderOptions,
     TrispectrumPoint, TrispectrumQuery, TrispectrumSliceReport, VolterraConfig, VolterraFitReport,

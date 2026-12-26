@@ -138,7 +138,7 @@ fn metal_fp16_sram_fft_up_to_8192_graph_and_flight_streaming() {
             cpu_plan.forward_in_place(lane).unwrap();
         }
 
-        let gpu_plan = MetalFftPlanF16::new(ctx, n).unwrap();
+        let gpu_plan = MetalFftPlanF16::with_context(ctx, n).unwrap();
         let mut gpu_out = input_f32.clone();
         gpu_plan
             .transform_batch_f32(
@@ -181,7 +181,7 @@ fn metal_fp16_sram_fft_up_to_8192_graph_and_flight_streaming() {
     // Verify single-command-buffer `MetalFftGraph` forward + inverse chaining at N = 8192.
     let n = METAL_FP16_MAX_FFT_LEN;
     let batch = 4usize;
-    let plan = MetalFftPlanF16::new(ctx, n).unwrap();
+    let plan = MetalFftPlanF16::with_context(ctx, n).unwrap();
     let amp = 0.4 / (n as f64).sqrt();
     let orig: Vec<ComplexF16> = (0..batch * n)
         .map(|_| ComplexF16::from_f32((amp * lcg(&mut seed)) as f32, (amp * lcg(&mut seed)) as f32))
@@ -194,19 +194,19 @@ fn metal_fp16_sram_fft_up_to_8192_graph_and_flight_streaming() {
 
     let mut graph = MetalFftGraph::with_context(ctx);
     plan.encode_shared(
-        &mut graph,
         &gpu_buf,
         batch,
         Direction::Forward,
         Normalization::Unnormalized,
+        &mut graph,
     )
     .unwrap();
     plan.encode_shared(
-        &mut graph,
         &gpu_buf,
         batch,
         Direction::Inverse,
         Normalization::Normalized,
+        &mut graph,
     )
     .unwrap();
     // SAFETY: No CPU slices borrow `gpu_buf` during GPU command-buffer execution.
@@ -221,7 +221,7 @@ fn metal_fp16_sram_fft_up_to_8192_graph_and_flight_streaming() {
     assert!(rel_l2_c32(&back_f32, &orig_f32) < 5e-3);
 
     // Verify double-buffered `MetalFlight` async streaming across multiple chunks.
-    let stream_plan = MetalFftPlanF16::new(ctx, 1024).unwrap();
+    let stream_plan = MetalFftPlanF16::with_context(ctx, 1024).unwrap();
     let stream_batch = 19usize;
     let stream_orig: Vec<ComplexF16> = (0..stream_batch * 1024)
         .map(|_| {
@@ -290,7 +290,7 @@ fn metal_fp16_fused_sram_rfft_up_to_16384() {
             lane_out.copy_from_slice(&cpu_rfft.forward(lane_in).unwrap());
         }
 
-        let gpu_rfft = MetalRfftPlanF16::new(ctx, n).unwrap();
+        let gpu_rfft = MetalRfftPlanF16::with_context(ctx, n).unwrap();
         let mut gpu_spec = vec![Complex32::new(0.0, 0.0); batch * spec_len];
         gpu_rfft
             .forward_batch_f32(&input, &mut gpu_spec, batch, &mut ws)
@@ -372,7 +372,8 @@ fn metal_apft_batched_f32_ds_graph_and_flight_streaming() {
 
     // 1. FP32 batched round-trip + MetalFlight streaming parity.
     let plan32 =
-        MetalApftPlan::<f32>::new(ctx, num_tones, num_samples, &inv_mat, &fwd_mat).unwrap();
+        MetalApftPlan::<f32>::with_context(ctx, num_tones, num_samples, &inv_mat, &fwd_mat)
+            .unwrap();
     let mut samp32 = vec![0.0_f32; batch * num_samples];
     let mut back32 = vec![Complex32::new(0.0, 0.0); batch * num_tones];
 
@@ -397,7 +398,8 @@ fn metal_apft_batched_f32_ds_graph_and_flight_streaming() {
 
     // 2. Double-single (~48-bit `f64`) batched round-trip + single-command-buffer `MetalFftGraph`.
     let plan64 =
-        MetalApftPlan::<f64>::new(ctx, num_tones, num_samples, &inv_mat, &fwd_mat).unwrap();
+        MetalApftPlan::<f64>::with_context(ctx, num_tones, num_samples, &inv_mat, &fwd_mat)
+            .unwrap();
     let mut samp64 = vec![0.0_f64; batch * num_samples];
     let mut back64 = vec![Complex64::new(0.0, 0.0); batch * num_tones];
 
@@ -451,10 +453,10 @@ fn metal_apft_batched_f32_ds_graph_and_flight_streaming() {
     let mut graph = MetalFftGraph::with_context(ctx);
     let tmp_samples = graph.alloc_transient(samp_bytes).unwrap();
     plan64
-        .encode_freq_to_time_shared(&mut graph, &in_buf, tmp_samples, batch)
+        .encode_freq_to_time_shared(&in_buf, tmp_samples, batch, &mut graph)
         .unwrap();
     plan64
-        .encode_time_to_freq_shared(&mut graph, tmp_samples, &out_buf, batch)
+        .encode_time_to_freq_shared(tmp_samples, &out_buf, batch, &mut graph)
         .unwrap();
     // SAFETY: No CPU slices borrow `in_buf` or `out_buf` during GPU command-buffer execution.
     unsafe { graph.execute_with_workspace(&mut ws).unwrap() };

@@ -202,11 +202,10 @@ impl<S: MetalScalar> MetalFftPlan2D<S> {
         let inner_buf = (need_scratch > trans_bytes).then_some(scratch_buf);
 
         let inverse = direction == Direction::Inverse;
-        let col_scale = if inverse && normalization == Normalization::Normalized {
-            S::scale_from_f64(1.0 / (mat_len as f64))
-        } else {
-            S::ONE_SCALE
-        };
+        let col_scale = normalization
+            .scale_factor(direction, mat_len)
+            .map(S::scale_from_f64)
+            .unwrap_or(S::ONE_SCALE);
         let trans_pipe = S::pipe_transpose_2d(self.kernels);
         let rec = graph.recorder_mut();
 
@@ -1012,10 +1011,10 @@ impl<S: MetalScalar> MetalRfftPlan2D<S> {
             )?
             .expect("MetalRfftPlan2D with rows > 1 requires scratch");
 
-        let scale = match normalization {
-            Normalization::Normalized => S::scale_from_f64(1.0 / (real_len as f64)),
-            Normalization::Unnormalized => S::ONE_SCALE,
-        };
+        let scale = normalization
+            .scale_factor(Direction::Inverse, real_len)
+            .map(S::scale_from_f64)
+            .unwrap_or(S::ONE_SCALE);
 
         self.encode_inverse_at(
             spec_buf,

@@ -108,7 +108,37 @@ impl<F: Float> FftPlan3D<F> {
         Self::from_plans(axis0_plan, plane_plan)
     }
 
-    pub(crate) fn from_plans(
+    /// Construct a 3D complex FFT plan consulting a host-calibrated [`crate::FftWisdom`] table
+    /// (works in `no_std + alloc`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if any dimension is zero, or [`FftError::SizeOverflow`]
+    /// if dimensions overflow `usize`.
+    pub fn with_wisdom(
+        d0: usize,
+        d1: usize,
+        d2: usize,
+        wisdom: &crate::FftWisdom,
+    ) -> Result<Self, FftError> {
+        if d0 == 0 || d1 == 0 || d2 == 0 {
+            return Err(FftError::ZeroLength);
+        }
+
+        let axis0_plan = Arc::new(FftPlan::with_wisdom(d0, wisdom)?);
+        let plane_plan = Arc::new(FftPlan2D::with_wisdom(d1, d2, wisdom)?);
+
+        Self::from_plans(axis0_plan, plane_plan)
+    }
+
+    /// Construct a 3D complex FFT plan directly from pre-built axis-0 (`d0`) and `(d1, d2)` plane
+    /// subplans, sharing their twiddle allocations via `Arc`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if any dimension is zero, or [`FftError::SizeOverflow`]
+    /// if `d0 * d1 * d2` overflows `usize`.
+    pub fn from_plans(
         axis0_plan: Arc<FftPlan<F>>,
         plane_plan: Arc<FftPlan2D<F>>,
     ) -> Result<Self, FftError> {
@@ -473,7 +503,37 @@ impl<F: Float> RfftPlan3D<F> {
         Self::from_plans(axis0_plan, plane_plan)
     }
 
-    pub(crate) fn from_plans(
+    /// Construct a 3D real-to-complex FFT plan consulting a host-calibrated [`crate::FftWisdom`]
+    /// table (works in `no_std + alloc`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if any dimension is zero, or [`FftError::SizeOverflow`]
+    /// if dimensions overflow `usize`.
+    pub fn with_wisdom(
+        d0: usize,
+        d1: usize,
+        d2: usize,
+        wisdom: &crate::FftWisdom,
+    ) -> Result<Self, FftError> {
+        if d0 == 0 || d1 == 0 || d2 == 0 {
+            return Err(FftError::ZeroLength);
+        }
+
+        let axis0_plan = Arc::new(FftPlan::with_wisdom(d0, wisdom)?);
+        let plane_plan = Arc::new(RfftPlan2D::with_wisdom(d1, d2, wisdom)?);
+
+        Self::from_plans(axis0_plan, plane_plan)
+    }
+
+    /// Construct a 3D real-to-complex FFT plan directly from pre-built axis-0 ([`FftPlan`]) and
+    /// `(d1, d2)` plane ([`RfftPlan2D`]) subplans, sharing their twiddle allocations via `Arc`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if any dimension is zero, or [`FftError::SizeOverflow`]
+    /// if `d0 * d1 * d2` overflows `usize`.
+    pub fn from_plans(
         axis0_plan: Arc<FftPlan<F>>,
         plane_plan: Arc<RfftPlan2D<F>>,
     ) -> Result<Self, FftError> {
@@ -522,6 +582,13 @@ impl<F: Float> RfftPlan3D<F> {
     #[inline]
     pub fn spectrum_shape(&self) -> (usize, usize, usize) {
         (self.d0, self.d1, self.d2 / 2 + 1)
+    }
+
+    /// Total Hermitian complex half-spectrum element count `d0 * d1 * (d2 / 2 + 1)`.
+    #[must_use]
+    #[inline]
+    pub fn spectrum_len(&self) -> usize {
+        self.d0 * self.d1 * (self.d2 / 2 + 1)
     }
 
     /// Borrow the 1D complex plan applied along axis 0 (length `d0`).
@@ -805,8 +872,14 @@ impl<F: Float> RfftPlan3D<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn forward(&self, input: &[F]) -> Result<Vec<Complex<F>>, FftError> {
-        let (s0, s1, s2) = self.spectrum_shape();
-        let mut out = vec![Complex::new(F::ZERO, F::ZERO); s0 * s1 * s2];
+        if input.len() != self.len() {
+            return Err(FftError::LengthMismatch {
+                expected: self.len(),
+                actual: input.len(),
+            });
+        }
+
+        let mut out = vec![Complex::new(F::ZERO, F::ZERO); self.spectrum_len()];
         let mut mem = MemBuffer::new(self.forward_scratch_req());
         self.forward_with_stack(input, &mut out, MemStack::new(&mut mem))?;
         Ok(out)
@@ -819,6 +892,13 @@ impl<F: Float> RfftPlan3D<F> {
     /// Returns [`FftError::LengthMismatch`] if `spectrum.len()` does not match
     /// `self.spectrum_shape()`.
     pub fn inverse(&self, spectrum: &[Complex<F>]) -> Result<Vec<F>, FftError> {
+        if spectrum.len() != self.spectrum_len() {
+            return Err(FftError::LengthMismatch {
+                expected: self.spectrum_len(),
+                actual: spectrum.len(),
+            });
+        }
+
         let mut out = vec![F::ZERO; self.d0 * self.d1 * self.d2];
         let mut mem = MemBuffer::new(self.inverse_scratch_req());
         self.inverse_with_stack(spectrum, &mut out, MemStack::new(&mut mem))?;
@@ -832,6 +912,13 @@ impl<F: Float> RfftPlan3D<F> {
     /// Returns [`FftError::LengthMismatch`] if `spectrum.len()` does not match
     /// `self.spectrum_shape()`.
     pub fn inverse_normalized(&self, spectrum: &[Complex<F>]) -> Result<Vec<F>, FftError> {
+        if spectrum.len() != self.spectrum_len() {
+            return Err(FftError::LengthMismatch {
+                expected: self.spectrum_len(),
+                actual: spectrum.len(),
+            });
+        }
+
         let mut out = vec![F::ZERO; self.d0 * self.d1 * self.d2];
         let mut mem = MemBuffer::new(self.inverse_scratch_req());
         self.inverse_normalized_with_stack(spectrum, &mut out, MemStack::new(&mut mem))?;

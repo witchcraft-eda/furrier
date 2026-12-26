@@ -19,9 +19,10 @@ use core::f64::consts::{FRAC_PI_2, LN_2, PI, TAU};
 
 use broomstick_complex::Complex64;
 use broomstick_core::{DoubleDouble, Elementary, Float, One};
+use dyn_stack::{MemBuffer, MemStack, StackReq};
 use furrier_core::{FftWorkspace, RfftPlan};
 
-use crate::SpectralError;
+use crate::{SpectralError, check_stack};
 
 /// Lanczos approximation (`g = 7`, 9-term Godfrey coefficients) for `ln Γ(z)` on `Re(z) >= 0.5`,
 /// extended via Euler reflection to `Re(z) < 0.5`. Accurate to `< 2e-15` in the right half-plane.
@@ -321,14 +322,32 @@ impl FhtPlan {
             .collect()
     }
 
-    /// Forward biased FFTLog transform into `output`: maps `g_j = r_j^{1 - q} f(r_j)` to
-    /// `h_m = k_m^{1 + q} F(k_m)`.
+    /// Minimum `dyn-stack` scratch requirement for [`Self::fht_into_with_stack`] and
+    /// [`Self::ifht_into_with_stack`].
+    #[must_use]
+    pub fn scratch_req(&self) -> StackReq {
+        let spec_req = StackReq::new::<Complex64>(self.rfft.spectrum_len());
+        let fft_req = self
+            .rfft
+            .forward_scratch_req()
+            .or(self.rfft.inverse_scratch_req());
+
+        StackReq::all_of(&[spec_req, fft_req])
+    }
+
+    /// Zero-allocation forward biased FFTLog transform into `output` using caller `MemStack`.
     ///
     /// # Errors
     ///
     /// Returns [`SpectralError::LengthMismatch`] if `input.len() != self.len()` or
-    /// `output.len() != self.len()`, or [`SpectralError::Fft`] on internal FFT error.
-    pub fn fht_into(&self, input: &[f64], output: &mut [f64]) -> Result<(), SpectralError> {
+    /// `output.len() != self.len()`, or [`SpectralError::Fft`] on insufficient scratch or
+    /// internal FFT error.
+    pub fn fht_into_with_stack(
+        &self,
+        input: &[f64],
+        output: &mut [f64],
+        stack: &mut MemStack,
+    ) -> Result<(), SpectralError> {
         if input.len() != self.len {
             return Err(SpectralError::LengthMismatch {
                 expected: self.len,
@@ -343,17 +362,47 @@ impl FhtPlan {
             });
         }
 
-        let mut spec = vec![Complex64::new(0.0, 0.0); self.rfft.spectrum_len()];
-        let mut ws = FftWorkspace::new();
+        check_stack(stack, self.scratch_req())?;
 
-        self.rfft.forward_with(input, &mut spec, &mut ws)?;
+        let (mut spec, rest) =
+            stack.make_with(self.rfft.spectrum_len(), |_| Complex64::new(0.0, 0.0));
+
+        self.rfft.forward_with_stack(input, &mut spec, rest)?;
 
         for (s, &w) in spec.iter_mut().zip(self.kernel_fwd.iter()) {
             *s = s.conj() * w;
         }
 
-        self.rfft.inverse_normalized_with(&spec, output, &mut ws)?;
+        self.rfft
+            .inverse_normalized_with_stack(&spec, output, rest)?;
         Ok(())
+    }
+
+    /// Zero-allocation forward biased FFTLog transform reusing a growable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::fht_into_with_stack`].
+    pub fn fht_into_with(
+        &self,
+        input: &[f64],
+        output: &mut [f64],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), SpectralError> {
+        let stack = workspace.stack_for(self.scratch_req());
+        self.fht_into_with_stack(input, output, stack)
+    }
+
+    /// Forward biased FFTLog transform into `output`: maps `g_j = r_j^{1 - q} f(r_j)` to
+    /// `h_m = k_m^{1 + q} F(k_m)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.len()`, or [`SpectralError::Fft`] on internal FFT error.
+    pub fn fht_into(&self, input: &[f64], output: &mut [f64]) -> Result<(), SpectralError> {
+        let mut mem = MemBuffer::new(self.scratch_req());
+        self.fht_into_with_stack(input, output, MemStack::new(&mut mem))
     }
 
     /// Allocating forward biased FFTLog transform.
@@ -362,9 +411,74 @@ impl FhtPlan {
     ///
     /// See [`Self::fht_into`].
     pub fn fht(&self, input: &[f64]) -> Result<Vec<f64>, SpectralError> {
+        if input.len() != self.len {
+            return Err(SpectralError::LengthMismatch {
+                expected: self.len,
+                actual: input.len(),
+            });
+        }
+
         let mut out = vec![0.0_f64; self.len];
         self.fht_into(input, &mut out)?;
         Ok(out)
+    }
+
+    /// Zero-allocation exact discrete inverse FFTLog transform into `output` using `MemStack`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::LengthMismatch`] if `input.len() != self.len()` or
+    /// `output.len() != self.len()`, or [`SpectralError::Fft`] on insufficient scratch or
+    /// internal FFT error.
+    pub fn ifht_into_with_stack(
+        &self,
+        input: &[f64],
+        output: &mut [f64],
+        stack: &mut MemStack,
+    ) -> Result<(), SpectralError> {
+        if input.len() != self.len {
+            return Err(SpectralError::LengthMismatch {
+                expected: self.len,
+                actual: input.len(),
+            });
+        }
+
+        if output.len() != self.len {
+            return Err(SpectralError::LengthMismatch {
+                expected: self.len,
+                actual: output.len(),
+            });
+        }
+
+        check_stack(stack, self.scratch_req())?;
+
+        let (mut spec, rest) =
+            stack.make_with(self.rfft.spectrum_len(), |_| Complex64::new(0.0, 0.0));
+
+        self.rfft.forward_with_stack(input, &mut spec, rest)?;
+
+        for (s, &inv_w) in spec.iter_mut().zip(self.kernel_inv.iter()) {
+            *s = (*s * inv_w).conj();
+        }
+
+        self.rfft
+            .inverse_normalized_with_stack(&spec, output, rest)?;
+        Ok(())
+    }
+
+    /// Zero-allocation exact discrete inverse FFTLog transform reusing a growable [`FftWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::ifht_into_with_stack`].
+    pub fn ifht_into_with(
+        &self,
+        input: &[f64],
+        output: &mut [f64],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), SpectralError> {
+        let stack = workspace.stack_for(self.scratch_req());
+        self.ifht_into_with_stack(input, output, stack)
     }
 
     /// Exact discrete inverse FFTLog transform into `output` (`ifht(fht(g)) == g` to `< 1e-13`).
@@ -374,31 +488,8 @@ impl FhtPlan {
     /// Returns [`SpectralError::LengthMismatch`] if `input.len() != self.len()` or
     /// `output.len() != self.len()`, or [`SpectralError::Fft`] on internal FFT error.
     pub fn ifht_into(&self, input: &[f64], output: &mut [f64]) -> Result<(), SpectralError> {
-        if input.len() != self.len {
-            return Err(SpectralError::LengthMismatch {
-                expected: self.len,
-                actual: input.len(),
-            });
-        }
-
-        if output.len() != self.len {
-            return Err(SpectralError::LengthMismatch {
-                expected: self.len,
-                actual: output.len(),
-            });
-        }
-
-        let mut spec = vec![Complex64::new(0.0, 0.0); self.rfft.spectrum_len()];
-        let mut ws = FftWorkspace::new();
-
-        self.rfft.forward_with(input, &mut spec, &mut ws)?;
-
-        for (s, &inv_w) in spec.iter_mut().zip(self.kernel_inv.iter()) {
-            *s = (*s * inv_w).conj();
-        }
-
-        self.rfft.inverse_normalized_with(&spec, output, &mut ws)?;
-        Ok(())
+        let mut mem = MemBuffer::new(self.scratch_req());
+        self.ifht_into_with_stack(input, output, MemStack::new(&mut mem))
     }
 
     /// Allocating discrete inverse FFTLog transform.
@@ -407,6 +498,13 @@ impl FhtPlan {
     ///
     /// See [`Self::ifht_into`].
     pub fn ifht(&self, input: &[f64]) -> Result<Vec<f64>, SpectralError> {
+        if input.len() != self.len {
+            return Err(SpectralError::LengthMismatch {
+                expected: self.len,
+                actual: input.len(),
+            });
+        }
+
         let mut out = vec![0.0_f64; self.len];
         self.ifht_into(input, &mut out)?;
         Ok(out)

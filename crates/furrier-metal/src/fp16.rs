@@ -190,13 +190,27 @@ impl fmt::Debug for MetalFftPlanF16 {
 }
 
 impl MetalFftPlanF16 {
-    /// Construct an `FP16` SRAM FFT plan for power-of-two `len` (`2 <= len <= 8192`).
+    /// Construct an `FP16` SRAM FFT plan on the default system Metal GPU for power-of-two `len`
+    /// (`2 <= len <= 8192`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] (`MetalError::Unavailable`) if no Metal GPU is available,
+    /// [`MetalFftError::UnsupportedTransform`] if `len` is not a power of two in `2..=8192`, or
+    /// [`MetalFftError::Metal`] if Metal device / pipeline setup fails.
+    pub fn new(len: usize) -> Result<Self, MetalFftError> {
+        let ctx = MetalContext::global().ok_or(MetalError::Unavailable)?;
+        Self::with_context(ctx, len)
+    }
+
+    /// Construct an `FP16` SRAM FFT plan on an explicit [`MetalContext`] for power-of-two `len`
+    /// (`2 <= len <= 8192`).
     ///
     /// # Errors
     ///
     /// Returns [`MetalFftError::UnsupportedTransform`] if `len` is not a power of two in
     /// `2..=8192`, or [`MetalFftError::Metal`] if Metal device / pipeline setup fails.
-    pub fn new(ctx: &'static MetalContext, len: usize) -> Result<Self, MetalFftError> {
+    pub fn with_context(ctx: &'static MetalContext, len: usize) -> Result<Self, MetalFftError> {
         let (log2_n, radices, num_stages) = decompose_fp16_radices(len)?;
         let kernels = MetalFftKernels::global()?;
         let _ = kernels.fp16()?;
@@ -243,11 +257,11 @@ impl MetalFftPlanF16 {
     /// [`MetalFftError::Metal`] if `data_buf` is too small or belongs to another graph.
     pub fn encode_shared<'b>(
         &'b self,
-        graph: &mut MetalFftGraph<'b>,
         data_buf: impl Into<GraphBuffer<'b>>,
         batch: usize,
         direction: Direction,
         norm: Normalization,
+        graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         let buf = data_buf.into();
         graph.recorder_mut().validate_buffer(buf)?;
@@ -285,10 +299,10 @@ impl MetalFftPlanF16 {
         rec: &mut PassRecorder<'b>,
     ) -> Result<(), MetalFftError> {
         let inverse = u32::from(direction == Direction::Inverse);
-        let scale = match (direction, norm) {
-            (Direction::Inverse, Normalization::Normalized) => (1.0 / (self.len as f64)) as f32,
-            _ => 1.0_f32,
-        };
+        let scale = norm
+            .scale_factor(direction, self.len)
+            .map(|s| s as f32)
+            .unwrap_or(1.0_f32);
 
         let pipe = &self.kernels.fp16_cached().fft_tg_high_radix_f16;
         let shared_bytes = align_up_16(self.len * size_of::<ComplexF16>());
@@ -531,7 +545,7 @@ impl MetalFftPlanF16 {
             encode = |slot, idx, graph| {
                 let start_b = idx * chunk_batch;
                 let cur_b = (total_batches - start_b).min(chunk_batch);
-                self.encode_shared(graph, slot, cur_b, direction, norm)?;
+                self.encode_shared(slot, cur_b, direction, norm, graph)?;
             },
             download = |slot, idx| {
                 let start = idx * elem_chunk;
@@ -577,14 +591,27 @@ impl fmt::Debug for MetalRfftPlanF16 {
 }
 
 impl MetalRfftPlanF16 {
-    /// Construct a fused single-pass `FP16` SRAM RFFT plan for power-of-two `len`
-    /// (`4 <= len <= 16384`).
+    /// Construct a fused single-pass `FP16` SRAM RFFT plan on the default system Metal GPU for
+    /// power-of-two `len` (`4 <= len <= 16384`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] (`MetalError::Unavailable`) if no Metal GPU is available,
+    /// [`MetalFftError::UnsupportedTransform`] if `len` is not a power of two in `4..=16384`, or
+    /// [`MetalFftError::Metal`] if Metal initialization fails.
+    pub fn new(len: usize) -> Result<Self, MetalFftError> {
+        let ctx = MetalContext::global().ok_or(MetalError::Unavailable)?;
+        Self::with_context(ctx, len)
+    }
+
+    /// Construct a fused single-pass `FP16` SRAM RFFT plan on an explicit [`MetalContext`] for
+    /// power-of-two `len` (`4 <= len <= 16384`).
     ///
     /// # Errors
     ///
     /// Returns [`MetalFftError::UnsupportedTransform`] if `len` is not a power of two in
     /// `4..=16384`, or [`MetalFftError::Metal`] if Metal initialization fails.
-    pub fn new(ctx: &'static MetalContext, len: usize) -> Result<Self, MetalFftError> {
+    pub fn with_context(ctx: &'static MetalContext, len: usize) -> Result<Self, MetalFftError> {
         if len < 4 || !len.is_power_of_two() || len > METAL_FP16_MAX_RFFT_LEN {
             return Err(MetalFftError::UnsupportedTransform {
                 message: format!(
@@ -643,10 +670,10 @@ impl MetalRfftPlanF16 {
     /// [`MetalFftError::ExceedsGpuLimit`] if `batch` exceeds 32-bit GPU indexing.
     pub fn encode_forward_shared<'b>(
         &'b self,
-        graph: &mut MetalFftGraph<'b>,
         real_buf: impl Into<GraphBuffer<'b>>,
         spec_buf: impl Into<GraphBuffer<'b>>,
         batch: usize,
+        graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         let rbuf = real_buf.into();
         let sbuf = spec_buf.into();
@@ -686,11 +713,11 @@ impl MetalRfftPlanF16 {
     /// [`MetalFftError::ExceedsGpuLimit`] if `batch` exceeds 32-bit GPU indexing.
     pub fn encode_inverse_shared<'b>(
         &'b self,
-        graph: &mut MetalFftGraph<'b>,
         spec_buf: impl Into<GraphBuffer<'b>>,
         real_buf: impl Into<GraphBuffer<'b>>,
         batch: usize,
         norm: Normalization,
+        graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
         let sbuf = spec_buf.into();
         let rbuf = real_buf.into();
@@ -770,10 +797,10 @@ impl MetalRfftPlanF16 {
         norm: Normalization,
         rec: &mut PassRecorder<'b>,
     ) -> Result<(), MetalFftError> {
-        let scale = match norm {
-            Normalization::Unnormalized => 1.0_f32,
-            Normalization::Normalized => (1.0 / (self.len as f64)) as f32,
-        };
+        let scale = norm
+            .scale_factor(Direction::Inverse, self.len)
+            .map(|s| s as f32)
+            .unwrap_or(1.0_f32);
 
         let pipe = &self.kernels.fp16_cached().irfft_tg_even_f16;
         let shared_bytes = align_up_16(self.half_n * size_of::<ComplexF16>());

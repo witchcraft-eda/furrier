@@ -15,7 +15,7 @@ use broomstick_core::Float;
 use cauldrun_hip::{
     Dim3, HipBuffer, HipContext, HipError, HipFlight, HipPipeline, HipPipelineTelemetry,
 };
-use furrier_core::{FftError, Normalization};
+use furrier_core::{Direction, FftError, Normalization};
 
 use crate::HipFftError;
 use crate::graph::{DispatchTarget, GraphCacheKey, HipCapturedPlan, PlanGraphCache};
@@ -854,10 +854,9 @@ impl<S: HipScalar> HipRfftPlan<S> {
             batch,
             "inverse_device",
         )?;
-        let scale = match norm {
-            Normalization::Unnormalized => 1.0,
-            Normalization::Normalized => 1.0 / (self.len as f64),
-        };
+        let scale = norm
+            .scale_factor(Direction::Inverse, self.len)
+            .unwrap_or(1.0);
         let scratch_ref = scratch.as_deref();
         if !self.uses_fused_lds() && self.len > 1 {
             let key = GraphCacheKey::from_3(
@@ -866,7 +865,7 @@ impl<S: HipScalar> HipRfftPlan<S> {
                 dev_spec.device_addr(),
                 dev_real.device_addr(),
                 scratch_ref.map_or(0, HipBuffer::device_addr),
-                u64::from(matches!(norm, Normalization::Normalized)),
+                crate::graph::norm_tag(norm),
             );
             // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
             if let Some(ms) = unsafe {
@@ -943,10 +942,9 @@ impl<S: HipScalar> HipRfftPlan<S> {
         norm: Normalization,
     ) -> Result<HipCapturedPlan, HipFftError> {
         self.validate_device_io(dev_real, dev_spec, scratch, batch, "capture_inverse_graph")?;
-        let scale = match norm {
-            Normalization::Unnormalized => 1.0,
-            Normalization::Normalized => 1.0 / (self.len as f64),
-        };
+        let scale = norm
+            .scale_factor(Direction::Inverse, self.len)
+            .unwrap_or(1.0);
         HipCapturedPlan::capture(self.ctx, |target| {
             // SAFETY: Caller upholds plan and buffer lifetimes across replays of the returned graph.
             unsafe {
@@ -1291,10 +1289,9 @@ impl<S: HipScalar> HipRfftPlan<S> {
             .checked_mul(self.prec.real_bytes())
             .ok_or(FftError::SizeOverflow)?;
         let scratch_bytes = self.checked_scratch_bytes(batch)?;
-        let scale = match norm {
-            Normalization::Unnormalized => 1.0,
-            Normalization::Normalized => 1.0 / (self.len as f64),
-        };
+        let scale = norm
+            .scale_factor(Direction::Inverse, self.len)
+            .unwrap_or(1.0);
 
         let (flight, pin_in, pin_out, dev_in, dev_out, scratch) =
             ws.acquire_io(in_bytes, out_bytes, in_bytes, out_bytes, scratch_bytes)?;
@@ -1450,6 +1447,22 @@ impl<S: HipScalar> HipRfftPlan<S> {
         ws: &mut HipWorkspace,
     ) -> Result<(), HipFftError> {
         self.inverse_batch_internal(input, output, Normalization::Unnormalized, ws)
+    }
+
+    /// Execute a contiguous batch of inverse IRFFTs with explicit [`Normalization`] using a
+    /// reusable [`HipWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`].
+    pub fn inverse_batch_with_norm(
+        &self,
+        input: &[Complex<S>],
+        output: &mut [S],
+        norm: Normalization,
+        ws: &mut HipWorkspace,
+    ) -> Result<(), HipFftError> {
+        self.inverse_batch_internal(input, output, norm, ws)
     }
 
     /// Execute a contiguous batch of normalized (`1 / N`) inverse IRFFTs using a [`HipWorkspace`].

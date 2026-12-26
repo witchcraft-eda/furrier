@@ -5,6 +5,7 @@
 //! IEEE-1788 outward-rounded arithmetic and exact interval trigonometry to enclose the true
 //! mathematical DFT of every signal contained in the input boxes.
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
@@ -502,106 +503,6 @@ fn mul_twiddle<F: IntervalScalar>(
     z * w
 }
 
-/// Iterative in-place power-of-two certified interval Cooley–Tukey FFT.
-fn interval_fft_pow2<F: IntervalScalar>(buf: &mut [IntervalComplex<F>], direction: Direction) {
-    let n = buf.len();
-    if n <= 1 {
-        return;
-    }
-
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            buf.swap(i, j);
-        }
-    }
-
-    let mut half = 1usize;
-    while half < n {
-        let step = half << 1;
-
-        let tw: Vec<IntervalComplex<F>> = (0..half)
-            .map(|k| interval_twiddle(k as u128, step as u128, direction))
-            .collect();
-
-        for chunk in buf.chunks_exact_mut(step) {
-            for (k, &w) in tw.iter().enumerate() {
-                let u = chunk[k];
-                let v = mul_twiddle(chunk[k + half], w);
-                chunk[k] = u + v;
-                chunk[k + half] = u - v;
-            }
-        }
-
-        half = step;
-    }
-}
-
-/// Direct $O(N^2)$ certified interval DFT for small primes (`N <= 16`).
-fn interval_dft_direct<F: IntervalScalar>(buf: &mut [IntervalComplex<F>], direction: Direction) {
-    let n = buf.len();
-    let src = buf.to_vec();
-    let n128 = n as u128;
-
-    for (k, dst) in buf.iter_mut().enumerate() {
-        let mut acc = IntervalComplex::ZERO;
-        let k128 = k as u128;
-
-        for (j, &x) in src.iter().enumerate() {
-            let w = interval_twiddle(k128 * (j as u128), n128, direction);
-            acc += mul_twiddle(x, w);
-        }
-
-        *dst = acc;
-    }
-}
-
-/// Certified interval Bluestein FFT for prime lengths `N > 16`.
-fn interval_fft_bluestein<F: IntervalScalar>(buf: &mut [IntervalComplex<F>], direction: Direction) {
-    let n = buf.len();
-    let m = (2 * n - 1).next_power_of_two();
-
-    let chirp: Vec<IntervalComplex<F>> = (0..n)
-        .map(|k| interval_bluestein_chirp(k, n, direction))
-        .collect();
-
-    let mut a = vec![IntervalComplex::ZERO; m];
-    for k in 0..n {
-        a[k] = mul_twiddle(buf[k], chirp[k]);
-    }
-
-    let mut b = vec![IntervalComplex::ZERO; m];
-    b[0] = IntervalComplex::ONE;
-    for k in 1..n {
-        let c_conj = chirp[k].conj();
-        b[k] = c_conj;
-        b[m - k] = c_conj;
-    }
-
-    interval_fft_pow2(&mut a, Direction::Forward);
-    interval_fft_pow2(&mut b, Direction::Forward);
-
-    for (ai, &bi) in a.iter_mut().zip(b.iter()) {
-        *ai = *ai * bi;
-    }
-
-    interval_fft_pow2(&mut a, Direction::Inverse);
-
-    let inv_m = Interval::ONE
-        .checked_div(F::from_usize_enclosure(m))
-        .expect("m >= 2");
-
-    for k in 0..n {
-        buf[k] = mul_twiddle(a[k], chirp[k]).scale(inv_m);
-    }
-}
-
 fn smallest_factor(n: usize) -> usize {
     for p in [2usize, 3, 5, 7, 11, 13] {
         if n.is_multiple_of(p) {
@@ -620,54 +521,265 @@ fn smallest_factor(n: usize) -> usize {
     n
 }
 
-fn interval_fft_recursive<F: IntervalScalar>(buf: &mut [IntervalComplex<F>], direction: Direction) {
-    let n = buf.len();
-    if n <= 1 {
-        return;
-    }
+/// Precomputed certified interval FFT kernel tree cached inside [`IntervalFftPlan`] so repeated
+/// calls avoid recomputing interval trigonometric enclosures and Bluestein kernel transforms.
+#[derive(Clone, Debug)]
+enum IntervalKernel<F: IntervalScalar> {
+    Trivial,
+    Pow2 {
+        stages: Vec<Vec<IntervalComplex<F>>>,
+    },
+    Direct {
+        table: Vec<IntervalComplex<F>>,
+    },
+    Bluestein {
+        m: usize,
+        chirp_fwd: Vec<IntervalComplex<F>>,
+        b_hat_fwd: Vec<IntervalComplex<F>>,
+        b_hat_inv: Vec<IntervalComplex<F>>,
+        inv_m: Interval<F>,
+        pow2: Box<IntervalKernel<F>>,
+    },
+    Composite {
+        r: usize,
+        m: usize,
+        twiddles_fwd: Vec<IntervalComplex<F>>,
+        sub_m: Box<IntervalKernel<F>>,
+        sub_r: Box<IntervalKernel<F>>,
+    },
+}
 
-    if n.is_power_of_two() {
-        interval_fft_pow2(buf, direction);
-        return;
-    }
-
-    let r = smallest_factor(n);
-    if r == n {
-        if n <= 16 {
-            interval_dft_direct(buf, direction);
-        } else {
-            interval_fft_bluestein(buf, direction);
+impl<F: IntervalScalar> IntervalKernel<F> {
+    fn build(n: usize) -> Self {
+        if n <= 1 {
+            return Self::Trivial;
         }
-        return;
-    }
 
-    let m = n / r;
-    let mut sub = vec![IntervalComplex::ZERO; m];
-    let mut cols = vec![IntervalComplex::ZERO; n];
+        if n.is_power_of_two() {
+            let mut stages = Vec::new();
+            let mut half = 1usize;
 
-    for q in 0..r {
-        for j in 0..m {
-            sub[j] = buf[j * r + q];
+            while half < n {
+                let step = half << 1;
+                let tw: Vec<IntervalComplex<F>> = (0..half)
+                    .map(|k| interval_twiddle(k as u128, step as u128, Direction::Forward))
+                    .collect();
+                stages.push(tw);
+                half = step;
+            }
+
+            return Self::Pow2 { stages };
         }
 
-        interval_fft_recursive(&mut sub, direction);
+        let r = smallest_factor(n);
+        if r == n {
+            if n <= 16 {
+                let n128 = n as u128;
+                let mut table = Vec::with_capacity(n * n);
+                for k in 0..n {
+                    let k128 = k as u128;
+                    for j in 0..n {
+                        table.push(interval_twiddle(
+                            k128 * (j as u128),
+                            n128,
+                            Direction::Forward,
+                        ));
+                    }
+                }
+                return Self::Direct { table };
+            }
 
-        for k in 0..m {
-            let tw = interval_twiddle((q as u128) * (k as u128), n as u128, direction);
-            cols[q * m + k] = mul_twiddle(sub[k], tw);
+            let m = (2 * n - 1).next_power_of_two();
+            let pow2 = Self::build(m);
+
+            let chirp_fwd: Vec<IntervalComplex<F>> = (0..n)
+                .map(|k| interval_bluestein_chirp(k, n, Direction::Forward))
+                .collect();
+
+            let mut b_hat_fwd = vec![IntervalComplex::ZERO; m];
+            b_hat_fwd[0] = IntervalComplex::ONE;
+            for k in 1..n {
+                let c_conj = chirp_fwd[k].conj();
+                b_hat_fwd[k] = c_conj;
+                b_hat_fwd[m - k] = c_conj;
+            }
+            pow2.execute(&mut b_hat_fwd, Direction::Forward);
+
+            let mut b_hat_inv = vec![IntervalComplex::ZERO; m];
+            b_hat_inv[0] = IntervalComplex::ONE;
+            for k in 1..n {
+                let c_fwd = chirp_fwd[k];
+                b_hat_inv[k] = c_fwd;
+                b_hat_inv[m - k] = c_fwd;
+            }
+            pow2.execute(&mut b_hat_inv, Direction::Forward);
+
+            let inv_m = Interval::ONE
+                .checked_div(F::from_usize_enclosure(m))
+                .expect("m >= 2");
+
+            return Self::Bluestein {
+                m,
+                chirp_fwd,
+                b_hat_fwd,
+                b_hat_inv,
+                inv_m,
+                pow2: Box::new(pow2),
+            };
         }
-    }
 
-    let mut col_tmp = vec![IntervalComplex::ZERO; r];
-    for k in 0..m {
+        let m = n / r;
+        let n128 = n as u128;
+        let mut twiddles_fwd = Vec::with_capacity(n);
         for q in 0..r {
-            col_tmp[q] = cols[q * m + k];
+            let q128 = q as u128;
+            for k in 0..m {
+                twiddles_fwd.push(interval_twiddle(
+                    q128 * (k as u128),
+                    n128,
+                    Direction::Forward,
+                ));
+            }
         }
 
-        interval_fft_recursive(&mut col_tmp, direction);
+        Self::Composite {
+            r,
+            m,
+            twiddles_fwd,
+            sub_m: Box::new(Self::build(m)),
+            sub_r: Box::new(Self::build(r)),
+        }
+    }
 
-        for p in 0..r {
-            buf[p * m + k] = col_tmp[p];
+    fn execute(&self, buf: &mut [IntervalComplex<F>], direction: Direction) {
+        let is_inv = direction == Direction::Inverse;
+
+        match self {
+            Self::Trivial => {}
+            Self::Pow2 { stages } => {
+                let n = buf.len();
+                let mut j = 0usize;
+                for i in 1..n {
+                    let mut bit = n >> 1;
+                    while j & bit != 0 {
+                        j ^= bit;
+                        bit >>= 1;
+                    }
+                    j ^= bit;
+                    if i < j {
+                        buf.swap(i, j);
+                    }
+                }
+
+                for tw in stages {
+                    let half = tw.len();
+                    let step = half << 1;
+
+                    for chunk in buf.chunks_exact_mut(step) {
+                        for (k, &w_fwd) in tw.iter().enumerate() {
+                            let w = if is_inv { w_fwd.conj() } else { w_fwd };
+                            let u = chunk[k];
+                            let v = mul_twiddle(chunk[k + half], w);
+                            chunk[k] = u + v;
+                            chunk[k + half] = u - v;
+                        }
+                    }
+                }
+            }
+            Self::Direct { table } => {
+                let n = buf.len();
+                let src = buf.to_vec();
+
+                for (k, dst) in buf.iter_mut().enumerate() {
+                    let row = &table[k * n..(k + 1) * n];
+                    let mut acc = IntervalComplex::ZERO;
+
+                    for (&x, &w_fwd) in src.iter().zip(row.iter()) {
+                        let w = if is_inv { w_fwd.conj() } else { w_fwd };
+                        acc += mul_twiddle(x, w);
+                    }
+
+                    *dst = acc;
+                }
+            }
+            Self::Bluestein {
+                m,
+                chirp_fwd,
+                b_hat_fwd,
+                b_hat_inv,
+                inv_m,
+                pow2,
+            } => {
+                let n = buf.len();
+                let b_hat = if is_inv { b_hat_inv } else { b_hat_fwd };
+                let mut a = vec![IntervalComplex::ZERO; *m];
+
+                for k in 0..n {
+                    let c = if is_inv {
+                        chirp_fwd[k].conj()
+                    } else {
+                        chirp_fwd[k]
+                    };
+                    a[k] = mul_twiddle(buf[k], c);
+                }
+
+                pow2.execute(&mut a, Direction::Forward);
+
+                for (ai, &bi) in a.iter_mut().zip(b_hat.iter()) {
+                    *ai = *ai * bi;
+                }
+
+                pow2.execute(&mut a, Direction::Inverse);
+
+                for k in 0..n {
+                    let c = if is_inv {
+                        chirp_fwd[k].conj()
+                    } else {
+                        chirp_fwd[k]
+                    };
+                    buf[k] = mul_twiddle(a[k], c).scale(*inv_m);
+                }
+            }
+            Self::Composite {
+                r,
+                m,
+                twiddles_fwd,
+                sub_m,
+                sub_r,
+            } => {
+                let r = *r;
+                let m = *m;
+                let n = r * m;
+                let mut sub = vec![IntervalComplex::ZERO; m];
+                let mut cols = vec![IntervalComplex::ZERO; n];
+
+                for q in 0..r {
+                    for j in 0..m {
+                        sub[j] = buf[j * r + q];
+                    }
+
+                    sub_m.execute(&mut sub, direction);
+
+                    let tw_row = &twiddles_fwd[q * m..(q + 1) * m];
+                    for k in 0..m {
+                        let tw = if is_inv { tw_row[k].conj() } else { tw_row[k] };
+                        cols[q * m + k] = mul_twiddle(sub[k], tw);
+                    }
+                }
+
+                let mut col_tmp = vec![IntervalComplex::ZERO; r];
+                for k in 0..m {
+                    for q in 0..r {
+                        col_tmp[q] = cols[q * m + k];
+                    }
+
+                    sub_r.execute(&mut col_tmp, direction);
+
+                    for p in 0..r {
+                        buf[p * m + k] = col_tmp[p];
+                    }
+                }
+            }
         }
     }
 }
@@ -676,7 +788,8 @@ fn interval_fft_recursive<F: IntervalScalar>(buf: &mut [IntervalComplex<F>], dir
 ///
 /// Generic over [`IntervalScalar`] (`f64` or `f32`). Produces mathematically rigorous complex
 /// interval enclosures [`IntervalComplex`] guaranteed to contain the exact real-number DFT of
-/// every signal inside the input intervals.
+/// every signal contained in the input intervals. All interval trigonometric twiddles and
+/// Bluestein convolution kernels are precomputed at plan construction.
 ///
 /// ```rust
 /// use furrier_core::{Complex64, IntervalFftPlan};
@@ -691,6 +804,8 @@ fn interval_fft_recursive<F: IntervalScalar>(buf: &mut [IntervalComplex<F>], dir
 pub struct IntervalFftPlan<F: IntervalScalar> {
     len: usize,
     inv_len: Interval<F>,
+    inv_sqrt_len: Interval<F>,
+    kernel: IntervalKernel<F>,
 }
 
 impl<F: IntervalScalar> IntervalFftPlan<F> {
@@ -704,11 +819,32 @@ impl<F: IntervalScalar> IntervalFftPlan<F> {
             return Err(FftError::ZeroLength);
         }
 
-        let inv_len = Interval::ONE
-            .checked_div(F::from_usize_enclosure(len))
-            .expect("len >= 1");
+        let len_enc = F::from_usize_enclosure(len);
+        let inv_len = Interval::ONE.checked_div(len_enc).expect("len >= 1");
 
-        Ok(Self { len, inv_len })
+        // Certified outward enclosure of `1 / sqrt(len)` in `f64` -> `F`:
+        // `s_f64 = sqrt(len as f64)` is IEEE-754 within 0.5 ulp, so `[prev_down, next_up]`
+        // strictly encloses `sqrt(len)` for exact `len <= 2^53`; widen by 1 ulp on `len` too.
+        let s = broomstick_core::Elementary::sqrt(len as f64);
+        let s_lo = if s > 0.0 {
+            f64::from_bits(s.to_bits().saturating_sub(2))
+        } else {
+            0.0
+        };
+        let s_hi = f64::from_bits(s.to_bits().saturating_add(2));
+        let sqrt_enc = F::from_f64_enclosure(
+            Interval::from_bounds(s_lo.max(1.0), s_hi.max(1.0)).expect("ordered finite bounds"),
+        );
+        let inv_sqrt_len = Interval::ONE.checked_div(sqrt_enc).expect("sqrt >= 1");
+
+        let kernel = IntervalKernel::build(len);
+
+        Ok(Self {
+            len,
+            inv_len,
+            inv_sqrt_len,
+            kernel,
+        })
     }
 
     /// Transform length `N`.
@@ -743,15 +879,53 @@ impl<F: IntervalScalar> IntervalFftPlan<F> {
             });
         }
 
-        interval_fft_recursive(data, direction);
+        self.kernel.execute(data, direction);
 
-        if direction == Direction::Inverse && normalization == Normalization::Normalized {
-            for z in data.iter_mut() {
-                *z = z.scale(self.inv_len);
+        match (direction, normalization) {
+            (Direction::Inverse, Normalization::Normalized) => {
+                for z in data.iter_mut() {
+                    *z = z.scale(self.inv_len);
+                }
             }
+            (_, Normalization::Ortho) => {
+                for z in data.iter_mut() {
+                    *z = z.scale(self.inv_sqrt_len);
+                }
+            }
+            _ => {}
         }
 
         Ok(())
+    }
+
+    /// Execute an in-place forward certified Interval FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
+    pub fn forward_in_place(&self, data: &mut [IntervalComplex<F>]) -> Result<(), FftError> {
+        self.process_in_place(data, Direction::Forward, Normalization::Unnormalized)
+    }
+
+    /// Execute an in-place unnormalized inverse certified Interval FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
+    pub fn inverse_in_place(&self, data: &mut [IntervalComplex<F>]) -> Result<(), FftError> {
+        self.process_in_place(data, Direction::Inverse, Normalization::Unnormalized)
+    }
+
+    /// Execute an in-place `1 / N`-normalized inverse certified Interval FFT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
+    pub fn inverse_normalized_in_place(
+        &self,
+        data: &mut [IntervalComplex<F>],
+    ) -> Result<(), FftError> {
+        self.process_in_place(data, Direction::Inverse, Normalization::Normalized)
     }
 
     /// Allocating forward certified Interval FFT over complex interval inputs.
@@ -763,8 +937,15 @@ impl<F: IntervalScalar> IntervalFftPlan<F> {
         &self,
         input: &[IntervalComplex<F>],
     ) -> Result<Vec<IntervalComplex<F>>, FftError> {
+        if input.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: input.len(),
+            });
+        }
+
         let mut out = input.to_vec();
-        self.process_in_place(&mut out, Direction::Forward, Normalization::Unnormalized)?;
+        self.forward_in_place(&mut out)?;
         Ok(out)
     }
 
@@ -777,8 +958,15 @@ impl<F: IntervalScalar> IntervalFftPlan<F> {
         &self,
         input: &[IntervalComplex<F>],
     ) -> Result<Vec<IntervalComplex<F>>, FftError> {
+        if input.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: input.len(),
+            });
+        }
+
         let mut out = input.to_vec();
-        self.process_in_place(&mut out, Direction::Inverse, Normalization::Unnormalized)?;
+        self.inverse_in_place(&mut out)?;
         Ok(out)
     }
 
@@ -791,8 +979,15 @@ impl<F: IntervalScalar> IntervalFftPlan<F> {
         &self,
         input: &[IntervalComplex<F>],
     ) -> Result<Vec<IntervalComplex<F>>, FftError> {
+        if input.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: input.len(),
+            });
+        }
+
         let mut out = input.to_vec();
-        self.process_in_place(&mut out, Direction::Inverse, Normalization::Normalized)?;
+        self.inverse_normalized_in_place(&mut out)?;
         Ok(out)
     }
 

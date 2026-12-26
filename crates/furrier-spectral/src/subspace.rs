@@ -886,41 +886,79 @@ fn resolve_subspace_dim(
 }
 
 /// Build the `m x m` forward–backward smoothed Hermitian covariance matrix
-/// `R_fb = 0.5 * (R_f + J R_f^* J)` stored row-major.
+/// `R_fb = 0.5 * (R_f + J R_f^* J)` stored row-major in `O(m * n)` time using shift-invariance
+/// along every diagonal with ~106-bit `DoubleDouble` compensated updates so extreme dynamic-range
+/// spikes never suffer subtractive cancellation.
 fn forward_backward_covariance(signal: &[Complex64], m: usize) -> Vec<Complex64> {
+    use broomstick_core::DoubleDouble;
+
+    #[inline]
+    fn dd_add_prod(acc: DoubleDouble, a: f64, b: f64) -> DoubleDouble {
+        acc + DoubleDouble::new(a, 0.0) * DoubleDouble::new(b, 0.0)
+    }
+
     let n = signal.len();
     let num_snapshots = n - m + 1;
     let inv_l = 1.0 / (num_snapshots as f64);
 
     let mut rf = vec![Complex64::ZERO; m * m];
 
-    for i in 0..m {
-        for j in i..m {
-            let mut re_acc = Accumulator::<f64, Neumaier>::new();
-            let mut im_acc = Accumulator::<f64, Neumaier>::new();
+    for lag in 0..m {
+        // Compute top-of-diagonal entry `R_f[0, lag] = (1/L) sum_{t=0}^{L-1} x[t] * conj(x[t + lag])`.
+        let mut re_sum = DoubleDouble::new(0.0, 0.0);
+        let mut im_sum = DoubleDouble::new(0.0, 0.0);
 
-            for t in 0..num_snapshots {
-                let a = signal[t + i];
-                let b = signal[t + j];
+        for t in 0..num_snapshots {
+            let a = signal[t];
+            let b = signal[t + lag];
+            re_sum = dd_add_prod(re_sum, a.re, b.re);
+            re_sum = dd_add_prod(re_sum, a.im, b.im);
 
-                // a * conj(b) = (a.re*b.re + a.im*b.im) + i*(a.im*b.re - a.re*b.im)
-                re_acc.add_product(a.re, b.re);
-                re_acc.add_product(a.im, b.im);
+            if lag != 0 {
+                im_sum = dd_add_prod(im_sum, a.im, b.re);
+                im_sum = dd_add_prod(im_sum, -a.re, b.im);
+            }
+        }
 
-                if i != j {
-                    im_acc.add_product(a.im, b.re);
-                    im_acc.add_product(-a.re, b.im);
-                }
+        let entry0 = if lag == 0 {
+            Complex64::new(re_sum.rounded() * inv_l, 0.0)
+        } else {
+            Complex64::new(re_sum.rounded() * inv_l, im_sum.rounded() * inv_l)
+        };
+        rf[lag] = entry0;
+        if lag != 0 {
+            rf[lag * m] = entry0.conj();
+        }
+
+        // Shift down the diagonal `(i, i + lag)` in `O(1)` per entry:
+        // `S(i) = S(i - 1) - x[i - 1] * conj(x[i - 1 + lag]) + x[i - 1 + L] * conj(x[i - 1 + L + lag])`.
+        for i in 1..(m - lag) {
+            let j = i + lag;
+            let old_a = signal[i - 1];
+            let old_b = signal[j - 1];
+            let new_a = signal[i - 1 + num_snapshots];
+            let new_b = signal[j - 1 + num_snapshots];
+
+            re_sum = dd_add_prod(re_sum, -old_a.re, old_b.re);
+            re_sum = dd_add_prod(re_sum, -old_a.im, old_b.im);
+            re_sum = dd_add_prod(re_sum, new_a.re, new_b.re);
+            re_sum = dd_add_prod(re_sum, new_a.im, new_b.im);
+
+            if lag != 0 {
+                im_sum = dd_add_prod(im_sum, -old_a.im, old_b.re);
+                im_sum = dd_add_prod(im_sum, old_a.re, old_b.im);
+                im_sum = dd_add_prod(im_sum, new_a.im, new_b.re);
+                im_sum = dd_add_prod(im_sum, -new_a.re, new_b.im);
             }
 
-            let entry = if i == j {
-                Complex64::new(re_acc.total() * inv_l, 0.0)
+            let entry = if lag == 0 {
+                Complex64::new(re_sum.rounded() * inv_l, 0.0)
             } else {
-                Complex64::new(re_acc.total() * inv_l, im_acc.total() * inv_l)
+                Complex64::new(re_sum.rounded() * inv_l, im_sum.rounded() * inv_l)
             };
 
             rf[i * m + j] = entry;
-            if i != j {
+            if lag != 0 {
                 rf[j * m + i] = entry.conj();
             }
         }

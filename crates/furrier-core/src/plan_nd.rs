@@ -121,6 +121,73 @@ impl<F: Float> FftPlanNd<F> {
         Self::new_axes(shape, &axes)
     }
 
+    /// Construct a full N-dimensional complex FFT plan consulting a host-calibrated
+    /// [`crate::FftWisdom`] table (works in `no_std + alloc`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if `shape` is empty or contains a zero dimension, or
+    /// [`FftError::SizeOverflow`] if the element count overflows `usize`.
+    pub fn with_wisdom(shape: &[usize], wisdom: &crate::FftWisdom) -> Result<Self, FftError> {
+        let axes: Vec<usize> = (0..shape.len()).collect();
+        Self::new_axes_with_wisdom(shape, &axes, wisdom)
+    }
+
+    /// Construct an axis-selective N-dimensional complex FFT plan consulting `wisdom`.
+    ///
+    /// # Errors
+    ///
+    /// - [`FftError::ZeroLength`] if `shape` is empty or contains a zero dimension.
+    /// - [`FftError::SizeOverflow`] if `shape` overflows `usize`.
+    /// - [`FftError::InvalidParameter`] if any axis is `>= shape.len()` or duplicated.
+    pub fn new_axes_with_wisdom(
+        shape: &[usize],
+        axes: &[usize],
+        wisdom: &crate::FftWisdom,
+    ) -> Result<Self, FftError> {
+        let total_len = checked_shape_len(shape)?;
+        let rank = shape.len();
+
+        let mut seen = vec![false; rank];
+        for &ax in axes {
+            if ax >= rank {
+                return Err(FftError::InvalidParameter {
+                    message: format!("FFT axis {ax} is out of bounds for rank {rank}"),
+                });
+            }
+
+            if seen[ax] {
+                return Err(FftError::InvalidParameter {
+                    message: format!("duplicate FFT axis {ax}"),
+                });
+            }
+
+            seen[ax] = true;
+        }
+
+        let mut ordered_axes = axes.to_vec();
+        ordered_axes.sort_unstable_by(|a, b| b.cmp(a));
+
+        let mut transform_len = 1usize;
+        let mut axis_plans = Vec::with_capacity(ordered_axes.len());
+
+        for &ax in &ordered_axes {
+            let dim = shape[ax];
+            transform_len = transform_len
+                .checked_mul(dim)
+                .ok_or(FftError::SizeOverflow)?;
+            axis_plans.push(FftPlan::with_wisdom(dim, wisdom)?);
+        }
+
+        Ok(Self {
+            shape: shape.to_vec(),
+            axes: ordered_axes,
+            total_len,
+            transform_len,
+            axis_plans,
+        })
+    }
+
     /// Construct an axis-selective N-dimensional complex FFT plan transforming only `axes`
     /// of a row-major tensor with dimensions `shape`.
     ///
@@ -447,6 +514,13 @@ impl<F: Float> FftPlanNd<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn forward(&self, input: &[Complex<F>]) -> Result<Vec<Complex<F>>, FftError> {
+        if input.len() != self.len() {
+            return Err(FftError::LengthMismatch {
+                expected: self.len(),
+                actual: input.len(),
+            });
+        }
+
         let mut out = input.to_vec();
         self.forward_in_place(&mut out)?;
         Ok(out)
@@ -458,6 +532,13 @@ impl<F: Float> FftPlanNd<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn inverse(&self, input: &[Complex<F>]) -> Result<Vec<Complex<F>>, FftError> {
+        if input.len() != self.len() {
+            return Err(FftError::LengthMismatch {
+                expected: self.len(),
+                actual: input.len(),
+            });
+        }
+
         let mut out = input.to_vec();
         self.inverse_in_place(&mut out)?;
         Ok(out)
@@ -469,6 +550,13 @@ impl<F: Float> FftPlanNd<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn inverse_normalized(&self, input: &[Complex<F>]) -> Result<Vec<Complex<F>>, FftError> {
+        if input.len() != self.len() {
+            return Err(FftError::LengthMismatch {
+                expected: self.len(),
+                actual: input.len(),
+            });
+        }
+
         let mut out = input.to_vec();
         self.inverse_normalized_in_place(&mut out)?;
         Ok(out)
@@ -535,6 +623,39 @@ impl<F: Float> RfftPlanNd<F> {
         })
     }
 
+    /// Construct an N-dimensional real FFT plan consulting a host-calibrated [`crate::FftWisdom`]
+    /// table (works in `no_std + alloc`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if `shape` is empty or contains a zero dimension, or
+    /// [`FftError::SizeOverflow`] if the element count overflows `usize`.
+    pub fn with_wisdom(shape: &[usize], wisdom: &crate::FftWisdom) -> Result<Self, FftError> {
+        let input_len = checked_shape_len(shape)?;
+        let rank = shape.len();
+
+        let last_dim = shape[rank - 1];
+        let last_rfft = RfftPlan::with_wisdom(last_dim, wisdom)?;
+
+        let mut spectrum_shape = shape.to_vec();
+        spectrum_shape[rank - 1] = last_rfft.spectrum_len();
+        let spectrum_len = checked_shape_len(&spectrum_shape)?;
+
+        let mut outer_plans = Vec::with_capacity(rank - 1);
+        for &dim in &shape[..rank - 1] {
+            outer_plans.push(FftPlan::with_wisdom(dim, wisdom)?);
+        }
+
+        Ok(Self {
+            shape: shape.to_vec(),
+            spectrum_shape,
+            input_len,
+            spectrum_len,
+            last_rfft,
+            outer_plans,
+        })
+    }
+
     /// Real-domain tensor dimensions `[d_0, ..., d_{R-1}]`.
     #[must_use]
     #[inline]
@@ -554,6 +675,20 @@ impl<F: Float> RfftPlanNd<F> {
     #[inline]
     pub fn rank(&self) -> usize {
         self.shape.len()
+    }
+
+    /// Total real input/output element count `prod(shape)` (alias for [`Self::input_len`]).
+    #[must_use]
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.input_len
+    }
+
+    /// Always `false` for valid plans.
+    #[must_use]
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.input_len == 0
     }
 
     /// Total real input/output element count `prod(shape)`.
@@ -723,6 +858,16 @@ impl<F: Float> RfftPlanNd<F> {
                 Normalization::Normalized => self
                     .last_rfft
                     .inverse_normalized_with_stack(spectrum, output, stack),
+                Normalization::Ortho => {
+                    self.last_rfft.inverse_with_stack(spectrum, output, stack)?;
+                    if let Some(s) = norm.scale_factor(Direction::Inverse, self.input_len) {
+                        let sf = F::from_f64(s);
+                        for v in output.iter_mut() {
+                            *v *= sf;
+                        }
+                    }
+                    Ok(())
+                }
             };
         }
 
@@ -747,10 +892,9 @@ impl<F: Float> RfftPlanNd<F> {
 
         let last_in = self.last_rfft.spectrum_len();
         let last_out = self.last_rfft.len();
-        let scale = match norm {
-            Normalization::Unnormalized => None,
-            Normalization::Normalized => Some(F::from_f64(1.0 / (self.input_len as f64))),
-        };
+        let scale = norm
+            .scale_factor(Direction::Inverse, self.input_len)
+            .map(F::from_f64);
 
         for (spec_row, out_row) in work
             .chunks_exact(last_in)
@@ -853,6 +997,13 @@ impl<F: Float> RfftPlanNd<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `input.len() != self.input_len()`.
     pub fn forward(&self, input: &[F]) -> Result<Vec<Complex<F>>, FftError> {
+        if input.len() != self.input_len {
+            return Err(FftError::LengthMismatch {
+                expected: self.input_len,
+                actual: input.len(),
+            });
+        }
+
         let mut out = vec![Complex::new(F::ZERO, F::ZERO); self.spectrum_len];
         let mut mem = MemBuffer::new(self.forward_scratch_req());
         self.forward_with_stack(input, &mut out, MemStack::new(&mut mem))?;
@@ -865,6 +1016,13 @@ impl<F: Float> RfftPlanNd<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `spectrum.len() != self.spectrum_len()`.
     pub fn inverse(&self, spectrum: &[Complex<F>]) -> Result<Vec<F>, FftError> {
+        if spectrum.len() != self.spectrum_len {
+            return Err(FftError::LengthMismatch {
+                expected: self.spectrum_len,
+                actual: spectrum.len(),
+            });
+        }
+
         let mut out = vec![F::ZERO; self.input_len];
         let mut mem = MemBuffer::new(self.inverse_scratch_req());
         self.inverse_with_stack(spectrum, &mut out, MemStack::new(&mut mem))?;
@@ -877,6 +1035,13 @@ impl<F: Float> RfftPlanNd<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `spectrum.len() != self.spectrum_len()`.
     pub fn inverse_normalized(&self, spectrum: &[Complex<F>]) -> Result<Vec<F>, FftError> {
+        if spectrum.len() != self.spectrum_len {
+            return Err(FftError::LengthMismatch {
+                expected: self.spectrum_len,
+                actual: spectrum.len(),
+            });
+        }
+
         let mut out = vec![F::ZERO; self.input_len];
         let mut mem = MemBuffer::new(self.inverse_scratch_req());
         self.inverse_normalized_with_stack(spectrum, &mut out, MemStack::new(&mut mem))?;

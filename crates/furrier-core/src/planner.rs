@@ -372,8 +372,96 @@ impl<F: Float> Default for Planner<F> {
     }
 }
 
+/// Composable builder for [`Planner`] allowing simultaneous configuration of entry/byte limits,
+/// pre-seeded [`FftWisdom`], and default [`PlanEffort`].
+#[cfg(feature = "std")]
+#[derive(Clone, Debug)]
+pub struct PlannerBuilder {
+    max_entries: usize,
+    max_bytes: usize,
+    wisdom: FftWisdom,
+    default_effort: PlanEffort,
+}
+
+#[cfg(feature = "std")]
+impl Default for PlannerBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "std")]
+impl PlannerBuilder {
+    /// Start a builder with default cache limits (256 plans and 64 MiB per family), empty wisdom,
+    /// and [`PlanEffort::Estimate`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            max_entries: DEFAULT_MAX_CACHED_PLANS,
+            max_bytes: DEFAULT_MAX_CACHED_BYTES,
+            wisdom: FftWisdom::new(),
+            default_effort: PlanEffort::Estimate,
+        }
+    }
+
+    /// Set the maximum number of cached plans per transform family.
+    #[must_use]
+    #[inline]
+    pub const fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.max_entries = max_entries;
+        self
+    }
+
+    /// Set the maximum byte budget per transform family.
+    #[must_use]
+    #[inline]
+    pub const fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Set both entry count and byte budget ceilings per transform family.
+    #[must_use]
+    #[inline]
+    pub const fn with_limits(mut self, max_entries: usize, max_bytes: usize) -> Self {
+        self.max_entries = max_entries;
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Pre-seed the planner with a host-calibrated [`FftWisdom`] table.
+    #[must_use]
+    pub fn with_wisdom(mut self, wisdom: FftWisdom) -> Self {
+        self.wisdom = wisdom;
+        self
+    }
+
+    /// Set the default [`PlanEffort`] used when building uncached 1D plans.
+    #[must_use]
+    #[inline]
+    pub const fn with_effort(mut self, effort: PlanEffort) -> Self {
+        self.default_effort = effort;
+        self
+    }
+
+    /// Construct the configured [`Planner<F>`].
+    #[must_use]
+    pub fn build<F: Float>(self) -> Planner<F> {
+        let mut planner = Planner::with_limits(self.max_entries, self.max_bytes);
+        *planner.wisdom.write().unwrap_or_else(|e| e.into_inner()) = self.wisdom;
+        planner.default_effort = self.default_effort;
+        planner
+    }
+}
+
 #[cfg(feature = "std")]
 impl<F: Float> Planner<F> {
+    /// Return a composable [`PlannerBuilder`] to combine cache limits, wisdom, and effort.
+    #[must_use]
+    pub fn builder() -> PlannerBuilder {
+        PlannerBuilder::new()
+    }
+
     /// Create a unified planner with default cache limits (256 plans and 64 MiB per family).
     #[must_use]
     pub fn new() -> Self {

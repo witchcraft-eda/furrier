@@ -10,9 +10,9 @@ use furrier_spectral::__internal::{
     transform_real_segment_into,
 };
 use furrier_spectral::{
-    CoherenceReport, ConvolveMode, CsdReport, PsdReport, RealTorusPlan, RealTorusPlanNd,
-    SampleChunkSource, SpectralError, SpectrumScaling, SpectrumSides, StftPlan, StftReport,
-    TransferFunctionReport, WelchPlan,
+    ApftPlan, CoherenceReport, ConvolveMode, CsdReport, FrfPlan, FrfReport, PsdReport,
+    RealTorusPlan, RealTorusPlanNd, SampleChunkSource, SpectralError, SpectrumScaling,
+    SpectrumSides, StftPlan, StftReport, TransferFunctionReport, WelchPlan,
 };
 
 use crate::grid2d::{
@@ -1678,4 +1678,165 @@ pub fn par_convolve_fft_2d<F: Float>(
     }
 
     Ok((out, (out_r, out_c)))
+}
+
+/// Parallel Frequency Response Function (`H1`, `H2`, `Hv`, coherence, and Bendat–Piersol CIs)
+/// backed by lock-free SoA cross-Welch segment accumulation across `scheduler`.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Spectral`] on mismatched lengths or invalid sample rate, or
+/// [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
+pub fn par_frf<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &FrfPlan<F>,
+    x: &[F],
+    y: &[F],
+    sample_rate_hz: F,
+    dispatch_opts: DispatchOptions,
+) -> Result<FrfReport<F>, ParallelFftError> {
+    check_cancelled(&dispatch_opts)?;
+
+    let welch = plan.welch_plan();
+    let opts = welch.options();
+    let n = opts.segment_len;
+    let step = n.saturating_sub(opts.overlap).max(1);
+    let n_segments = x.len().saturating_sub(opts.overlap) / step;
+
+    if n_segments <= 2 || n_segments.saturating_mul(welch.nfft()) < PAR_SPECTRAL_WORK_THRESHOLD {
+        return Ok(plan.estimate(x, y, sample_rate_hz)?);
+    }
+
+    let (pxx, pyy, pxy, segs) =
+        par_accumulate_cross(scheduler, welch, x, y, sample_rate_hz, true, dispatch_opts)?;
+
+    Ok(plan.finish_report_from_scaled_cross(sample_rate_hz, &pxx, &pyy, &pxy, segs))
+}
+
+/// Parallel batched Almost-Periodic Fourier Transform synthesis (`specs -> samples_out`)
+/// distributing independent HB waveforms across `scheduler`.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Spectral`] on slice length mismatch or
+/// [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
+pub fn par_apft_freq_to_time_batch<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &ApftPlan,
+    specs: &[Complex<F>],
+    samples_out: &mut [F],
+    dispatch_opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    let h = plan.num_tones();
+    let ns = plan.num_samples();
+
+    if !specs.len().is_multiple_of(h) {
+        return Err(SpectralError::LengthMismatch {
+            expected: (specs.len() / h + 1) * h,
+            actual: specs.len(),
+        }
+        .into());
+    }
+
+    let batch = specs.len() / h;
+    let expected_out = batch.checked_mul(ns).ok_or(FftError::SizeOverflow)?;
+
+    if samples_out.len() != expected_out {
+        return Err(SpectralError::LengthMismatch {
+            expected: expected_out,
+            actual: samples_out.len(),
+        }
+        .into());
+    }
+
+    if batch == 0 {
+        return Ok(());
+    }
+
+    check_cancelled(&dispatch_opts)?;
+
+    let work = batch
+        .saturating_mul(ns)
+        .saturating_mul(plan.num_real_coeffs());
+    if batch <= 1 || work < PAR_SPECTRAL_WORK_THRESHOLD {
+        let mut ws = FftWorkspace::new();
+        plan.freq_to_time_batch_with(specs, samples_out, &mut ws)?;
+        return Ok(());
+    }
+
+    let req = plan.scratch_req();
+    scheduler
+        .dispatch(dispatch_opts)
+        .scratch(req)
+        .for_each_chunks_mut(samples_out, ns, |b, out_lane, ctx| {
+            let in_lane = &specs[b * h..(b + 1) * h];
+            plan.freq_to_time_with_stack(in_lane, out_lane, ctx.stack)
+                .expect("validated APFT batch lane lengths and scratch");
+        })?;
+
+    Ok(())
+}
+
+/// Parallel batched Almost-Periodic Fourier Transform analysis (`samples -> specs_out`)
+/// distributing independent HB waveforms across `scheduler`.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Spectral`] on slice length mismatch or
+/// [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
+pub fn par_apft_time_to_freq_batch<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &ApftPlan,
+    samples: &[F],
+    specs_out: &mut [Complex<F>],
+    dispatch_opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    let h = plan.num_tones();
+    let ns = plan.num_samples();
+
+    if !samples.len().is_multiple_of(ns) {
+        return Err(SpectralError::LengthMismatch {
+            expected: (samples.len() / ns + 1) * ns,
+            actual: samples.len(),
+        }
+        .into());
+    }
+
+    let batch = samples.len() / ns;
+    let expected_out = batch.checked_mul(h).ok_or(FftError::SizeOverflow)?;
+
+    if specs_out.len() != expected_out {
+        return Err(SpectralError::LengthMismatch {
+            expected: expected_out,
+            actual: specs_out.len(),
+        }
+        .into());
+    }
+
+    if batch == 0 {
+        return Ok(());
+    }
+
+    check_cancelled(&dispatch_opts)?;
+
+    let work = batch
+        .saturating_mul(ns)
+        .saturating_mul(plan.num_real_coeffs());
+    if batch <= 1 || work < PAR_SPECTRAL_WORK_THRESHOLD {
+        let mut ws = FftWorkspace::new();
+        plan.time_to_freq_batch_with(samples, specs_out, &mut ws)?;
+        return Ok(());
+    }
+
+    let req = plan.scratch_req();
+    scheduler
+        .dispatch(dispatch_opts)
+        .scratch(req)
+        .for_each_chunks_mut(specs_out, h, |b, out_lane, ctx| {
+            let in_lane = &samples[b * ns..(b + 1) * ns];
+            plan.time_to_freq_with_stack(in_lane, out_lane, ctx.stack)
+                .expect("validated APFT batch lane lengths and scratch");
+        })?;
+
+    Ok(())
 }

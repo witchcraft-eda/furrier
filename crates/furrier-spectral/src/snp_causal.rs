@@ -14,7 +14,7 @@ use core::f64::consts::{PI, TAU};
 
 use broomstick_complex::Complex64;
 use broomstick_core::{Elementary, Float};
-use furrier_core::{RfftPlan, next_fast_len};
+use furrier_core::{Direction, FftWorkspace, NufftOptions, NufftPlan1D, RfftPlan, next_fast_len};
 
 use crate::SpectralError;
 use crate::cepstrum::minimum_phase_from_magnitude;
@@ -356,7 +356,9 @@ pub fn extract_causal_impulse(
     }
 
     let rfft = RfftPlan::<f64>::new(n_fft)?;
-    let mut h_buf = rfft.inverse_normalized(&spec)?;
+    let mut ws = FftWorkspace::new();
+    let mut h_buf = vec![0.0_f64; n_fft];
+    rfft.inverse_normalized_with(&spec, &mut h_buf, &mut ws)?;
 
     // Measure raw pre-cursor energy fraction on negative time indices `n_fft/2 .. n_fft`.
     let total_raw_energy: f64 = h_buf.iter().map(|&v| v * v).sum();
@@ -367,8 +369,11 @@ pub fn extract_causal_impulse(
         0.0
     };
 
+    let mut cur_spec = vec![Complex64::ZERO; rfft.spectrum_len()];
+
     // Enforce Kramers–Kronig causal time support (`h[n] = 0` for `n < 0` and `n >= imp_len`) and
-    // passive frequency bound (`|H(f)| <= 1`) via alternating convex projection (POCS).
+    // passive frequency bound (`|H(f)| <= 1`) via alternating convex projection (POCS),
+    // reusing `ws` and `cur_spec` with zero per-iteration heap allocations.
     if opts.enforce_causality {
         h_buf[imp_len..].fill(0.0);
 
@@ -376,7 +381,7 @@ pub fn extract_causal_impulse(
             let max_iters = opts.max_projection_iters.max(1);
 
             for _ in 0..max_iters {
-                let mut cur_spec = rfft.forward(&h_buf)?;
+                rfft.forward_with(&h_buf, &mut cur_spec, &mut ws)?;
                 let mut violated = false;
 
                 for z in &mut cur_spec {
@@ -393,7 +398,7 @@ pub fn extract_causal_impulse(
                     break;
                 }
 
-                h_buf = rfft.inverse_normalized(&cur_spec)?;
+                rfft.inverse_normalized_with(&cur_spec, &mut h_buf, &mut ws)?;
                 h_buf[imp_len..].fill(0.0);
             }
         }
@@ -401,8 +406,8 @@ pub fn extract_causal_impulse(
 
     // Final exact passivity safety check on a 4x zero-padded FFT grid; if tiny causal-truncation
     // overshoot remains, apply uniform scalar normalization preserving exact causality & phase.
-    let mut final_spec = rfft.forward(&h_buf)?;
-    let mut max_output_magnitude = final_spec
+    rfft.forward_with(&h_buf, &mut cur_spec, &mut ws)?;
+    let mut max_output_magnitude = cur_spec
         .iter()
         .map(|z| Float::hypot(z.re, z.im))
         .fold(0.0_f64, f64::max);
@@ -412,32 +417,62 @@ pub fn extract_causal_impulse(
         for v in &mut h_buf[..imp_len] {
             *v *= scale;
         }
-        final_spec = rfft.forward(&h_buf)?;
-        max_output_magnitude = final_spec
+        rfft.forward_with(&h_buf, &mut cur_spec, &mut ws)?;
+        max_output_magnitude = cur_spec
             .iter()
             .map(|z| Float::hypot(z.re, z.im))
             .fold(0.0_f64, f64::max);
     }
 
     // Evaluate in-band relative L2 accuracy against the passivized input S-parameters at the
-    // exact measured frequencies via direct DTFT evaluation of the finite impulse `h[0..imp_len]`.
+    // exact measured frequencies. Uses O((M + imp_len) log imp_len) NUFFT Type-2 evaluation when
+    // `M * imp_len > 4096` and direct DTFT for tiny grids.
     let impulse = h_buf[..imp_len].to_vec();
     let mut err2 = 0.0_f64;
     let mut ref2 = 0.0_f64;
 
-    for (&f, (&z_in, &m_clamped)) in freqs_hz.iter().zip(s_param.iter().zip(in_mag.iter())) {
-        let m_in = Float::hypot(z_in.re, z_in.im);
-        let z_ref = if opts.enforce_passivity && m_in > 1.0 {
-            Complex64::new(z_in.re * (m_clamped / m_in), z_in.im * (m_clamped / m_in))
-        } else {
-            z_in
-        };
+    if freqs_hz.len().saturating_mul(imp_len) > 4096 {
+        let nufft = NufftPlan1D::<f64>::new(imp_len, NufftOptions::new(1e-12))?;
+        let x: Vec<f64> = freqs_hz.iter().map(|&f| TAU * f / fs).collect();
+        let modes: Vec<Complex64> = impulse.iter().map(|&h| Complex64::new(h, 0.0)).collect();
+        let mut eval = vec![Complex64::ZERO; freqs_hz.len()];
+        nufft.type2_with(&x, &modes, &mut eval, Direction::Forward, &mut ws)?;
 
-        let z_got = eval_dtft_at(&impulse, f, fs);
-        let dr = z_got.re - z_ref.re;
-        let di = z_got.im - z_ref.im;
-        err2 += dr * dr + di * di;
-        ref2 += z_ref.re * z_ref.re + z_ref.im * z_ref.im;
+        let center = (imp_len / 2) as f64;
+        for ((&xm, &u), (&z_in, &m_clamped)) in x
+            .iter()
+            .zip(eval.iter())
+            .zip(s_param.iter().zip(in_mag.iter()))
+        {
+            let m_in = Float::hypot(z_in.re, z_in.im);
+            let z_ref = if opts.enforce_passivity && m_in > 1.0 {
+                Complex64::new(z_in.re * (m_clamped / m_in), z_in.im * (m_clamped / m_in))
+            } else {
+                z_in
+            };
+
+            let (s, c) = Elementary::sin_cos(-center * xm);
+            let z_got = u * Complex64::new(c, s);
+            let dr = z_got.re - z_ref.re;
+            let di = z_got.im - z_ref.im;
+            err2 += dr * dr + di * di;
+            ref2 += z_ref.re * z_ref.re + z_ref.im * z_ref.im;
+        }
+    } else {
+        for (&f, (&z_in, &m_clamped)) in freqs_hz.iter().zip(s_param.iter().zip(in_mag.iter())) {
+            let m_in = Float::hypot(z_in.re, z_in.im);
+            let z_ref = if opts.enforce_passivity && m_in > 1.0 {
+                Complex64::new(z_in.re * (m_clamped / m_in), z_in.im * (m_clamped / m_in))
+            } else {
+                z_in
+            };
+
+            let z_got = eval_dtft_at(&impulse, f, fs);
+            let dr = z_got.re - z_ref.re;
+            let di = z_got.im - z_ref.im;
+            err2 += dr * dr + di * di;
+            ref2 += z_ref.re * z_ref.re + z_ref.im * z_ref.im;
+        }
     }
 
     let inband_rel_l2_error = Elementary::sqrt(err2 / ref2.max(1e-30));

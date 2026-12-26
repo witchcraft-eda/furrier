@@ -1383,10 +1383,7 @@ impl<S: HipScalar> HipFftPlan<S> {
         }
         let batch = data.len() / self.len;
         let inverse = matches!(dir, Direction::Inverse);
-        let scale = match (dir, norm) {
-            (Direction::Inverse, Normalization::Normalized) => 1.0 / (self.len as f64),
-            _ => 1.0,
-        };
+        let scale = norm.scale_factor(dir, self.len).unwrap_or(1.0);
         let data_bytes = data
             .len()
             .checked_mul(self.prec.complex_bytes())
@@ -1472,12 +1469,70 @@ impl<S: HipScalar> HipFftPlan<S> {
         self.execute_batch_internal(buf, Direction::Inverse, Normalization::Normalized, ws)
     }
 
+    /// Execute a single allocating forward 1D FFT returning a new `Vec<Complex<S>>`
+    /// (matching [`furrier_core::FftPlan::forward`] and `MetalFftPlan::forward`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] if `input.len() != self.len()`, or [`HipFftError::Hip`].
+    pub fn forward(&self, input: &[Complex<S>]) -> Result<Vec<Complex<S>>, HipFftError> {
+        if input.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: input.len(),
+            }
+            .into());
+        }
+
+        let mut out = input.to_vec();
+        self.forward_in_place(&mut out)?;
+        Ok(out)
+    }
+
+    /// Execute a single allocating unnormalized inverse 1D FFT returning a new `Vec<Complex<S>>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] if `input.len() != self.len()`, or [`HipFftError::Hip`].
+    pub fn inverse(&self, input: &[Complex<S>]) -> Result<Vec<Complex<S>>, HipFftError> {
+        if input.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: input.len(),
+            }
+            .into());
+        }
+
+        let mut out = input.to_vec();
+        self.inverse_in_place(&mut out)?;
+        Ok(out)
+    }
+
+    /// Execute a single allocating normalized (`1 / N`) inverse 1D FFT returning a new `Vec<Complex<S>>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] if `input.len() != self.len()`, or [`HipFftError::Hip`].
+    pub fn inverse_normalized(&self, input: &[Complex<S>]) -> Result<Vec<Complex<S>>, HipFftError> {
+        if input.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: input.len(),
+            }
+            .into());
+        }
+
+        let mut out = input.to_vec();
+        self.inverse_normalized_in_place(&mut out)?;
+        Ok(out)
+    }
+
     /// Execute a single in-place forward 1D FFT (allocating a temporary arena-backed workspace).
     ///
     /// # Errors
     ///
     /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`].
-    pub fn forward(&self, buf: &mut [Complex<S>]) -> Result<(), HipFftError> {
+    pub fn forward_in_place(&self, buf: &mut [Complex<S>]) -> Result<(), HipFftError> {
         let mut ws = HipWorkspace::with_context(self.ctx)?;
         self.forward_with(buf, &mut ws)
     }
@@ -1487,7 +1542,7 @@ impl<S: HipScalar> HipFftPlan<S> {
     /// # Errors
     ///
     /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`].
-    pub fn inverse(&self, buf: &mut [Complex<S>]) -> Result<(), HipFftError> {
+    pub fn inverse_in_place(&self, buf: &mut [Complex<S>]) -> Result<(), HipFftError> {
         let mut ws = HipWorkspace::with_context(self.ctx)?;
         self.inverse_with(buf, &mut ws)
     }
@@ -1497,9 +1552,26 @@ impl<S: HipScalar> HipFftPlan<S> {
     /// # Errors
     ///
     /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`].
-    pub fn inverse_normalized(&self, buf: &mut [Complex<S>]) -> Result<(), HipFftError> {
+    pub fn inverse_normalized_in_place(&self, buf: &mut [Complex<S>]) -> Result<(), HipFftError> {
         let mut ws = HipWorkspace::with_context(self.ctx)?;
         self.inverse_normalized_with(buf, &mut ws)
+    }
+
+    /// Execute a contiguous batch of 1D FFTs in-place with explicit [`Direction`] and
+    /// [`Normalization`] using a reusable [`HipWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] (`FftError::BatchLengthMismatch`) if `batch_data.len()` is
+    /// not a multiple of `self.len()`, or [`HipFftError::Hip`].
+    pub fn process_batch_with(
+        &self,
+        batch_data: &mut [Complex<S>],
+        dir: Direction,
+        norm: Normalization,
+        ws: &mut HipWorkspace,
+    ) -> Result<(), HipFftError> {
+        self.execute_batch_internal(batch_data, dir, norm, ws)
     }
 
     /// Execute a contiguous batch of forward 1D FFTs in-place using a reusable [`HipWorkspace`].
@@ -1692,10 +1764,7 @@ impl<S: HipScalar> HipFftPlan<S> {
         let scratch_bytes = self.checked_scratch_bytes(chunk)?;
 
         let inverse = matches!(dir, Direction::Inverse);
-        let scale = match (dir, norm) {
-            (Direction::Inverse, Normalization::Normalized) => 1.0 / (self.len as f64),
-            _ => 1.0,
-        };
+        let scale = norm.scale_factor(dir, self.len).unwrap_or(1.0);
 
         let (pipe, scratch) = ws.acquire_streaming(max_bytes, max_bytes, scratch_bytes)?;
         let len = self.len;
@@ -1819,10 +1888,7 @@ impl<S: HipScalar> HipFftPlan<S> {
         }
         self.validate_device_buffers(data, scratch.as_deref(), batch, "enqueue_device")?;
         let inverse = matches!(dir, Direction::Inverse);
-        let scale = match (dir, norm) {
-            (Direction::Inverse, Normalization::Normalized) => 1.0 / (self.len as f64),
-            _ => 1.0,
-        };
+        let scale = norm.scale_factor(dir, self.len).unwrap_or(1.0);
         // SAFETY: Caller guarantees buffer lifetimes through `flight` completion; sizes verified above.
         unsafe {
             self.encode_passes(
@@ -1855,10 +1921,7 @@ impl<S: HipScalar> HipFftPlan<S> {
     ) -> Result<HipCapturedPlan, HipFftError> {
         self.validate_device_buffers(data, scratch, batch, "capture_device_graph")?;
         let inverse = matches!(dir, Direction::Inverse);
-        let scale = match (dir, norm) {
-            (Direction::Inverse, Normalization::Normalized) => 1.0 / (self.len as f64),
-            _ => 1.0,
-        };
+        let scale = norm.scale_factor(dir, self.len).unwrap_or(1.0);
         HipCapturedPlan::capture(self.ctx, |target| {
             // SAFETY: Caller upholds lifetime of `self`, `data`, and `scratch` across launches.
             unsafe { self.encode_passes_target(target, data, 0, scratch, 0, batch, inverse, scale) }
@@ -1887,10 +1950,7 @@ impl<S: HipScalar> HipFftPlan<S> {
         }
         self.validate_device_buffers(data, scratch.as_deref(), batch, "process_device")?;
         let inverse = matches!(dir, Direction::Inverse);
-        let scale = match (dir, norm) {
-            (Direction::Inverse, Normalization::Normalized) => 1.0 / (self.len as f64),
-            _ => 1.0,
-        };
+        let scale = norm.scale_factor(dir, self.len).unwrap_or(1.0);
         let scratch_ref = scratch.as_deref();
 
         if self.is_multi_pass() {
@@ -1900,7 +1960,7 @@ impl<S: HipScalar> HipFftPlan<S> {
                 data.device_addr(),
                 scratch_ref.map_or(0, HipBuffer::device_addr),
                 0,
-                (u64::from(inverse) << 1) | u64::from(matches!(norm, Normalization::Normalized)),
+                (u64::from(inverse) << 2) | crate::graph::norm_tag(norm),
             );
             // SAFETY: `self`, `data`, and `scratch_ref` are actively borrowed and exclusively
             // held through `launch_or_capture_sync`'s internal `synchronize()`.

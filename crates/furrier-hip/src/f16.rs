@@ -455,10 +455,7 @@ impl HipFftPlanF16 {
             .into());
         }
         let inverse = matches!(dir, Direction::Inverse);
-        let scale = match (dir, norm) {
-            (Direction::Inverse, Normalization::Normalized) => 1.0 / (self.len as f64),
-            _ => 1.0,
-        };
+        let scale = norm.scale_factor(dir, self.len).unwrap_or(1.0);
         flight.record_start()?;
         let mut target = DispatchTarget::Flight(flight);
         // SAFETY: Buffer size validated above; `&mut HipBuffer` ensures exclusivity through sync.
@@ -496,10 +493,7 @@ impl HipFftPlanF16 {
             .into());
         }
         let inverse = matches!(dir, Direction::Inverse);
-        let scale = match (dir, norm) {
-            (Direction::Inverse, Normalization::Normalized) => 1.0 / (self.len as f64),
-            _ => 1.0,
-        };
+        let scale = norm.scale_factor(dir, self.len).unwrap_or(1.0);
         HipCapturedPlan::capture(self.ctx, |target| {
             // SAFETY: Caller guarantees `self` and `data` outlive all launches of the returned graph.
             unsafe { self.encode_target(target, data, 0, batch, inverse, scale) }
@@ -529,10 +523,7 @@ impl HipFftPlanF16 {
             .checked_mul(F16_COMPLEX_BYTES)
             .ok_or(FftError::SizeOverflow)?;
         let inverse = matches!(dir, Direction::Inverse);
-        let scale = match (dir, norm) {
-            (Direction::Inverse, Normalization::Normalized) => 1.0 / (self.len as f64),
-            _ => 1.0,
-        };
+        let scale = norm.scale_factor(dir, self.len).unwrap_or(1.0);
 
         let (flight, pin, dev, _) = ws.acquire_inplace(data_bytes, 0)?;
         pin.as_mut_slice::<[u16; 2]>(batch_data.len())
@@ -650,10 +641,7 @@ impl HipFftPlanF16 {
             .checked_mul(F16_COMPLEX_BYTES)
             .ok_or(FftError::SizeOverflow)?;
         let inverse = matches!(dir, Direction::Inverse);
-        let scale = match (dir, norm) {
-            (Direction::Inverse, Normalization::Normalized) => 1.0 / (self.len as f64),
-            _ => 1.0,
-        };
+        let scale = norm.scale_factor(dir, self.len).unwrap_or(1.0);
 
         let (flight, pin, dev, _) = ws.acquire_inplace(data_bytes, 0)?;
         let pin_slice = pin.as_mut_slice::<[u16; 2]>(batch_data.len());

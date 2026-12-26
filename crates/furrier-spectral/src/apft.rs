@@ -529,20 +529,122 @@ fn select_kundert_samples(
             }
         }
 
-        let mut pv = vec![0.0_f64; m];
+        // Precompute `P v_c` and `G v_c` for every candidate once (`O(n_cand * m^2)`), then
+        // maintain them across rank-1 Sherman–Morrison updates/downdates in `O(n_cand * m)` per
+        // step (`O(M^3)` total instead of `O(M^4)`).
+        let mut tr_p = 0.0_f64;
+        let mut g_frob2 = 0.0_f64;
+        for i in 0..m {
+            tr_p += p_mat[i * m + i];
+            for j in 0..m {
+                let gij = g_mat[i * m + j];
+                g_frob2 += gij * gij;
+            }
+        }
 
-        while selected_idx.len() < num_samples {
-            let mut tr_p = 0.0_f64;
-            let mut g_frob2 = 0.0_f64;
+        let mut pv_cache = vec![0.0_f64; n_cand * m];
+        let mut gv_cache = vec![0.0_f64; n_cand * m];
+        let mut lev_cache = vec![0.0_f64; n_cand];
+        let mut pv_norm2_cache = vec![0.0_f64; n_cand];
+        let mut gv_norm2_cache = vec![0.0_f64; n_cand];
+
+        for c in 0..n_cand {
+            let v_c = &cand_vecs[c * m..(c + 1) * m];
+            let pv_c = &mut pv_cache[c * m..(c + 1) * m];
+            let gv_c = &mut gv_cache[c * m..(c + 1) * m];
+            let mut lev = 0.0_f64;
+            let mut pvn2 = 0.0_f64;
+            let mut gvn2 = 0.0_f64;
 
             for i in 0..m {
-                tr_p += p_mat[i * m + i];
-                for j in 0..m {
-                    let gij = g_mat[i * m + j];
-                    g_frob2 += gij * gij;
+                let mut p_acc = 0.0_f64;
+                let mut g_acc = 0.0_f64;
+                let p_row = &p_mat[i * m..(i + 1) * m];
+                let g_row = &g_mat[i * m..(i + 1) * m];
+                for k in 0..m {
+                    let vk = v_c[k];
+                    p_acc += p_row[k] * vk;
+                    g_acc += g_row[k] * vk;
                 }
+                pv_c[i] = p_acc;
+                gv_c[i] = g_acc;
+                lev += v_c[i] * p_acc;
+                pvn2 += p_acc * p_acc;
+                gvn2 += g_acc * g_acc;
             }
 
+            lev_cache[c] = lev;
+            pv_norm2_cache[c] = pvn2;
+            gv_norm2_cache[c] = gvn2;
+        }
+
+        let mut ps_buf = vec![0.0_f64; m];
+
+        // Apply a rank-1 update (`sign = +1.0`: append candidate `c_idx`, `G += v v^T`,
+        // `P -= (Pv)(Pv)^T / (1 + lev)`) or downdate (`sign = -1.0`: remove `c_idx`,
+        // `G -= v v^T`, `P += (Pv)(Pv)^T / (1 - lev)`) to all cached vectors in `O(n_cand * m)`.
+        let apply_rank1 = |c_idx: usize,
+                           sign: f64,
+                           tr_p: &mut f64,
+                           g_frob2: &mut f64,
+                           pv_cache: &mut [f64],
+                           gv_cache: &mut [f64],
+                           lev_cache: &mut [f64],
+                           pv_norm2_cache: &mut [f64],
+                           gv_norm2_cache: &mut [f64],
+                           ps_buf: &mut [f64]| {
+            let v_s = &cand_vecs[c_idx * m..(c_idx + 1) * m];
+            ps_buf.copy_from_slice(&pv_cache[c_idx * m..(c_idx + 1) * m]);
+            let gs_slice = &gv_cache[c_idx * m..(c_idx + 1) * m];
+
+            let lev_s = lev_cache[c_idx];
+            let p_factor = -sign / (1.0 + sign * lev_s);
+
+            let mut vs_norm2 = 0.0_f64;
+            let mut vs_g_vs = 0.0_f64;
+            for i in 0..m {
+                vs_norm2 += v_s[i] * v_s[i];
+                vs_g_vs += v_s[i] * gs_slice[i];
+            }
+
+            *tr_p += p_factor * pv_norm2_cache[c_idx];
+            *g_frob2 = (*g_frob2 + 2.0 * sign * vs_g_vs + vs_norm2 * vs_norm2).max(0.0);
+
+            for c in 0..n_cand {
+                let v_c = &cand_vecs[c * m..(c + 1) * m];
+                let mut beta = 0.0_f64;
+                let mut gamma = 0.0_f64;
+                for i in 0..m {
+                    let vci = v_c[i];
+                    beta += vci * ps_buf[i];
+                    gamma += vci * v_s[i];
+                }
+
+                let p_scale = p_factor * beta;
+                let g_scale = sign * gamma;
+                let pv_c = &mut pv_cache[c * m..(c + 1) * m];
+                let gv_c = &mut gv_cache[c * m..(c + 1) * m];
+
+                let mut lev = 0.0_f64;
+                let mut pvn2 = 0.0_f64;
+                let mut gvn2 = 0.0_f64;
+                for i in 0..m {
+                    let p_new = pv_c[i] + p_scale * ps_buf[i];
+                    let g_new = gv_c[i] + g_scale * v_s[i];
+                    pv_c[i] = p_new;
+                    gv_c[i] = g_new;
+                    lev += v_c[i] * p_new;
+                    pvn2 += p_new * p_new;
+                    gvn2 += g_new * g_new;
+                }
+
+                lev_cache[c] = lev;
+                pv_norm2_cache[c] = pvn2;
+                gv_norm2_cache[c] = gvn2;
+            }
+        };
+
+        while selected_idx.len() < num_samples {
             let n_cur = selected_idx.len() as f64;
             let inv_tr_p = 1.0 / tr_p.max(1e-30);
             let upper_scale = 1.0 / ((n_cur + (m as f64)) * g_frob2.max(1e-30));
@@ -554,31 +656,11 @@ fn select_kundert_samples(
                 if used[c] {
                     continue;
                 }
-                let v_c = &cand_vecs[c * m..(c + 1) * m];
-                let mut lev = 0.0_f64;
-                let mut pv_norm2 = 0.0_f64;
-                let mut gv_norm2 = 0.0_f64;
-
-                for i in 0..m {
-                    let mut p_acc = 0.0_f64;
-                    let mut g_acc = 0.0_f64;
-                    let p_row = &p_mat[i * m..(i + 1) * m];
-                    let g_row = &g_mat[i * m..(i + 1) * m];
-                    for k in 0..m {
-                        let vk = v_c[k];
-                        p_acc += p_row[k] * vk;
-                        g_acc += g_row[k] * vk;
-                    }
-                    let vi = v_c[i];
-                    lev += vi * p_acc;
-                    pv_norm2 += p_acc * p_acc;
-                    gv_norm2 += g_acc * g_acc;
-                }
 
                 // Dual spectral barrier: lift `λ_min(G)` via `||P v||^2 / ((1 + v^T P v) tr(P))`
                 // while suppressing `λ_max(G)` via `||G v||^2 / ((N_cur + m) ||G||_F^2)`.
-                let delta_lower = (pv_norm2 / (1.0 + lev.max(0.0))) * inv_tr_p;
-                let delta_upper = gv_norm2 * upper_scale;
+                let delta_lower = (pv_norm2_cache[c] / (1.0 + lev_cache[c].max(0.0))) * inv_tr_p;
+                let delta_upper = gv_norm2_cache[c] * upper_scale;
                 let score = delta_lower - delta_upper;
 
                 if score > best_score {
@@ -594,34 +676,18 @@ fn select_kundert_samples(
             used[c_star] = true;
             selected_idx.push(c_star);
 
-            // Rank-1 updates: G <- G + v v^T,  P <- P - (P v)(P v)^T / (1 + v^T P v)
-            let v_s = &cand_vecs[c_star * m..(c_star + 1) * m];
-            let mut lev_s = 0.0_f64;
-
-            for i in 0..m {
-                let mut acc = 0.0_f64;
-                let p_row = &p_mat[i * m..(i + 1) * m];
-                for k in 0..m {
-                    acc += p_row[k] * v_s[k];
-                }
-                pv[i] = acc;
-                lev_s += v_s[i] * acc;
-            }
-
-            let denom = 1.0 / (1.0 + lev_s);
-            for i in 0..m {
-                let pvi = pv[i] * denom;
-                let vsi = v_s[i];
-                for j in i..m {
-                    let p_up = p_mat[i * m + j] - pvi * pv[j];
-                    p_mat[i * m + j] = p_up;
-                    p_mat[j * m + i] = p_up;
-
-                    let g_up = g_mat[i * m + j] + vsi * v_s[j];
-                    g_mat[i * m + j] = g_up;
-                    g_mat[j * m + i] = g_up;
-                }
-            }
+            apply_rank1(
+                c_star,
+                1.0,
+                &mut tr_p,
+                &mut g_frob2,
+                &mut pv_cache,
+                &mut gv_cache,
+                &mut lev_cache,
+                &mut pv_norm2_cache,
+                &mut gv_norm2_cache,
+                &mut ps_buf,
+            );
         }
 
         // Phase 4: Fedorov 1-row exchange refinement removing the most upper-heavy /
@@ -629,17 +695,6 @@ fn select_kundert_samples(
         let swap_budget = (num_samples / 4).clamp(4, 24);
 
         for _ in 0..swap_budget {
-            let mut tr_p = 0.0_f64;
-            let mut g_frob2 = 0.0_f64;
-
-            for i in 0..m {
-                tr_p += p_mat[i * m + i];
-                for j in 0..m {
-                    let gij = g_mat[i * m + j];
-                    g_frob2 += gij * gij;
-                }
-            }
-
             let inv_tr_p = 1.0 / tr_p.max(1e-30);
             let upper_scale = 1.0 / (((num_samples as f64) + (m as f64)) * g_frob2.max(1e-30));
 
@@ -648,33 +703,13 @@ fn select_kundert_samples(
             let mut best_drop_score = f64::NEG_INFINITY;
 
             for (slot, &c_idx) in selected_idx.iter().enumerate() {
-                let v_s = &cand_vecs[c_idx * m..(c_idx + 1) * m];
-                let mut lev = 0.0_f64;
-                let mut pv_norm2 = 0.0_f64;
-                let mut gv_norm2 = 0.0_f64;
-
-                for i in 0..m {
-                    let mut p_acc = 0.0_f64;
-                    let mut g_acc = 0.0_f64;
-                    let p_row = &p_mat[i * m..(i + 1) * m];
-                    let g_row = &g_mat[i * m..(i + 1) * m];
-                    for k in 0..m {
-                        let vk = v_s[k];
-                        p_acc += p_row[k] * vk;
-                        g_acc += g_row[k] * vk;
-                    }
-                    let vi = v_s[i];
-                    lev += vi * p_acc;
-                    pv_norm2 += p_acc * p_acc;
-                    gv_norm2 += g_acc * g_acc;
-                }
-
+                let lev = lev_cache[c_idx];
                 if 1.0 - lev <= 1e-3 {
                     continue;
                 }
 
-                let lower_cost = (pv_norm2 / (1.0 - lev)) * inv_tr_p;
-                let upper_gain = gv_norm2 * upper_scale;
+                let lower_cost = (pv_norm2_cache[c_idx] / (1.0 - lev)) * inv_tr_p;
+                let upper_gain = gv_norm2_cache[c_idx] * upper_scale;
                 let drop_score = upper_gain - lower_cost;
 
                 if drop_score > best_drop_score {
@@ -688,54 +723,28 @@ fn select_kundert_samples(
             };
 
             let c_out = selected_idx[slot];
-            let v_out = &cand_vecs[c_out * m..(c_out + 1) * m];
-            let mut lev_out = 0.0_f64;
-
-            for i in 0..m {
-                let mut acc = 0.0_f64;
-                let p_row = &p_mat[i * m..(i + 1) * m];
-                for k in 0..m {
-                    acc += p_row[k] * v_out[k];
-                }
-                pv[i] = acc;
-                lev_out += v_out[i] * acc;
-            }
-
-            if 1.0 - lev_out <= 1e-3 {
+            if 1.0 - lev_cache[c_out] <= 1e-3 {
                 break;
             }
 
             // Temporarily downdate G and P by removing `c_out`.
-            let down_denom = 1.0 / (1.0 - lev_out);
-            for i in 0..m {
-                let pvi = pv[i] * down_denom;
-                let voi = v_out[i];
-                for j in i..m {
-                    let p_dn = p_mat[i * m + j] + pvi * pv[j];
-                    p_mat[i * m + j] = p_dn;
-                    p_mat[j * m + i] = p_dn;
-
-                    let g_dn = g_mat[i * m + j] - voi * v_out[j];
-                    g_mat[i * m + j] = g_dn;
-                    g_mat[j * m + i] = g_dn;
-                }
-            }
+            apply_rank1(
+                c_out,
+                -1.0,
+                &mut tr_p,
+                &mut g_frob2,
+                &mut pv_cache,
+                &mut gv_cache,
+                &mut lev_cache,
+                &mut pv_norm2_cache,
+                &mut gv_norm2_cache,
+                &mut ps_buf,
+            );
             used[c_out] = false;
 
-            // Recompute barrier normalization after downdate and pick the best replacement.
-            let mut tr_p2 = 0.0_f64;
-            let mut g_frob2_2 = 0.0_f64;
-            for i in 0..m {
-                tr_p2 += p_mat[i * m + i];
-                for j in 0..m {
-                    let gij = g_mat[i * m + j];
-                    g_frob2_2 += gij * gij;
-                }
-            }
-
-            let inv_tr_p2 = 1.0 / tr_p2.max(1e-30);
+            let inv_tr_p2 = 1.0 / tr_p.max(1e-30);
             let upper_scale2 =
-                1.0 / ((((num_samples - 1) as f64) + (m as f64)) * g_frob2_2.max(1e-30));
+                1.0 / ((((num_samples - 1) as f64) + (m as f64)) * g_frob2.max(1e-30));
 
             let mut best_c = c_out;
             let mut best_in_score = f64::NEG_INFINITY;
@@ -744,28 +753,9 @@ fn select_kundert_samples(
                 if used[c] {
                     continue;
                 }
-                let v_c = &cand_vecs[c * m..(c + 1) * m];
-                let mut lev = 0.0_f64;
-                let mut pv_norm2 = 0.0_f64;
-                let mut gv_norm2 = 0.0_f64;
 
-                for i in 0..m {
-                    let mut p_acc = 0.0_f64;
-                    let mut g_acc = 0.0_f64;
-                    let p_row = &p_mat[i * m..(i + 1) * m];
-                    let g_row = &g_mat[i * m..(i + 1) * m];
-                    for k in 0..m {
-                        let vk = v_c[k];
-                        p_acc += p_row[k] * vk;
-                        g_acc += g_row[k] * vk;
-                    }
-                    let vi = v_c[i];
-                    lev += vi * p_acc;
-                    pv_norm2 += p_acc * p_acc;
-                    gv_norm2 += g_acc * g_acc;
-                }
-
-                let score = (pv_norm2 / (1.0 + lev.max(0.0))) * inv_tr_p2 - gv_norm2 * upper_scale2;
+                let score = (pv_norm2_cache[c] / (1.0 + lev_cache[c].max(0.0))) * inv_tr_p2
+                    - gv_norm2_cache[c] * upper_scale2;
                 if score > best_in_score {
                     best_in_score = score;
                     best_c = c;
@@ -776,32 +766,18 @@ fn select_kundert_samples(
             selected_idx[slot] = best_c;
 
             // Update G and P with `best_c`.
-            let v_in = &cand_vecs[best_c * m..(best_c + 1) * m];
-            let mut lev_in = 0.0_f64;
-            for i in 0..m {
-                let mut acc = 0.0_f64;
-                let p_row = &p_mat[i * m..(i + 1) * m];
-                for k in 0..m {
-                    acc += p_row[k] * v_in[k];
-                }
-                pv[i] = acc;
-                lev_in += v_in[i] * acc;
-            }
-
-            let up_denom = 1.0 / (1.0 + lev_in);
-            for i in 0..m {
-                let pvi = pv[i] * up_denom;
-                let vii = v_in[i];
-                for j in i..m {
-                    let p_up = p_mat[i * m + j] - pvi * pv[j];
-                    p_mat[i * m + j] = p_up;
-                    p_mat[j * m + i] = p_up;
-
-                    let g_up = g_mat[i * m + j] + vii * v_in[j];
-                    g_mat[i * m + j] = g_up;
-                    g_mat[j * m + i] = g_up;
-                }
-            }
+            apply_rank1(
+                best_c,
+                1.0,
+                &mut tr_p,
+                &mut g_frob2,
+                &mut pv_cache,
+                &mut gv_cache,
+                &mut lev_cache,
+                &mut pv_norm2_cache,
+                &mut gv_norm2_cache,
+                &mut ps_buf,
+            );
 
             if best_c == c_out {
                 break;
@@ -1633,6 +1609,8 @@ impl ApftPlan {
         samples_out: &mut [F],
         workspace: &mut FftWorkspace,
     ) -> Result<(), SpectralError> {
+        const BLOCK: usize = 8;
+
         let h = self.num_tones();
         let ns = self.num_samples();
 
@@ -1652,13 +1630,59 @@ impl ApftPlan {
             });
         }
 
-        let stack = workspace.stack_for(self.scratch_req());
-        for b in 0..batch {
-            self.freq_to_time_with_stack(
-                &specs[b * h..(b + 1) * h],
-                &mut samples_out[b * ns..(b + 1) * ns],
-                stack,
-            )?;
+        if batch == 0 {
+            return Ok(());
+        }
+
+        let m = self.num_real_coeffs();
+        let req = StackReq::new::<f64>(m * BLOCK);
+        let stack = workspace.stack_for(req);
+        let (mut u_blk, _) = stack.make_with(m * BLOCK, |_| 0.0_f64);
+
+        let mut b0 = 0usize;
+        while b0 < batch {
+            let lanes = (batch - b0).min(BLOCK);
+
+            for l in 0..lanes {
+                let sp = &specs[(b0 + l) * h..(b0 + l + 1) * h];
+                let u = &mut u_blk[l * m..(l + 1) * m];
+                u[0] = sp[0].re.to_f64();
+                for k in 1..h {
+                    u[2 * k - 1] = SQRT_2 * sp[k].re.to_f64();
+                    u[2 * k] = SQRT_2 * sp[k].im.to_f64();
+                }
+            }
+
+            if lanes == BLOCK {
+                for n in 0..ns {
+                    let row = &self.inverse_mat[n * m..(n + 1) * m];
+                    let mut acc = [0.0_f64; BLOCK];
+
+                    for (k, &a) in row.iter().enumerate() {
+                        for l in 0..BLOCK {
+                            acc[l] += a * u_blk[l * m + k];
+                        }
+                    }
+
+                    for l in 0..BLOCK {
+                        samples_out[(b0 + l) * ns + n] = F::from_f64(acc[l]);
+                    }
+                }
+            } else {
+                for n in 0..ns {
+                    let row = &self.inverse_mat[n * m..(n + 1) * m];
+                    for l in 0..lanes {
+                        let u = &u_blk[l * m..(l + 1) * m];
+                        let mut acc = 0.0_f64;
+                        for (&a, &uk) in row.iter().zip(u.iter()) {
+                            acc += a * uk;
+                        }
+                        samples_out[(b0 + l) * ns + n] = F::from_f64(acc);
+                    }
+                }
+            }
+
+            b0 += lanes;
         }
 
         Ok(())
@@ -1676,6 +1700,8 @@ impl ApftPlan {
         specs_out: &mut [Complex<F>],
         workspace: &mut FftWorkspace,
     ) -> Result<(), SpectralError> {
+        const BLOCK: usize = 8;
+
         let h = self.num_tones();
         let ns = self.num_samples();
 
@@ -1695,13 +1721,81 @@ impl ApftPlan {
             });
         }
 
-        let stack = workspace.stack_for(self.scratch_req());
-        for b in 0..batch {
-            self.time_to_freq_with_stack(
-                &samples[b * ns..(b + 1) * ns],
-                &mut specs_out[b * h..(b + 1) * h],
-                stack,
-            )?;
+        if batch == 0 {
+            return Ok(());
+        }
+
+        let req = StackReq::new::<f64>(ns * BLOCK);
+        let stack = workspace.stack_for(req);
+        let (mut x_blk, _) = stack.make_with(ns * BLOCK, |_| 0.0_f64);
+
+        let mut b0 = 0usize;
+        while b0 < batch {
+            let lanes = (batch - b0).min(BLOCK);
+
+            for l in 0..lanes {
+                let src = &samples[(b0 + l) * ns..(b0 + l + 1) * ns];
+                let dst = &mut x_blk[l * ns..(l + 1) * ns];
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d = s.to_f64();
+                }
+            }
+
+            // DC row `r = 0`.
+            let row0 = &self.forward_mat[..ns];
+            for l in 0..lanes {
+                let xl = &x_blk[l * ns..(l + 1) * ns];
+                let mut acc = 0.0_f64;
+                for (&a, &x) in row0.iter().zip(xl.iter()) {
+                    acc += a * x;
+                }
+                specs_out[(b0 + l) * h] = Complex::new(F::from_f64(acc), F::ZERO);
+            }
+
+            // Positive harmonic pairs `(2k-1, 2k)`.
+            for k in 1..h {
+                let row_re = &self.forward_mat[(2 * k - 1) * ns..(2 * k) * ns];
+                let row_im = &self.forward_mat[(2 * k) * ns..(2 * k + 1) * ns];
+
+                if lanes == BLOCK {
+                    let mut acc_re = [0.0_f64; BLOCK];
+                    let mut acc_im = [0.0_f64; BLOCK];
+
+                    for j in 0..ns {
+                        let ar = row_re[j];
+                        let ai = row_im[j];
+                        for l in 0..BLOCK {
+                            let xj = x_blk[l * ns + j];
+                            acc_re[l] += ar * xj;
+                            acc_im[l] += ai * xj;
+                        }
+                    }
+
+                    for l in 0..BLOCK {
+                        specs_out[(b0 + l) * h + k] = Complex::new(
+                            F::from_f64(FRAC_1_SQRT_2 * acc_re[l]),
+                            F::from_f64(FRAC_1_SQRT_2 * acc_im[l]),
+                        );
+                    }
+                } else {
+                    for l in 0..lanes {
+                        let xl = &x_blk[l * ns..(l + 1) * ns];
+                        let mut acc_re = 0.0_f64;
+                        let mut acc_im = 0.0_f64;
+                        for j in 0..ns {
+                            let xj = xl[j];
+                            acc_re += row_re[j] * xj;
+                            acc_im += row_im[j] * xj;
+                        }
+                        specs_out[(b0 + l) * h + k] = Complex::new(
+                            F::from_f64(FRAC_1_SQRT_2 * acc_re),
+                            F::from_f64(FRAC_1_SQRT_2 * acc_im),
+                        );
+                    }
+                }
+            }
+
+            b0 += lanes;
         }
 
         Ok(())

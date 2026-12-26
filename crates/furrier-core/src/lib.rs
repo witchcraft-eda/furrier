@@ -61,7 +61,7 @@ pub use plan1d::FftPlan;
 pub use plan2d::{FftPlan2D, RfftPlan2D, transpose_tiled};
 pub use plan3d::{FftPlan3D, RfftPlan3D};
 #[cfg(feature = "std")]
-pub use planner::Planner;
+pub use planner::{Planner, PlannerBuilder};
 
 pub use planner::{
     czt, dct, dst, fft, fftfreq, fftfreq_hz, ifft, ifft_normalized, irfft, irfft_normalized,
@@ -95,7 +95,7 @@ pub enum Direction {
     Inverse,
 }
 
-/// Scaling convention for inverse Fourier transforms.
+/// Scaling convention for discrete Fourier transforms.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Normalization {
@@ -105,6 +105,28 @@ pub enum Normalization {
 
     /// Divide inverse output by the total transform size (`1 / N`, `1 / (rows * cols)`, etc.).
     Normalized,
+
+    /// Unitary / orthonormal scaling: divide both forward and inverse outputs by `1 / sqrt(N)`
+    /// (preserving Parseval energy `||X||_2 == ||x||_2`, matching SciPy/NumPy `norm="ortho"`).
+    Ortho,
+}
+
+impl Normalization {
+    /// Return the multiplicative scaling factor for a transform of total element count `len` in
+    /// `direction`, or `None` when no post-scaling (`1.0`) is required.
+    #[must_use]
+    #[inline]
+    pub fn scale_factor(self, direction: Direction, len: usize) -> Option<f64> {
+        if len <= 1 {
+            return None;
+        }
+
+        match (direction, self) {
+            (_, Self::Unnormalized) | (Direction::Forward, Self::Normalized) => None,
+            (Direction::Inverse, Self::Normalized) => Some(1.0 / (len as f64)),
+            (_, Self::Ortho) => Some(1.0 / broomstick_core::Elementary::sqrt(len as f64)),
+        }
+    }
 }
 
 /// Errors produced during FFT plan construction or execution.

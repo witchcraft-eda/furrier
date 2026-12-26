@@ -1942,11 +1942,10 @@ impl<S: MetalScalar> MetalFftPlan<S> {
             graph.resolve_scratch(scratch.into(), need_scratch, &[data_buf], "MetalFftPlan")?;
 
         let inverse = direction == Direction::Inverse;
-        let scale = if inverse && normalization == Normalization::Normalized {
-            S::scale_from_f64(1.0 / (self.len as f64))
-        } else {
-            S::ONE_SCALE
-        };
+        let scale = normalization
+            .scale_factor(direction, self.len)
+            .map(S::scale_from_f64)
+            .unwrap_or(S::ONE_SCALE);
 
         self.encode_passes(
             data_buf,

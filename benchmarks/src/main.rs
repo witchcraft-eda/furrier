@@ -1530,15 +1530,15 @@ fn bench_phase34_apple_silicon(min_time: Duration, out: &mut Vec<BenchRow>) {
 
     if let Some(ctx) = MetalContext::global() {
         for &(batch, n) in &[(256usize, 4096usize), (256, 8192)] {
-            let plan = MetalFftPlanF16::new(ctx, n).unwrap();
+            let plan = MetalFftPlanF16::with_context(ctx, n).unwrap();
             let shared = ctx.alloc_shared::<u32>(batch * n).unwrap();
             let mut graph = MetalFftGraph::with_context(ctx);
             plan.encode_shared(
-                &mut graph,
                 &shared,
                 batch,
                 Direction::Forward,
                 Normalization::Unnormalized,
+                &mut graph,
             )
             .unwrap();
             let us = measure_us(min_time, || {
@@ -1552,11 +1552,11 @@ fn bench_phase34_apple_silicon(min_time: Duration, out: &mut Vec<BenchRow>) {
         }
 
         for &(batch, n) in &[(256usize, 8192usize), (256, 16_384)] {
-            let plan = MetalRfftPlanF16::new(ctx, n).unwrap();
+            let plan = MetalRfftPlanF16::with_context(ctx, n).unwrap();
             let real_in = ctx.alloc_shared::<u16>(batch * n).unwrap();
             let spec_out = ctx.alloc_shared::<u32>(batch * plan.spectrum_len()).unwrap();
             let mut graph = MetalFftGraph::with_context(ctx);
-            plan.encode_forward_shared(&mut graph, &real_in, &spec_out, batch)
+            plan.encode_forward_shared(&real_in, &spec_out, batch, &mut graph)
                 .unwrap();
             let us = measure_us(min_time, || {
                 // SAFETY: No CPU slices borrow `real_in` or `spec_out` during GPU execution.
@@ -1576,12 +1576,12 @@ fn bench_phase34_apple_silicon(min_time: Duration, out: &mut Vec<BenchRow>) {
         let cpu_apft = ApftPlan::new(cfg_a).unwrap();
         let batch = 64usize;
 
-        let apft_f32 = MetalApftPlan::<f32>::new(
+        let apft_f32 = MetalApftPlan::<f32>::with_context(
             ctx,
             cpu_apft.num_tones(),
             cpu_apft.num_samples(),
-            cpu_apft.forward_matrix(),
             cpu_apft.inverse_matrix(),
+            cpu_apft.forward_matrix(),
         )
         .unwrap();
         let spec32 = ctx.alloc_shared::<[f32; 2]>(batch * apft_f32.num_tones()).unwrap();
@@ -1593,12 +1593,12 @@ fn bench_phase34_apple_silicon(min_time: Duration, out: &mut Vec<BenchRow>) {
         println!("| metal-apft-f32 | {label_a:<14} | {us_a32:7.2} us |");
         push_bench(out, "metal-apft-f32", &label_a, "furrier-metal-apft-f32", us_a32, 0.0, None);
 
-        let apft_ds = MetalApftPlan::<f64>::new(
+        let apft_ds = MetalApftPlan::<f64>::with_context(
             ctx,
             cpu_apft.num_tones(),
             cpu_apft.num_samples(),
-            cpu_apft.forward_matrix(),
             cpu_apft.inverse_matrix(),
+            cpu_apft.forward_matrix(),
         )
         .unwrap();
         let spec64 = ctx.alloc_shared::<[f32; 4]>(batch * apft_ds.num_tones()).unwrap();

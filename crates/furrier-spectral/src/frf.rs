@@ -509,6 +509,101 @@ impl<F: Float> FrfPlan<F> {
             confidence_level: self.opts.confidence_level,
         })
     }
+
+    /// Borrow the underlying [`WelchPlan`] used by this FRF estimator.
+    #[must_use]
+    #[inline]
+    pub fn welch_plan(&self) -> &WelchPlan<F> {
+        &self.welch
+    }
+
+    /// Internal report assembly from pre-accumulated one-sided/two-sided scaled cross-Welch sums
+    /// (shared with `furrier-parallel::par_frf`).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn finish_report_from_scaled_cross(
+        &self,
+        sample_rate_hz: F,
+        pxx_scaled: &[f64],
+        pyy_scaled: &[f64],
+        pxy_scaled: &[(f64, f64)],
+        n_segments: usize,
+    ) -> FrfReport<F> {
+        let bins = self.bins();
+        let nfft = self.welch.nfft();
+        let fs = sample_rate_hz.to_f64();
+        let norm = match self.opts.welch.scaling {
+            SpectrumScaling::Density => fs * self.welch.window().power_sum(),
+            SpectrumScaling::Power => {
+                let s = self.welch.window().sum();
+                s * s
+            }
+        };
+        let inv_scale = 1.0 / (norm * (n_segments as f64));
+        let effective_averages = self.effective_averages(n_segments);
+        let n_eff = effective_averages.max(1.0);
+        let inv_nr = self.inv_noise_ratio;
+        let inv_sqrt_nr = self.inv_sqrt_noise_ratio;
+        let z_score = self.z_score;
+
+        let mut h1 = vec![Complex::new(F::ZERO, F::ZERO); bins];
+        let mut h2 = vec![Complex::new(F::ZERO, F::ZERO); bins];
+        let mut hv = vec![Complex::new(F::ZERO, F::ZERO); bins];
+        let mut csd_xy = vec![Complex::new(F::ZERO, F::ZERO); bins];
+        let mut psd_xx = vec![F::ZERO; bins];
+        let mut psd_yy = vec![F::ZERO; bins];
+        let mut coherence = vec![F::ZERO; bins];
+        let mut mag_std_rel = vec![F::ZERO; bins];
+        let mut phase_std_rad = vec![F::ZERO; bins];
+        let mut mag_ci_db = vec![F::ZERO; bins];
+        let mut phase_ci_deg = vec![F::ZERO; bins];
+
+        for k in 0..bins {
+            let sxx = pxx_scaled[k].max(0.0);
+            let syy = pyy_scaled[k].max(0.0);
+            let (re, im) = pxy_scaled[k];
+
+            let bin = eval_frf_bin(sxx, syy, re, im, inv_nr, inv_sqrt_nr);
+
+            h1[k] = Complex::new(F::from_f64(bin.h1.0), F::from_f64(bin.h1.1));
+            h2[k] = Complex::new(F::from_f64(bin.h2.0), F::from_f64(bin.h2.1));
+            hv[k] = Complex::new(F::from_f64(bin.hv.0), F::from_f64(bin.hv.1));
+            csd_xy[k] = Complex::new(F::from_f64(re * inv_scale), F::from_f64(im * inv_scale));
+            psd_xx[k] = F::from_f64(sxx * inv_scale);
+            psd_yy[k] = F::from_f64(syy * inv_scale);
+            coherence[k] = F::from_f64(bin.coh);
+
+            let (eps_r, sig_phi, m_db, p_deg) = bendat_piersol_bounds(bin.coh, n_eff, z_score);
+            mag_std_rel[k] = F::from_f64(eps_r);
+            phase_std_rad[k] = F::from_f64(sig_phi);
+            mag_ci_db[k] = F::from_f64(m_db);
+            phase_ci_deg[k] = F::from_f64(p_deg);
+        }
+
+        let freqs = build_psd_freqs(nfft, sample_rate_hz, self.opts.welch.sides);
+        let df = fs / (nfft as f64);
+        let df_win = fs / (self.opts.welch.segment_len as f64);
+
+        FrfReport {
+            freqs,
+            h1,
+            h2,
+            hv,
+            csd_xy,
+            psd_xx,
+            psd_yy,
+            coherence,
+            mag_std_rel,
+            phase_std_rad,
+            mag_ci_db,
+            phase_ci_deg,
+            df: F::from_f64(df),
+            enbw_hz: F::from_f64(self.welch.window().enbw() * df_win),
+            segments: n_segments,
+            effective_averages,
+            confidence_level: self.opts.confidence_level,
+        }
+    }
 }
 
 /// Single-bin FRF evaluation output (`H1`, `H2`, `Hv`, and coherence).

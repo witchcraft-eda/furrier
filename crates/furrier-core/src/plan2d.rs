@@ -3537,7 +3537,40 @@ impl<F: Float> FftPlan2D<F> {
         Self::from_plans(row_plan, col_plan)
     }
 
-    pub(crate) fn from_plans(
+    /// Construct a 2D complex FFT plan consulting a host-calibrated [`crate::FftWisdom`] table
+    /// (works in `no_std + alloc`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if `rows == 0` or `cols == 0`, or
+    /// [`FftError::SizeOverflow`] if dimensions overflow `usize`.
+    pub fn with_wisdom(
+        rows: usize,
+        cols: usize,
+        wisdom: &crate::FftWisdom,
+    ) -> Result<Self, FftError> {
+        if rows == 0 || cols == 0 {
+            return Err(FftError::ZeroLength);
+        }
+
+        let row_plan = Arc::new(FftPlan::with_wisdom(cols, wisdom)?);
+        let col_plan = if rows == cols {
+            Arc::clone(&row_plan)
+        } else {
+            Arc::new(FftPlan::with_wisdom(rows, wisdom)?)
+        };
+
+        Self::from_plans(row_plan, col_plan)
+    }
+
+    /// Construct a 2D complex FFT plan directly from pre-built 1D row (`cols`) and column (`rows`)
+    /// plans, sharing their underlying twiddle allocations via `Arc`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if either subplan is empty, or [`FftError::SizeOverflow`]
+    /// if grid or internal scratch dimensions overflow `usize`.
+    pub fn from_plans(
         row_plan: Arc<FftPlan<F>>,
         col_plan: Arc<FftPlan<F>>,
     ) -> Result<Self, FftError> {
@@ -4018,7 +4051,36 @@ impl<F: Float> RfftPlan2D<F> {
         Self::from_plans(row_plan, col_plan)
     }
 
-    pub(crate) fn from_plans(
+    /// Construct a 2D real FFT plan consulting a host-calibrated [`crate::FftWisdom`] table
+    /// (works in `no_std + alloc`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if `rows == 0` or `cols == 0`, or
+    /// [`FftError::SizeOverflow`] if dimensions overflow `usize`.
+    pub fn with_wisdom(
+        rows: usize,
+        cols: usize,
+        wisdom: &crate::FftWisdom,
+    ) -> Result<Self, FftError> {
+        if rows == 0 || cols == 0 {
+            return Err(FftError::ZeroLength);
+        }
+
+        let row_plan = Arc::new(RfftPlan::with_wisdom(cols, wisdom)?);
+        let col_plan = Arc::new(FftPlan::with_wisdom(rows, wisdom)?);
+
+        Self::from_plans(row_plan, col_plan)
+    }
+
+    /// Construct a 2D real FFT plan directly from pre-built 1D row ([`RfftPlan`]) and column
+    /// ([`FftPlan`]) subplans, sharing their twiddle allocations via `Arc`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if either subplan is empty, or [`FftError::SizeOverflow`]
+    /// if grid, spectrum, or internal scratch dimensions overflow `usize`.
+    pub fn from_plans(
         row_plan: Arc<RfftPlan<F>>,
         col_plan: Arc<FftPlan<F>>,
     ) -> Result<Self, FftError> {
@@ -4069,6 +4131,13 @@ impl<F: Float> RfftPlan2D<F> {
     #[inline]
     pub fn spectrum_shape(&self) -> (usize, usize) {
         (self.rows, self.row_plan.spectrum_len())
+    }
+
+    /// Total complex half-spectrum element count `rows * (cols / 2 + 1)`.
+    #[must_use]
+    #[inline]
+    pub fn spectrum_len(&self) -> usize {
+        self.rows * self.row_plan.spectrum_len()
     }
 
     /// Borrow the 1D real plan applied along each row.
@@ -4575,6 +4644,16 @@ impl<F: Float> RfftPlan2D<F> {
                 Normalization::Normalized => {
                     self.inverse_normalized_with_stack(spec_s, out_s, stack)
                 }
+                Normalization::Ortho => {
+                    self.inverse_with_stack(spec_s, out_s, stack)?;
+                    if let Some(s) = norm.scale_factor(Direction::Inverse, self.len()) {
+                        let sf = F::from_f64(s);
+                        for v in out_s.iter_mut() {
+                            *v *= sf;
+                        }
+                    }
+                    Ok(())
+                }
             };
         }
 
@@ -4602,6 +4681,15 @@ impl<F: Float> RfftPlan2D<F> {
             Normalization::Normalized => {
                 self.inverse_normalized_with_stack(spec_packed, &mut out_packed, rest)?;
             }
+            Normalization::Ortho => {
+                self.inverse_with_stack(spec_packed, &mut out_packed, rest)?;
+                if let Some(s) = norm.scale_factor(Direction::Inverse, real_len) {
+                    let sf = F::from_f64(s);
+                    for v in out_packed.iter_mut() {
+                        *v *= sf;
+                    }
+                }
+            }
         }
 
         for r in 0..self.rows {
@@ -4619,8 +4707,14 @@ impl<F: Float> RfftPlan2D<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn forward(&self, input: &[F]) -> Result<Vec<Complex<F>>, FftError> {
-        let (sr, sc) = self.spectrum_shape();
-        let mut out = vec![Complex::new(F::ZERO, F::ZERO); sr * sc];
+        if input.len() != self.len() {
+            return Err(FftError::LengthMismatch {
+                expected: self.len(),
+                actual: input.len(),
+            });
+        }
+
+        let mut out = vec![Complex::new(F::ZERO, F::ZERO); self.spectrum_len()];
         let mut mem = MemBuffer::new(self.forward_scratch_req());
         self.forward_with_stack(input, &mut out, MemStack::new(&mut mem))?;
         Ok(out)
@@ -4633,6 +4727,13 @@ impl<F: Float> RfftPlan2D<F> {
     /// Returns [`FftError::LengthMismatch`] if `spectrum.len()` does not match
     /// `self.spectrum_shape()`.
     pub fn inverse(&self, spectrum: &[Complex<F>]) -> Result<Vec<F>, FftError> {
+        if spectrum.len() != self.spectrum_len() {
+            return Err(FftError::LengthMismatch {
+                expected: self.spectrum_len(),
+                actual: spectrum.len(),
+            });
+        }
+
         let mut out = vec![F::ZERO; self.rows * self.cols];
         let mut mem = MemBuffer::new(self.inverse_scratch_req());
         self.inverse_with_stack(spectrum, &mut out, MemStack::new(&mut mem))?;
@@ -4646,6 +4747,13 @@ impl<F: Float> RfftPlan2D<F> {
     /// Returns [`FftError::LengthMismatch`] if `spectrum.len()` does not match
     /// `self.spectrum_shape()`.
     pub fn inverse_normalized(&self, spectrum: &[Complex<F>]) -> Result<Vec<F>, FftError> {
+        if spectrum.len() != self.spectrum_len() {
+            return Err(FftError::LengthMismatch {
+                expected: self.spectrum_len(),
+                actual: spectrum.len(),
+            });
+        }
+
         let mut out = vec![F::ZERO; self.rows * self.cols];
         let mut mem = MemBuffer::new(self.inverse_scratch_req());
         self.inverse_normalized_with_stack(spectrum, &mut out, MemStack::new(&mut mem))?;

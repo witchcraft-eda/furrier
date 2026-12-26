@@ -1070,7 +1070,13 @@ impl<F: Float> DctPlan2D<F> {
         Self::from_plans(row_plan, col_plan)
     }
 
-    pub(crate) fn from_plans(
+    /// Construct a 2D DCT plan directly from pre-built 1D row (`cols`) and column (`rows`)
+    /// subplans, sharing their twiddle allocations via `Arc`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::SizeOverflow`] if grid or internal scratch dimensions overflow `usize`.
+    pub fn from_plans(
         row_plan: Arc<DctPlan<F>>,
         col_plan: Arc<DctPlan<F>>,
     ) -> Result<Self, FftError> {
@@ -1364,7 +1370,13 @@ impl<F: Float> DstPlan2D<F> {
         Self::from_plans(row_plan, col_plan)
     }
 
-    pub(crate) fn from_plans(
+    /// Construct a 2D DST plan directly from pre-built 1D row (`cols`) and column (`rows`)
+    /// subplans, sharing their twiddle allocations via `Arc`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::SizeOverflow`] if grid or internal scratch dimensions overflow `usize`.
+    pub fn from_plans(
         row_plan: Arc<DstPlan<F>>,
         col_plan: Arc<DstPlan<F>>,
     ) -> Result<Self, FftError> {

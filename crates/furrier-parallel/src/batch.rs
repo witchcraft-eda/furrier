@@ -587,10 +587,9 @@ pub fn par_irfft_batch_with_stack<F: Float>(
     stack: &mut MemStack,
     opts: DispatchOptions,
 ) -> Result<(), ParallelFftError> {
-    let scale = match normalization {
-        Normalization::Normalized => Some(F::from_f64(1.0 / (plan.len() as f64))),
-        Normalization::Unnormalized => None,
-    };
+    let scale = normalization
+        .scale_factor(Direction::Inverse, plan.len())
+        .map(F::from_f64);
 
     par_irfft_batch_scaled_with_stack(scheduler, plan, spectra, output, scale, Some(stack), opts)
 }
@@ -645,10 +644,9 @@ pub fn par_irfft_batch_with<F: Float>(
         return Ok(());
     }
 
-    let scale = match normalization {
-        Normalization::Normalized => Some(F::from_f64(1.0 / (n as f64))),
-        Normalization::Unnormalized => None,
-    };
+    let scale = normalization
+        .scale_factor(Direction::Inverse, n)
+        .map(F::from_f64);
 
     par_irfft_batch_scaled_with_stack(scheduler, plan, spectra, output, scale, None, opts)
 }
@@ -668,10 +666,9 @@ pub fn par_irfft_batch<F: Float>(
     normalization: Normalization,
     opts: DispatchOptions,
 ) -> Result<(), ParallelFftError> {
-    let scale = match normalization {
-        Normalization::Normalized => Some(F::from_f64(1.0 / (plan.len() as f64))),
-        Normalization::Unnormalized => None,
-    };
+    let scale = normalization
+        .scale_factor(Direction::Inverse, plan.len())
+        .map(F::from_f64);
 
     par_irfft_batch_scaled(scheduler, plan, spectra, output, scale, opts)
 }
