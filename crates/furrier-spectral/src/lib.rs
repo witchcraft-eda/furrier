@@ -9,6 +9,7 @@ use alloc::string::String;
 
 pub mod cepstrum;
 pub mod conv;
+pub mod filter;
 pub mod lomb;
 pub mod metrics;
 pub mod multitaper;
@@ -16,8 +17,10 @@ pub mod phase;
 pub mod psd;
 pub mod stft;
 pub mod streaming;
+pub mod subspace;
 pub mod tone;
 pub mod torus;
+pub mod wavelet;
 pub mod window;
 
 pub use cepstrum::{
@@ -28,6 +31,10 @@ pub use conv::{
     ConvolveMode, FftConvolver, autocorrelate_fft, autocorrelate_fft_complex, convolve_fft,
     convolve_fft_2d, convolve_fft_complex, convolve_overlap_add, correlate_fft,
     correlate_fft_complex, hilbert, hilbert_padded,
+};
+pub use filter::{
+    FilterBand, IirDesign, PolyphaseResampler, RemezBand, SosFilter, SosSection, remez_fir,
+    resample_poly,
 };
 pub use lomb::{
     LombScargleNorm, LombScargleReport, lomb_scargle, lomb_scargle_fast, lomb_scargle_fast_grid,
@@ -60,11 +67,20 @@ pub mod __internal {
 
 pub use stft::{StftOptions, StftPlan, StftReport};
 pub use streaming::{PartitionedConvolver, StreamingIstft, StreamingStft, StreamingWelch};
+pub use subspace::{
+    ArModel, ArPsdReport, EspritReport, MusicReport, ar_burg, ar_psd, ar_yule_walker, esprit,
+    esprit_complex, music_pseudospectrum, music_pseudospectrum_complex,
+};
 pub use tone::{
     FilonHarmonicPlan, fourier_tone, fourier_tone_steady_tail, goertzel, goertzel_freq,
     resample_uniform,
 };
 pub use torus::{RealTorusPlan, RealTorusPlanNd, TorusConfig, TorusConfigNd, TorusTruncation};
+pub use wavelet::{
+    BoundaryMode, CwtReport, CwtWavelet, Dwt1D, Dwt2D, Modwt1D, ReassignedReport,
+    SynchrosqueezedReport, Wavedec1D, WaveletFamily, cwt, dwt_1d, dwt_2d, idwt_1d, idwt_2d,
+    imodwt_1d, modwt_1d, reassigned_spectrogram, synchrosqueezed_stft, wavedec_1d, waverec_1d,
+};
 pub use window::{Window, WindowCoefficients, WindowSymmetry, bessel_i0, bessel_i0e};
 
 /// Errors produced by spectral analysis routines.

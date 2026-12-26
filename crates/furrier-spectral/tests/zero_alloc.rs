@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use furrier_core::{Complex64, FftError, FftWorkspace, MemBuffer, MemStack, StackReq};
 use furrier_spectral::{
-    ConvolveMode, Detrend, FftConvolver, PartitionedConvolver, RealTorusPlan, RealTorusPlanNd,
-    SpectralError, SpectrumScaling, SpectrumSides, StftOptions, StftPlan, StreamingIstft,
-    StreamingStft, StreamingWelch, TorusConfig, TorusConfigNd, TorusTruncation, WelchOptions,
-    WelchPlan, Window,
+    ConvolveMode, Detrend, FftConvolver, FilterBand, PartitionedConvolver, PolyphaseResampler,
+    RealTorusPlan, RealTorusPlanNd, SosFilter, SpectralError, SpectrumScaling, SpectrumSides,
+    StftOptions, StftPlan, StreamingIstft, StreamingStft, StreamingWelch, TorusConfig,
+    TorusConfigNd, TorusTruncation, WelchOptions, WelchPlan, Window,
 };
 
 struct CountingAllocator;
@@ -317,4 +317,18 @@ fn spectral_hot_paths_perform_zero_warm_heap_allocations() {
     for (a, b) in spec3.iter().zip(back3.iter()) {
         assert!((a.re - b.re).abs() < 1e-12 && (a.im - b.im).abs() < 1e-12);
     }
+
+    // 7. SosFilter & PolyphaseResampler zero-allocation hot paths
+    let mut iir = SosFilter::<f64>::elliptic(5, 0.5, 50.0, FilterBand::Lowpass(600.0), fs).unwrap();
+    let mut iir_out = vec![0.0_f64; sig_a.len()];
+    assert_zero_allocs("SosFilter::process_into & process_in_place", || {
+        iir.process_into(&sig_a, &mut iir_out).unwrap();
+        iir.process_in_place(&mut iir_out);
+    });
+
+    let poly = PolyphaseResampler::<f64>::new(3, 2, 10, 5.0).unwrap();
+    let mut poly_out = vec![0.0_f64; poly.output_len(sig_a.len())];
+    assert_zero_allocs("PolyphaseResampler::process_into", || {
+        poly.process_into(&sig_a, &mut poly_out).unwrap();
+    });
 }
