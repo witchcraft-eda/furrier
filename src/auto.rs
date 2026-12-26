@@ -1160,6 +1160,104 @@ impl<F: AutoScalar> AutoRfftPlan<F> {
             }
         }
     }
+
+    /// Execute `batch` forward real-to-complex FFTs directly on resident GPU [`AutoDeviceBuffer`]s
+    /// with **zero host RAM copies**.
+    ///
+    /// `real_work` may be overwritten in place as working storage during GPU execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError::UnsupportedBackend`] if the buffer backends do not match this plan's
+    /// GPU backend, or the underlying GPU error on size mismatch / execution failure.
+    pub fn forward_device(
+        &self,
+        real_work: &mut AutoDeviceBuffer,
+        spectrum: &mut AutoDeviceBuffer,
+        batch: usize,
+    ) -> Result<(), AutoError> {
+        #[cfg(not(feature = "metal"))]
+        let _ = batch;
+
+        match (&self.inner, real_work, spectrum) {
+            #[cfg(feature = "metal")]
+            (
+                AutoRfftInner::Metal(p),
+                AutoDeviceBuffer::Metal(rbuf),
+                AutoDeviceBuffer::Metal(sbuf),
+            ) => {
+                let sb = p.scratch_bytes(batch);
+                let mut scratch = if sb > 0 {
+                    Some(
+                        p.context()
+                            .alloc_shared_bytes(sb)
+                            .map_err(MetalFftError::from)?,
+                    )
+                } else {
+                    None
+                };
+                p.forward_shared(rbuf, sbuf, scratch.as_mut(), batch)?;
+                Ok(())
+            }
+            _ => Err(AutoError::UnsupportedBackend {
+                message: std::format!(
+                    "AutoRfftPlan::forward_device requires matching GPU plan ({:?}) and GPU buffers",
+                    self.backend
+                ),
+            }),
+        }
+    }
+
+    /// Execute `batch` normalized (`1 / N`) inverse complex-to-real FFTs directly on resident GPU
+    /// [`AutoDeviceBuffer`]s with **zero host RAM copies**.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError::UnsupportedBackend`] if the buffer backends do not match this plan's
+    /// GPU backend, or the underlying GPU error on size mismatch / execution failure.
+    pub fn inverse_normalized_device(
+        &self,
+        spectrum: &AutoDeviceBuffer,
+        real_out: &mut AutoDeviceBuffer,
+        batch: usize,
+    ) -> Result<(), AutoError> {
+        #[cfg(not(feature = "metal"))]
+        let _ = batch;
+
+        match (&self.inner, spectrum, real_out) {
+            #[cfg(feature = "metal")]
+            (
+                AutoRfftInner::Metal(p),
+                AutoDeviceBuffer::Metal(sbuf),
+                AutoDeviceBuffer::Metal(rbuf),
+            ) => {
+                let sb = p.scratch_bytes(batch);
+                let mut scratch = if sb > 0 {
+                    Some(
+                        p.context()
+                            .alloc_shared_bytes(sb)
+                            .map_err(MetalFftError::from)?,
+                    )
+                } else {
+                    None
+                };
+                p.inverse_shared(
+                    sbuf,
+                    rbuf,
+                    scratch.as_mut(),
+                    batch,
+                    Normalization::Normalized,
+                )?;
+                Ok(())
+            }
+            _ => Err(AutoError::UnsupportedBackend {
+                message: std::format!(
+                    "AutoRfftPlan::inverse_normalized_device requires matching GPU plan ({:?}) and GPU buffers",
+                    self.backend
+                ),
+            }),
+        }
+    }
 }
 
 // ============================================================================
@@ -1641,6 +1739,88 @@ impl<F: AutoScalar> AutoTorusPlan<F> {
                 p.fft_real_batch_with(samples, specs_out, &mut ws)?;
                 Ok(())
             }
+        }
+    }
+
+    /// Execute `batch` torus syntheses (`spec -> real_out`) directly on resident GPU
+    /// [`AutoDeviceBuffer`]s with **zero host RAM copies**.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError::UnsupportedBackend`] if plan and buffer backends do not match, or
+    /// the underlying GPU error on size mismatch / execution failure.
+    pub fn ifft_real_device(
+        &self,
+        spec: &AutoDeviceBuffer,
+        real_out: &mut AutoDeviceBuffer,
+        batch: usize,
+    ) -> Result<(), AutoError> {
+        #[cfg(not(feature = "metal"))]
+        let _ = batch;
+
+        match (&self.inner, spec, real_out) {
+            #[cfg(feature = "metal")]
+            (
+                AutoTorusInner::Metal(p),
+                AutoDeviceBuffer::Metal(sbuf),
+                AutoDeviceBuffer::Metal(rbuf),
+            ) => {
+                let sb = p.scratch_bytes(batch).max(16);
+                let mut scratch = p
+                    .context()
+                    .alloc_shared_bytes(sb)
+                    .map_err(MetalFftError::from)?;
+                p.ifft_real_shared(sbuf, rbuf, &mut scratch, batch)?;
+                Ok(())
+            }
+            _ => Err(AutoError::UnsupportedBackend {
+                message: std::format!(
+                    "AutoTorusPlan::ifft_real_device requires matching GPU plan ({:?}) and GPU buffers",
+                    self.backend
+                ),
+            }),
+        }
+    }
+
+    /// Execute `batch` torus analyses (`samples_work -> spec_out`) directly on resident GPU
+    /// [`AutoDeviceBuffer`]s with **zero host RAM copies**.
+    ///
+    /// `samples_work` may be overwritten in place as working storage during GPU execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError::UnsupportedBackend`] if plan and buffer backends do not match, or
+    /// the underlying GPU error on size mismatch / execution failure.
+    pub fn fft_real_device(
+        &self,
+        samples_work: &mut AutoDeviceBuffer,
+        spec_out: &mut AutoDeviceBuffer,
+        batch: usize,
+    ) -> Result<(), AutoError> {
+        #[cfg(not(feature = "metal"))]
+        let _ = batch;
+
+        match (&self.inner, samples_work, spec_out) {
+            #[cfg(feature = "metal")]
+            (
+                AutoTorusInner::Metal(p),
+                AutoDeviceBuffer::Metal(rbuf),
+                AutoDeviceBuffer::Metal(sbuf),
+            ) => {
+                let sb = p.scratch_bytes(batch).max(16);
+                let mut scratch = p
+                    .context()
+                    .alloc_shared_bytes(sb)
+                    .map_err(MetalFftError::from)?;
+                p.fft_real_shared(rbuf, sbuf, &mut scratch, batch)?;
+                Ok(())
+            }
+            _ => Err(AutoError::UnsupportedBackend {
+                message: std::format!(
+                    "AutoTorusPlan::fft_real_device requires matching GPU plan ({:?}) and GPU buffers",
+                    self.backend
+                ),
+            }),
         }
     }
 }

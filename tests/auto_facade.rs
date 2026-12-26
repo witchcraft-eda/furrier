@@ -314,5 +314,65 @@ fn auto_torus_apft_welch_and_zero_copy_device_buffers() {
             );
             assert!((z - *want).norm() < 1e-10);
         }
+
+        // Zero-copy UMA round-trip on AutoRfftPlan (`forward_device -> inverse_normalized_device`).
+        let rfft = AutoRfftPlan::<f32>::new(256, &eng).unwrap();
+        let mut r_work = AutoDeviceBuffer::alloc_real::<f32>(AutoBackend::Metal, 256).unwrap();
+        let mut r_spec =
+            AutoDeviceBuffer::alloc_complex::<f32>(AutoBackend::Metal, rfft.spectrum_len())
+                .unwrap();
+        let mut r_out = AutoDeviceBuffer::alloc_real::<f32>(AutoBackend::Metal, 256).unwrap();
+        let orig_real: Vec<f32> = (0..256).map(|i| ((i as f64) * 0.17).sin() as f32).collect();
+        r_work
+            .as_metal_mut()
+            .unwrap()
+            .as_mut_slice::<f32>(256)
+            .copy_from_slice(&orig_real);
+
+        rfft.forward_device(&mut r_work, &mut r_spec, 1).unwrap();
+        rfft.inverse_normalized_device(&r_spec, &mut r_out, 1)
+            .unwrap();
+        let got_real = r_out.as_metal().unwrap().as_slice::<f32>(256);
+        for (&a, &b) in got_real.iter().zip(orig_real.iter()) {
+            assert!((a - b).abs() < 1e-4);
+        }
+
+        // Zero-copy UMA round-trip on AutoTorusPlan (`ifft_real_device -> fft_real_device`).
+        let torus = AutoTorusPlan::<f64>::new(cfg_t, &eng).unwrap();
+        let mut t_spec_in =
+            AutoDeviceBuffer::alloc_complex::<f64>(AutoBackend::Metal, torus.num_tones()).unwrap();
+        let mut t_wave =
+            AutoDeviceBuffer::alloc_real::<f64>(AutoBackend::Metal, torus.num_samples()).unwrap();
+        let mut t_spec_out =
+            AutoDeviceBuffer::alloc_complex::<f64>(AutoBackend::Metal, torus.num_tones()).unwrap();
+
+        {
+            let dst = t_spec_in
+                .as_metal_mut()
+                .unwrap()
+                .as_mut_slice::<[f32; 4]>(torus.num_tones());
+            for (slot, z) in dst.iter_mut().zip(spec_t.iter()) {
+                let r = furrier::metal::f64_to_ds(z.re);
+                let im = furrier::metal::f64_to_ds(z.im);
+                *slot = [r[0], r[1], im[0], im[1]];
+            }
+        }
+
+        torus.ifft_real_device(&t_spec_in, &mut t_wave, 1).unwrap();
+        torus
+            .fft_real_device(&mut t_wave, &mut t_spec_out, 1)
+            .unwrap();
+
+        let got_t = t_spec_out
+            .as_metal()
+            .unwrap()
+            .as_slice::<[f32; 4]>(torus.num_tones());
+        for (raw, want) in got_t.iter().zip(spec_t.iter()) {
+            let z = Complex64::new(
+                furrier::metal::ds_to_f64([raw[0], raw[1]]),
+                furrier::metal::ds_to_f64([raw[2], raw[3]]),
+            );
+            assert!((z - *want).norm() < 1e-10);
+        }
     }
 }
