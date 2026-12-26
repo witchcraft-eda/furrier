@@ -7,6 +7,7 @@ extern crate alloc;
 
 use alloc::string::String;
 
+pub mod apft;
 pub mod cepstrum;
 pub mod conv;
 pub mod filter;
@@ -25,6 +26,9 @@ pub mod torus;
 pub mod wavelet;
 pub mod window;
 
+pub use apft::{
+    ApftAliasingReport, ApftConfig, ApftPlan, ApftToneInfo, ApftTruncation, folded_frequency_hz,
+};
 pub use cepstrum::{
     complex_cepstrum, fractional_delay, minimum_phase_from_magnitude, real_cepstrum, resample_fft,
     resample_fft_complex,

@@ -6,10 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use furrier_core::{Complex64, FftError, FftWorkspace, MemBuffer, MemStack, StackReq};
 use furrier_spectral::{
-    ConvolveMode, Detrend, FftConvolver, FilterBand, PartitionedConvolver, PolyphaseResampler,
-    RealTorusPlan, RealTorusPlanNd, SosFilter, SpectralError, SpectrumScaling, SpectrumSides,
-    StftOptions, StftPlan, StreamingIstft, StreamingStft, StreamingWelch, TorusConfig,
-    TorusConfigNd, TorusTruncation, WelchOptions, WelchPlan, Window,
+    ApftConfig, ApftPlan, ApftTruncation, ConvolveMode, Detrend, FftConvolver, FilterBand,
+    PartitionedConvolver, PolyphaseResampler, RealTorusPlan, RealTorusPlanNd, SosFilter,
+    SpectralError, SpectrumScaling, SpectrumSides, StftOptions, StftPlan, StreamingIstft,
+    StreamingStft, StreamingWelch, TorusConfig, TorusConfigNd, TorusTruncation, WelchOptions,
+    WelchPlan, Window,
 };
 
 struct CountingAllocator;
@@ -330,5 +331,35 @@ fn spectral_hot_paths_perform_zero_warm_heap_allocations() {
     let mut poly_out = vec![0.0_f64; poly.output_len(sig_a.len())];
     assert_zero_allocs("PolyphaseResampler::process_into", || {
         poly.process_into(&sig_a, &mut poly_out).unwrap();
+    });
+
+    // 8. ApftPlan diamond-truncated 3-tone APFT zero-allocation hot path
+    let apft = ApftPlan::new(ApftConfig::new(
+        vec![1.0e9, 1.137e9, 1.1493e9],
+        vec![3, 2, 2],
+        ApftTruncation::Diamond,
+    ))
+    .unwrap();
+    let apft_spec: Vec<Complex64> = (0..apft.num_tones())
+        .map(|i| Complex64::new((i as f64) * 0.05, if i == 0 { 0.0 } else { -0.02 }))
+        .collect();
+    let mut apft_samp = vec![0.0_f64; apft.num_samples()];
+    let mut apft_back = vec![Complex64::new(0.0, 0.0); apft.num_tones()];
+    let mut apft_dspec = vec![Complex64::new(0.0, 0.0); apft.num_tones()];
+
+    apft.freq_to_time_with(&apft_spec, &mut apft_samp, &mut ws)
+        .unwrap();
+    apft.time_to_freq_with(&apft_samp, &mut apft_back, &mut ws)
+        .unwrap();
+
+    assert_zero_allocs("ApftPlan::freq_to_time/time_to_freq/differentiate", || {
+        for _ in 0..5 {
+            apft.freq_to_time_with(&apft_spec, &mut apft_samp, &mut ws)
+                .unwrap();
+            apft.time_to_freq_with(&apft_samp, &mut apft_back, &mut ws)
+                .unwrap();
+            apft.differentiate_into(&apft_spec, &mut apft_dspec)
+                .unwrap();
+        }
     });
 }
