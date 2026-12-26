@@ -63,6 +63,9 @@ pub mod hip {
 }
 
 #[cfg(feature = "std")]
+pub mod auto;
+
+#[cfg(feature = "std")]
 pub use furrier_core::Planner;
 #[cfg(feature = "double-double")]
 pub use furrier_core::{ComplexDd, DoubleDouble, DoubleDoubleFftPlan};
@@ -213,4 +216,13 @@ pub mod prelude {
         HipRfftPlan2D, HipRfftPlan3D, HipScalar, HipStftPlan, HipTorusPlan, HipTorusPlanNd,
         HipWelchPlan, HipWorkspace,
     };
+
+    #[cfg(feature = "std")]
+    pub use crate::auto::{
+        AutoBackend, AutoDeviceBuffer, AutoError, AutoFftPlan, AutoNufftPlan1D, AutoPolicy,
+        AutoRfftPlan, AutoScalar, SpectralEngine,
+    };
+
+    #[cfg(all(feature = "std", feature = "spectral"))]
+    pub use crate::auto::{AutoApftPlan, AutoTorusPlan, AutoWelchPlan};
 }

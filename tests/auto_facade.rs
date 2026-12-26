@@ -1,0 +1,318 @@
+//! FR16 verification tests for the unified backend-neutral GPU/CPU spectral facade
+//! (`furrier::auto`): `SpectralEngine`, `AutoFftPlan`, `AutoRfftPlan`, `AutoNufftPlan1D`,
+//! `AutoTorusPlan`, `AutoApftPlan`, `AutoWelchPlan`, and zero-copy `AutoDeviceBuffer` interop.
+
+#![cfg(feature = "std")]
+
+use core::f64::consts::TAU;
+
+use furrier::prelude::*;
+
+fn rel_l2_c64(a: &[Complex64], b: &[Complex64]) -> f64 {
+    let mut err2 = 0.0_f64;
+    let mut ref2 = 0.0_f64;
+    for (x, y) in a.iter().zip(b.iter()) {
+        err2 += (*x - *y).norm_sqr();
+        ref2 += y.norm_sqr();
+    }
+    (err2 / ref2.max(1e-30)).sqrt()
+}
+
+#[test]
+fn auto_engine_crossover_selection_and_fft_rfft_nufft_cross_backend_parity() {
+    let avail = SpectralEngine::available_backends();
+    assert!(avail.contains(&AutoBackend::Cpu));
+
+    let auto_eng = SpectralEngine::new()
+        .with_parallel_min_elements(1024)
+        .with_gpu_min_elements(16_384);
+
+    // Small workload routes to CPU.
+    assert_eq!(auto_eng.select_backend(128).unwrap(), AutoBackend::Cpu);
+
+    // Collect every policy that is live on this host so identical code runs across all of them!
+    let mut policies = vec![AutoPolicy::ForceCpu];
+    #[cfg(feature = "parallel")]
+    policies.push(AutoPolicy::ForceParallel);
+    if SpectralEngine::metal_available() {
+        policies.push(AutoPolicy::ForceMetal);
+    }
+    if SpectralEngine::hip_available() {
+        policies.push(AutoPolicy::ForceHip);
+    }
+
+    // 1. AutoFftPlan<f64> batched parity across every available backend.
+    let n = 256usize;
+    let batch = 8usize;
+    let orig: Vec<Complex64> = (0..n * batch)
+        .map(|i| Complex64::new(((i as f64) * 0.17).sin(), ((i as f64) * 0.31).cos()))
+        .collect();
+
+    let cpu_fft = AutoFftPlan::<f64>::with_batch_hint(
+        n,
+        batch,
+        &SpectralEngine::with_policy(AutoPolicy::ForceCpu),
+    )
+    .unwrap();
+    let mut ref_fft = orig.clone();
+    cpu_fft.forward_batch(&mut ref_fft).unwrap();
+
+    for &pol in &policies {
+        let eng = SpectralEngine::with_policy(pol);
+        let plan = AutoFftPlan::<f64>::with_batch_hint(n, batch, &eng).unwrap();
+        let mut buf = orig.clone();
+
+        plan.forward_batch(&mut buf).unwrap();
+        assert!(
+            rel_l2_c64(&buf, &ref_fft) < 1e-10,
+            "AutoFftPlan {pol:?} forward mismatch"
+        );
+
+        plan.inverse_normalized_batch(&mut buf).unwrap();
+        assert!(
+            rel_l2_c64(&buf, &orig) < 1e-10,
+            "AutoFftPlan {pol:?} round-trip mismatch"
+        );
+    }
+
+    // 2. AutoRfftPlan<f64> batched parity across every available backend.
+    let real_in: Vec<f64> = (0..n * batch)
+        .map(|i| ((i as f64) * 0.23).cos() + 0.5 * ((i as f64) * 0.07).sin())
+        .collect();
+    let cpu_rfft = AutoRfftPlan::<f64>::with_batch_hint(
+        n,
+        batch,
+        &SpectralEngine::with_policy(AutoPolicy::ForceCpu),
+    )
+    .unwrap();
+    let mut ref_spec = vec![Complex64::ZERO; batch * cpu_rfft.spectrum_len()];
+    cpu_rfft.forward_batch(&real_in, &mut ref_spec).unwrap();
+
+    for &pol in &policies {
+        let eng = SpectralEngine::with_policy(pol);
+        let plan = AutoRfftPlan::<f64>::with_batch_hint(n, batch, &eng).unwrap();
+        let mut spec = vec![Complex64::ZERO; batch * plan.spectrum_len()];
+        let mut back = vec![0.0_f64; real_in.len()];
+
+        plan.forward_batch(&real_in, &mut spec).unwrap();
+        assert!(rel_l2_c64(&spec, &ref_spec) < 1e-10);
+
+        plan.inverse_normalized_batch(&spec, &mut back).unwrap();
+        for (&a, &b) in back.iter().zip(real_in.iter()) {
+            assert!(
+                (a - b).abs() < 1e-10,
+                "AutoRfftPlan {pol:?} round-trip mismatch"
+            );
+        }
+    }
+
+    // 3. AutoNufftPlan1D<f64> Types 1 & 2 parity across every available backend.
+    let modes = 64usize;
+    let x: Vec<f64> = (0..120)
+        .map(|i| -core::f64::consts::PI + TAU * ((i as f64) + 0.37) / 120.0)
+        .collect();
+    let strengths: Vec<Complex64> = (0..120)
+        .map(|i| Complex64::new(((i as f64) * 0.13).sin(), ((i as f64) * 0.29).cos()))
+        .collect();
+
+    let cpu_nu = AutoNufftPlan1D::<f64>::new(
+        modes,
+        NufftOptions::new(1e-10),
+        &SpectralEngine::with_policy(AutoPolicy::ForceCpu),
+    )
+    .unwrap();
+    let ref_t1 = cpu_nu.type1(&x, &strengths, Direction::Forward).unwrap();
+    let ref_t2 = cpu_nu.type2(&x, &ref_t1, Direction::Inverse).unwrap();
+
+    for &pol in &policies {
+        let eng = SpectralEngine::with_policy(pol);
+        let plan = AutoNufftPlan1D::<f64>::new(modes, NufftOptions::new(1e-10), &eng).unwrap();
+        let got_t1 = plan.type1(&x, &strengths, Direction::Forward).unwrap();
+        let got_t2 = plan.type2(&x, &got_t1, Direction::Inverse).unwrap();
+
+        assert!(
+            rel_l2_c64(&got_t1, &ref_t1) < 1e-8,
+            "AutoNufftPlan1D {pol:?} type1 mismatch"
+        );
+        assert!(
+            rel_l2_c64(&got_t2, &ref_t2) < 1e-8,
+            "AutoNufftPlan1D {pol:?} type2 mismatch"
+        );
+    }
+}
+
+#[cfg(feature = "spectral")]
+#[test]
+fn auto_torus_apft_welch_and_zero_copy_device_buffers() {
+    let mut policies = vec![AutoPolicy::ForceCpu];
+    #[cfg(feature = "parallel")]
+    policies.push(AutoPolicy::ForceParallel);
+    if SpectralEngine::metal_available() {
+        policies.push(AutoPolicy::ForceMetal);
+    }
+    if SpectralEngine::hip_available() {
+        policies.push(AutoPolicy::ForceHip);
+    }
+
+    // 1. AutoTorusPlan<f64> 2-tone HB torus parity.
+    let cfg_t = TorusConfigNd::new(vec![1.0e9, 1.13e9], vec![4, 3], TorusTruncation::Box);
+    let cpu_t = AutoTorusPlan::<f64>::new(
+        cfg_t.clone(),
+        &SpectralEngine::with_policy(AutoPolicy::ForceCpu),
+    )
+    .unwrap();
+    let spec_t: Vec<Complex64> = (0..cpu_t.num_tones())
+        .map(|i| {
+            if i == 0 {
+                Complex64::new(0.4, 0.0)
+            } else {
+                Complex64::new(((i as f64) * 0.21).sin(), ((i as f64) * 0.33).cos())
+            }
+        })
+        .collect();
+    let ref_wave = cpu_t.ifft_real(&spec_t).unwrap();
+
+    for &pol in &policies {
+        let eng = SpectralEngine::with_policy(pol);
+        let plan = AutoTorusPlan::<f64>::new(cfg_t.clone(), &eng).unwrap();
+        let wave = plan.ifft_real(&spec_t).unwrap();
+        let back = plan.fft_real(&wave).unwrap();
+
+        for (&a, &b) in wave.iter().zip(ref_wave.iter()) {
+            assert!((a - b).abs() < 1e-9, "AutoTorusPlan {pol:?} wave mismatch");
+        }
+        assert!(rel_l2_c64(&back, &spec_t) < 1e-9);
+    }
+
+    // 2. AutoApftPlan 3-tone diamond APFT parity.
+    let cfg_a = ApftConfig::new(
+        vec![1.0e9, 1.137e9, 1.1493e9],
+        vec![3, 2, 2],
+        ApftTruncation::Diamond,
+    );
+    let cpu_a = AutoApftPlan::new(
+        cfg_a.clone(),
+        &SpectralEngine::with_policy(AutoPolicy::ForceCpu),
+    )
+    .unwrap();
+    let spec_a: Vec<Complex64> = (0..cpu_a.num_tones())
+        .map(|i| {
+            if i == 0 {
+                Complex64::new(0.25, 0.0)
+            } else {
+                Complex64::new(((i as f64) * 0.19).cos(), ((i as f64) * 0.27).sin())
+            }
+        })
+        .collect();
+    let ref_a_wave = cpu_a.freq_to_time(&spec_a).unwrap();
+
+    for &pol in &policies {
+        let eng = SpectralEngine::with_policy(pol);
+        let plan = AutoApftPlan::new(cfg_a.clone(), &eng).unwrap();
+        let wave = plan.freq_to_time(&spec_a).unwrap();
+        let back = plan.time_to_freq(&wave).unwrap();
+
+        for (&a, &b) in wave.iter().zip(ref_a_wave.iter()) {
+            assert!((a - b).abs() < 1e-9, "AutoApftPlan {pol:?} wave mismatch");
+        }
+        assert!(rel_l2_c64(&back, &spec_a) < 1e-9);
+    }
+
+    // 3. AutoWelchPlan<f64> parity.
+    let fs = 8192.0_f64;
+    let sig: Vec<f64> = (0..8192)
+        .map(|i| {
+            (TAU * 256.0 * (i as f64) / fs).sin() + 0.3 * (TAU * 1024.0 * (i as f64) / fs).cos()
+        })
+        .collect();
+    let w_opts = WelchOptions::new(512)
+        .with_overlap(256)
+        .with_window(Window::Hann);
+    let cpu_w =
+        AutoWelchPlan::<f64>::new(w_opts, &SpectralEngine::with_policy(AutoPolicy::ForceCpu))
+            .unwrap();
+    let ref_psd = cpu_w.welch(&sig, fs).unwrap();
+
+    for &pol in &policies {
+        let eng = SpectralEngine::with_policy(pol);
+        let plan = AutoWelchPlan::<f64>::new(w_opts, &eng).unwrap();
+        let got_psd = plan.welch(&sig, fs).unwrap();
+
+        assert_eq!(got_psd.segments, ref_psd.segments);
+        for (&a, &b) in got_psd.values.iter().zip(ref_psd.values.iter()) {
+            assert!(
+                (a - b).abs() / ref_psd.values[16] < 1e-9,
+                "AutoWelchPlan {pol:?} PSD mismatch: {a} vs {b}"
+            );
+        }
+    }
+
+    // 4. Zero-copy resident GPU `AutoDeviceBuffer` chaining on Apple Metal (`AutoFftPlan` & `AutoApftPlan`).
+    #[cfg(feature = "metal")]
+    if SpectralEngine::metal_available() {
+        let eng = SpectralEngine::with_policy(AutoPolicy::ForceMetal);
+        let fft = AutoFftPlan::<f32>::new(128, &eng).unwrap();
+        let mut dev = AutoDeviceBuffer::alloc_complex::<f32>(AutoBackend::Metal, 128).unwrap();
+
+        {
+            let mbuf = dev.as_metal_mut().unwrap();
+            let dst = mbuf.as_mut_slice::<[f32; 2]>(128);
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = [
+                    ((i as f64) * 0.2).sin() as f32,
+                    ((i as f64) * 0.1).cos() as f32,
+                ];
+            }
+        }
+        let orig_bits: Vec<[f32; 2]> = dev.as_metal().unwrap().as_slice::<[f32; 2]>(128).to_vec();
+
+        // Forward -> Inverse Normalized directly in UMA with ZERO host copies.
+        fft.process_device(&mut dev, 1, Direction::Forward, Normalization::Unnormalized)
+            .unwrap();
+        fft.process_device(&mut dev, 1, Direction::Inverse, Normalization::Normalized)
+            .unwrap();
+
+        let back = dev.as_metal().unwrap().as_slice::<[f32; 2]>(128);
+        for (a, b) in back.iter().zip(orig_bits.iter()) {
+            assert!((a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4);
+        }
+
+        // Zero-copy UMA round-trip on AutoApftPlan (`freq_to_time_device -> time_to_freq_device`).
+        let apft = AutoApftPlan::new(cfg_a, &eng).unwrap();
+        let mut spec_in =
+            AutoDeviceBuffer::alloc_complex::<f64>(AutoBackend::Metal, apft.num_tones()).unwrap();
+        let mut wave_tmp =
+            AutoDeviceBuffer::alloc_real::<f64>(AutoBackend::Metal, apft.num_samples()).unwrap();
+        let mut spec_out =
+            AutoDeviceBuffer::alloc_complex::<f64>(AutoBackend::Metal, apft.num_tones()).unwrap();
+
+        {
+            let dst = spec_in
+                .as_metal_mut()
+                .unwrap()
+                .as_mut_slice::<[f32; 4]>(apft.num_tones());
+            for (slot, z) in dst.iter_mut().zip(spec_a.iter()) {
+                let r = furrier::metal::f64_to_ds(z.re);
+                let im = furrier::metal::f64_to_ds(z.im);
+                *slot = [r[0], r[1], im[0], im[1]];
+            }
+        }
+
+        apft.freq_to_time_device(&spec_in, &mut wave_tmp, 1)
+            .unwrap();
+        apft.time_to_freq_device(&wave_tmp, &mut spec_out, 1)
+            .unwrap();
+
+        let got = spec_out
+            .as_metal()
+            .unwrap()
+            .as_slice::<[f32; 4]>(apft.num_tones());
+        for (raw, want) in got.iter().zip(spec_a.iter()) {
+            let z = Complex64::new(
+                furrier::metal::ds_to_f64([raw[0], raw[1]]),
+                furrier::metal::ds_to_f64([raw[2], raw[3]]),
+            );
+            assert!((z - *want).norm() < 1e-10);
+        }
+    }
+}

@@ -19,7 +19,7 @@ broomstick-sum = { version = "0.3.0", default-features = false }
 broomstick-views = "0.3.0"
 cauldrun-scheduler = "0.2.0"
 cauldrun-metal = "0.2.0"
-cauldrun-hip = { path = "../cauldrun/crates/cauldrun-hip", version = "0.2.0" }
+cauldrun-hip = { path = "../cauldrun/crates/cauldrun-hip", version = "0.3.0" }
 furrier-core = { path = "crates/furrier-core", version = "0.3.0", default-features = false }
 furrier-spectral = { path = "crates/furrier-spectral", version = "0.3.0", default-features = false }
 furrier-parallel = { path = "crates/furrier-parallel", version = "0.3.0", default-features = false }

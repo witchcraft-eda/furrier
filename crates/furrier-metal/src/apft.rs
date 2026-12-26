@@ -329,6 +329,48 @@ impl<S: MetalScalar> MetalApftPlan<S> {
         Ok(())
     }
 
+    /// Execute batched GPU APFT synthesis (`spec` -> `samples`) directly on caller-owned
+    /// Unified-Memory [`SharedMetalBuffer`]s with zero host copies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::ExceedsGpuLimit`] on `u32` overflow, or [`MetalFftError::Metal`]
+    /// if either buffer is undersized or GPU execution fails.
+    pub fn freq_to_time_shared(
+        &self,
+        spec: &SharedMetalBuffer,
+        samples: &mut SharedMetalBuffer,
+        batch: usize,
+    ) -> Result<(), MetalFftError> {
+        let mut graph = MetalFftGraph::with_context(self.ctx);
+        self.encode_freq_to_time_shared(&mut graph, spec, samples, batch)?;
+
+        // SAFETY: `samples` is exclusively borrowed and `spec` is read-only for the synchronized
+        // command buffer execution.
+        unsafe { graph.execute() }
+    }
+
+    /// Execute batched GPU APFT analysis (`samples` -> `spec`) directly on caller-owned
+    /// Unified-Memory [`SharedMetalBuffer`]s with zero host copies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::ExceedsGpuLimit`] on `u32` overflow, or [`MetalFftError::Metal`]
+    /// if either buffer is undersized or GPU execution fails.
+    pub fn time_to_freq_shared(
+        &self,
+        samples: &SharedMetalBuffer,
+        spec: &mut SharedMetalBuffer,
+        batch: usize,
+    ) -> Result<(), MetalFftError> {
+        let mut graph = MetalFftGraph::with_context(self.ctx);
+        self.encode_time_to_freq_shared(&mut graph, samples, spec, batch)?;
+
+        // SAFETY: `spec` is exclusively borrowed and `samples` is read-only for the synchronized
+        // command buffer execution.
+        unsafe { graph.execute() }
+    }
+
     /// Execute batched GPU APFT synthesis (`spectra[batch, num_tones]` ->
     /// `samples[batch, num_samples]`) reusing `ws`.
     ///

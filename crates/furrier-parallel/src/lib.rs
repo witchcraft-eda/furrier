@@ -16,7 +16,7 @@ mod spectral;
 use furrier_core::{FftError, MemStack, StackReq};
 
 pub use cauldrun_scheduler::{
-    CancelToken, Cancelled, Dispatch, DispatchOptions, JobPriority, WorkScheduler,
+    CancelToken, Cancelled, Dispatch, DispatchOptions, HardwareArbiter, JobPriority, WorkScheduler,
 };
 
 pub use batch::{
