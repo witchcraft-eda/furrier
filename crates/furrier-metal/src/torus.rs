@@ -837,6 +837,7 @@ impl<S: MetalScalar> MetalTorusPlan<S> {
 
         let ctx = MetalContext::global().ok_or(MetalError::Unavailable)?;
         let kernels = MetalFftKernels::global()?;
+        let _ = S::ensure_extra(kernels)?;
 
         let mut tones = Vec::with_capacity(1 + h1);
         let mut freqs_hz = Vec::with_capacity(1 + h1);
@@ -945,6 +946,7 @@ impl<S: MetalScalar> MetalTorusPlan<S> {
 
         let ctx = MetalContext::global().ok_or(MetalError::Unavailable)?;
         let kernels = MetalFftKernels::global()?;
+        let _ = S::ensure_extra(kernels)?;
 
         let f_scale = f1_hz.max(f2_hz);
         let eps = 1e-12 * f_scale;
@@ -1537,6 +1539,7 @@ impl<S: MetalScalar> MetalTorusPlanNd<S> {
 
         let ctx = MetalContext::global().ok_or(MetalError::Unavailable)?;
         let kernels = MetalFftKernels::global()?;
+        let _ = S::ensure_extra(kernels)?;
 
         let mut raw_tones = Vec::new();
         let mut scratch_k = Vec::with_capacity(num_dims);

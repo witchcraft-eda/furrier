@@ -161,6 +161,47 @@ kernel void nufft_spread_1d_f32(
     fine_grid[gid] = acc;
 }
 
+kernel void nufft_spread_1d_indexed_f32(
+    device const float* u0_sorted [[buffer(0)]],
+    device const float2* strengths [[buffer(1)]],
+    device const uint* perm [[buffer(2)]],
+    device const uint* bin_offsets [[buffer(3)]],
+    device float2* fine_grid [[buffer(4)]],
+    constant NufftParams& p [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.nf0) {
+        return;
+    }
+
+    uint b_m = metal::min(gid / p.bin_size0, p.nb0 - 1u);
+    uint n_nb = metal::min(p.nb0, 3u);
+    float m_f = float(gid);
+    float nf_f = float(p.nf0);
+    float half_nf = 0.5f * nf_f;
+    float hw = p.half_w_hi;
+    float inv_hw = p.inv_half_w_hi;
+    float beta = p.beta_hi;
+
+    float2 acc = float2(0.0f, 0.0f);
+
+    for (uint s0 = 0u; s0 < n_nb; ++s0) {
+        uint bin = nufft_neighbor_bin(b_m, p.nb0, s0);
+        uint start = bin_offsets[bin];
+        uint end = bin_offsets[bin + 1u];
+
+        for (uint idx = start; idx < end; ++idx) {
+            float d = nufft_wrap_diff_f32(m_f, u0_sorted[idx], nf_f, half_nf);
+            if (metal::fabs(d) < hw) {
+                float w = nufft_es_weight_f32(d, inv_hw, beta);
+                acc += strengths[perm[idx]] * w;
+            }
+        }
+    }
+
+    fine_grid[gid] = acc;
+}
+
 kernel void nufft_deconv_extract_1d_f32(
     device const float2* fine_grid [[buffer(0)]],
     device float2* modes_out [[buffer(1)]],
@@ -263,6 +304,49 @@ kernel void nufft_spread_1d_ds(
                 float2 w = nufft_es_weight_ds(d, inv_hw, beta);
                 if (w.x != 0.0f) {
                     acc = cds_add(acc, cds_scale(c_sorted[idx], w));
+                }
+            }
+        }
+    }
+
+    fine_grid[gid] = acc;
+}
+
+kernel void nufft_spread_1d_indexed_ds(
+    device const float2* u0_sorted [[buffer(0)]],
+    device const float4* strengths [[buffer(1)]],
+    device const uint* perm [[buffer(2)]],
+    device const uint* bin_offsets [[buffer(3)]],
+    device float4* fine_grid [[buffer(4)]],
+    constant NufftParams& p [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.nf0) {
+        return;
+    }
+
+    uint b_m = metal::min(gid / p.bin_size0, p.nb0 - 1u);
+    uint n_nb = metal::min(p.nb0, 3u);
+    float m_f = float(gid);
+    float2 nf_ds = float2(float(p.nf0), 0.0f);
+    float half_nf = 0.5f * float(p.nf0);
+    float hw_bound = p.half_w_hi + 1e-4f;
+    float2 inv_hw = float2(p.inv_half_w_hi, p.inv_half_w_lo);
+    float2 beta = float2(p.beta_hi, p.beta_lo);
+
+    float4 acc = float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    for (uint s0 = 0u; s0 < n_nb; ++s0) {
+        uint bin = nufft_neighbor_bin(b_m, p.nb0, s0);
+        uint start = bin_offsets[bin];
+        uint end = bin_offsets[bin + 1u];
+
+        for (uint idx = start; idx < end; ++idx) {
+            float2 d = nufft_wrap_diff_ds(m_f, u0_sorted[idx], nf_ds, half_nf);
+            if (metal::fabs(d.x) < hw_bound) {
+                float2 w = nufft_es_weight_ds(d, inv_hw, beta);
+                if (w.x != 0.0f) {
+                    acc = cds_add(acc, cds_scale(strengths[perm[idx]], w));
                 }
             }
         }

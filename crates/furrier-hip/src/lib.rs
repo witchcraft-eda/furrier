@@ -39,8 +39,9 @@ pub use plan2d::{HipFftPlan2D, HipRfftPlan2D};
 pub use plan3d::{HipFftPlan3D, HipRfftPlan3D};
 pub use rfft::HipRfftPlan;
 pub use scalar::{
-    HipFftPrecision, HipScalar, complex32_to_f16_bits, f16_bits_to_complex32, f16_bits_to_f32,
-    f32_to_f16_bits,
+    HipFftPrecision, HipScalar, complex32_to_f16_bits, download_complex_device,
+    download_real_device, f16_bits_to_complex32, f16_bits_to_f32, f32_to_f16_bits,
+    upload_complex_device, upload_f64_coords_and_scratch, upload_real_device,
 };
 pub use stft::HipStftPlan;
 pub use torus::{HipTorusPlan, HipTorusPlanNd};

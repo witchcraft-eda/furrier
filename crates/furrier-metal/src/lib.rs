@@ -43,7 +43,10 @@ pub use plan1d::MetalFftPlan;
 pub use plan2d::{MetalFftPlan2D, MetalRfftPlan2D};
 pub use plan3d::{MetalFftPlan3D, MetalRfftPlan3D};
 pub use rfft::MetalRfftPlan;
-pub use scalar::MetalScalar;
+pub use scalar::{
+    MetalScalar, download_complex_shared, download_real_shared, upload_complex_shared,
+    upload_real_shared,
+};
 pub use spectral::{MetalStftPlan, MetalWelchPlan};
 pub use torus::{MetalTorusPlan, MetalTorusPlanNd, MetalTorusTruncation};
 pub use workspace::MetalWorkspace;

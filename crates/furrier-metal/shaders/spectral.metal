@@ -64,16 +64,19 @@ kernel void stft_frame_window_ds(
     }
 }
 
-// One threadgroup (256 threads) per (batch, segment): optional constant detrend + window + zero-pad.
+// One threadgroup (256 threads) per (batch, segment): SIMD-reduced constant detrend + window + zero-pad.
 kernel void welch_frame_window_f32(
     device const float* signal [[buffer(0)]],
     device const float* window [[buffer(1)]],
     device float* dst [[buffer(2)]],
     constant StftFrameParams& p [[buffer(3)]],
     uint tgid [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]])
+    uint lid [[thread_position_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint num_simds [[simdgroups_per_threadgroup]])
 {
-    threadgroup float smem[256];
+    threadgroup float smem[32];
 
     uint total_segs = p.batch * p.num_frames;
     if (tgid >= total_segs) {
@@ -91,15 +94,21 @@ kernel void welch_frame_window_f32(
         for (uint i = lid; i < p.win_len; i += 256u) {
             acc += signal[in_base + i];
         }
-        smem[lid] = acc;
+
+        float sg_sum = metal::simd_sum(acc);
+        if (simd_lane == 0u) {
+            smem[simd_gid] = sg_sum;
+        }
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-            if (lid < stride) {
-                smem[lid] += smem[lid + stride];
+        if (simd_gid == 0u) {
+            float partial = (simd_lane < num_simds) ? smem[simd_lane] : 0.0f;
+            float total = metal::simd_sum(partial);
+            if (simd_lane == 0u) {
+                smem[0] = total;
             }
-            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         }
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
         mean = smem[0] * p.inv_win_hi;
     }

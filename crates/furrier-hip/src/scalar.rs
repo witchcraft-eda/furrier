@@ -332,3 +332,206 @@ pub trait HipScalar: Float + sealed::Sealed + 'static {}
 
 impl HipScalar for f32 {}
 impl HipScalar for f64 {}
+
+/// Upload a slice of complex values `src` into a VRAM [`HipBuffer`] (`dst`) using `ws`'s pinned
+/// DMA buffer and stream, automatically encoding `f64` for the device's active precision
+/// (`DoubleSingle` on RDNA or `Fp64` on CDNA).
+///
+/// # Errors
+///
+/// Returns [`crate::HipFftError`] if `dst` is too small or DMA upload fails.
+pub fn upload_complex_device<S: HipScalar>(
+    src: &[Complex<S>],
+    dst: &mut HipBuffer,
+    ws: &mut crate::HipWorkspace,
+) -> Result<(), crate::HipFftError> {
+    let prec = S::resolve_precision(ws.context(), HipFftPrecision::Auto);
+    let need = src
+        .len()
+        .checked_mul(prec.complex_bytes())
+        .ok_or(furrier_core::FftError::SizeOverflow)?;
+
+    if dst.logical_bytes() < need {
+        return Err(HipError::InvalidArgument {
+            message: format!(
+                "HipBuffer too small for complex upload ({} < {need} bytes)",
+                dst.logical_bytes()
+            ),
+        }
+        .into());
+    }
+
+    if src.is_empty() {
+        return Ok(());
+    }
+
+    let (flight, pin_in, _pin_out, _dev_p, _dev_s, _scr) = ws.acquire_io(need, 1, 1, 1, 0)?;
+    S::pack_complex_pinned(prec, src, pin_in);
+    // SAFETY: `pin_in` and `dst` are validated >= `need` bytes and live through `synchronize()`.
+    unsafe {
+        flight.upload_async(pin_in, dst, need)?;
+    }
+    flight.synchronize()?;
+    Ok(())
+}
+
+/// Download complex values from a VRAM [`HipBuffer`] (`src`) into `dst` using `ws`'s pinned DMA
+/// buffer and stream.
+///
+/// # Errors
+///
+/// Returns [`crate::HipFftError`] if `src` is too small or DMA download fails.
+pub fn download_complex_device<S: HipScalar>(
+    src: &HipBuffer,
+    dst: &mut [Complex<S>],
+    ws: &mut crate::HipWorkspace,
+) -> Result<(), crate::HipFftError> {
+    let prec = S::resolve_precision(ws.context(), HipFftPrecision::Auto);
+    let need = dst
+        .len()
+        .checked_mul(prec.complex_bytes())
+        .ok_or(furrier_core::FftError::SizeOverflow)?;
+
+    if src.logical_bytes() < need {
+        return Err(HipError::InvalidArgument {
+            message: format!(
+                "HipBuffer too small for complex download ({} < {need} bytes)",
+                src.logical_bytes()
+            ),
+        }
+        .into());
+    }
+
+    if dst.is_empty() {
+        return Ok(());
+    }
+
+    let (flight, _pin_in, pin_out, _dev_p, _dev_s, _scr) = ws.acquire_io(1, need, 1, 1, 0)?;
+    // SAFETY: `src` and `pin_out` are validated >= `need` bytes and live through `synchronize()`.
+    unsafe {
+        flight.download_async(src, pin_out, need)?;
+    }
+    flight.synchronize()?;
+    S::unpack_complex_pinned(prec, pin_out, dst);
+    Ok(())
+}
+
+/// Upload a slice of real values `src` into a VRAM [`HipBuffer`] (`dst`) using `ws`.
+///
+/// # Errors
+///
+/// Returns [`crate::HipFftError`] if `dst` is too small or DMA upload fails.
+pub fn upload_real_device<S: HipScalar>(
+    src: &[S],
+    dst: &mut HipBuffer,
+    ws: &mut crate::HipWorkspace,
+) -> Result<(), crate::HipFftError> {
+    let prec = S::resolve_precision(ws.context(), HipFftPrecision::Auto);
+    let need = src
+        .len()
+        .checked_mul(prec.real_bytes())
+        .ok_or(furrier_core::FftError::SizeOverflow)?;
+
+    if dst.logical_bytes() < need {
+        return Err(HipError::InvalidArgument {
+            message: format!(
+                "HipBuffer too small for real upload ({} < {need} bytes)",
+                dst.logical_bytes()
+            ),
+        }
+        .into());
+    }
+
+    if src.is_empty() {
+        return Ok(());
+    }
+
+    let (flight, pin_in, _pin_out, _dev_p, _dev_s, _scr) = ws.acquire_io(need, 1, 1, 1, 0)?;
+    S::pack_real_pinned(prec, src, pin_in);
+    // SAFETY: `pin_in` and `dst` are validated >= `need` bytes and live through `synchronize()`.
+    unsafe {
+        flight.upload_async(pin_in, dst, need)?;
+    }
+    flight.synchronize()?;
+    Ok(())
+}
+
+/// Download real values from a VRAM [`HipBuffer`] (`src`) into `dst` using `ws`.
+///
+/// # Errors
+///
+/// Returns [`crate::HipFftError`] if `src` is too small or DMA download fails.
+pub fn download_real_device<S: HipScalar>(
+    src: &HipBuffer,
+    dst: &mut [S],
+    ws: &mut crate::HipWorkspace,
+) -> Result<(), crate::HipFftError> {
+    let prec = S::resolve_precision(ws.context(), HipFftPrecision::Auto);
+    let need = dst
+        .len()
+        .checked_mul(prec.real_bytes())
+        .ok_or(furrier_core::FftError::SizeOverflow)?;
+
+    if src.logical_bytes() < need {
+        return Err(HipError::InvalidArgument {
+            message: format!(
+                "HipBuffer too small for real download ({} < {need} bytes)",
+                src.logical_bytes()
+            ),
+        }
+        .into());
+    }
+
+    if dst.is_empty() {
+        return Ok(());
+    }
+
+    let (flight, _pin_in, pin_out, _dev_p, _dev_s, _scr) = ws.acquire_io(1, need, 1, 1, 0)?;
+    // SAFETY: `src` and `pin_out` are validated >= `need` bytes and live through `synchronize()`.
+    unsafe {
+        flight.download_async(src, pin_out, need)?;
+    }
+    flight.synchronize()?;
+    S::unpack_real_pinned(prec, pin_out, dst);
+    Ok(())
+}
+
+/// Upload non-uniform `f64` coordinates into `ws`'s pooled primary VRAM buffer and return
+/// `(flight, dev_x, dev_scratch)` for zero-alloc steady-state HIP device NUFFT calls.
+///
+/// # Errors
+///
+/// Returns [`crate::HipFftError`] on overflow or DMA upload failure.
+pub fn upload_f64_coords_and_scratch<'w>(
+    coords: &[f64],
+    scratch_bytes: usize,
+    ws: &'w mut crate::HipWorkspace,
+) -> Result<
+    (
+        &'w cauldrun_hip::HipFlight,
+        &'w HipBuffer,
+        &'w mut HipBuffer,
+    ),
+    crate::HipFftError,
+> {
+    let x_bytes = coords
+        .len()
+        .checked_mul(size_of::<f64>())
+        .ok_or(furrier_core::FftError::SizeOverflow)?;
+    let (flight, pin_in, _pin_out, dev_x, _dev_s, scratch) =
+        ws.acquire_io(x_bytes.max(1), 1, x_bytes.max(1), 1, scratch_bytes.max(1))?;
+    let scratch = scratch.expect("NUFFT device scratch");
+
+    if !coords.is_empty() {
+        pin_in
+            .as_mut_slice::<f64>(coords.len())
+            .copy_from_slice(coords);
+        // SAFETY: `pin_in` and `dev_x` are >= `x_bytes` and synchronized before `pin_in` reuse.
+        unsafe {
+            flight.upload_async(pin_in, dev_x, x_bytes)?;
+        }
+        flight.synchronize()?;
+    }
+
+    Ok((flight, dev_x, scratch))
+}

@@ -186,6 +186,41 @@ impl<S: HipScalar> HipFftPlan2D<S> {
         let b_rows = batch.checked_mul(self.rows).ok_or(FftError::SizeOverflow)?;
         let b_cols = batch.checked_mul(self.cols).ok_or(FftError::SizeOverflow)?;
 
+        // Fast paths when one dimension is 1: skip both 2D transposes.
+        if self.rows == 1 {
+            // SAFETY: Caller guarantees validated disjoint buffers.
+            unsafe {
+                self.row_plan.encode_passes_target(
+                    target,
+                    data_buf,
+                    data_offset,
+                    Some(scratch),
+                    inner_off,
+                    b_rows,
+                    inverse,
+                    scale,
+                )?;
+            }
+            return Ok(());
+        }
+
+        if self.cols == 1 {
+            // SAFETY: Caller guarantees validated disjoint buffers.
+            unsafe {
+                self.col_plan.encode_passes_target(
+                    target,
+                    data_buf,
+                    data_offset,
+                    Some(scratch),
+                    inner_off,
+                    b_cols,
+                    inverse,
+                    scale,
+                )?;
+            }
+            return Ok(());
+        }
+
         // SAFETY: `scratch[scratch_offset..inner_off]` and `scratch[inner_off..]` are disjoint
         // from each other and from `data_buf`.
         unsafe {
@@ -531,6 +566,24 @@ impl<S: HipScalar> HipFftPlan2D<S> {
         self.execute_batch_internal(
             batch_data,
             Direction::Forward,
+            Normalization::Unnormalized,
+            ws,
+        )
+    }
+
+    /// Execute a contiguous batch of unnormalized inverse 2D FFTs in-place using a [`HipWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`].
+    pub fn inverse_batch_with(
+        &self,
+        batch_data: &mut [Complex<S>],
+        ws: &mut HipWorkspace,
+    ) -> Result<(), HipFftError> {
+        self.execute_batch_internal(
+            batch_data,
+            Direction::Inverse,
             Normalization::Unnormalized,
             ws,
         )

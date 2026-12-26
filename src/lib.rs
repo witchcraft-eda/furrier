@@ -264,7 +264,8 @@ pub mod prelude {
     #[cfg(feature = "std")]
     pub use crate::auto::{
         AutoBackend, AutoDeviceBuffer, AutoError, AutoFftPlan, AutoFftPlan2D, AutoFftPlan3D,
-        AutoNufftPlan1D, AutoPolicy, AutoRfftPlan, AutoRfftPlan2D, AutoScalar, SpectralEngine,
+        AutoNufftPlan1D, AutoPolicy, AutoRfftPlan, AutoRfftPlan2D, AutoScalar, AutoWorkspace,
+        SpectralEngine,
     };
 
     #[cfg(all(feature = "std", feature = "spectral"))]

@@ -19,6 +19,7 @@ pub struct MetalWorkspace {
     primary: Option<SharedMetalBuffer>,
     secondary: Option<SharedMetalBuffer>,
     scratch: Option<SharedMetalBuffer>,
+    extra: [Option<SharedMetalBuffer>; 4],
 }
 
 impl fmt::Debug for MetalWorkspace {
@@ -48,18 +49,46 @@ impl MetalWorkspace {
             primary: None,
             secondary: None,
             scratch: None,
+            extra: [None, None, None, None],
         }
+    }
+
+    /// Borrow the underlying [`MetalContext`].
+    #[must_use]
+    #[inline]
+    pub const fn context(&self) -> &'static MetalContext {
+        self.ctx
+    }
+
+    /// Acquire a pooled scratch [`SharedMetalBuffer`] of at least `bytes` logical capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if buffer allocation fails.
+    pub fn scratch_buffer(
+        &mut self,
+        bytes: usize,
+    ) -> Result<&mut SharedMetalBuffer, MetalFftError> {
+        Self::ensure_slot(self.ctx, &mut self.scratch, bytes)
     }
 
     /// Total allocated Unified-Memory capacity held across pooled buffers, in bytes.
     #[must_use]
     pub fn capacity_bytes(&self) -> usize {
-        self.primary.as_ref().map_or(0, SharedMetalBuffer::byte_len)
+        let base = self.primary.as_ref().map_or(0, SharedMetalBuffer::byte_len)
             + self
                 .secondary
                 .as_ref()
                 .map_or(0, SharedMetalBuffer::byte_len)
-            + self.scratch.as_ref().map_or(0, SharedMetalBuffer::byte_len)
+            + self.scratch.as_ref().map_or(0, SharedMetalBuffer::byte_len);
+
+        let extras: usize = self
+            .extra
+            .iter()
+            .map(|s| s.as_ref().map_or(0, SharedMetalBuffer::byte_len))
+            .sum();
+
+        base + extras
     }
 
     /// Release all pooled GPU buffers back to the OS.
@@ -67,6 +96,7 @@ impl MetalWorkspace {
         self.primary = None;
         self.secondary = None;
         self.scratch = None;
+        self.extra = [None, None, None, None];
     }
 
     fn ensure_slot<'a>(
@@ -91,6 +121,35 @@ impl MetalWorkspace {
         bytes: usize,
     ) -> Result<&mut SharedMetalBuffer, MetalFftError> {
         Self::ensure_slot(self.ctx, &mut self.scratch, bytes)
+    }
+
+    /// Acquire four disjoint pooled staging buffers plus the transient arena buffer (`scratch`)
+    /// for zero-allocation steady-state NUFFT execution.
+    pub(crate) fn acquire_nufft_staging_and_arena(
+        &mut self,
+        b0: usize,
+        b1: usize,
+        b2: usize,
+        b3: usize,
+        arena_bytes: usize,
+    ) -> Result<
+        (
+            &mut SharedMetalBuffer,
+            &mut SharedMetalBuffer,
+            &mut SharedMetalBuffer,
+            &mut SharedMetalBuffer,
+            &mut SharedMetalBuffer,
+        ),
+        MetalFftError,
+    > {
+        let [s0, s1, s2, s3] = &mut self.extra;
+        let buf0 = Self::ensure_slot(self.ctx, s0, b0)?;
+        let buf1 = Self::ensure_slot(self.ctx, s1, b1)?;
+        let buf2 = Self::ensure_slot(self.ctx, s2, b2)?;
+        let buf3 = Self::ensure_slot(self.ctx, s3, b3)?;
+        let arena = Self::ensure_slot(self.ctx, &mut self.scratch, arena_bytes)?;
+
+        Ok((buf0, buf1, buf2, buf3, arena))
     }
 
     pub(crate) fn acquire_primary_and_scratch(

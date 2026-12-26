@@ -1964,31 +1964,52 @@ extern "C" __global__ void window_frame_real(
     unsigned int tgs = blockDim.x;
     long long base_i = (long long)(f * p.hop_len) - (long long)p.pad_left;
 
+    __shared__ double s_sum_y[256];
+    __shared__ double s_sum_iy[256];
     __shared__ double s_mean;
     __shared__ double s_slope;
-    if (p.detrend_mode != 0u && tid == 0u) {
-        double sum_y = 0.0;
-        double sum_iy = 0.0;
-        double n_d = (double)p.seg_len;
-        for (unsigned int i = 0u; i < p.seg_len; ++i) {
-            long long idx = base_i + (long long)i;
-            double v = (idx >= 0 && (unsigned long long)idx < (unsigned long long)p.sig_len)
-                ? r_to_f64(signal[(unsigned int)idx])
-                : 0.0;
-            sum_y += v;
-            sum_iy += (double)i * v;
+
+    if (p.detrend_mode != 0u) {
+        // Parallel workgroup reduction across up to 256 threads (zero serial tid==0 stall).
+        unsigned int active = (tgs < 256u) ? tgs : 256u;
+        if (tid < active) {
+            double acc_y = 0.0;
+            double acc_iy = 0.0;
+            for (unsigned int i = tid; i < p.seg_len; i += active) {
+                long long idx = base_i + (long long)i;
+                double v = (idx >= 0 && (unsigned long long)idx < (unsigned long long)p.sig_len)
+                    ? r_to_f64(signal[(unsigned int)idx])
+                    : 0.0;
+                acc_y += v;
+                acc_iy += (double)i * v;
+            }
+            s_sum_y[tid] = acc_y;
+            s_sum_iy[tid] = acc_iy;
         }
-        double mean = sum_y / n_d;
-        s_mean = mean;
-        if (p.detrend_mode == 2u && p.seg_len > 1u) {
-            double xm = 0.5 * (n_d - 1.0);
-            double var = n_d * (n_d * n_d - 1.0) / 12.0;
-            s_slope = (sum_iy - n_d * xm * mean) / var;
-        } else {
-            s_slope = 0.0;
+        __syncthreads();
+
+        for (unsigned int stride = 128u; stride > 0u; stride >>= 1u) {
+            if (tid < stride && (tid + stride) < active) {
+                s_sum_y[tid] += s_sum_y[tid + stride];
+                s_sum_iy[tid] += s_sum_iy[tid + stride];
+            }
+            __syncthreads();
         }
+
+        if (tid == 0u) {
+            double n_d = (double)p.seg_len;
+            double mean = s_sum_y[0] / n_d;
+            s_mean = mean;
+            if (p.detrend_mode == 2u && p.seg_len > 1u) {
+                double xm = 0.5 * (n_d - 1.0);
+                double var = n_d * (n_d * n_d - 1.0) / 12.0;
+                s_slope = (s_sum_iy[0] - n_d * xm * mean) / var;
+            } else {
+                s_slope = 0.0;
+            }
+        }
+        __syncthreads();
     }
-    __syncthreads();
 
     double mean = (p.detrend_mode != 0u) ? s_mean : 0.0;
     double slope = (p.detrend_mode == 2u) ? s_slope : 0.0;

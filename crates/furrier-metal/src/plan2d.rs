@@ -65,6 +65,7 @@ impl<S: MetalScalar> MetalFftPlan2D<S> {
 
         let ctx = MetalContext::global().ok_or(MetalError::Unavailable)?;
         let kernels = MetalFftKernels::global()?;
+        let _ = S::ensure_core(kernels)?;
         let row_plan = MetalFftPlan::<S>::new(cols)?;
         let col_plan = MetalFftPlan::<S>::new(rows)?;
 
@@ -559,6 +560,7 @@ impl<S: MetalScalar> MetalRfftPlan2D<S> {
 
         let ctx = MetalContext::global().ok_or(MetalError::Unavailable)?;
         let kernels = MetalFftKernels::global()?;
+        let _ = S::ensure_core(kernels)?;
         let row_plan = MetalRfftPlan::<S>::new(cols)?;
         let col_plan = MetalFftPlan::<S>::new(rows)?;
 

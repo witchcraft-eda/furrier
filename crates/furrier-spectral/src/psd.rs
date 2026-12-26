@@ -1178,23 +1178,23 @@ impl<F: Float> WelchPlan<F> {
         self.welch_into_with_stack(samples, sample_rate_hz, out_values, stack)
     }
 
-    /// Compute Welch's averaged modified periodogram for real-valued `samples`.
+    /// Compute Welch's averaged modified periodogram for real-valued `samples`, reusing a growable
+    /// [`FftWorkspace`] to avoid per-call scratch heap allocations.
     ///
     /// # Errors
     ///
     /// Returns [`SpectralError::InvalidParameter`] if `sample_rate_hz` is non-positive or
     /// non-finite, or `samples.len() < self.options().segment_len`, or [`SpectralError::Fft`] if
     /// an underlying FFT fails.
-    pub fn welch(&self, samples: &[F], sample_rate_hz: F) -> Result<PsdReport<F>, SpectralError> {
+    pub fn welch_with(
+        &self,
+        samples: &[F],
+        sample_rate_hz: F,
+        workspace: &mut FftWorkspace,
+    ) -> Result<PsdReport<F>, SpectralError> {
         let bins = self.bins();
         let mut values = vec![F::ZERO; bins];
-        let mut mem = MemBuffer::new(self.welch_scratch_req());
-        let n_segments = self.welch_into_with_stack(
-            samples,
-            sample_rate_hz,
-            &mut values,
-            MemStack::new(&mut mem),
-        )?;
+        let n_segments = self.welch_into_with(samples, sample_rate_hz, &mut values, workspace)?;
 
         let fs = sample_rate_hz.to_f64();
         let freqs = build_psd_freqs(self.nfft, sample_rate_hz, self.opts.sides);
@@ -1211,6 +1211,18 @@ impl<F: Float> WelchPlan<F> {
             scaling: self.opts.scaling,
             sides: self.opts.sides,
         })
+    }
+
+    /// Compute Welch's averaged modified periodogram for real-valued `samples`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::InvalidParameter`] if `sample_rate_hz` is non-positive or
+    /// non-finite, or `samples.len() < self.options().segment_len`, or [`SpectralError::Fft`] if
+    /// an underlying FFT fails.
+    pub fn welch(&self, samples: &[F], sample_rate_hz: F) -> Result<PsdReport<F>, SpectralError> {
+        let mut ws = FftWorkspace::new();
+        self.welch_with(samples, sample_rate_hz, &mut ws)
     }
 
     /// Segment hop step in samples (`segment_len - overlap`).

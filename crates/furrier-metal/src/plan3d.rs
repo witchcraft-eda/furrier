@@ -82,6 +82,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
 
         let ctx = MetalContext::global().ok_or(MetalError::Unavailable)?;
         let kernels = MetalFftKernels::global()?;
+        let _ = S::ensure_core(kernels)?;
         let plan_d0 = MetalFftPlan::<S>::new(d0)?;
         let plan_d1 = MetalFftPlan::<S>::new(d1)?;
         let plan_d2 = MetalFftPlan::<S>::new(d2)?;
@@ -258,6 +259,108 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
 
         let trans_pipe = S::pipe_transpose_2d(self.kernels);
         let rec = graph.recorder_mut();
+
+        // Fast 3-cyclic-transpose path when all three dimensions > 1:
+        // replaces the 4th tiled 2D transpose with a linear contiguous `scale_copy` that also
+        // fuses final normalization.
+        if self.d0 > 1 && self.d1 > 1 && self.d2 > 1 {
+            let scratch_buf = scratch_ref.expect("validated transpose scratch");
+            let total_u32 = to_u32(total)?;
+
+            // 1. Axis 2 on `data_buf` `(d0, d1, d2)`
+            self.plan_d2.encode_passes(
+                data_buf,
+                0,
+                inner_buf,
+                trans_bytes,
+                batch * self.d0 * self.d1,
+                inverse,
+                S::ONE_SCALE,
+                rec,
+            )?;
+
+            // T1: `(d0*d1, d2)` -> `(d2, d0, d1)` in `scratch_buf`
+            encode_transpose(
+                trans_pipe,
+                data_buf,
+                0,
+                scratch_buf,
+                0,
+                self.d0 * self.d1,
+                self.d2,
+                batch,
+                rec,
+            )?;
+
+            // 2. Axis 1 on `scratch_buf` `(d2, d0, d1)`
+            self.plan_d1.encode_passes(
+                scratch_buf,
+                0,
+                inner_buf,
+                trans_bytes,
+                batch * self.d2 * self.d0,
+                inverse,
+                S::ONE_SCALE,
+                rec,
+            )?;
+
+            // T2: `(d2*d0, d1)` -> `(d1, d2, d0)` in `data_buf`
+            encode_transpose(
+                trans_pipe,
+                scratch_buf,
+                0,
+                data_buf,
+                0,
+                self.d2 * self.d0,
+                self.d1,
+                batch,
+                rec,
+            )?;
+
+            // 3. Axis 0 on `data_buf` `(d1, d2, d0)`
+            self.plan_d0.encode_passes(
+                data_buf,
+                0,
+                inner_buf,
+                trans_bytes,
+                batch * self.d1 * self.d2,
+                inverse,
+                S::ONE_SCALE,
+                rec,
+            )?;
+
+            // T3: `(d1*d2, d0)` -> `(d0, d1, d2)` in `scratch_buf`
+            encode_transpose(
+                trans_pipe,
+                data_buf,
+                0,
+                scratch_buf,
+                0,
+                self.d1 * self.d2,
+                self.d0,
+                batch,
+                rec,
+            )?;
+
+            // Contiguous linear copy + fused final normalization back to `data_buf`.
+            rec.push_1d(
+                S::pipe_scale_copy(self.kernels),
+                &[
+                    crate::plan1d::PassBufferBinding::new(0, scratch_buf),
+                    crate::plan1d::PassBufferBinding::new(1, data_buf),
+                ],
+                2,
+                crate::plan1d::ParamBox::ScaleCopy(crate::msl::ScaleCopyParams {
+                    count: total_u32,
+                    scale_hi: final_scale[0],
+                    scale_lo: final_scale[1],
+                    _pad: 0,
+                }),
+                total,
+            );
+
+            return Ok(());
+        }
 
         // 1. Axis 2 (contiguous rows of length `d2`)
         if self.d2 > 1 {
@@ -588,6 +691,7 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
 
         let ctx = MetalContext::global().ok_or(MetalError::Unavailable)?;
         let kernels = MetalFftKernels::global()?;
+        let _ = S::ensure_core(kernels)?;
         let rfft_d2 = MetalRfftPlan::<S>::new(d2)?;
         let plan_d1 = MetalFftPlan::<S>::new(d1)?;
         let plan_d0 = MetalFftPlan::<S>::new(d0)?;
@@ -729,6 +833,84 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
         };
 
         let trans_pipe = S::pipe_transpose_2d(self.kernels);
+
+        // 3-cyclic-transpose zero-extra-copy path when all three spectral dimensions > 1:
+        // rfft_d2 (`real -> scratch`), T1 (`scratch -> spec`), fft_d1 (`spec`),
+        // T2 (`spec -> scratch`), fft_d0 (`scratch`), T3 (`scratch -> spec`).
+        if self.d0 > 1 && self.d1 > 1 && spec_d2 > 1 {
+            let scratch_buf = scratch_ref.expect("validated transpose scratch");
+
+            self.rfft_d2.encode_forward_at(
+                real_work,
+                real_offset,
+                scratch_buf,
+                scratch_offset,
+                inner_buf,
+                inner_off,
+                batch * self.d0 * self.d1,
+                rec,
+            )?;
+
+            encode_transpose(
+                trans_pipe,
+                scratch_buf,
+                scratch_offset,
+                spectrum,
+                spec_offset,
+                self.d0 * self.d1,
+                spec_d2,
+                batch,
+                rec,
+            )?;
+
+            self.plan_d1.encode_passes(
+                spectrum,
+                spec_offset,
+                inner_buf,
+                inner_off,
+                batch * spec_d2 * self.d0,
+                false,
+                S::ONE_SCALE,
+                rec,
+            )?;
+
+            encode_transpose(
+                trans_pipe,
+                spectrum,
+                spec_offset,
+                scratch_buf,
+                scratch_offset,
+                spec_d2 * self.d0,
+                self.d1,
+                batch,
+                rec,
+            )?;
+
+            self.plan_d0.encode_passes(
+                scratch_buf,
+                scratch_offset,
+                inner_buf,
+                inner_off,
+                batch * self.d1 * spec_d2,
+                false,
+                S::ONE_SCALE,
+                rec,
+            )?;
+
+            encode_transpose(
+                trans_pipe,
+                scratch_buf,
+                scratch_offset,
+                spectrum,
+                spec_offset,
+                self.d1 * spec_d2,
+                self.d0,
+                batch,
+                rec,
+            )?;
+
+            return Ok(());
+        }
 
         // 1. Axis 2: real-to-complex FFT along contiguous rows
         self.rfft_d2.encode_forward_at(
@@ -906,6 +1088,86 @@ impl<S: MetalScalar> MetalRfftPlan3D<S> {
         };
 
         let trans_pipe = S::pipe_transpose_2d(self.kernels);
+
+        // 3-cyclic-transpose zero-extra-copy path when all three spectral dimensions > 1:
+        // T1 (`spec -> scratch`: (d0, d1*sz) -> (d1, sz, d0)), ifft_d0 (`scratch`),
+        // T2 (`scratch -> spec`: (d1, sz*d0) -> (sz, d0, d1)), ifft_d1 (`spec`),
+        // T3 (`spec -> scratch`: (sz, d0*d1) -> (d0, d1, sz)), irfft_d2 (`scratch -> real`).
+        if self.d0 > 1 && self.d1 > 1 && spec_d2 > 1 {
+            let scratch_buf = scratch_ref.expect("validated transpose scratch");
+
+            encode_transpose(
+                trans_pipe,
+                spectrum_work,
+                spec_offset,
+                scratch_buf,
+                scratch_offset,
+                self.d0,
+                self.d1 * spec_d2,
+                batch,
+                rec,
+            )?;
+
+            self.plan_d0.encode_passes(
+                scratch_buf,
+                scratch_offset,
+                inner_buf,
+                inner_off,
+                batch * self.d1 * spec_d2,
+                true,
+                S::ONE_SCALE,
+                rec,
+            )?;
+
+            encode_transpose(
+                trans_pipe,
+                scratch_buf,
+                scratch_offset,
+                spectrum_work,
+                spec_offset,
+                self.d1,
+                spec_d2 * self.d0,
+                batch,
+                rec,
+            )?;
+
+            self.plan_d1.encode_passes(
+                spectrum_work,
+                spec_offset,
+                inner_buf,
+                inner_off,
+                batch * spec_d2 * self.d0,
+                true,
+                S::ONE_SCALE,
+                rec,
+            )?;
+
+            encode_transpose(
+                trans_pipe,
+                spectrum_work,
+                spec_offset,
+                scratch_buf,
+                scratch_offset,
+                spec_d2,
+                self.d0 * self.d1,
+                batch,
+                rec,
+            )?;
+
+            self.rfft_d2.encode_inverse_at(
+                scratch_buf,
+                scratch_offset,
+                real_out,
+                real_offset,
+                inner_buf,
+                inner_off,
+                batch * self.d0 * self.d1,
+                scale,
+                rec,
+            )?;
+
+            return Ok(());
+        }
 
         // 1. Axis 0 inverse complex FFT
         if self.d0 > 1 {

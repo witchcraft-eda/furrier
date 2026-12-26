@@ -11,7 +11,7 @@ use furrier_core::{Direction, FftError, Normalization};
 
 use crate::HipFftError;
 use crate::graph::{DispatchTarget, GraphCacheKey, HipCapturedPlan, PlanGraphCache};
-use crate::kernels::GpuPrecision;
+use crate::kernels::{GpuPrecision, ScaleCopyParams};
 use crate::plan1d::{
     HipFftPlan, SUB_BUFFER_ALIGN, checked_align_up, encode_transpose_target, to_u32,
 };
@@ -206,80 +206,230 @@ impl<S: HipScalar> HipFftPlan3D<S> {
         // SAFETY: Caller guarantees `dev[dev_off..]` and `scratch[scratch_off..]` are disjoint
         // and sized for `batch` volumes + inner 1D scratch until completion.
         unsafe {
-            self.plan_z.encode_passes_target(
-                target,
-                dev,
-                dev_off,
-                Some(scratch),
-                inner_off,
-                bz,
-                inverse,
-                1.0,
-            )?;
-            encode_transpose_target(
-                target,
-                kernels,
-                dev,
-                dev_off,
-                scratch,
-                scratch_off,
-                self.ny,
-                self.nz,
-                b_nx,
-            )?;
-            self.plan_y.encode_passes_target(
-                target,
-                scratch,
-                scratch_off,
-                Some(scratch),
-                inner_off,
-                by,
-                inverse,
-                1.0,
-            )?;
-            encode_transpose_target(
-                target,
-                kernels,
-                scratch,
-                scratch_off,
-                dev,
-                dev_off,
-                self.nx,
-                ny_nz,
-                batch,
-            )?;
-            self.plan_x.encode_passes_target(
-                target,
-                dev,
-                dev_off,
-                Some(scratch),
-                inner_off,
-                bx,
-                inverse,
-                scale,
-            )?;
-            encode_transpose_target(
-                target,
-                kernels,
-                dev,
-                dev_off,
-                scratch,
-                scratch_off,
-                ny_nz,
-                self.nx,
-                batch,
-            )?;
-            encode_transpose_target(
-                target,
-                kernels,
-                scratch,
-                scratch_off,
-                dev,
-                dev_off,
-                self.nz,
-                self.ny,
-                b_nx,
-            )?;
+            if self.nx > 1 && self.ny > 1 && self.nz > 1 {
+                // 3-cyclic-transpose path: replaces the 4th tiled 2D transpose with a linear
+                // contiguous `scale_copy` that also fuses final normalization.
+                let total = batch
+                    .checked_mul(self.len())
+                    .ok_or(FftError::SizeOverflow)?;
+                let total_u32 = to_u32(total)?;
+                let (scale_hi, scale_lo, scale_f64) = S::scale_components(scale);
+
+                // 1. Axis z on `dev` `(nx, ny, nz)`
+                self.plan_z.encode_passes_target(
+                    target,
+                    dev,
+                    dev_off,
+                    Some(scratch),
+                    inner_off,
+                    bz,
+                    inverse,
+                    1.0,
+                )?;
+
+                // T1: `(nx*ny, nz)` -> `(nz, nx, ny)` in `scratch`
+                encode_transpose_target(
+                    target,
+                    kernels,
+                    dev,
+                    dev_off,
+                    scratch,
+                    scratch_off,
+                    self.nx * self.ny,
+                    self.nz,
+                    batch,
+                )?;
+
+                // 2. Axis y on `scratch` `(nz, nx, ny)`
+                self.plan_y.encode_passes_target(
+                    target,
+                    scratch,
+                    scratch_off,
+                    Some(scratch),
+                    inner_off,
+                    by,
+                    inverse,
+                    1.0,
+                )?;
+
+                // T2: `(nz*nx, ny)` -> `(ny, nz, nx)` in `dev`
+                encode_transpose_target(
+                    target,
+                    kernels,
+                    scratch,
+                    scratch_off,
+                    dev,
+                    dev_off,
+                    self.nz * self.nx,
+                    self.ny,
+                    batch,
+                )?;
+
+                // 3. Axis x on `dev` `(ny, nz, nx)`
+                self.plan_x.encode_passes_target(
+                    target,
+                    dev,
+                    dev_off,
+                    Some(scratch),
+                    inner_off,
+                    bx,
+                    inverse,
+                    1.0,
+                )?;
+
+                // T3: `(ny*nz, nx)` -> `(nx, ny, nz)` in `scratch`
+                encode_transpose_target(
+                    target,
+                    kernels,
+                    dev,
+                    dev_off,
+                    scratch,
+                    scratch_off,
+                    ny_nz,
+                    self.nx,
+                    batch,
+                )?;
+
+                // Contiguous linear copy + fused normalization back to `dev`.
+                let copy_params = ScaleCopyParams {
+                    count: total_u32,
+                    _pad0: 0,
+                    scale_hi,
+                    scale_lo,
+                    scale_f64,
+                };
+                target.launch_1d(
+                    &kernels.scale_copy,
+                    &[(scratch, scratch_off), (dev, dev_off)],
+                    &copy_params,
+                    total,
+                )?;
+
+                return Ok(());
+            }
+
+            // Degenerate 3D cases (`nx == 1`, `ny == 1`, or `nz == 1`): skip trivial axes and
+            // redundant transposes.
+            let scale_x = if self.nx > 1 { scale } else { 1.0 };
+            let scale_y = if self.nx == 1 && self.ny > 1 {
+                scale
+            } else {
+                1.0
+            };
+            let scale_z = if self.nx == 1 && self.ny == 1 {
+                scale
+            } else {
+                1.0
+            };
+
+            if self.nz > 1 || (self.nx == 1 && self.ny == 1) {
+                self.plan_z.encode_passes_target(
+                    target,
+                    dev,
+                    dev_off,
+                    Some(scratch),
+                    inner_off,
+                    bz,
+                    inverse,
+                    scale_z,
+                )?;
+            }
+
+            if self.ny > 1 {
+                if self.nz > 1 {
+                    encode_transpose_target(
+                        target,
+                        kernels,
+                        dev,
+                        dev_off,
+                        scratch,
+                        scratch_off,
+                        self.ny,
+                        self.nz,
+                        b_nx,
+                    )?;
+                    self.plan_y.encode_passes_target(
+                        target,
+                        scratch,
+                        scratch_off,
+                        Some(scratch),
+                        inner_off,
+                        by,
+                        inverse,
+                        scale_y,
+                    )?;
+                    encode_transpose_target(
+                        target,
+                        kernels,
+                        scratch,
+                        scratch_off,
+                        dev,
+                        dev_off,
+                        self.nz,
+                        self.ny,
+                        b_nx,
+                    )?;
+                } else {
+                    self.plan_y.encode_passes_target(
+                        target,
+                        dev,
+                        dev_off,
+                        Some(scratch),
+                        inner_off,
+                        by,
+                        inverse,
+                        scale_y,
+                    )?;
+                }
+            }
+
+            if self.nx > 1 {
+                if ny_nz > 1 {
+                    encode_transpose_target(
+                        target,
+                        kernels,
+                        dev,
+                        dev_off,
+                        scratch,
+                        scratch_off,
+                        self.nx,
+                        ny_nz,
+                        batch,
+                    )?;
+                    self.plan_x.encode_passes_target(
+                        target,
+                        scratch,
+                        scratch_off,
+                        Some(scratch),
+                        inner_off,
+                        bx,
+                        inverse,
+                        scale_x,
+                    )?;
+                    encode_transpose_target(
+                        target,
+                        kernels,
+                        scratch,
+                        scratch_off,
+                        dev,
+                        dev_off,
+                        ny_nz,
+                        self.nx,
+                        batch,
+                    )?;
+                } else {
+                    self.plan_x.encode_passes_target(
+                        target,
+                        dev,
+                        dev_off,
+                        Some(scratch),
+                        inner_off,
+                        bx,
+                        inverse,
+                        scale_x,
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -766,6 +916,76 @@ impl<S: HipScalar> HipRfftPlan3D<S> {
 
         // SAFETY: Caller guarantees disjoint buffers sized for `batch` volumes + scratch.
         unsafe {
+            if self.nx > 1 && self.ny > 1 && sz > 1 {
+                // 3-cyclic-transpose zero-extra-copy path:
+                // rfft_z (`real -> scratch`), T1 (`scratch -> spec`), fft_y (`spec`),
+                // T2 (`spec -> scratch`), fft_x (`scratch`), T3 (`scratch -> spec`).
+                self.rfft_z.encode_forward_target(
+                    target,
+                    dev_real,
+                    real_offset,
+                    scratch,
+                    scratch_offset,
+                    Some(scratch),
+                    inner_off,
+                    bz,
+                )?;
+                encode_transpose_target(
+                    target,
+                    kernels,
+                    scratch,
+                    scratch_offset,
+                    dev_spec,
+                    spec_offset,
+                    self.nx * self.ny,
+                    sz,
+                    batch,
+                )?;
+                self.plan_y.encode_passes_target(
+                    target,
+                    dev_spec,
+                    spec_offset,
+                    Some(scratch),
+                    inner_off,
+                    by,
+                    false,
+                    1.0,
+                )?;
+                encode_transpose_target(
+                    target,
+                    kernels,
+                    dev_spec,
+                    spec_offset,
+                    scratch,
+                    scratch_offset,
+                    sz * self.nx,
+                    self.ny,
+                    batch,
+                )?;
+                self.plan_x.encode_passes_target(
+                    target,
+                    scratch,
+                    scratch_offset,
+                    Some(scratch),
+                    inner_off,
+                    bx,
+                    false,
+                    1.0,
+                )?;
+                encode_transpose_target(
+                    target,
+                    kernels,
+                    scratch,
+                    scratch_offset,
+                    dev_spec,
+                    spec_offset,
+                    sz_ny,
+                    self.nx,
+                    batch,
+                )?;
+                return Ok(());
+            }
+
             self.rfft_z.encode_forward_target(
                 target,
                 dev_real,
@@ -776,70 +996,102 @@ impl<S: HipScalar> HipRfftPlan3D<S> {
                 inner_off,
                 bz,
             )?;
-            encode_transpose_target(
-                target,
-                kernels,
-                dev_spec,
-                spec_offset,
-                scratch,
-                scratch_offset,
-                self.ny,
-                sz,
-                b_nx,
-            )?;
-            self.plan_y.encode_passes_target(
-                target,
-                scratch,
-                scratch_offset,
-                Some(scratch),
-                inner_off,
-                by,
-                false,
-                1.0,
-            )?;
-            encode_transpose_target(
-                target,
-                kernels,
-                scratch,
-                scratch_offset,
-                dev_spec,
-                spec_offset,
-                self.nx,
-                sz_ny,
-                batch,
-            )?;
-            self.plan_x.encode_passes_target(
-                target,
-                dev_spec,
-                spec_offset,
-                Some(scratch),
-                inner_off,
-                bx,
-                false,
-                1.0,
-            )?;
-            encode_transpose_target(
-                target,
-                kernels,
-                dev_spec,
-                spec_offset,
-                scratch,
-                scratch_offset,
-                sz_ny,
-                self.nx,
-                batch,
-            )?;
-            encode_transpose_target(
-                target,
-                kernels,
-                scratch,
-                scratch_offset,
-                dev_spec,
-                spec_offset,
-                sz,
-                self.ny,
-                b_nx,
-            )?;
+
+            if self.ny > 1 {
+                if sz > 1 {
+                    encode_transpose_target(
+                        target,
+                        kernels,
+                        dev_spec,
+                        spec_offset,
+                        scratch,
+                        scratch_offset,
+                        self.ny,
+                        sz,
+                        b_nx,
+                    )?;
+                    self.plan_y.encode_passes_target(
+                        target,
+                        scratch,
+                        scratch_offset,
+                        Some(scratch),
+                        inner_off,
+                        by,
+                        false,
+                        1.0,
+                    )?;
+                    encode_transpose_target(
+                        target,
+                        kernels,
+                        scratch,
+                        scratch_offset,
+                        dev_spec,
+                        spec_offset,
+                        sz,
+                        self.ny,
+                        b_nx,
+                    )?;
+                } else {
+                    self.plan_y.encode_passes_target(
+                        target,
+                        dev_spec,
+                        spec_offset,
+                        Some(scratch),
+                        inner_off,
+                        by,
+                        false,
+                        1.0,
+                    )?;
+                }
+            }
+
+            if self.nx > 1 {
+                if sz_ny > 1 {
+                    encode_transpose_target(
+                        target,
+                        kernels,
+                        dev_spec,
+                        spec_offset,
+                        scratch,
+                        scratch_offset,
+                        self.nx,
+                        sz_ny,
+                        batch,
+                    )?;
+                    self.plan_x.encode_passes_target(
+                        target,
+                        scratch,
+                        scratch_offset,
+                        Some(scratch),
+                        inner_off,
+                        bx,
+                        false,
+                        1.0,
+                    )?;
+                    encode_transpose_target(
+                        target,
+                        kernels,
+                        scratch,
+                        scratch_offset,
+                        dev_spec,
+                        spec_offset,
+                        sz_ny,
+                        self.nx,
+                        batch,
+                    )?;
+                } else {
+                    self.plan_x.encode_passes_target(
+                        target,
+                        dev_spec,
+                        spec_offset,
+                        Some(scratch),
+                        inner_off,
+                        bx,
+                        false,
+                        1.0,
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -885,6 +1137,79 @@ impl<S: HipScalar> HipRfftPlan3D<S> {
         // SAFETY: Disjoint scratch sub-ranges `[scratch_offset..spec_b_off]`,
         // `[spec_b_off..inner_off]`, and `[inner_off..]`.
         unsafe {
+            if self.nx > 1 && self.ny > 1 && sz > 1 {
+                // 3-cyclic-transpose zero-extra-copy path (leaving `dev_spec` read-only):
+                // T1 (`dev_spec -> scratch_a`: (nx, ny*sz) -> (ny, sz, nx)), ifft_x (`scratch_a`),
+                // T2 (`scratch_a -> scratch_b`: (ny, sz*nx) -> (sz, nx, ny)), ifft_y (`scratch_b`),
+                // T3 (`scratch_b -> scratch_a`: (sz, nx*ny) -> (nx, ny, sz)), irfft_z (`scratch_a -> dev_real`).
+                encode_transpose_target(
+                    target,
+                    kernels,
+                    dev_spec,
+                    spec_offset,
+                    scratch,
+                    scratch_offset,
+                    self.nx,
+                    sz_ny,
+                    batch,
+                )?;
+                self.plan_x.encode_passes_target(
+                    target,
+                    scratch,
+                    scratch_offset,
+                    Some(scratch),
+                    inner_off,
+                    bx,
+                    true,
+                    1.0,
+                )?;
+                encode_transpose_target(
+                    target,
+                    kernels,
+                    scratch,
+                    scratch_offset,
+                    scratch,
+                    spec_b_off,
+                    self.ny,
+                    sz * self.nx,
+                    batch,
+                )?;
+                self.plan_y.encode_passes_target(
+                    target,
+                    scratch,
+                    spec_b_off,
+                    Some(scratch),
+                    inner_off,
+                    by,
+                    true,
+                    1.0,
+                )?;
+                encode_transpose_target(
+                    target,
+                    kernels,
+                    scratch,
+                    spec_b_off,
+                    scratch,
+                    scratch_offset,
+                    sz,
+                    self.nx * self.ny,
+                    batch,
+                )?;
+                self.rfft_z.encode_inverse_scaled_target(
+                    target,
+                    scratch,
+                    scratch_offset,
+                    dev_real,
+                    real_offset,
+                    Some(scratch),
+                    inner_off,
+                    bz,
+                    scale,
+                )?;
+                return Ok(());
+            }
+
+            // Degenerate 3D cases (at least one axis == 1).
             encode_transpose_target(
                 target,
                 kernels,

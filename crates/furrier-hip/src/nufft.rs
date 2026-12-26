@@ -685,12 +685,11 @@ impl<S: HipScalar> HipNufftPlan1D<S> {
             .n_modes
             .checked_mul(prec.complex_bytes())
             .ok_or(FftError::SizeOverflow)?;
-        let x_off = checked_align_up(c_bytes.max(out_bytes), SUB_BUFFER_ALIGN)
-            .ok_or(FftError::SizeOverflow)?;
+        let x_off = checked_align_up(c_bytes, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
         let dev_p_bytes = x_off.checked_add(x_bytes).ok_or(FftError::SizeOverflow)?;
         let (grid_span, fft_scr, scr_bytes) = self.checked_device_scratch_layout()?;
 
-        let (flight, pin_in, pin_out, dev_p, _dev_s, scratch) =
+        let (flight, pin_in, pin_out, dev_p, dev_s, scratch) =
             ws.acquire_io(dev_p_bytes, out_bytes, dev_p_bytes, out_bytes, scr_bytes)?;
         let scratch = scratch.expect("NUFFT 1D grid+FFT scratch");
         S::pack_complex_pinned(prec, c, pin_in);
@@ -705,8 +704,7 @@ impl<S: HipScalar> HipNufftPlan1D<S> {
         let inner_scr = (fft_scr > 0).then_some(&*scratch);
 
         flight.record_start()?;
-        // SAFETY: `dev_p[0..out_bytes]` is only written by `nufft_deconvolve_1d` after
-        // `nufft_spread_1d` finishes reading `dev_p[0..c_bytes]` and `dev_p[x_off..]`.
+        // SAFETY: `dev_p` (inputs) and `dev_s` (modes output) are strictly disjoint buffers.
         unsafe {
             flight.upload_async(pin_in, dev_p, dev_p_bytes)?;
             let mut target = DispatchTarget::Flight(flight);
@@ -717,14 +715,14 @@ impl<S: HipScalar> HipNufftPlan1D<S> {
                 dev_p,
                 0,
                 x.len(),
-                dev_p,
+                dev_s,
                 0,
                 scratch,
                 0,
                 inner_scr,
                 grid_span,
             )?;
-            flight.download_async(dev_p, pin_out, out_bytes)?;
+            flight.download_async(dev_s, pin_out, out_bytes)?;
         }
         flight.record_end()?;
         flight.synchronize()?;
@@ -791,12 +789,12 @@ impl<S: HipScalar> HipNufftPlan1D<S> {
             .len()
             .checked_mul(size_of::<f64>())
             .ok_or(FftError::SizeOverflow)?;
-        let x_off = checked_align_up(modes_bytes.max(out_bytes), SUB_BUFFER_ALIGN)
-            .ok_or(FftError::SizeOverflow)?;
+        let x_off =
+            checked_align_up(modes_bytes, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
         let dev_p_bytes = x_off.checked_add(x_bytes).ok_or(FftError::SizeOverflow)?;
         let (grid_span, fft_scr, scr_bytes) = self.checked_device_scratch_layout()?;
 
-        let (flight, pin_in, pin_out, dev_p, _dev_s, scratch) =
+        let (flight, pin_in, pin_out, dev_p, dev_s, scratch) =
             ws.acquire_io(dev_p_bytes, out_bytes, dev_p_bytes, out_bytes, scr_bytes)?;
         let scratch = scratch.expect("NUFFT 1D grid+FFT scratch");
         S::pack_complex_pinned(prec, modes, pin_in);
@@ -811,7 +809,7 @@ impl<S: HipScalar> HipNufftPlan1D<S> {
         let inner_scr = (fft_scr > 0).then_some(&*scratch);
 
         flight.record_start()?;
-        // SAFETY: `dev_p[0..out_bytes]` and `dev_p[x_off..]` are strictly disjoint.
+        // SAFETY: `dev_p` (inputs) and `dev_s` (output) are strictly disjoint buffers.
         unsafe {
             flight.upload_async(pin_in, dev_p, dev_p_bytes)?;
             let mut target = DispatchTarget::Flight(flight);
@@ -822,14 +820,14 @@ impl<S: HipScalar> HipNufftPlan1D<S> {
                 dev_p,
                 x_off,
                 x.len(),
-                dev_p,
+                dev_s,
                 0,
                 scratch,
                 0,
                 inner_scr,
                 grid_span,
             )?;
-            flight.download_async(dev_p, pin_out, out_bytes)?;
+            flight.download_async(dev_s, pin_out, out_bytes)?;
         }
         flight.record_end()?;
         flight.synchronize()?;
@@ -1538,13 +1536,12 @@ impl<S: HipScalar> HipNufftPlan2D<S> {
             .checked_mul(size_of::<f64>())
             .ok_or(FftError::SizeOverflow)?;
         let x_span = checked_align_up(x_bytes, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
-        let x1_off = checked_align_up(c_bytes.max(out_bytes), SUB_BUFFER_ALIGN)
-            .ok_or(FftError::SizeOverflow)?;
+        let x1_off = checked_align_up(c_bytes, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
         let x2_off = x1_off.checked_add(x_span).ok_or(FftError::SizeOverflow)?;
         let dev_p_bytes = x2_off.checked_add(x_bytes).ok_or(FftError::SizeOverflow)?;
         let (_, scr_bytes) = self.checked_device_scratch_layout()?;
 
-        let (flight, pin_in, pin_out, dev_p, _dev_s, scratch) =
+        let (flight, pin_in, pin_out, dev_p, dev_s, scratch) =
             ws.acquire_io(dev_p_bytes, out_bytes, dev_p_bytes, out_bytes, scr_bytes)?;
         let scratch = scratch.expect("NUFFT 2D scratch");
         S::pack_complex_pinned(prec, c, pin_in);
@@ -1563,7 +1560,7 @@ impl<S: HipScalar> HipNufftPlan2D<S> {
         }
 
         flight.record_start()?;
-        // SAFETY: `dev_p[0..out_bytes]` is written after spreading completes reading `dev_p`.
+        // SAFETY: `dev_p` (inputs) and `dev_s` (modes output) are disjoint buffers.
         unsafe {
             flight.upload_async(pin_in, dev_p, dev_p_bytes)?;
             let mut target = DispatchTarget::Flight(flight);
@@ -1576,12 +1573,12 @@ impl<S: HipScalar> HipNufftPlan2D<S> {
                 dev_p,
                 0,
                 x1.len(),
-                dev_p,
+                dev_s,
                 0,
                 scratch,
                 0,
             )?;
-            flight.download_async(dev_p, pin_out, out_bytes)?;
+            flight.download_async(dev_s, pin_out, out_bytes)?;
         }
         flight.record_end()?;
         flight.synchronize()?;
@@ -1657,13 +1654,13 @@ impl<S: HipScalar> HipNufftPlan2D<S> {
             .checked_mul(size_of::<f64>())
             .ok_or(FftError::SizeOverflow)?;
         let x_span = checked_align_up(x_bytes, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
-        let x1_off = checked_align_up(modes_bytes.max(out_bytes), SUB_BUFFER_ALIGN)
-            .ok_or(FftError::SizeOverflow)?;
+        let x1_off =
+            checked_align_up(modes_bytes, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
         let x2_off = x1_off.checked_add(x_span).ok_or(FftError::SizeOverflow)?;
         let dev_p_bytes = x2_off.checked_add(x_bytes).ok_or(FftError::SizeOverflow)?;
         let (_, scr_bytes) = self.checked_device_scratch_layout()?;
 
-        let (flight, pin_in, pin_out, dev_p, _dev_s, scratch) =
+        let (flight, pin_in, pin_out, dev_p, dev_s, scratch) =
             ws.acquire_io(dev_p_bytes, out_bytes, dev_p_bytes, out_bytes, scr_bytes)?;
         let scratch = scratch.expect("NUFFT 2D scratch");
         S::pack_complex_pinned(prec, modes, pin_in);
@@ -1682,7 +1679,7 @@ impl<S: HipScalar> HipNufftPlan2D<S> {
         }
 
         flight.record_start()?;
-        // SAFETY: `dev_p[0..out_bytes]`, `dev_p[x1_off..]`, and `dev_p[x2_off..]` are disjoint.
+        // SAFETY: `dev_p` (inputs) and `dev_s` (output) are disjoint buffers.
         unsafe {
             flight.upload_async(pin_in, dev_p, dev_p_bytes)?;
             let mut target = DispatchTarget::Flight(flight);
@@ -1695,12 +1692,12 @@ impl<S: HipScalar> HipNufftPlan2D<S> {
                 dev_p,
                 x2_off,
                 x1.len(),
-                dev_p,
+                dev_s,
                 0,
                 scratch,
                 0,
             )?;
-            flight.download_async(dev_p, pin_out, out_bytes)?;
+            flight.download_async(dev_s, pin_out, out_bytes)?;
         }
         flight.record_end()?;
         flight.synchronize()?;
@@ -2467,14 +2464,13 @@ impl<S: HipScalar> HipNufftPlan3D<S> {
             .checked_mul(size_of::<f64>())
             .ok_or(FftError::SizeOverflow)?;
         let x_span = checked_align_up(x_bytes, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
-        let x1_off = checked_align_up(c_bytes.max(out_bytes), SUB_BUFFER_ALIGN)
-            .ok_or(FftError::SizeOverflow)?;
+        let x1_off = checked_align_up(c_bytes, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
         let x2_off = x1_off.checked_add(x_span).ok_or(FftError::SizeOverflow)?;
         let x3_off = x2_off.checked_add(x_span).ok_or(FftError::SizeOverflow)?;
         let dev_p_bytes = x3_off.checked_add(x_bytes).ok_or(FftError::SizeOverflow)?;
         let (_, scr_bytes) = self.checked_device_scratch_layout()?;
 
-        let (flight, pin_in, pin_out, dev_p, _dev_s, scratch) =
+        let (flight, pin_in, pin_out, dev_p, dev_s, scratch) =
             ws.acquire_io(dev_p_bytes, out_bytes, dev_p_bytes, out_bytes, scr_bytes)?;
         let scratch = scratch.expect("NUFFT 3D scratch");
         S::pack_complex_pinned(prec, c, pin_in);
@@ -2498,7 +2494,7 @@ impl<S: HipScalar> HipNufftPlan3D<S> {
         }
 
         flight.record_start()?;
-        // SAFETY: `dev_p[0..out_bytes]` is written after spreading finishes reading `dev_p`.
+        // SAFETY: `dev_p` (inputs) and `dev_s` (modes output) are disjoint buffers.
         unsafe {
             flight.upload_async(pin_in, dev_p, dev_p_bytes)?;
             let mut target = DispatchTarget::Flight(flight);
@@ -2513,12 +2509,12 @@ impl<S: HipScalar> HipNufftPlan3D<S> {
                 dev_p,
                 0,
                 x1.len(),
-                dev_p,
+                dev_s,
                 0,
                 scratch,
                 0,
             )?;
-            flight.download_async(dev_p, pin_out, out_bytes)?;
+            flight.download_async(dev_s, pin_out, out_bytes)?;
         }
         flight.record_end()?;
         flight.synchronize()?;
@@ -2599,14 +2595,14 @@ impl<S: HipScalar> HipNufftPlan3D<S> {
             .checked_mul(size_of::<f64>())
             .ok_or(FftError::SizeOverflow)?;
         let x_span = checked_align_up(x_bytes, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
-        let x1_off = checked_align_up(modes_bytes.max(out_bytes), SUB_BUFFER_ALIGN)
-            .ok_or(FftError::SizeOverflow)?;
+        let x1_off =
+            checked_align_up(modes_bytes, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
         let x2_off = x1_off.checked_add(x_span).ok_or(FftError::SizeOverflow)?;
         let x3_off = x2_off.checked_add(x_span).ok_or(FftError::SizeOverflow)?;
         let dev_p_bytes = x3_off.checked_add(x_bytes).ok_or(FftError::SizeOverflow)?;
         let (_, scr_bytes) = self.checked_device_scratch_layout()?;
 
-        let (flight, pin_in, pin_out, dev_p, _dev_s, scratch) =
+        let (flight, pin_in, pin_out, dev_p, dev_s, scratch) =
             ws.acquire_io(dev_p_bytes, out_bytes, dev_p_bytes, out_bytes, scr_bytes)?;
         let scratch = scratch.expect("NUFFT 3D scratch");
         S::pack_complex_pinned(prec, modes, pin_in);
@@ -2630,7 +2626,7 @@ impl<S: HipScalar> HipNufftPlan3D<S> {
         }
 
         flight.record_start()?;
-        // SAFETY: `dev_p[0..out_bytes]` and `dev_p[x1_off/x2_off/x3_off..]` are disjoint.
+        // SAFETY: `dev_p` (inputs) and `dev_s` (output) are disjoint buffers.
         unsafe {
             flight.upload_async(pin_in, dev_p, dev_p_bytes)?;
             let mut target = DispatchTarget::Flight(flight);
@@ -2645,12 +2641,12 @@ impl<S: HipScalar> HipNufftPlan3D<S> {
                 dev_p,
                 x3_off,
                 x1.len(),
-                dev_p,
+                dev_s,
                 0,
                 scratch,
                 0,
             )?;
-            flight.download_async(dev_p, pin_out, out_bytes)?;
+            flight.download_async(dev_s, pin_out, out_bytes)?;
         }
         flight.record_end()?;
         flight.synchronize()?;

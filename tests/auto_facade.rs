@@ -721,3 +721,309 @@ fn auto_2d_3d_convolver_and_wisdom_gpu_calibration() {
         }
     }
 }
+
+#[test]
+fn auto_workspace_typed_buffers_and_host_device_parity() {
+    let mut backends = vec![(AutoPolicy::ForceCpu, AutoBackend::Cpu)];
+    #[cfg(feature = "metal")]
+    if SpectralEngine::metal_available() {
+        backends.push((AutoPolicy::ForceMetal, AutoBackend::Metal));
+    }
+
+    let mut ws = AutoWorkspace::new();
+
+    for &(policy, backend) in &backends {
+        let eng = SpectralEngine::with_policy(policy);
+
+        // 1. Typed `AutoDeviceBuffer` complex & real round-trips for both `f32` and `f64`.
+        let c32_in: Vec<Complex32> = (0..64)
+            .map(|i| Complex32::new((i as f32) * 0.125, -((i as f32) * 0.0625)))
+            .collect();
+        let mut c32_buf = AutoDeviceBuffer::alloc_complex::<f32>(backend, c32_in.len()).unwrap();
+
+        c32_buf.upload_complex_with(&c32_in, &mut ws).unwrap();
+        let mut c32_out = vec![Complex32::ZERO; c32_in.len()];
+        c32_buf
+            .download_complex_with(&mut c32_out, &mut ws)
+            .unwrap();
+
+        assert_eq!(c32_out, c32_in);
+
+        let r64_in: Vec<f64> = (0..64).map(|i| ((i as f64) * 0.17).sin()).collect();
+        let mut r64_buf = AutoDeviceBuffer::alloc_real::<f64>(backend, r64_in.len()).unwrap();
+
+        r64_buf.upload_real(&r64_in).unwrap();
+        let mut r64_out = vec![0.0_f64; r64_in.len()];
+        r64_buf.download_real(&mut r64_out).unwrap();
+
+        for (&a, &b) in r64_out.iter().zip(r64_in.iter()) {
+            assert!((a - b).abs() < 1e-12, "typed real f64 round-trip mismatch");
+        }
+
+        // 2. AutoFftPlan `*_device_with` + `*_batch_with` round-trip.
+        let fft = AutoFftPlan::<f64>::with_batch_hint(64, 2, &eng).unwrap();
+        let fft_in: Vec<Complex64> = (0..128)
+            .map(|i| Complex64::new(((i as f64) * 0.13).cos(), ((i as f64) * 0.19).sin()))
+            .collect();
+        let mut fft_dev = AutoDeviceBuffer::alloc_complex::<f64>(backend, 128).unwrap();
+        fft_dev.upload_complex_with(&fft_in, &mut ws).unwrap();
+
+        fft.process_device_with(
+            &mut fft_dev,
+            2,
+            Direction::Forward,
+            Normalization::Unnormalized,
+            &mut ws,
+        )
+        .unwrap();
+        fft.process_device_with(
+            &mut fft_dev,
+            2,
+            Direction::Inverse,
+            Normalization::Normalized,
+            &mut ws,
+        )
+        .unwrap();
+
+        let mut fft_back = vec![Complex64::ZERO; 128];
+        fft_dev
+            .download_complex_with(&mut fft_back, &mut ws)
+            .unwrap();
+        assert!(rel_l2_c64(&fft_back, &fft_in) < 1e-10);
+
+        // 3. AutoRfftPlan `*_device_with` round-trip.
+        let rfft = AutoRfftPlan::<f64>::with_batch_hint(64, 2, &eng).unwrap();
+        let r_in: Vec<f64> = (0..128).map(|i| ((i as f64) * 0.21).sin()).collect();
+        let mut r_work = AutoDeviceBuffer::alloc_real::<f64>(backend, 128).unwrap();
+        let mut r_spec =
+            AutoDeviceBuffer::alloc_complex::<f64>(backend, 2 * rfft.spectrum_len()).unwrap();
+        let mut r_out = AutoDeviceBuffer::alloc_real::<f64>(backend, 128).unwrap();
+        r_work.upload_real_with(&r_in, &mut ws).unwrap();
+
+        rfft.forward_device_with(&mut r_work, &mut r_spec, 2, &mut ws)
+            .unwrap();
+        rfft.inverse_normalized_device_with(&r_spec, &mut r_out, 2, &mut ws)
+            .unwrap();
+
+        let mut r_back = vec![0.0_f64; 128];
+        r_out.download_real_with(&mut r_back, &mut ws).unwrap();
+        for (&a, &b) in r_back.iter().zip(r_in.iter()) {
+            assert!((a - b).abs() < 1e-10);
+        }
+
+        // 4. AutoNufftPlan1D `*_device_with` parity vs host `*_with`.
+        let nufft = AutoNufftPlan1D::<f64>::new(32, NufftOptions::new(1e-9), &eng).unwrap();
+        let x: Vec<f64> = (0..64)
+            .map(|i| -core::f64::consts::PI + TAU * ((i as f64) + 0.25) / 64.0)
+            .collect();
+        let c: Vec<Complex64> = (0..64)
+            .map(|i| Complex64::new(((i as f64) * 0.11).cos(), ((i as f64) * 0.23).sin()))
+            .collect();
+        let mut ref_m = vec![Complex64::ZERO; 32];
+        nufft
+            .type1_into_with(&x, &c, &mut ref_m, Direction::Forward, &mut ws)
+            .unwrap();
+        let mut ref_e = vec![Complex64::ZERO; 64];
+        nufft
+            .type2_into_with(&x, &ref_m, &mut ref_e, Direction::Inverse, &mut ws)
+            .unwrap();
+
+        let mut c_dev = AutoDeviceBuffer::alloc_complex::<f64>(backend, 64).unwrap();
+        let mut m_dev = AutoDeviceBuffer::alloc_complex::<f64>(backend, 32).unwrap();
+        let mut e_dev = AutoDeviceBuffer::alloc_complex::<f64>(backend, 64).unwrap();
+        c_dev.upload_complex_with(&c, &mut ws).unwrap();
+
+        nufft
+            .type1_device_with(&x, &c_dev, &mut m_dev, Direction::Forward, &mut ws)
+            .unwrap();
+        nufft
+            .type2_device_with(&x, &m_dev, &mut e_dev, Direction::Inverse, &mut ws)
+            .unwrap();
+
+        let mut got_m = vec![Complex64::ZERO; 32];
+        let mut got_e = vec![Complex64::ZERO; 64];
+        m_dev.download_complex_with(&mut got_m, &mut ws).unwrap();
+        e_dev.download_complex_with(&mut got_e, &mut ws).unwrap();
+        assert!(rel_l2_c64(&got_m, &ref_m) < 1e-8);
+        assert!(rel_l2_c64(&got_e, &ref_e) < 1e-8);
+
+        // 5. AutoFftPlan2D, AutoFftPlan3D, AutoRfftPlan2D `*_device_with` round-trips.
+        let p2 = AutoFftPlan2D::<f64>::new(8, 12, &eng).unwrap();
+        let d2_in: Vec<Complex64> = (0..96)
+            .map(|i| Complex64::new(((i as f64) * 0.09).sin(), ((i as f64) * 0.17).cos()))
+            .collect();
+        let mut d2_dev = AutoDeviceBuffer::alloc_complex::<f64>(backend, 96).unwrap();
+        d2_dev.upload_complex_with(&d2_in, &mut ws).unwrap();
+
+        p2.process_device_with(
+            &mut d2_dev,
+            1,
+            Direction::Forward,
+            Normalization::Unnormalized,
+            &mut ws,
+        )
+        .unwrap();
+        p2.process_device_with(
+            &mut d2_dev,
+            1,
+            Direction::Inverse,
+            Normalization::Normalized,
+            &mut ws,
+        )
+        .unwrap();
+
+        let mut d2_back = vec![Complex64::ZERO; 96];
+        d2_dev.download_complex_with(&mut d2_back, &mut ws).unwrap();
+        assert!(rel_l2_c64(&d2_back, &d2_in) < 1e-10);
+
+        let p3 = AutoFftPlan3D::<f64>::new(4, 6, 8, &eng).unwrap();
+        let d3_in: Vec<Complex64> = (0..192)
+            .map(|i| Complex64::new(((i as f64) * 0.15).cos(), ((i as f64) * 0.07).sin()))
+            .collect();
+        let mut d3_dev = AutoDeviceBuffer::alloc_complex::<f64>(backend, 192).unwrap();
+        d3_dev.upload_complex_with(&d3_in, &mut ws).unwrap();
+
+        p3.process_device_with(
+            &mut d3_dev,
+            1,
+            Direction::Forward,
+            Normalization::Unnormalized,
+            &mut ws,
+        )
+        .unwrap();
+        p3.process_device_with(
+            &mut d3_dev,
+            1,
+            Direction::Inverse,
+            Normalization::Normalized,
+            &mut ws,
+        )
+        .unwrap();
+
+        let mut d3_back = vec![Complex64::ZERO; 192];
+        d3_dev.download_complex_with(&mut d3_back, &mut ws).unwrap();
+        assert!(rel_l2_c64(&d3_back, &d3_in) < 1e-10);
+
+        let pr2 = AutoRfftPlan2D::<f64>::new(8, 12, &eng).unwrap();
+        let r2_in: Vec<f64> = (0..96).map(|i| ((i as f64) * 0.19).sin()).collect();
+        let mut r2_work = AutoDeviceBuffer::alloc_real::<f64>(backend, 96).unwrap();
+        let mut r2_spec =
+            AutoDeviceBuffer::alloc_complex::<f64>(backend, pr2.spectrum_len()).unwrap();
+        let mut r2_out = AutoDeviceBuffer::alloc_real::<f64>(backend, 96).unwrap();
+        r2_work.upload_real_with(&r2_in, &mut ws).unwrap();
+
+        pr2.forward_device_with(&mut r2_work, &mut r2_spec, 1, &mut ws)
+            .unwrap();
+        pr2.inverse_normalized_device_with(&mut r2_spec, &mut r2_out, 1, &mut ws)
+            .unwrap();
+
+        let mut r2_back = vec![0.0_f64; 96];
+        r2_out.download_real_with(&mut r2_back, &mut ws).unwrap();
+        for (&a, &b) in r2_back.iter().zip(r2_in.iter()) {
+            assert!((a - b).abs() < 1e-10);
+        }
+
+        // 6. Spectral plans (`AutoTorusPlan`, `AutoApftPlan`, `AutoWelchPlan`, `AutoConvolver`).
+        #[cfg(feature = "spectral")]
+        {
+            let cfg_t = TorusConfigNd::new(vec![1.0e9, 1.13e9], vec![3, 2], TorusTruncation::Box);
+            let torus = AutoTorusPlan::<f64>::new(cfg_t, &eng).unwrap();
+            let t_in: Vec<Complex64> = (0..torus.num_tones())
+                .map(|i| {
+                    if i == 0 {
+                        Complex64::new(0.5, 0.0)
+                    } else {
+                        Complex64::new(((i as f64) * 0.21).sin(), ((i as f64) * 0.31).cos())
+                    }
+                })
+                .collect();
+            let mut t_spec =
+                AutoDeviceBuffer::alloc_complex::<f64>(backend, torus.num_tones()).unwrap();
+            let mut t_wave =
+                AutoDeviceBuffer::alloc_real::<f64>(backend, torus.num_samples()).unwrap();
+            let mut t_out =
+                AutoDeviceBuffer::alloc_complex::<f64>(backend, torus.num_tones()).unwrap();
+            t_spec.upload_complex_with(&t_in, &mut ws).unwrap();
+
+            torus
+                .ifft_real_device_with(&t_spec, &mut t_wave, 1, &mut ws)
+                .unwrap();
+            torus
+                .fft_real_device_with(&mut t_wave, &mut t_out, 1, &mut ws)
+                .unwrap();
+
+            let mut t_back = vec![Complex64::ZERO; torus.num_tones()];
+            t_out.download_complex_with(&mut t_back, &mut ws).unwrap();
+            assert!(rel_l2_c64(&t_back, &t_in) < 1e-9);
+
+            let cfg_a = ApftConfig::new(vec![1.0e9, 1.137e9], vec![3, 2], ApftTruncation::Diamond);
+            let apft = AutoApftPlan::new(cfg_a, &eng).unwrap();
+            let a_in: Vec<Complex64> = (0..apft.num_tones())
+                .map(|i| {
+                    if i == 0 {
+                        Complex64::new(0.3, 0.0)
+                    } else {
+                        Complex64::new(((i as f64) * 0.17).cos(), ((i as f64) * 0.29).sin())
+                    }
+                })
+                .collect();
+            let mut a_spec =
+                AutoDeviceBuffer::alloc_complex::<f64>(backend, apft.num_tones()).unwrap();
+            let mut a_wave =
+                AutoDeviceBuffer::alloc_real::<f64>(backend, apft.num_samples()).unwrap();
+            let mut a_out =
+                AutoDeviceBuffer::alloc_complex::<f64>(backend, apft.num_tones()).unwrap();
+            a_spec.upload_complex_with(&a_in, &mut ws).unwrap();
+
+            apft.freq_to_time_device_with(&a_spec, &mut a_wave, 1, &mut ws)
+                .unwrap();
+            apft.time_to_freq_device_with(&a_wave, &mut a_out, 1, &mut ws)
+                .unwrap();
+
+            let mut a_back = vec![Complex64::ZERO; apft.num_tones()];
+            a_out.download_complex_with(&mut a_back, &mut ws).unwrap();
+            assert!(rel_l2_c64(&a_back, &a_in) < 1e-9);
+
+            let w_opts = WelchOptions::new(64).with_overlap(32);
+            let welch = AutoWelchPlan::<f64>::new(w_opts, &eng).unwrap();
+            let sig_w: Vec<f64> = (0..512)
+                .map(|i| (TAU * 8.0 * (i as f64) / 64.0).sin())
+                .collect();
+            let ref_w = welch.welch_with(&sig_w, 4096.0, &mut ws).unwrap();
+            let mut w_in = AutoDeviceBuffer::alloc_real::<f64>(backend, 512).unwrap();
+            let mut w_out = AutoDeviceBuffer::alloc_real::<f64>(backend, welch.bins()).unwrap();
+            w_in.upload_real_with(&sig_w, &mut ws).unwrap();
+
+            let segs = welch
+                .psd_device_with(&w_in, &mut w_out, 512, 1, 4096.0, &mut ws)
+                .unwrap();
+            let mut got_w = vec![0.0_f64; welch.bins()];
+            w_out.download_real_with(&mut got_w, &mut ws).unwrap();
+
+            assert_eq!(segs, ref_w.segments);
+            for (&a, &b) in got_w.iter().zip(ref_w.values.iter()) {
+                assert!((a - b).abs() <= 1e-9 * b.abs().max(1.0));
+            }
+
+            let sig_c: Vec<f64> = (0..128).map(|i| ((i as f64) * 0.2).sin()).collect();
+            let ker_c: Vec<f64> = (0..17).map(|i| ((i as f64) * 0.3).cos() * 0.1).collect();
+            let conv = AutoConvolver::<f64>::new(128, &ker_c, &eng).unwrap();
+            let ref_full = conv
+                .convolve_with(&sig_c, ConvolveMode::Full, &mut ws)
+                .unwrap();
+            let nfft = conv.device_fft_len();
+            let mut padded = vec![0.0_f64; nfft];
+            padded[..128].copy_from_slice(&sig_c);
+            let mut c_io = AutoDeviceBuffer::alloc_real::<f64>(backend, nfft).unwrap();
+            c_io.upload_real_with(&padded, &mut ws).unwrap();
+
+            conv.convolve_device_with(&mut c_io, 1, &mut ws).unwrap();
+
+            let mut got_padded = vec![0.0_f64; nfft];
+            c_io.download_real_with(&mut got_padded, &mut ws).unwrap();
+            for (&a, &b) in got_padded[..conv.full_len()].iter().zip(ref_full.iter()) {
+                assert!((a - b).abs() < 1e-10);
+            }
+        }
+    }
+}

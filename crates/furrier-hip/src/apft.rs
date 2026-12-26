@@ -8,7 +8,7 @@
 //! replay as well as 3-stream [`cauldrun_hip::HipTripleBufferedPipeline`] pinned-host streaming.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use std::f64::consts::{SQRT_2, TAU};
+use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2, TAU};
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -433,6 +433,120 @@ impl<S: HipScalar> HipApftPlan<S> {
         for dof in 0..m {
             for sample in 0..n {
                 analysis_cm[sample * m + dof] = analysis[dof * n + sample];
+            }
+        }
+
+        let prec = S::resolve_precision(ctx, precision);
+        let _ = PrecisionKernels::for_precision(prec)?;
+        let dev_synth = S::upload_real_table(ctx, prec, &synth_cm)?;
+        let dev_analysis = S::upload_real_table(ctx, prec, &analysis_cm)?;
+
+        Ok(Self {
+            ctx,
+            prec,
+            frequencies_hz: frequencies_hz.to_vec(),
+            sample_times: sample_times.to_vec(),
+            condition_number,
+            dev_synth,
+            dev_analysis,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Upload pre-computed orthonormal APFT synthesis matrix `inverse_matrix`
+    /// (`num_samples x (2*num_tones - 1)`, row-major, from `ApftPlan::inverse_matrix()`) and
+    /// analysis pseudoinverse `forward_matrix` (`(2*num_tones - 1) x num_samples`, row-major, from
+    /// `ApftPlan::forward_matrix()`) directly onto VRAM without re-running Householder QR.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`], [`HipFftError::Spectral`], [`HipFftError::ExceedsGpuLimit`],
+    /// or [`HipFftError::Hip`].
+    pub fn from_matrices(
+        frequencies_hz: &[f64],
+        sample_times: &[f64],
+        inverse_matrix: &[f64],
+        forward_matrix: &[f64],
+        condition_number: f64,
+        precision: HipFftPrecision,
+    ) -> Result<Self, HipFftError> {
+        let ctx = HipContext::global().ok_or(HipError::Unavailable)?;
+        Self::with_context_and_matrices(
+            ctx,
+            frequencies_hz,
+            sample_times,
+            inverse_matrix,
+            forward_matrix,
+            condition_number,
+            precision,
+        )
+    }
+
+    /// Upload pre-computed `ApftPlan` matrices bound to `ctx` and `precision` without re-running
+    /// Householder QR.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::from_matrices`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_context_and_matrices(
+        ctx: &'static HipContext,
+        frequencies_hz: &[f64],
+        sample_times: &[f64],
+        inverse_matrix: &[f64],
+        forward_matrix: &[f64],
+        condition_number: f64,
+        precision: HipFftPrecision,
+    ) -> Result<Self, HipFftError> {
+        validate_frequencies(frequencies_hz)?;
+
+        let k = frequencies_hz.len();
+        let m = 2 * k - 1;
+        let n = sample_times.len();
+
+        if n < m || sample_times.iter().any(|t| !t.is_finite()) {
+            return Err(SpectralError::InvalidParameter {
+                message: "sample_times (must be finite with length >= 2*K - 1)".into(),
+            }
+            .into());
+        }
+
+        let mat_len = n.checked_mul(m).ok_or(FftError::SizeOverflow)?;
+
+        if inverse_matrix.len() != mat_len {
+            return Err(FftError::LengthMismatch {
+                expected: mat_len,
+                actual: inverse_matrix.len(),
+            }
+            .into());
+        }
+
+        if forward_matrix.len() != mat_len {
+            return Err(FftError::LengthMismatch {
+                expected: mat_len,
+                actual: forward_matrix.len(),
+            }
+            .into());
+        }
+
+        let _ = to_u32(n)?;
+        let _ = to_u32(m)?;
+        let _ = to_u32(k)?;
+
+        // Pre-absorb `sqrt(2)` / `1/sqrt(2)` basis scaling and store coalesced layouts in VRAM.
+        let mut synth_cm = vec![0.0_f64; m * n];
+        for col in 0..m {
+            let scale = if col == 0 { 1.0 } else { SQRT_2 };
+            for row in 0..n {
+                synth_cm[col * n + row] = inverse_matrix[row * m + col] * scale;
+            }
+        }
+
+        let mut analysis_cm = vec![0.0_f64; n * m];
+        for dof in 0..m {
+            let scale = if dof == 0 { 1.0 } else { FRAC_1_SQRT_2 };
+            for sample in 0..n {
+                analysis_cm[sample * m + dof] = forward_matrix[dof * n + sample] * scale;
             }
         }
 

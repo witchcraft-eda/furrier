@@ -345,4 +345,41 @@ impl HipWorkspace {
             scratch,
         ))
     }
+
+    /// Borrow the workspace's dedicated [`HipFlight`] and a pooled VRAM scratch buffer of at
+    /// least `scratch_bytes` capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if allocating/leasing the scratch buffer fails.
+    pub fn flight_and_scratch(
+        &mut self,
+        scratch_bytes: usize,
+    ) -> Result<(&HipFlight, &mut HipBuffer), HipFftError> {
+        let scratch = Self::ensure_dev(self.ctx, self.arena, &mut self.dev_scratch, scratch_bytes)?;
+        Ok((&self.flight, scratch))
+    }
+
+    /// Borrow the workspace's dedicated [`HipFlight`] and an optional pooled VRAM scratch buffer
+    /// (`Some` when `scratch_bytes > 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if allocating/leasing the scratch buffer fails.
+    pub fn flight_and_opt_scratch(
+        &mut self,
+        scratch_bytes: usize,
+    ) -> Result<(&HipFlight, Option<&mut HipBuffer>), HipFftError> {
+        let scratch = if scratch_bytes > 0 {
+            Some(Self::ensure_dev(
+                self.ctx,
+                self.arena,
+                &mut self.dev_scratch,
+                scratch_bytes,
+            )?)
+        } else {
+            None
+        };
+        Ok((&self.flight, scratch))
+    }
 }

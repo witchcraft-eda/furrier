@@ -301,143 +301,158 @@ pub(crate) struct ApftParams {
 // SAFETY: `#[repr(C)]` struct of four `u32` fields with no padding bytes.
 unsafe impl MetalPod for ApftParams {}
 
-/// `OnceLock`-cached compiled Metal compute pipelines for `furrier-metal`.
-pub(crate) struct MetalFftKernels {
-    pub fft_tg_radix2_f32: Arc<MetalPipeline>,
-    pub fft_tg_high_radix_f32: Arc<MetalPipeline>,
-    pub fft_tg_mixed_f32: Arc<MetalPipeline>,
-    pub stockham_r2_f32: Arc<MetalPipeline>,
-    pub stockham_r3_f32: Arc<MetalPipeline>,
-    pub stockham_r4_f32: Arc<MetalPipeline>,
-    pub stockham_r5_f32: Arc<MetalPipeline>,
-    pub stockham_r7_f32: Arc<MetalPipeline>,
-    pub stockham_r8_f32: Arc<MetalPipeline>,
-    pub scale_copy_f32: Arc<MetalPipeline>,
-    pub four_step_twiddle_f32: Arc<MetalPipeline>,
-    pub bluestein_prep_f32: Arc<MetalPipeline>,
-    pub bluestein_mul_f32: Arc<MetalPipeline>,
-    pub bluestein_finish_f32: Arc<MetalPipeline>,
-    pub rfft_tg_even_f32: Arc<MetalPipeline>,
-    pub irfft_tg_even_f32: Arc<MetalPipeline>,
-    pub rfft_unpack_even_f32: Arc<MetalPipeline>,
-    pub irfft_pack_even_f32: Arc<MetalPipeline>,
-    pub real_to_complex_f32: Arc<MetalPipeline>,
-    pub slice_spectrum_f32: Arc<MetalPipeline>,
-    pub expand_hermitian_f32: Arc<MetalPipeline>,
-    pub complex_to_real_f32: Arc<MetalPipeline>,
-    pub transpose_2d_f32: Arc<MetalPipeline>,
-    pub transpose_real_2d_f32: Arc<MetalPipeline>,
-    pub dct1_reflect_f32: Arc<MetalPipeline>,
-    pub dct1_extract_f32: Arc<MetalPipeline>,
-    pub dst1_reflect_f32: Arc<MetalPipeline>,
-    pub dst1_extract_f32: Arc<MetalPipeline>,
-    pub dct2_reorder_f32: Arc<MetalPipeline>,
-    pub dct2_post_f32: Arc<MetalPipeline>,
-    pub dct3_pre_f32: Arc<MetalPipeline>,
-    pub dct3_unreorder_f32: Arc<MetalPipeline>,
-    pub dct4_even_pre_f32: Arc<MetalPipeline>,
-    pub dct4_even_post_f32: Arc<MetalPipeline>,
-    pub dct4_odd_pre_f32: Arc<MetalPipeline>,
-    pub dct4_odd_post_f32: Arc<MetalPipeline>,
-    pub cmul_broadcast_f32: Arc<MetalPipeline>,
-    pub stft_frame_window_f32: Arc<MetalPipeline>,
-    pub welch_frame_window_f32: Arc<MetalPipeline>,
-    pub welch_power_accum_f32: Arc<MetalPipeline>,
-    pub zero_complex_f32: Arc<MetalPipeline>,
-    pub torus_scatter_f32: Arc<MetalPipeline>,
-    pub torus_gather_f32: Arc<MetalPipeline>,
-    pub nufft_spread_1d_f32: Arc<MetalPipeline>,
-    pub nufft_deconv_extract_1d_f32: Arc<MetalPipeline>,
-    pub nufft_deconv_pad_1d_f32: Arc<MetalPipeline>,
-    pub nufft_interp_1d_f32: Arc<MetalPipeline>,
-    pub nufft_spread_2d_f32: Arc<MetalPipeline>,
-    pub nufft_deconv_extract_2d_f32: Arc<MetalPipeline>,
-    pub nufft_deconv_pad_2d_f32: Arc<MetalPipeline>,
-    pub nufft_interp_2d_f32: Arc<MetalPipeline>,
-    pub nufft_spread_3d_f32: Arc<MetalPipeline>,
-    pub nufft_deconv_extract_3d_f32: Arc<MetalPipeline>,
-    pub nufft_deconv_pad_3d_f32: Arc<MetalPipeline>,
-    pub nufft_interp_3d_f32: Arc<MetalPipeline>,
+/// Core FFT/RFFT/Bluestein/transpose compute pipelines for one precision (`f32` or `ds`).
+pub(crate) struct CoreKernels {
+    pub fft_tg_radix2: Arc<MetalPipeline>,
+    pub fft_tg_high_radix: Arc<MetalPipeline>,
+    pub fft_tg_mixed: Arc<MetalPipeline>,
+    pub stockham_r2: Arc<MetalPipeline>,
+    pub stockham_r3: Arc<MetalPipeline>,
+    pub stockham_r4: Arc<MetalPipeline>,
+    pub stockham_r5: Arc<MetalPipeline>,
+    pub stockham_r7: Arc<MetalPipeline>,
+    pub stockham_r8: Arc<MetalPipeline>,
+    pub scale_copy: Arc<MetalPipeline>,
+    pub four_step_twiddle: Arc<MetalPipeline>,
+    pub bluestein_prep: Arc<MetalPipeline>,
+    pub bluestein_mul: Arc<MetalPipeline>,
+    pub bluestein_finish: Arc<MetalPipeline>,
+    pub rfft_tg_even: Arc<MetalPipeline>,
+    pub irfft_tg_even: Arc<MetalPipeline>,
+    pub rfft_unpack_even: Arc<MetalPipeline>,
+    pub irfft_pack_even: Arc<MetalPipeline>,
+    pub real_to_complex: Arc<MetalPipeline>,
+    pub slice_spectrum: Arc<MetalPipeline>,
+    pub expand_hermitian: Arc<MetalPipeline>,
+    pub complex_to_real: Arc<MetalPipeline>,
+    pub transpose_2d: Arc<MetalPipeline>,
+    pub transpose_real_2d: Arc<MetalPipeline>,
+}
 
-    pub fft_tg_radix2_ds: Arc<MetalPipeline>,
-    pub fft_tg_high_radix_ds: Arc<MetalPipeline>,
-    pub fft_tg_mixed_ds: Arc<MetalPipeline>,
-    pub stockham_r2_ds: Arc<MetalPipeline>,
-    pub stockham_r3_ds: Arc<MetalPipeline>,
-    pub stockham_r4_ds: Arc<MetalPipeline>,
-    pub stockham_r5_ds: Arc<MetalPipeline>,
-    pub stockham_r7_ds: Arc<MetalPipeline>,
-    pub stockham_r8_ds: Arc<MetalPipeline>,
-    pub scale_copy_ds: Arc<MetalPipeline>,
-    pub four_step_twiddle_ds: Arc<MetalPipeline>,
-    pub bluestein_prep_ds: Arc<MetalPipeline>,
-    pub bluestein_mul_ds: Arc<MetalPipeline>,
-    pub bluestein_finish_ds: Arc<MetalPipeline>,
-    pub transpose_2d_ds: Arc<MetalPipeline>,
-    pub transpose_real_2d_ds: Arc<MetalPipeline>,
-    pub rfft_tg_even_ds: Arc<MetalPipeline>,
-    pub irfft_tg_even_ds: Arc<MetalPipeline>,
-    pub rfft_unpack_even_ds: Arc<MetalPipeline>,
-    pub irfft_pack_even_ds: Arc<MetalPipeline>,
-    pub real_to_complex_ds: Arc<MetalPipeline>,
-    pub slice_spectrum_ds: Arc<MetalPipeline>,
-    pub expand_hermitian_ds: Arc<MetalPipeline>,
-    pub complex_to_real_ds: Arc<MetalPipeline>,
-    pub dct1_reflect_ds: Arc<MetalPipeline>,
-    pub dct1_extract_ds: Arc<MetalPipeline>,
-    pub dst1_reflect_ds: Arc<MetalPipeline>,
-    pub dst1_extract_ds: Arc<MetalPipeline>,
-    pub dct2_reorder_ds: Arc<MetalPipeline>,
-    pub dct2_post_ds: Arc<MetalPipeline>,
-    pub dct3_pre_ds: Arc<MetalPipeline>,
-    pub dct3_unreorder_ds: Arc<MetalPipeline>,
-    pub dct4_even_pre_ds: Arc<MetalPipeline>,
-    pub dct4_even_post_ds: Arc<MetalPipeline>,
-    pub dct4_odd_pre_ds: Arc<MetalPipeline>,
-    pub dct4_odd_post_ds: Arc<MetalPipeline>,
-    pub cmul_broadcast_ds: Arc<MetalPipeline>,
-    pub stft_frame_window_ds: Arc<MetalPipeline>,
-    pub welch_frame_window_ds: Arc<MetalPipeline>,
-    pub welch_power_accum_ds: Arc<MetalPipeline>,
-    pub zero_complex_ds: Arc<MetalPipeline>,
-    pub torus_scatter_ds: Arc<MetalPipeline>,
-    pub torus_gather_ds: Arc<MetalPipeline>,
-    pub nufft_spread_1d_ds: Arc<MetalPipeline>,
-    pub nufft_deconv_extract_1d_ds: Arc<MetalPipeline>,
-    pub nufft_deconv_pad_1d_ds: Arc<MetalPipeline>,
-    pub nufft_interp_1d_ds: Arc<MetalPipeline>,
-    pub nufft_spread_2d_ds: Arc<MetalPipeline>,
-    pub nufft_deconv_extract_2d_ds: Arc<MetalPipeline>,
-    pub nufft_deconv_pad_2d_ds: Arc<MetalPipeline>,
-    pub nufft_interp_2d_ds: Arc<MetalPipeline>,
-    pub nufft_spread_3d_ds: Arc<MetalPipeline>,
-    pub nufft_deconv_extract_3d_ds: Arc<MetalPipeline>,
-    pub nufft_deconv_pad_3d_ds: Arc<MetalPipeline>,
-    pub nufft_interp_3d_ds: Arc<MetalPipeline>,
+/// Specialty DCT/DST, convolution, STFT/Welch, torus, NUFFT, and APFT pipelines for one precision.
+pub(crate) struct ExtraKernels {
+    pub dct1_reflect: Arc<MetalPipeline>,
+    pub dct1_extract: Arc<MetalPipeline>,
+    pub dst1_reflect: Arc<MetalPipeline>,
+    pub dst1_extract: Arc<MetalPipeline>,
+    pub dct2_reorder: Arc<MetalPipeline>,
+    pub dct2_post: Arc<MetalPipeline>,
+    pub dct3_pre: Arc<MetalPipeline>,
+    pub dct3_unreorder: Arc<MetalPipeline>,
+    pub dct4_even_pre: Arc<MetalPipeline>,
+    pub dct4_even_post: Arc<MetalPipeline>,
+    pub dct4_odd_pre: Arc<MetalPipeline>,
+    pub dct4_odd_post: Arc<MetalPipeline>,
+    pub cmul_broadcast: Arc<MetalPipeline>,
+    pub stft_frame_window: Arc<MetalPipeline>,
+    pub welch_frame_window: Arc<MetalPipeline>,
+    pub welch_power_accum: Arc<MetalPipeline>,
+    pub zero_complex: Arc<MetalPipeline>,
+    pub torus_scatter: Arc<MetalPipeline>,
+    pub torus_gather: Arc<MetalPipeline>,
+    pub nufft_spread_1d: Arc<MetalPipeline>,
+    pub nufft_spread_1d_indexed: Arc<MetalPipeline>,
+    pub nufft_deconv_extract_1d: Arc<MetalPipeline>,
+    pub nufft_deconv_pad_1d: Arc<MetalPipeline>,
+    pub nufft_interp_1d: Arc<MetalPipeline>,
+    pub nufft_spread_2d: Arc<MetalPipeline>,
+    pub nufft_deconv_extract_2d: Arc<MetalPipeline>,
+    pub nufft_deconv_pad_2d: Arc<MetalPipeline>,
+    pub nufft_interp_2d: Arc<MetalPipeline>,
+    pub nufft_spread_3d: Arc<MetalPipeline>,
+    pub nufft_deconv_extract_3d: Arc<MetalPipeline>,
+    pub nufft_deconv_pad_3d: Arc<MetalPipeline>,
+    pub nufft_interp_3d: Arc<MetalPipeline>,
+    pub apft_freq_to_time: Arc<MetalPipeline>,
+    pub apft_time_to_freq: Arc<MetalPipeline>,
+}
+
+/// FP16 (`half2`) threadgroup-SRAM FFT and fused RFFT/IRFFT pipelines (`fast_math = true`).
+pub(crate) struct Fp16Kernels {
     pub fft_tg_high_radix_f16: Arc<MetalPipeline>,
     pub rfft_tg_even_f16: Arc<MetalPipeline>,
     pub irfft_tg_even_f16: Arc<MetalPipeline>,
-    pub apft_freq_to_time_f32: Arc<MetalPipeline>,
-    pub apft_time_to_freq_f32: Arc<MetalPipeline>,
-    pub apft_freq_to_time_ds: Arc<MetalPipeline>,
-    pub apft_time_to_freq_ds: Arc<MetalPipeline>,
+}
+
+/// Lazily-compiled `OnceLock`-cached Metal compute libraries split by precision and domain:
+/// - FP32 and FP16 libraries compile with `fast_math = true` for full FMA and SFU throughput.
+/// - Double-single (`~48`-bit) libraries compile with `fast_math = false` to preserve exact
+///   Knuth/Dekker error-free transformations.
+pub(crate) struct MetalFftKernels {
+    ctx: &'static MetalContext,
+    core_f32: OnceLock<Result<CoreKernels, MetalError>>,
+    core_ds: OnceLock<Result<CoreKernels, MetalError>>,
+    extra_f32: OnceLock<Result<ExtraKernels, MetalError>>,
+    extra_ds: OnceLock<Result<ExtraKernels, MetalError>>,
+    fp16: OnceLock<Result<Fp16Kernels, MetalError>>,
 }
 
 impl MetalFftKernels {
     pub fn global() -> Result<&'static Self, MetalError> {
-        static KERNELS: OnceLock<Result<MetalFftKernels, MetalError>> = OnceLock::new();
+        static KERNELS: OnceLock<MetalFftKernels> = OnceLock::new();
 
         let Some(ctx) = MetalContext::global() else {
             return Err(MetalError::Unavailable);
         };
 
-        match KERNELS.get_or_init(|| Self::compile(ctx)) {
+        Ok(KERNELS.get_or_init(|| Self {
+            ctx,
+            core_f32: OnceLock::new(),
+            core_ds: OnceLock::new(),
+            extra_f32: OnceLock::new(),
+            extra_ds: OnceLock::new(),
+            fp16: OnceLock::new(),
+        }))
+    }
+
+    pub fn core(&'static self, is_ds: bool) -> Result<&'static CoreKernels, MetalError> {
+        let cell = if is_ds { &self.core_ds } else { &self.core_f32 };
+
+        match cell.get_or_init(|| Self::compile_core(self.ctx, is_ds)) {
             Ok(k) => Ok(k),
             Err(e) => Err(e.clone()),
         }
     }
 
-    fn compile(ctx: &MetalContext) -> Result<Self, MetalError> {
+    pub fn extra(&'static self, is_ds: bool) -> Result<&'static ExtraKernels, MetalError> {
+        let cell = if is_ds {
+            &self.extra_ds
+        } else {
+            &self.extra_f32
+        };
+
+        match cell.get_or_init(|| Self::compile_extra(self.ctx, is_ds)) {
+            Ok(k) => Ok(k),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
+    pub fn fp16(&'static self) -> Result<&'static Fp16Kernels, MetalError> {
+        match self.fp16.get_or_init(|| Self::compile_fp16(self.ctx)) {
+            Ok(k) => Ok(k),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
+    #[inline]
+    pub fn core_cached(&'static self, is_ds: bool) -> &'static CoreKernels {
+        self.core(is_ds)
+            .expect("Metal core FFT kernels compiled at plan creation")
+    }
+
+    #[inline]
+    pub fn extra_cached(&'static self, is_ds: bool) -> &'static ExtraKernels {
+        self.extra(is_ds)
+            .expect("Metal specialty FFT kernels compiled at plan creation")
+    }
+
+    #[inline]
+    pub fn fp16_cached(&'static self) -> &'static Fp16Kernels {
+        self.fp16()
+            .expect("Metal FP16 FFT kernels compiled at plan creation")
+    }
+
+    fn compile_core(ctx: &MetalContext, is_ds: bool) -> Result<CoreKernels, MetalError> {
         let total_len = 64
             + DS_FLOAT2_MSL_HEADER.len()
             + SHADER_COMMON.len()
@@ -446,12 +461,7 @@ impl MetalFftKernels {
             + SHADER_TG_SRAM.len()
             + SHADER_BLUESTEIN.len()
             + SHADER_RFFT.len()
-            + SHADER_TRANSPOSE.len()
-            + SHADER_DCT_CONV.len()
-            + SHADER_SPECTRAL.len()
-            + SHADER_TORUS.len()
-            + SHADER_NUFFT.len()
-            + SHADER_FP16_APFT.len();
+            + SHADER_TRANSPOSE.len();
 
         let mut src = String::with_capacity(total_len);
         src.push_str("#include <metal_stdlib>\n");
@@ -463,257 +473,277 @@ impl MetalFftKernels {
         src.push_str(SHADER_BLUESTEIN);
         src.push_str(SHADER_RFFT);
         src.push_str(SHADER_TRANSPOSE);
+
+        let (lib_name, fast_math, names): (&str, bool, [&str; 24]) = if is_ds {
+            (
+                "furrier_metal_core_ds",
+                false,
+                [
+                    "fft_tg_radix2_ds",
+                    "fft_tg_high_radix_ds",
+                    "fft_tg_mixed_ds",
+                    "stockham_r2_ds",
+                    "stockham_r3_ds",
+                    "stockham_r4_ds",
+                    "stockham_r5_ds",
+                    "stockham_r7_ds",
+                    "stockham_r8_ds",
+                    "scale_copy_ds",
+                    "four_step_twiddle_ds",
+                    "bluestein_prep_ds",
+                    "bluestein_mul_ds",
+                    "bluestein_finish_ds",
+                    "rfft_tg_even_ds",
+                    "irfft_tg_even_ds",
+                    "rfft_unpack_even_ds",
+                    "irfft_pack_even_ds",
+                    "real_to_complex_ds",
+                    "slice_spectrum_ds",
+                    "expand_hermitian_ds",
+                    "complex_to_real_ds",
+                    "transpose_2d_ds",
+                    "transpose_real_2d_ds",
+                ],
+            )
+        } else {
+            (
+                "furrier_metal_core_f32",
+                true,
+                [
+                    "fft_tg_radix2_f32",
+                    "fft_tg_high_radix_f32",
+                    "fft_tg_mixed_f32",
+                    "stockham_r2_f32",
+                    "stockham_r3_f32",
+                    "stockham_r4_f32",
+                    "stockham_r5_f32",
+                    "stockham_r7_f32",
+                    "stockham_r8_f32",
+                    "scale_copy_f32",
+                    "four_step_twiddle_f32",
+                    "bluestein_prep_f32",
+                    "bluestein_mul_f32",
+                    "bluestein_finish_f32",
+                    "rfft_tg_even_f32",
+                    "irfft_tg_even_f32",
+                    "rfft_unpack_even_f32",
+                    "irfft_pack_even_f32",
+                    "real_to_complex_f32",
+                    "slice_spectrum_f32",
+                    "expand_hermitian_f32",
+                    "complex_to_real_f32",
+                    "transpose_2d_f32",
+                    "transpose_real_2d_f32",
+                ],
+            )
+        };
+
+        let pipes = ctx.compile_library_kernels_with_options(lib_name, &src, &names, fast_math)?;
+        let mut iter = pipes.into_iter();
+
+        Ok(CoreKernels {
+            fft_tg_radix2: iter.next().unwrap(),
+            fft_tg_high_radix: iter.next().unwrap(),
+            fft_tg_mixed: iter.next().unwrap(),
+            stockham_r2: iter.next().unwrap(),
+            stockham_r3: iter.next().unwrap(),
+            stockham_r4: iter.next().unwrap(),
+            stockham_r5: iter.next().unwrap(),
+            stockham_r7: iter.next().unwrap(),
+            stockham_r8: iter.next().unwrap(),
+            scale_copy: iter.next().unwrap(),
+            four_step_twiddle: iter.next().unwrap(),
+            bluestein_prep: iter.next().unwrap(),
+            bluestein_mul: iter.next().unwrap(),
+            bluestein_finish: iter.next().unwrap(),
+            rfft_tg_even: iter.next().unwrap(),
+            irfft_tg_even: iter.next().unwrap(),
+            rfft_unpack_even: iter.next().unwrap(),
+            irfft_pack_even: iter.next().unwrap(),
+            real_to_complex: iter.next().unwrap(),
+            slice_spectrum: iter.next().unwrap(),
+            expand_hermitian: iter.next().unwrap(),
+            complex_to_real: iter.next().unwrap(),
+            transpose_2d: iter.next().unwrap(),
+            transpose_real_2d: iter.next().unwrap(),
+        })
+    }
+
+    fn compile_extra(ctx: &MetalContext, is_ds: bool) -> Result<ExtraKernels, MetalError> {
+        let total_len = 64
+            + DS_FLOAT2_MSL_HEADER.len()
+            + SHADER_COMMON.len()
+            + SHADER_STOCKHAM_F32.len()
+            + SHADER_DCT_CONV.len()
+            + SHADER_SPECTRAL.len()
+            + SHADER_TORUS.len()
+            + SHADER_NUFFT.len()
+            + SHADER_FP16_APFT.len();
+
+        let mut src = String::with_capacity(total_len);
+        src.push_str("#include <metal_stdlib>\n");
+        src.push_str(DS_FLOAT2_MSL_HEADER);
+        src.push_str(SHADER_COMMON);
+        src.push_str(SHADER_STOCKHAM_F32);
         src.push_str(SHADER_DCT_CONV);
         src.push_str(SHADER_SPECTRAL);
         src.push_str(SHADER_TORUS);
         src.push_str(SHADER_NUFFT);
         src.push_str(SHADER_FP16_APFT);
 
+        let (lib_name, fast_math, names): (&str, bool, [&str; 34]) = if is_ds {
+            (
+                "furrier_metal_extra_ds",
+                false,
+                [
+                    "dct1_reflect_ds",
+                    "dct1_extract_ds",
+                    "dst1_reflect_ds",
+                    "dst1_extract_ds",
+                    "dct2_reorder_ds",
+                    "dct2_post_ds",
+                    "dct3_pre_ds",
+                    "dct3_unreorder_ds",
+                    "dct4_even_pre_ds",
+                    "dct4_even_post_ds",
+                    "dct4_odd_pre_ds",
+                    "dct4_odd_post_ds",
+                    "cmul_broadcast_ds",
+                    "stft_frame_window_ds",
+                    "welch_frame_window_ds",
+                    "welch_power_accum_ds",
+                    "zero_complex_ds",
+                    "torus_scatter_ds",
+                    "torus_gather_ds",
+                    "nufft_spread_1d_ds",
+                    "nufft_spread_1d_indexed_ds",
+                    "nufft_deconv_extract_1d_ds",
+                    "nufft_deconv_pad_1d_ds",
+                    "nufft_interp_1d_ds",
+                    "nufft_spread_2d_ds",
+                    "nufft_deconv_extract_2d_ds",
+                    "nufft_deconv_pad_2d_ds",
+                    "nufft_interp_2d_ds",
+                    "nufft_spread_3d_ds",
+                    "nufft_deconv_extract_3d_ds",
+                    "nufft_deconv_pad_3d_ds",
+                    "nufft_interp_3d_ds",
+                    "apft_freq_to_time_ds",
+                    "apft_time_to_freq_ds",
+                ],
+            )
+        } else {
+            (
+                "furrier_metal_extra_f32",
+                true,
+                [
+                    "dct1_reflect_f32",
+                    "dct1_extract_f32",
+                    "dst1_reflect_f32",
+                    "dst1_extract_f32",
+                    "dct2_reorder_f32",
+                    "dct2_post_f32",
+                    "dct3_pre_f32",
+                    "dct3_unreorder_f32",
+                    "dct4_even_pre_f32",
+                    "dct4_even_post_f32",
+                    "dct4_odd_pre_f32",
+                    "dct4_odd_post_f32",
+                    "cmul_broadcast_f32",
+                    "stft_frame_window_f32",
+                    "welch_frame_window_f32",
+                    "welch_power_accum_f32",
+                    "zero_complex_f32",
+                    "torus_scatter_f32",
+                    "torus_gather_f32",
+                    "nufft_spread_1d_f32",
+                    "nufft_spread_1d_indexed_f32",
+                    "nufft_deconv_extract_1d_f32",
+                    "nufft_deconv_pad_1d_f32",
+                    "nufft_interp_1d_f32",
+                    "nufft_spread_2d_f32",
+                    "nufft_deconv_extract_2d_f32",
+                    "nufft_deconv_pad_2d_f32",
+                    "nufft_interp_2d_f32",
+                    "nufft_spread_3d_f32",
+                    "nufft_deconv_extract_3d_f32",
+                    "nufft_deconv_pad_3d_f32",
+                    "nufft_interp_3d_f32",
+                    "apft_freq_to_time_f32",
+                    "apft_time_to_freq_f32",
+                ],
+            )
+        };
+
+        let pipes = ctx.compile_library_kernels_with_options(lib_name, &src, &names, fast_math)?;
+        let mut iter = pipes.into_iter();
+
+        Ok(ExtraKernels {
+            dct1_reflect: iter.next().unwrap(),
+            dct1_extract: iter.next().unwrap(),
+            dst1_reflect: iter.next().unwrap(),
+            dst1_extract: iter.next().unwrap(),
+            dct2_reorder: iter.next().unwrap(),
+            dct2_post: iter.next().unwrap(),
+            dct3_pre: iter.next().unwrap(),
+            dct3_unreorder: iter.next().unwrap(),
+            dct4_even_pre: iter.next().unwrap(),
+            dct4_even_post: iter.next().unwrap(),
+            dct4_odd_pre: iter.next().unwrap(),
+            dct4_odd_post: iter.next().unwrap(),
+            cmul_broadcast: iter.next().unwrap(),
+            stft_frame_window: iter.next().unwrap(),
+            welch_frame_window: iter.next().unwrap(),
+            welch_power_accum: iter.next().unwrap(),
+            zero_complex: iter.next().unwrap(),
+            torus_scatter: iter.next().unwrap(),
+            torus_gather: iter.next().unwrap(),
+            nufft_spread_1d: iter.next().unwrap(),
+            nufft_spread_1d_indexed: iter.next().unwrap(),
+            nufft_deconv_extract_1d: iter.next().unwrap(),
+            nufft_deconv_pad_1d: iter.next().unwrap(),
+            nufft_interp_1d: iter.next().unwrap(),
+            nufft_spread_2d: iter.next().unwrap(),
+            nufft_deconv_extract_2d: iter.next().unwrap(),
+            nufft_deconv_pad_2d: iter.next().unwrap(),
+            nufft_interp_2d: iter.next().unwrap(),
+            nufft_spread_3d: iter.next().unwrap(),
+            nufft_deconv_extract_3d: iter.next().unwrap(),
+            nufft_deconv_pad_3d: iter.next().unwrap(),
+            nufft_interp_3d: iter.next().unwrap(),
+            apft_freq_to_time: iter.next().unwrap(),
+            apft_time_to_freq: iter.next().unwrap(),
+        })
+    }
+
+    fn compile_fp16(ctx: &MetalContext) -> Result<Fp16Kernels, MetalError> {
+        let total_len = 64
+            + DS_FLOAT2_MSL_HEADER.len()
+            + SHADER_COMMON.len()
+            + SHADER_STOCKHAM_F32.len()
+            + SHADER_FP16_APFT.len();
+
+        let mut src = String::with_capacity(total_len);
+        src.push_str("#include <metal_stdlib>\n");
+        src.push_str(DS_FLOAT2_MSL_HEADER);
+        src.push_str(SHADER_COMMON);
+        src.push_str(SHADER_STOCKHAM_F32);
+        src.push_str(SHADER_FP16_APFT);
+
         let names = [
-            "fft_tg_radix2_f32",
-            "fft_tg_high_radix_f32",
-            "fft_tg_mixed_f32",
-            "stockham_r2_f32",
-            "stockham_r3_f32",
-            "stockham_r4_f32",
-            "stockham_r5_f32",
-            "stockham_r7_f32",
-            "stockham_r8_f32",
-            "scale_copy_f32",
-            "four_step_twiddle_f32",
-            "bluestein_prep_f32",
-            "bluestein_mul_f32",
-            "bluestein_finish_f32",
-            "rfft_tg_even_f32",
-            "irfft_tg_even_f32",
-            "rfft_unpack_even_f32",
-            "irfft_pack_even_f32",
-            "real_to_complex_f32",
-            "slice_spectrum_f32",
-            "expand_hermitian_f32",
-            "complex_to_real_f32",
-            "transpose_2d_f32",
-            "transpose_real_2d_f32",
-            "dct1_reflect_f32",
-            "dct1_extract_f32",
-            "dst1_reflect_f32",
-            "dst1_extract_f32",
-            "dct2_reorder_f32",
-            "dct2_post_f32",
-            "dct3_pre_f32",
-            "dct3_unreorder_f32",
-            "dct4_even_pre_f32",
-            "dct4_even_post_f32",
-            "dct4_odd_pre_f32",
-            "dct4_odd_post_f32",
-            "cmul_broadcast_f32",
-            "stft_frame_window_f32",
-            "welch_frame_window_f32",
-            "welch_power_accum_f32",
-            "zero_complex_f32",
-            "torus_scatter_f32",
-            "torus_gather_f32",
-            "nufft_spread_1d_f32",
-            "nufft_deconv_extract_1d_f32",
-            "nufft_deconv_pad_1d_f32",
-            "nufft_interp_1d_f32",
-            "nufft_spread_2d_f32",
-            "nufft_deconv_extract_2d_f32",
-            "nufft_deconv_pad_2d_f32",
-            "nufft_interp_2d_f32",
-            "nufft_spread_3d_f32",
-            "nufft_deconv_extract_3d_f32",
-            "nufft_deconv_pad_3d_f32",
-            "nufft_interp_3d_f32",
-            "fft_tg_radix2_ds",
-            "fft_tg_high_radix_ds",
-            "fft_tg_mixed_ds",
-            "stockham_r2_ds",
-            "stockham_r3_ds",
-            "stockham_r4_ds",
-            "stockham_r5_ds",
-            "stockham_r7_ds",
-            "stockham_r8_ds",
-            "scale_copy_ds",
-            "four_step_twiddle_ds",
-            "bluestein_prep_ds",
-            "bluestein_mul_ds",
-            "bluestein_finish_ds",
-            "transpose_2d_ds",
-            "transpose_real_2d_ds",
-            "rfft_tg_even_ds",
-            "irfft_tg_even_ds",
-            "rfft_unpack_even_ds",
-            "irfft_pack_even_ds",
-            "real_to_complex_ds",
-            "slice_spectrum_ds",
-            "expand_hermitian_ds",
-            "complex_to_real_ds",
-            "dct1_reflect_ds",
-            "dct1_extract_ds",
-            "dst1_reflect_ds",
-            "dst1_extract_ds",
-            "dct2_reorder_ds",
-            "dct2_post_ds",
-            "dct3_pre_ds",
-            "dct3_unreorder_ds",
-            "dct4_even_pre_ds",
-            "dct4_even_post_ds",
-            "dct4_odd_pre_ds",
-            "dct4_odd_post_ds",
-            "cmul_broadcast_ds",
-            "stft_frame_window_ds",
-            "welch_frame_window_ds",
-            "welch_power_accum_ds",
-            "zero_complex_ds",
-            "torus_scatter_ds",
-            "torus_gather_ds",
-            "nufft_spread_1d_ds",
-            "nufft_deconv_extract_1d_ds",
-            "nufft_deconv_pad_1d_ds",
-            "nufft_interp_1d_ds",
-            "nufft_spread_2d_ds",
-            "nufft_deconv_extract_2d_ds",
-            "nufft_deconv_pad_2d_ds",
-            "nufft_interp_2d_ds",
-            "nufft_spread_3d_ds",
-            "nufft_deconv_extract_3d_ds",
-            "nufft_deconv_pad_3d_ds",
-            "nufft_interp_3d_ds",
             "fft_tg_high_radix_f16",
             "rfft_tg_even_f16",
             "irfft_tg_even_f16",
-            "apft_freq_to_time_f32",
-            "apft_time_to_freq_f32",
-            "apft_freq_to_time_ds",
-            "apft_time_to_freq_ds",
         ];
 
-        // Compile with `fast_math = false` so Knuth/Dekker double-single transforms stay exact.
         let pipes =
-            ctx.compile_library_kernels_with_options("furrier_metal_msl", &src, &names, false)?;
-
+            ctx.compile_library_kernels_with_options("furrier_metal_fp16", &src, &names, true)?;
         let mut iter = pipes.into_iter();
 
-        Ok(Self {
-            fft_tg_radix2_f32: iter.next().unwrap(),
-            fft_tg_high_radix_f32: iter.next().unwrap(),
-            fft_tg_mixed_f32: iter.next().unwrap(),
-            stockham_r2_f32: iter.next().unwrap(),
-            stockham_r3_f32: iter.next().unwrap(),
-            stockham_r4_f32: iter.next().unwrap(),
-            stockham_r5_f32: iter.next().unwrap(),
-            stockham_r7_f32: iter.next().unwrap(),
-            stockham_r8_f32: iter.next().unwrap(),
-            scale_copy_f32: iter.next().unwrap(),
-            four_step_twiddle_f32: iter.next().unwrap(),
-            bluestein_prep_f32: iter.next().unwrap(),
-            bluestein_mul_f32: iter.next().unwrap(),
-            bluestein_finish_f32: iter.next().unwrap(),
-            rfft_tg_even_f32: iter.next().unwrap(),
-            irfft_tg_even_f32: iter.next().unwrap(),
-            rfft_unpack_even_f32: iter.next().unwrap(),
-            irfft_pack_even_f32: iter.next().unwrap(),
-            real_to_complex_f32: iter.next().unwrap(),
-            slice_spectrum_f32: iter.next().unwrap(),
-            expand_hermitian_f32: iter.next().unwrap(),
-            complex_to_real_f32: iter.next().unwrap(),
-            transpose_2d_f32: iter.next().unwrap(),
-            transpose_real_2d_f32: iter.next().unwrap(),
-            dct1_reflect_f32: iter.next().unwrap(),
-            dct1_extract_f32: iter.next().unwrap(),
-            dst1_reflect_f32: iter.next().unwrap(),
-            dst1_extract_f32: iter.next().unwrap(),
-            dct2_reorder_f32: iter.next().unwrap(),
-            dct2_post_f32: iter.next().unwrap(),
-            dct3_pre_f32: iter.next().unwrap(),
-            dct3_unreorder_f32: iter.next().unwrap(),
-            dct4_even_pre_f32: iter.next().unwrap(),
-            dct4_even_post_f32: iter.next().unwrap(),
-            dct4_odd_pre_f32: iter.next().unwrap(),
-            dct4_odd_post_f32: iter.next().unwrap(),
-            cmul_broadcast_f32: iter.next().unwrap(),
-            stft_frame_window_f32: iter.next().unwrap(),
-            welch_frame_window_f32: iter.next().unwrap(),
-            welch_power_accum_f32: iter.next().unwrap(),
-            zero_complex_f32: iter.next().unwrap(),
-            torus_scatter_f32: iter.next().unwrap(),
-            torus_gather_f32: iter.next().unwrap(),
-            nufft_spread_1d_f32: iter.next().unwrap(),
-            nufft_deconv_extract_1d_f32: iter.next().unwrap(),
-            nufft_deconv_pad_1d_f32: iter.next().unwrap(),
-            nufft_interp_1d_f32: iter.next().unwrap(),
-            nufft_spread_2d_f32: iter.next().unwrap(),
-            nufft_deconv_extract_2d_f32: iter.next().unwrap(),
-            nufft_deconv_pad_2d_f32: iter.next().unwrap(),
-            nufft_interp_2d_f32: iter.next().unwrap(),
-            nufft_spread_3d_f32: iter.next().unwrap(),
-            nufft_deconv_extract_3d_f32: iter.next().unwrap(),
-            nufft_deconv_pad_3d_f32: iter.next().unwrap(),
-            nufft_interp_3d_f32: iter.next().unwrap(),
-
-            fft_tg_radix2_ds: iter.next().unwrap(),
-            fft_tg_high_radix_ds: iter.next().unwrap(),
-            fft_tg_mixed_ds: iter.next().unwrap(),
-            stockham_r2_ds: iter.next().unwrap(),
-            stockham_r3_ds: iter.next().unwrap(),
-            stockham_r4_ds: iter.next().unwrap(),
-            stockham_r5_ds: iter.next().unwrap(),
-            stockham_r7_ds: iter.next().unwrap(),
-            stockham_r8_ds: iter.next().unwrap(),
-            scale_copy_ds: iter.next().unwrap(),
-            four_step_twiddle_ds: iter.next().unwrap(),
-            bluestein_prep_ds: iter.next().unwrap(),
-            bluestein_mul_ds: iter.next().unwrap(),
-            bluestein_finish_ds: iter.next().unwrap(),
-            transpose_2d_ds: iter.next().unwrap(),
-            transpose_real_2d_ds: iter.next().unwrap(),
-            rfft_tg_even_ds: iter.next().unwrap(),
-            irfft_tg_even_ds: iter.next().unwrap(),
-            rfft_unpack_even_ds: iter.next().unwrap(),
-            irfft_pack_even_ds: iter.next().unwrap(),
-            real_to_complex_ds: iter.next().unwrap(),
-            slice_spectrum_ds: iter.next().unwrap(),
-            expand_hermitian_ds: iter.next().unwrap(),
-            complex_to_real_ds: iter.next().unwrap(),
-            dct1_reflect_ds: iter.next().unwrap(),
-            dct1_extract_ds: iter.next().unwrap(),
-            dst1_reflect_ds: iter.next().unwrap(),
-            dst1_extract_ds: iter.next().unwrap(),
-            dct2_reorder_ds: iter.next().unwrap(),
-            dct2_post_ds: iter.next().unwrap(),
-            dct3_pre_ds: iter.next().unwrap(),
-            dct3_unreorder_ds: iter.next().unwrap(),
-            dct4_even_pre_ds: iter.next().unwrap(),
-            dct4_even_post_ds: iter.next().unwrap(),
-            dct4_odd_pre_ds: iter.next().unwrap(),
-            dct4_odd_post_ds: iter.next().unwrap(),
-            cmul_broadcast_ds: iter.next().unwrap(),
-            stft_frame_window_ds: iter.next().unwrap(),
-            welch_frame_window_ds: iter.next().unwrap(),
-            welch_power_accum_ds: iter.next().unwrap(),
-            zero_complex_ds: iter.next().unwrap(),
-            torus_scatter_ds: iter.next().unwrap(),
-            torus_gather_ds: iter.next().unwrap(),
-            nufft_spread_1d_ds: iter.next().unwrap(),
-            nufft_deconv_extract_1d_ds: iter.next().unwrap(),
-            nufft_deconv_pad_1d_ds: iter.next().unwrap(),
-            nufft_interp_1d_ds: iter.next().unwrap(),
-            nufft_spread_2d_ds: iter.next().unwrap(),
-            nufft_deconv_extract_2d_ds: iter.next().unwrap(),
-            nufft_deconv_pad_2d_ds: iter.next().unwrap(),
-            nufft_interp_2d_ds: iter.next().unwrap(),
-            nufft_spread_3d_ds: iter.next().unwrap(),
-            nufft_deconv_extract_3d_ds: iter.next().unwrap(),
-            nufft_deconv_pad_3d_ds: iter.next().unwrap(),
-            nufft_interp_3d_ds: iter.next().unwrap(),
+        Ok(Fp16Kernels {
             fft_tg_high_radix_f16: iter.next().unwrap(),
             rfft_tg_even_f16: iter.next().unwrap(),
             irfft_tg_even_f16: iter.next().unwrap(),
-            apft_freq_to_time_f32: iter.next().unwrap(),
-            apft_time_to_freq_f32: iter.next().unwrap(),
-            apft_freq_to_time_ds: iter.next().unwrap(),
-            apft_time_to_freq_ds: iter.next().unwrap(),
         })
     }
 }

@@ -1175,6 +1175,7 @@ impl<S: MetalScalar> MetalFftPlan<S> {
         let _ = to_u32(len)?;
         let ctx = MetalContext::global().ok_or(MetalError::Unavailable)?;
         let kernels = MetalFftKernels::global()?;
+        let _ = S::ensure_core(kernels)?;
 
         if len == 1 {
             return Ok(Self {

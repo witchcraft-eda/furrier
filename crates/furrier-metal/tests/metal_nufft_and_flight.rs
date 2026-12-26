@@ -827,4 +827,90 @@ fn metal_flight_double_buffered_streams_match_synchronous_plans() {
         let expected_back = torus3.fft_real(&samp3_stream[i]).unwrap();
         assert_eq!(back3_stream[i], expected_back);
     }
+
+    // 5. Multi-window streaming (> 16 chunks) validates sliding-window wraparound cleanly.
+    let long_conv_sigs: Vec<Vec<f64>> = (0..19)
+        .map(|_| (0..200).map(|_| lcg(&mut seed)).collect())
+        .collect();
+    let long_conv_refs: Vec<&[f64]> = long_conv_sigs.iter().map(Vec::as_slice).collect();
+    let long_stream = conv.convolve_stream(&long_conv_refs).unwrap();
+
+    assert_eq!(long_stream.len(), 19);
+    for (got, &sig) in long_stream.iter().zip(long_conv_refs.iter()) {
+        assert_eq!(got, &conv.convolve(sig).unwrap());
+    }
+}
+
+#[test]
+fn metal_nufft_1d_shared_with_indexed_uma_matches_exact_dft() {
+    let Some(ctx) = require_metal() else {
+        return;
+    };
+
+    let mut seed = 0x5A_7123_u64;
+    let m = 211usize;
+    let n = 64usize;
+
+    let x64: Vec<f64> = (0..m).map(|_| lcg(&mut seed) * TAU).collect();
+    let c64: Vec<Complex64> = (0..m)
+        .map(|_| Complex64::new(lcg(&mut seed), lcg(&mut seed)))
+        .collect();
+    let x32: Vec<f32> = x64.iter().map(|&v| v as f32).collect();
+    let c32: Vec<Complex32> = c64
+        .iter()
+        .map(|z| Complex32::new(z.re as f32, z.im as f32))
+        .collect();
+    let x32_64: Vec<f64> = x32.iter().map(|&v| f64::from(v)).collect();
+    let c32_64: Vec<Complex64> = c32
+        .iter()
+        .map(|z| Complex64::new(f64::from(z.re), f64::from(z.im)))
+        .collect();
+
+    let mut ws = MetalWorkspace::with_context(ctx);
+    let plan64 = MetalNufftPlan1D::<f64>::new(n, NufftOptions::new(1e-11)).unwrap();
+    let plan32 = MetalNufftPlan1D::<f32>::new(n, NufftOptions::new(1e-5)).unwrap();
+
+    let mut c64_buf = ctx.alloc_shared::<[f32; 4]>(m).unwrap();
+    let mut m64_buf = ctx.alloc_shared::<[f32; 4]>(n).unwrap();
+    let mut e64_buf = ctx.alloc_shared::<[f32; 4]>(m).unwrap();
+    furrier_metal::upload_complex_shared::<f64>(&c64, &mut c64_buf).unwrap();
+
+    plan64
+        .type1_shared_with(&x64, &c64_buf, &mut m64_buf, Direction::Forward, &mut ws)
+        .unwrap();
+    plan64
+        .type2_shared_with(&x64, &m64_buf, &mut e64_buf, Direction::Inverse, &mut ws)
+        .unwrap();
+
+    let mut got_m64 = vec![Complex64::ZERO; n];
+    let mut got_e64 = vec![Complex64::ZERO; m];
+    furrier_metal::download_complex_shared::<f64>(&m64_buf, &mut got_m64).unwrap();
+    furrier_metal::download_complex_shared::<f64>(&e64_buf, &mut got_e64).unwrap();
+
+    let exact_m64 = direct_nufft1d1(&x64, &c64, n, Direction::Forward);
+    let exact_e64 = direct_nufft1d2(&x64, &exact_m64, Direction::Inverse);
+    assert!(rel_l2_c64(&got_m64, &exact_m64) < 5e-11);
+    assert!(rel_l2_c64(&got_e64, &exact_e64) < 5e-11);
+
+    let mut c32_buf = ctx.alloc_shared::<[f32; 2]>(m).unwrap();
+    let mut m32_buf = ctx.alloc_shared::<[f32; 2]>(n).unwrap();
+    let mut e32_buf = ctx.alloc_shared::<[f32; 2]>(m).unwrap();
+    furrier_metal::upload_complex_shared::<f32>(&c32, &mut c32_buf).unwrap();
+
+    plan32
+        .type1_shared_with(&x32, &c32_buf, &mut m32_buf, Direction::Forward, &mut ws)
+        .unwrap();
+    plan32
+        .type2_shared_with(&x32, &m32_buf, &mut e32_buf, Direction::Inverse, &mut ws)
+        .unwrap();
+
+    let mut got_m32 = vec![Complex32::ZERO; n];
+    let mut got_e32 = vec![Complex32::ZERO; m];
+    furrier_metal::download_complex_shared::<f32>(&m32_buf, &mut got_m32).unwrap();
+    furrier_metal::download_complex_shared::<f32>(&e32_buf, &mut got_e32).unwrap();
+
+    let exact_m32 = direct_nufft1d1(&x32_64, &c32_64, n, Direction::Forward);
+    let exact_e32 = direct_nufft1d2(&x32_64, &exact_m32, Direction::Inverse);
+    assert!(rel_l2_c32(&got_m32, &exact_m32) < 5e-5);
+    assert!(rel_l2_c32(&got_e32, &exact_e32) < 5e-5);
 }

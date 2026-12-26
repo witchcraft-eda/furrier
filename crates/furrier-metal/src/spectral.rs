@@ -119,6 +119,7 @@ impl<S: MetalScalar> MetalStftPlan<S> {
 
         let ctx = MetalContext::global().ok_or(MetalError::Unavailable)?;
         let kernels = MetalFftKernels::global()?;
+        let _ = S::ensure_extra(kernels)?;
         let rfft = MetalRfftPlan::<S>::new(nfft)?;
         let window_buf = S::alloc_real_table(ctx, window)?;
 
@@ -777,6 +778,7 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
 
         let ctx = MetalContext::global().ok_or(MetalError::Unavailable)?;
         let kernels = MetalFftKernels::global()?;
+        let _ = S::ensure_extra(kernels)?;
         let rfft = MetalRfftPlan::<S>::new(nfft)?;
         let window_buf = S::alloc_real_table(ctx, window)?;
 

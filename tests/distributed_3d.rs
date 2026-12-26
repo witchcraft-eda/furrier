@@ -91,6 +91,32 @@ fn distributed_3d_pencil_and_slab_fft_match_auto_fft_3d_sub_1e12() {
         "distributed 3D pencil round-trip error {rt_err:.3e} >= 1e-12"
     );
 
+    // Warm-cache second call on pencil_plan validates worker LRU plan cache hits + unnormalized inverse.
+    let mut pencil_buf2 = original.clone();
+    let _ = pencil_plan.forward(&mut pencil_buf2).unwrap();
+    let warm_err = pencil_buf2
+        .iter()
+        .zip(expected_fwd.iter())
+        .map(|(a, b)| (*a - *b).norm_sqr().sqrt())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        warm_err < 1e-12,
+        "warm worker cache pencil err={warm_err:.3e}"
+    );
+
+    let _ = pencil_plan.inverse(&mut pencil_buf2).unwrap();
+    let scale = total as f64;
+    let unnorm_err = pencil_buf2
+        .iter()
+        .zip(original.iter())
+        .map(|(a, b)| (*a - *b * scale).norm_sqr().sqrt())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        unnorm_err / scale < 1e-12,
+        "unnormalized distributed inverse error {:.3e}",
+        unnorm_err / scale
+    );
+
     // 2. Distributed 1D Z-Slab decomposition (3 slabs across 3 workers).
     let slab_plan =
         DistributedFftPlan3D::<f64>::connect(nx, ny, nz, &addrs, DistributedFftConfig::slab(3))
@@ -188,6 +214,28 @@ fn distributed_3d_pencil_and_slab_fft_match_auto_fft_3d_sub_1e12() {
         irfft_err < 1e-12,
         "distributed 3D IRFFT round-trip error: {irfft_err:.3e}"
     );
+
+    // Warm-cache second call + f32 distributed RFFT round-trip.
+    let real_f32: Vec<f32> = real_input.iter().map(|&v| v as f32).collect();
+    let dist_rfft_f32 =
+        DistributedRfftPlan3D::<f32>::connect(nx, ny, nz, &addrs, DistributedFftConfig::slab(3))
+            .unwrap();
+    let mut spec_f32 = vec![Complex32::new(0.0, 0.0); nx * ny * dist_rfft_f32.spectrum_nz()];
+    let mut recon_f32 = vec![0.0_f32; total];
+    let _ = dist_rfft_f32.forward(&real_f32, &mut spec_f32).unwrap();
+    let _ = dist_rfft_f32
+        .inverse_normalized(&spec_f32, &mut recon_f32)
+        .unwrap();
+    let rfft_f32_err = recon_f32
+        .iter()
+        .zip(real_f32.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        rfft_f32_err < 1e-4,
+        "distributed 3D f32 RFFT round-trip error: {rfft_f32_err:.3e}"
+    );
+    drop(dist_rfft_f32);
 
     // 5. DistributedRfftPlan3D validates decomposition parameters and preserves Error::source().
     let bad_rfft =

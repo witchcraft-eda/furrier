@@ -20,10 +20,9 @@ use crate::scalar::{MetalKernelsExt, MetalScalar};
 use crate::workspace::MetalWorkspace;
 
 /// Private double-buffered GPU staging slot for [`MetalConvolver`] streaming.
-struct ConvSlot<S: MetalScalar> {
+struct ConvSlot {
     io_buf: SharedMetalBuffer,
     scratch_buf: SharedMetalBuffer,
-    staging: Vec<S>,
 }
 
 /// Reusable Apple Silicon Metal GPU batched FFT linear convolver and matched-filter correlator.
@@ -87,27 +86,56 @@ impl<S: MetalScalar> MetalConvolver<S> {
 
         let ctx = MetalContext::global().ok_or(MetalError::Unavailable)?;
         let kernels = MetalFftKernels::global()?;
+        let _ = S::ensure_extra(kernels)?;
         let rfft = MetalRfftPlan::<S>::new(nfft)?;
         let spec_len = rfft.spectrum_len();
 
-        let mut padded_fwd = vec![S::ZERO; nfft];
-        padded_fwd[..kernel_len].copy_from_slice(kernel);
-        let host_fwd = rfft.forward(&padded_fwd)?;
-
-        let mut padded_rev = vec![S::ZERO; nfft];
-        for (i, &v) in kernel.iter().rev().enumerate() {
-            padded_rev[i] = v;
-        }
-        let host_rev = rfft.forward(&padded_rev)?;
-
+        let real_bytes = nfft
+            .checked_mul(S::REAL_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
         let spec_bytes = spec_len
             .checked_mul(S::COMPLEX_BYTES)
             .ok_or(FftError::SizeOverflow)?;
-        let mut kernel_spec = ctx.alloc_shared_bytes(spec_bytes.max(1))?;
-        let mut corr_spec = ctx.alloc_shared_bytes(spec_bytes.max(1))?;
+        let sb = rfft.checked_scratch_bytes(1)?;
 
-        S::upload_complex(&host_fwd, &mut kernel_spec);
-        S::upload_complex(&host_rev, &mut corr_spec);
+        let mut real_fwd = ctx.alloc_shared_bytes(real_bytes.max(1))?;
+        let mut real_rev = ctx.alloc_shared_bytes(real_bytes.max(1))?;
+        let kernel_spec = ctx.alloc_shared_bytes(spec_bytes.max(1))?;
+        let corr_spec = ctx.alloc_shared_bytes(spec_bytes.max(1))?;
+        let scratch_buf = if sb > 0 {
+            Some(ctx.alloc_shared_bytes(sb.max(1))?)
+        } else {
+            None
+        };
+
+        S::upload_real_strided_zero_padded(kernel, kernel_len, nfft, 1, &mut real_fwd);
+
+        let rev_kernel: Vec<S> = kernel.iter().rev().copied().collect();
+        S::upload_real_strided_zero_padded(&rev_kernel, kernel_len, nfft, 1, &mut real_rev);
+
+        // Compute both kernel spectra in a single command buffer without host round-trips.
+        let scratch_ref = scratch_buf.as_ref().map(GraphBuffer::External);
+        let mut rec = PassRecorder::new();
+
+        rfft.encode_forward(
+            GraphBuffer::External(&real_fwd),
+            GraphBuffer::External(&kernel_spec),
+            scratch_ref,
+            0,
+            1,
+            &mut rec,
+        )?;
+        rfft.encode_forward(
+            GraphBuffer::External(&real_rev),
+            GraphBuffer::External(&corr_spec),
+            scratch_ref,
+            0,
+            1,
+            &mut rec,
+        )?;
+
+        // SAFETY: All temporary buffers and output kernel spectra are exclusively owned here.
+        unsafe { rec.execute(ctx)? };
 
         Ok(Self {
             signal_len,
@@ -409,13 +437,8 @@ impl<S: MetalScalar> MetalConvolver<S> {
         let (real_buf, spec_buf, scratch_opt) =
             workspace.acquire_io_and_scratch(real_bytes, spec_bytes, sb)?;
 
-        // Stage zero-padded batch signals into Unified Memory
-        let mut padded = vec![S::ZERO; total_real];
-        for (b, sig) in signals.chunks_exact(self.signal_len).enumerate() {
-            let dst = &mut padded[b * self.nfft..b * self.nfft + self.signal_len];
-            dst.copy_from_slice(sig);
-        }
-        S::upload_real(&padded, real_buf);
+        // Stage zero-padded batch signals directly into Unified Memory (zero host staging Vec).
+        S::upload_real_strided_zero_padded(signals, self.signal_len, self.nfft, batch, real_buf);
 
         let inv_scale = S::scale_from_f64(1.0 / (self.nfft as f64));
         let scratch_ref = scratch_opt.as_deref().map(GraphBuffer::External);
@@ -459,11 +482,7 @@ impl<S: MetalScalar> MetalConvolver<S> {
         // SAFETY: All buffers are exclusively borrowed and verified large enough.
         unsafe { rec.execute(self.ctx)? };
 
-        S::download_real(real_buf, &mut padded);
-
-        for (b, out) in outputs.chunks_exact_mut(self.output_len).enumerate() {
-            out.copy_from_slice(&padded[b * self.nfft..b * self.nfft + self.output_len]);
-        }
+        S::download_real_strided(real_buf, self.nfft, self.output_len, batch, outputs);
 
         Ok(())
     }
@@ -612,12 +631,10 @@ impl<S: MetalScalar> MetalConvolver<S> {
         let mut slot0 = ConvSlot {
             io_buf: self.ctx.alloc_shared_bytes(io_bytes.max(1))?,
             scratch_buf: self.ctx.alloc_shared_bytes(scratch_bytes.max(1))?,
-            staging: vec![S::ZERO; self.nfft],
         };
         let mut slot1 = ConvSlot {
             io_buf: self.ctx.alloc_shared_bytes(io_bytes.max(1))?,
             scratch_buf: self.ctx.alloc_shared_bytes(scratch_bytes.max(1))?,
-            staging: vec![S::ZERO; self.nfft],
         };
 
         double_buffer_metal_stream! {
@@ -626,9 +643,13 @@ impl<S: MetalScalar> MetalConvolver<S> {
             slot0 = slot0,
             slot1 = slot1,
             upload = |slot, idx| {
-                slot.staging[..self.signal_len].copy_from_slice(signals[idx]);
-                slot.staging[self.signal_len..].fill(S::ZERO);
-                S::upload_real(&slot.staging, &mut slot.io_buf);
+                S::upload_real_strided_zero_padded(
+                    signals[idx],
+                    self.signal_len,
+                    self.nfft,
+                    1,
+                    &mut slot.io_buf,
+                );
             },
             encode = |slot, _idx, graph| {
                 self.encode_shared_with_kernel(
@@ -640,8 +661,7 @@ impl<S: MetalScalar> MetalConvolver<S> {
                 )?;
             },
             download = |slot, idx| {
-                S::download_real(&slot.io_buf, &mut slot.staging);
-                outputs[idx].copy_from_slice(&slot.staging[..self.output_len]);
+                S::download_real_strided(&slot.io_buf, self.nfft, self.output_len, 1, outputs[idx]);
             },
         };
 

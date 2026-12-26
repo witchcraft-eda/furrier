@@ -113,28 +113,37 @@ impl<S: MetalScalar> MetalApftPlan<S> {
         let _ = to_u32(num_real)?;
         let _ = to_u32(num_samples)?;
 
-        // Pre-scale `Γ` columns `1..num_real` by `sqrt(2)` and `Γ^+` rows `1..num_real` by `1/sqrt(2)`.
+        // Pre-scale and transpose into coalesced GPU layouts:
+        // - `inv_scaled`: column-major `(num_real x num_samples)` with cols `1..num_real` scaled by `sqrt(2)`.
+        // - `fwd_scaled`: two `(num_samples x num_tones)` planes (`fwd_re` then `fwd_im`) with `m >= 1` scaled by `1/sqrt(2)`.
         let mut inv_scaled = Vec::with_capacity(mat_len);
-        for row in 0..num_samples {
-            let base = row * num_real;
-            inv_scaled.push(S::from_f64(inverse_matrix[base]));
-            for col in 1..num_real {
-                inv_scaled.push(S::from_f64(inverse_matrix[base + col] * SQRT_2));
+        for col in 0..num_real {
+            let scale = if col == 0 { 1.0 } else { SQRT_2 };
+            for row in 0..num_samples {
+                inv_scaled.push(S::from_f64(inverse_matrix[row * num_real + col] * scale));
             }
         }
 
-        let mut fwd_scaled = Vec::with_capacity(mat_len);
-        for &val in &forward_matrix[..num_samples] {
-            fwd_scaled.push(S::from_f64(val));
-        }
-        for row in 1..num_real {
-            let base = row * num_samples;
-            for col in 0..num_samples {
-                fwd_scaled.push(S::from_f64(forward_matrix[base + col] * FRAC_1_SQRT_2));
+        let fwd_plane_len = num_samples
+            .checked_mul(num_tones)
+            .ok_or(FftError::SizeOverflow)?;
+        let fwd_total = fwd_plane_len.checked_mul(2).ok_or(FftError::SizeOverflow)?;
+        let mut fwd_scaled = vec![S::ZERO; fwd_total];
+
+        for n in 0..num_samples {
+            let row_base = n * num_tones;
+            fwd_scaled[row_base] = S::from_f64(forward_matrix[n]);
+
+            for m in 1..num_tones {
+                let re_val = forward_matrix[(2 * m - 1) * num_samples + n] * FRAC_1_SQRT_2;
+                let im_val = forward_matrix[(2 * m) * num_samples + n] * FRAC_1_SQRT_2;
+                fwd_scaled[row_base + m] = S::from_f64(re_val);
+                fwd_scaled[fwd_plane_len + row_base + m] = S::from_f64(im_val);
             }
         }
 
         let kernels = MetalFftKernels::global()?;
+        let _ = S::ensure_extra(kernels)?;
         let inv_mat_buf = S::alloc_real_table(ctx, &inv_scaled)?;
         let fwd_mat_buf = S::alloc_real_table(ctx, &fwd_scaled)?;
 

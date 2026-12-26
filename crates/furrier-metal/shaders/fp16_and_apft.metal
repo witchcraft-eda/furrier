@@ -285,7 +285,8 @@ kernel void irfft_tg_even_f16(
 // ---- GPU Batched Almost-Periodic Fourier Transform (`MetalApftPlan`, FP32 & Double-Single) ----
 
 // Batched APFT synthesis (`spec[batch, num_tones]` -> `samples[batch, num_samples]`), FP32.
-// `inv_mat` is row-major `(num_samples x num_real)` with columns `1..num_real` pre-scaled by `sqrt(2)`.
+// `inv_mat` is column-major `(num_real x num_samples)` (`col * num_samples + row`) with columns
+// `1..num_real` pre-scaled by `sqrt(2)` so adjacent `row` threads read at unit stride 1.
 kernel void apft_freq_to_time_f32(
     device const float2* spec [[buffer(0)]],
     device float* samples [[buffer(1)]],
@@ -301,21 +302,23 @@ kernel void apft_freq_to_time_f32(
     uint b = gid / p.num_samples;
     uint row = gid - b * p.num_samples;
     uint sbase = b * p.num_tones;
-    uint rbase = row * p.num_real;
+    uint ns = p.num_samples;
 
-    float acc = inv_mat[rbase] * spec[sbase].x;
+    float acc = inv_mat[row] * spec[sbase].x;
 
     for (uint m = 1u; m < p.num_tones; ++m) {
         float2 cm = spec[sbase + m];
-        acc = metal::fma(inv_mat[rbase + (2u * m - 1u)], cm.x, acc);
-        acc = metal::fma(inv_mat[rbase + (2u * m)], cm.y, acc);
+        acc = metal::fma(inv_mat[(2u * m - 1u) * ns + row], cm.x, acc);
+        acc = metal::fma(inv_mat[(2u * m) * ns + row], cm.y, acc);
     }
 
     samples[gid] = acc;
 }
 
 // Batched APFT analysis (`samples[batch, num_samples]` -> `spec[batch, num_tones]`), FP32.
-// `fwd_mat` is row-major `(num_real x num_samples)` with rows `1..num_real` pre-scaled by `1/sqrt(2)`.
+// `fwd_mat` is stored as two coalesced `(num_samples x num_tones)` planes: `fwd_re[n * num_tones + m]`
+// followed by `fwd_im[n * num_tones + m]` (with `m >= 1` pre-scaled by `1/sqrt(2)`), so adjacent
+// `m` threads read at unit stride 1 while `samples[xbase + n]` broadcasts across the SIMDgroup.
 kernel void apft_time_to_freq_f32(
     device const float* samples [[buffer(0)]],
     device float2* spec [[buffer(1)]],
@@ -331,31 +334,33 @@ kernel void apft_time_to_freq_f32(
     uint b = gid / p.num_tones;
     uint m = gid - b * p.num_tones;
     uint xbase = b * p.num_samples;
+    uint nt = p.num_tones;
+    uint plane = p.num_samples * nt;
 
     if (m == 0u) {
         float acc = 0.0f;
         for (uint n = 0u; n < p.num_samples; ++n) {
-            acc = metal::fma(fwd_mat[n], samples[xbase + n], acc);
+            acc = metal::fma(fwd_mat[n * nt], samples[xbase + n], acc);
         }
         spec[gid] = float2(acc, 0.0f);
         return;
     }
 
-    uint r_re = (2u * m - 1u) * p.num_samples;
-    uint r_im = (2u * m) * p.num_samples;
     float acc_re = 0.0f;
     float acc_im = 0.0f;
 
     for (uint n = 0u; n < p.num_samples; ++n) {
         float xn = samples[xbase + n];
-        acc_re = metal::fma(fwd_mat[r_re + n], xn, acc_re);
-        acc_im = metal::fma(fwd_mat[r_im + n], xn, acc_im);
+        uint idx = n * nt + m;
+        acc_re = metal::fma(fwd_mat[idx], xn, acc_re);
+        acc_im = metal::fma(fwd_mat[plane + idx], xn, acc_im);
     }
 
     spec[gid] = float2(acc_re, acc_im);
 }
 
 // Batched APFT synthesis (`spec[batch, num_tones]` -> `samples[batch, num_samples]`), ~48-bit DS.
+// Coalesced column-major `inv_mat` (`col * num_samples + row`).
 kernel void apft_freq_to_time_ds(
     device const float4* spec [[buffer(0)]],
     device float2* samples [[buffer(1)]],
@@ -371,20 +376,21 @@ kernel void apft_freq_to_time_ds(
     uint b = gid / p.num_samples;
     uint row = gid - b * p.num_samples;
     uint sbase = b * p.num_tones;
-    uint rbase = row * p.num_real;
+    uint ns = p.num_samples;
 
-    float2 acc = ds_mul(inv_mat[rbase], spec[sbase].xy);
+    float2 acc = ds_mul(inv_mat[row], spec[sbase].xy);
 
     for (uint m = 1u; m < p.num_tones; ++m) {
         float4 cm = spec[sbase + m];
-        acc = ds_add(acc, ds_mul(inv_mat[rbase + (2u * m - 1u)], cm.xy));
-        acc = ds_add(acc, ds_mul(inv_mat[rbase + (2u * m)], cm.zw));
+        acc = ds_add(acc, ds_mul(inv_mat[(2u * m - 1u) * ns + row], cm.xy));
+        acc = ds_add(acc, ds_mul(inv_mat[(2u * m) * ns + row], cm.zw));
     }
 
     samples[gid] = acc;
 }
 
 // Batched APFT analysis (`samples[batch, num_samples]` -> `spec[batch, num_tones]`), ~48-bit DS.
+// Coalesced split-plane `fwd_mat` (`fwd_re[n * num_tones + m]`, `fwd_im[n * num_tones + m]`).
 kernel void apft_time_to_freq_ds(
     device const float2* samples [[buffer(0)]],
     device float4* spec [[buffer(1)]],
@@ -400,25 +406,26 @@ kernel void apft_time_to_freq_ds(
     uint b = gid / p.num_tones;
     uint m = gid - b * p.num_tones;
     uint xbase = b * p.num_samples;
+    uint nt = p.num_tones;
+    uint plane = p.num_samples * nt;
 
     if (m == 0u) {
         float2 acc = float2(0.0f, 0.0f);
         for (uint n = 0u; n < p.num_samples; ++n) {
-            acc = ds_add(acc, ds_mul(fwd_mat[n], samples[xbase + n]));
+            acc = ds_add(acc, ds_mul(fwd_mat[n * nt], samples[xbase + n]));
         }
         spec[gid] = float4(acc.x, acc.y, 0.0f, 0.0f);
         return;
     }
 
-    uint r_re = (2u * m - 1u) * p.num_samples;
-    uint r_im = (2u * m) * p.num_samples;
     float2 acc_re = float2(0.0f, 0.0f);
     float2 acc_im = float2(0.0f, 0.0f);
 
     for (uint n = 0u; n < p.num_samples; ++n) {
         float2 xn = samples[xbase + n];
-        acc_re = ds_add(acc_re, ds_mul(fwd_mat[r_re + n], xn));
-        acc_im = ds_add(acc_im, ds_mul(fwd_mat[r_im + n], xn));
+        uint idx = n * nt + m;
+        acc_re = ds_add(acc_re, ds_mul(fwd_mat[idx], xn));
+        acc_im = ds_add(acc_im, ds_mul(fwd_mat[plane + idx], xn));
     }
 
     spec[gid] = float4(acc_re.x, acc_re.y, acc_im.x, acc_im.y);

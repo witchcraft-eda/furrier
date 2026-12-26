@@ -199,6 +199,7 @@ impl MetalFftPlanF16 {
     pub fn new(ctx: &'static MetalContext, len: usize) -> Result<Self, MetalFftError> {
         let (log2_n, radices, num_stages) = decompose_fp16_radices(len)?;
         let kernels = MetalFftKernels::global()?;
+        let _ = kernels.fp16()?;
         let twiddles = alloc_f32_twiddles(ctx, len)?;
 
         Ok(Self {
@@ -289,7 +290,7 @@ impl MetalFftPlanF16 {
             _ => 1.0_f32,
         };
 
-        let pipe = &self.kernels.fft_tg_high_radix_f16;
+        let pipe = &self.kernels.fp16_cached().fft_tg_high_radix_f16;
         let shared_bytes = align_up_16(self.len * size_of::<ComplexF16>());
         let tg_size = fp16_tg_size(self.len, pipe.max_threads_per_threadgroup());
 
@@ -595,6 +596,7 @@ impl MetalRfftPlanF16 {
         let half_n = len / 2;
         let (log2_half, radices, num_stages) = decompose_fp16_radices(half_n)?;
         let kernels = MetalFftKernels::global()?;
+        let _ = kernels.fp16()?;
         let fft_twiddles = alloc_f32_twiddles(ctx, half_n)?;
         let half_twiddles = alloc_rfft_half_twiddles(ctx, half_n)?;
 
@@ -726,7 +728,7 @@ impl MetalRfftPlanF16 {
         batch: usize,
         rec: &mut PassRecorder<'b>,
     ) -> Result<(), MetalFftError> {
-        let pipe = &self.kernels.rfft_tg_even_f16;
+        let pipe = &self.kernels.fp16_cached().rfft_tg_even_f16;
         let shared_bytes = align_up_16(self.half_n * size_of::<ComplexF16>());
         let tg_size = fp16_tg_size(self.half_n, pipe.max_threads_per_threadgroup());
 
@@ -773,7 +775,7 @@ impl MetalRfftPlanF16 {
             Normalization::Normalized => (1.0 / (self.len as f64)) as f32,
         };
 
-        let pipe = &self.kernels.irfft_tg_even_f16;
+        let pipe = &self.kernels.fp16_cached().irfft_tg_even_f16;
         let shared_bytes = align_up_16(self.half_n * size_of::<ComplexF16>());
         let tg_size = fp16_tg_size(self.half_n, pipe.max_threads_per_threadgroup());
 

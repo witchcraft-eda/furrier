@@ -749,11 +749,175 @@ impl<'b> MetalFftGraph<'b> {
     }
 }
 
-/// Internal double-buffered 4-step pipelined `MetalFlight` streaming driver over two disjoint
-/// Unified-Memory buffer slots (`$slot0` and `$slot1`).
+/// Internal recursive unroll helper for [`double_buffer_metal_stream!`] overlapping CPU staging
+/// of one slot with live asynchronous GPU execution (`MetalFlight`) of the other slot over an
+/// 8-chunk window without code duplication or unsafe lifetime casts.
+macro_rules! double_buffer_metal_step {
+    (
+        @tail
+        prev_flight = $prev_f:ident,
+        prev_prep = $prev_p:ident,
+        prev_graph = $prev_g:ident,
+        prev_slot = $prev_slot:ident,
+        prev_idx = $prev_idx:expr,
+        download = |$dl_slot:ident, $dl_idx:ident| $download_body:block
+    ) => {{
+        $prev_f.wait()?;
+        drop($prev_p);
+        drop($prev_g);
+
+        {
+            let $dl_slot = &mut $prev_slot;
+            let $dl_idx = $prev_idx;
+            $download_body
+        }
+    }};
+
+    (
+        ctx = $ctx:expr,
+        total = $total:expr,
+        idx = $idx:expr,
+        prev_flight = $prev_f:ident,
+        prev_prep = $prev_p:ident,
+        prev_graph = $prev_g:ident,
+        prev_slot = $prev_slot:ident,
+        prev_idx = $prev_idx:expr,
+        cur_slot = $cur_slot:ident,
+        upload = |$up_slot:ident, $up_idx:ident| $upload_body:block,
+        encode = |$enc_slot:ident, $enc_idx:ident, $enc_graph:ident| $encode_body:block,
+        download = |$dl_slot:ident, $dl_idx:ident| $download_body:block,
+        rem = []
+    ) => {{
+        if $idx >= $total {
+            crate::graph::double_buffer_metal_step!(
+                @tail
+                prev_flight = $prev_f,
+                prev_prep = $prev_p,
+                prev_graph = $prev_g,
+                prev_slot = $prev_slot,
+                prev_idx = $prev_idx,
+                download = |$dl_slot, $dl_idx| $download_body
+            );
+        } else {
+            let __cur_idx = $idx;
+            {
+                let $up_slot = &mut $cur_slot;
+                let $up_idx = __cur_idx;
+                $upload_body
+            }
+
+            let mut __cur_g = crate::graph::MetalFftGraph::with_context($ctx);
+            {
+                let $enc_slot = &$cur_slot;
+                let $enc_idx = __cur_idx;
+                let $enc_graph = &mut __cur_g;
+                $encode_body
+            }
+            let __cur_p = __cur_g.prepare()?;
+            // SAFETY: `$cur_slot` is disjoint from `$prev_slot` and remains borrowed by `__cur_f`.
+            let __cur_f = unsafe { __cur_p.submit_async()? };
+
+            crate::graph::double_buffer_metal_step!(
+                @tail
+                prev_flight = $prev_f,
+                prev_prep = $prev_p,
+                prev_graph = $prev_g,
+                prev_slot = $prev_slot,
+                prev_idx = $prev_idx,
+                download = |$dl_slot, $dl_idx| $download_body
+            );
+
+            crate::graph::double_buffer_metal_step!(
+                @tail
+                prev_flight = __cur_f,
+                prev_prep = __cur_p,
+                prev_graph = __cur_g,
+                prev_slot = $cur_slot,
+                prev_idx = __cur_idx,
+                download = |$dl_slot, $dl_idx| $download_body
+            );
+        }
+    }};
+
+    (
+        ctx = $ctx:expr,
+        total = $total:expr,
+        idx = $idx:expr,
+        prev_flight = $prev_f:ident,
+        prev_prep = $prev_p:ident,
+        prev_graph = $prev_g:ident,
+        prev_slot = $prev_slot:ident,
+        prev_idx = $prev_idx:expr,
+        cur_slot = $cur_slot:ident,
+        upload = |$up_slot:ident, $up_idx:ident| $upload_body:block,
+        encode = |$enc_slot:ident, $enc_idx:ident, $enc_graph:ident| $encode_body:block,
+        download = |$dl_slot:ident, $dl_idx:ident| $download_body:block,
+        rem = [$head:tt $($rest:tt)*]
+    ) => {{
+        if $idx >= $total {
+            crate::graph::double_buffer_metal_step!(
+                @tail
+                prev_flight = $prev_f,
+                prev_prep = $prev_p,
+                prev_graph = $prev_g,
+                prev_slot = $prev_slot,
+                prev_idx = $prev_idx,
+                download = |$dl_slot, $dl_idx| $download_body
+            );
+        } else {
+            let __cur_idx = $idx;
+            {
+                let $up_slot = &mut $cur_slot;
+                let $up_idx = __cur_idx;
+                $upload_body
+            }
+
+            let mut __cur_g = crate::graph::MetalFftGraph::with_context($ctx);
+            {
+                let $enc_slot = &$cur_slot;
+                let $enc_idx = __cur_idx;
+                let $enc_graph = &mut __cur_g;
+                $encode_body
+            }
+            let __cur_p = __cur_g.prepare()?;
+            // SAFETY: `$cur_slot` is disjoint from `$prev_slot` and remains borrowed by `__cur_f`.
+            let __cur_f = unsafe { __cur_p.submit_async()? };
+
+            crate::graph::double_buffer_metal_step!(
+                @tail
+                prev_flight = $prev_f,
+                prev_prep = $prev_p,
+                prev_graph = $prev_g,
+                prev_slot = $prev_slot,
+                prev_idx = $prev_idx,
+                download = |$dl_slot, $dl_idx| $download_body
+            );
+
+            crate::graph::double_buffer_metal_step!(
+                ctx = $ctx,
+                total = $total,
+                idx = __cur_idx + 1,
+                prev_flight = __cur_f,
+                prev_prep = __cur_p,
+                prev_graph = __cur_g,
+                prev_slot = $cur_slot,
+                prev_idx = __cur_idx,
+                cur_slot = $prev_slot,
+                upload = |$up_slot, $up_idx| $upload_body,
+                encode = |$enc_slot, $enc_idx, $enc_graph| $encode_body,
+                download = |$dl_slot, $dl_idx| $download_body,
+                rem = [$($rest)*]
+            );
+        }
+    }};
+}
+
+/// Internal double-buffered 16-chunk-window pipelined `MetalFlight` streaming driver over two
+/// disjoint Unified-Memory buffer slots (`$slot0` and `$slot1`).
 ///
 /// Overlaps CPU staging (`upload` + `download`) of one slot with live asynchronous GPU execution
-/// (`MetalFlight`) of the other slot with zero unsafe lifetime casts and drop-safe error handling.
+/// (`MetalFlight`) of the other slot across 16 consecutive chunks per pipeline window with zero
+/// unsafe lifetime casts and drop-safe error handling.
 macro_rules! double_buffer_metal_stream {
     (
         ctx = $ctx:expr,
@@ -787,149 +951,26 @@ macro_rules! double_buffer_metal_stream {
             // SAFETY: `$slot0` is exclusively owned by this stream and remains borrowed by `__f0`.
             let __f0 = unsafe { __p0.submit_async()? };
 
-            if __base + 1 >= __total {
-                __f0.wait()?;
-                drop(__p0);
-                drop(__g0);
+            crate::graph::double_buffer_metal_step!(
+                ctx = $ctx,
+                total = __total,
+                idx = __i0 + 1,
+                prev_flight = __f0,
+                prev_prep = __p0,
+                prev_graph = __g0,
+                prev_slot = $slot0,
+                prev_idx = __i0,
+                cur_slot = $slot1,
+                upload = |$up_slot, $up_idx| $upload_body,
+                encode = |$enc_slot, $enc_idx, $enc_graph| $encode_body,
+                download = |$dl_slot, $dl_idx| $download_body,
+                rem = [_ _ _ _ _ _ _ _ _ _ _ _ _ _]
+            );
 
-                {
-                    let $dl_slot = &mut $slot0;
-                    let $dl_idx = __i0;
-                    $download_body
-                }
-
-                break;
-            }
-
-            // Overlap CPU upload of chunk `i1` into `$slot1` with GPU execution of `__f0`.
-            let __i1 = __base + 1;
-            {
-                let $up_slot = &mut $slot1;
-                let $up_idx = __i1;
-                $upload_body
-            }
-
-            let mut __g1 = crate::graph::MetalFftGraph::with_context($ctx);
-            {
-                let $enc_slot = &$slot1;
-                let $enc_idx = __i1;
-                let $enc_graph = &mut __g1;
-                $encode_body
-            }
-            let __p1 = __g1.prepare()?;
-            // SAFETY: `$slot1` is disjoint from `$slot0` and remains borrowed by `__f1`.
-            let __f1 = unsafe { __p1.submit_async()? };
-
-            // Wait for chunk `i0`, then overlap CPU download of `i0` with GPU execution of `__f1`.
-            __f0.wait()?;
-            drop(__p0);
-            drop(__g0);
-
-            {
-                let $dl_slot = &mut $slot0;
-                let $dl_idx = __i0;
-                $download_body
-            }
-
-            if __base + 2 >= __total {
-                __f1.wait()?;
-                drop(__p1);
-                drop(__g1);
-
-                {
-                    let $dl_slot = &mut $slot1;
-                    let $dl_idx = __i1;
-                    $download_body
-                }
-
-                break;
-            }
-
-            // Reuse `$slot0` for chunk `i2` while `__f1` executes on GPU.
-            let __i2 = __base + 2;
-            {
-                let $up_slot = &mut $slot0;
-                let $up_idx = __i2;
-                $upload_body
-            }
-
-            let mut __g2 = crate::graph::MetalFftGraph::with_context($ctx);
-            {
-                let $enc_slot = &$slot0;
-                let $enc_idx = __i2;
-                let $enc_graph = &mut __g2;
-                $encode_body
-            }
-            let __p2 = __g2.prepare()?;
-            // SAFETY: `$slot0` is free after `__f0.wait()` and remains borrowed by `__f2`.
-            let __f2 = unsafe { __p2.submit_async()? };
-
-            __f1.wait()?;
-            drop(__p1);
-            drop(__g1);
-
-            {
-                let $dl_slot = &mut $slot1;
-                let $dl_idx = __i1;
-                $download_body
-            }
-
-            if __base + 3 >= __total {
-                __f2.wait()?;
-                drop(__p2);
-                drop(__g2);
-
-                {
-                    let $dl_slot = &mut $slot0;
-                    let $dl_idx = __i2;
-                    $download_body
-                }
-
-                break;
-            }
-
-            // Reuse `$slot1` for chunk `i3` while `__f2` executes on GPU.
-            let __i3 = __base + 3;
-            {
-                let $up_slot = &mut $slot1;
-                let $up_idx = __i3;
-                $upload_body
-            }
-
-            let mut __g3 = crate::graph::MetalFftGraph::with_context($ctx);
-            {
-                let $enc_slot = &$slot1;
-                let $enc_idx = __i3;
-                let $enc_graph = &mut __g3;
-                $encode_body
-            }
-            let __p3 = __g3.prepare()?;
-            // SAFETY: `$slot1` is free after `__f1.wait()` and remains borrowed by `__f3`.
-            let __f3 = unsafe { __p3.submit_async()? };
-
-            __f2.wait()?;
-            drop(__p2);
-            drop(__g2);
-
-            {
-                let $dl_slot = &mut $slot0;
-                let $dl_idx = __i2;
-                $download_body
-            }
-
-            __f3.wait()?;
-            drop(__p3);
-            drop(__g3);
-
-            {
-                let $dl_slot = &mut $slot1;
-                let $dl_idx = __i3;
-                $download_body
-            }
-
-            __base += 4;
+            __base += 16;
         }
     }};
 }
 
+pub(crate) use double_buffer_metal_step;
 pub(crate) use double_buffer_metal_stream;
