@@ -81,7 +81,7 @@ pub use workspace::FftWorkspace;
 pub mod __internal {
     pub use crate::kernels::{cmul_slice_dir, scale_slice};
     pub use crate::plan1d::{BluesteinView, FourStepView};
-    pub use crate::plan2d::padded_trans_stride;
+    pub use crate::plan2d::{padded_trans_stride, transpose_strided_raw_dispatch};
 }
 
 /// Direction of a discrete Fourier transform.

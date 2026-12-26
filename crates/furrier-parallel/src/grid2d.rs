@@ -31,6 +31,7 @@ pub fn par_fft_2d_scratch_req<F: Float>(plan: &FftPlan2D<F>) -> StackReq {
     StackReq::new::<Complex<F>>(cols * trans_stride)
 }
 
+#[inline]
 pub(crate) fn par_fft_2d_scaled_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlan2D<F>,
@@ -51,18 +52,24 @@ pub(crate) fn par_fft_2d_scaled_with_stack<F: Float>(
         .into());
     }
 
-    check_stack(stack, par_fft_2d_scratch_req(plan))?;
-    check_cancelled(&opts)?;
-
     if rows == 1 || cols == 1 || total <= PAR_2D_SERIAL_THRESHOLD {
-        plan.process_with_stack(data, direction, stack)?;
+        check_cancelled(&opts)?;
 
-        if let Some(s) = scale {
-            scale_slice(data, s);
+        if direction == Direction::Inverse && scale.is_some() {
+            plan.inverse_normalized_with_stack(data, stack)?;
+        } else {
+            plan.process_with_stack(data, direction, stack)?;
+
+            if let Some(s) = scale {
+                scale_slice(data, s);
+            }
         }
 
         return Ok(());
     }
+
+    check_stack(stack, par_fft_2d_scratch_req(plan))?;
+    check_cancelled(&opts)?;
 
     let trans_stride = padded_trans_stride(rows);
     let (transposed, _) = stack.make_uninit::<Complex<F>>(cols * trans_stride);
@@ -109,7 +116,7 @@ pub(crate) fn par_fft_2d_scaled_with_stack<F: Float>(
 
 /// Execute a 2D complex FFT in parallel using caller-owned `stack` scratch (zero heap allocations).
 ///
-/// Degenerate (`rows == 1 || cols == 1`) and small (`rows * cols <= 4096`) grids run serially
+/// Degenerate (`rows == 1 || cols == 1`) and small (`rows * cols <= 16384`) grids run serially
 /// on the calling thread while honoring [`crate::CancelToken`] cancellation.
 ///
 /// # Errors
@@ -117,6 +124,7 @@ pub(crate) fn par_fft_2d_scaled_with_stack<F: Float>(
 /// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()` or `stack`
 /// cannot satisfy `par_fft_2d_scratch_req(plan)`, or [`ParallelFftError::Cancelled`] if cancelled
 /// via `opts`.
+#[inline]
 pub fn par_fft_2d_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlan2D<F>,
@@ -136,6 +144,7 @@ pub fn par_fft_2d_with_stack<F: Float>(
 /// Returns [`ParallelFftError::Fft`] if `data.len()` does not match `plan.shape()` or `stack`
 /// cannot satisfy `par_fft_2d_scratch_req(plan)`, or [`ParallelFftError::Cancelled`] if cancelled
 /// via `opts`.
+#[inline]
 pub fn par_ifft_2d_normalized_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &FftPlan2D<F>,
@@ -252,7 +261,7 @@ pub fn par_ifft_2d_normalized<F: Float>(
 pub fn par_rfft_2d_scratch_req<F: Float>(plan: &RfftPlan2D<F>) -> StackReq {
     let (rows, cols) = plan.shape();
 
-    if rows == 1 || rows * cols <= PAR_2D_SERIAL_THRESHOLD {
+    if rows == 1 || cols == 1 || rows * cols <= PAR_2D_SERIAL_THRESHOLD {
         return plan.forward_scratch_req();
     }
 
@@ -268,6 +277,7 @@ pub fn par_rfft_2d_scratch_req<F: Float>(plan: &RfftPlan2D<F>) -> StackReq {
 /// Returns [`ParallelFftError::Fft`] if `input.len()` or `output.len()` does not match
 /// `plan.shape()` / `plan.spectrum_shape()`, or `stack` cannot satisfy
 /// `par_rfft_2d_scratch_req(plan)`; or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
+#[inline]
 pub fn par_rfft_2d_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RfftPlan2D<F>,
@@ -297,13 +307,14 @@ pub fn par_rfft_2d_with_stack<F: Float>(
         .into());
     }
 
-    check_stack(stack, par_rfft_2d_scratch_req(plan))?;
-    check_cancelled(&opts)?;
-
-    if rows == 1 || real_len <= PAR_2D_SERIAL_THRESHOLD {
+    if rows == 1 || cols == 1 || real_len <= PAR_2D_SERIAL_THRESHOLD {
+        check_cancelled(&opts)?;
         plan.forward_with_stack(input, output, stack)?;
         return Ok(());
     }
+
+    check_stack(stack, par_rfft_2d_scratch_req(plan))?;
+    check_cancelled(&opts)?;
 
     par_rfft_batch(scheduler, plan.row_plan(), input, output, opts.clone())?;
 
@@ -406,7 +417,7 @@ pub fn par_rfft_2d<F: Float>(
 pub fn par_irfft_2d_scratch_req<F: Float>(plan: &RfftPlan2D<F>) -> StackReq {
     let (rows, cols) = plan.shape();
 
-    if rows == 1 || rows * cols <= PAR_2D_SERIAL_THRESHOLD {
+    if rows == 1 || cols == 1 || rows * cols <= PAR_2D_SERIAL_THRESHOLD {
         return plan.inverse_scratch_req();
     }
 
@@ -424,6 +435,7 @@ pub fn par_irfft_2d_scratch_req<F: Float>(plan: &RfftPlan2D<F>) -> StackReq {
 /// Returns [`ParallelFftError::Fft`] if `spectrum.len()` or `output.len()` does not match
 /// `plan.spectrum_shape()` / `plan.shape()`, or `stack` cannot satisfy
 /// `par_irfft_2d_scratch_req(plan)`; or [`ParallelFftError::Cancelled`] if cancelled via `opts`.
+#[inline]
 pub fn par_irfft_2d_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RfftPlan2D<F>,
@@ -454,10 +466,9 @@ pub fn par_irfft_2d_with_stack<F: Float>(
         .into());
     }
 
-    check_stack(stack, par_irfft_2d_scratch_req(plan))?;
-    check_cancelled(&opts)?;
+    if rows == 1 || cols == 1 || real_len <= PAR_2D_SERIAL_THRESHOLD {
+        check_cancelled(&opts)?;
 
-    if rows == 1 || real_len <= PAR_2D_SERIAL_THRESHOLD {
         match normalization {
             Normalization::Normalized => {
                 plan.inverse_normalized_with_stack(spectrum, output, stack)?
@@ -467,6 +478,9 @@ pub fn par_irfft_2d_with_stack<F: Float>(
 
         return Ok(());
     }
+
+    check_stack(stack, par_irfft_2d_scratch_req(plan))?;
+    check_cancelled(&opts)?;
 
     let trans_stride = padded_trans_stride(rows);
     let (transposed, rest) = stack.make_uninit::<Complex<F>>(spec_cols * trans_stride);
@@ -626,13 +640,14 @@ pub fn par_dct_2d_with_stack<F: Float>(
         .into());
     }
 
-    check_stack(stack, par_dct_2d_scratch_req(plan))?;
-    check_cancelled(&opts)?;
-
     if rows == 1 || cols == 1 || total <= PAR_2D_SERIAL_THRESHOLD {
+        check_cancelled(&opts)?;
         plan.process_with_stack(input, output, stack)?;
         return Ok(());
     }
+
+    check_stack(stack, par_dct_2d_scratch_req(plan))?;
+    check_cancelled(&opts)?;
 
     let trans_stride = padded_trans_stride(rows);
     let (transposed, _) = stack.make_uninit::<F>(cols * trans_stride);
@@ -700,13 +715,14 @@ pub fn par_dct_2d_in_place_with_stack<F: Float>(
         .into());
     }
 
-    check_stack(stack, par_dct_2d_scratch_req(plan))?;
-    check_cancelled(&opts)?;
-
     if rows == 1 || cols == 1 || total <= PAR_2D_SERIAL_THRESHOLD {
+        check_cancelled(&opts)?;
         plan.process_in_place_with_stack(data, stack)?;
         return Ok(());
     }
+
+    check_stack(stack, par_dct_2d_scratch_req(plan))?;
+    check_cancelled(&opts)?;
 
     let row_plan = plan.row_plan();
     scheduler
@@ -893,13 +909,14 @@ pub fn par_dst_2d_with_stack<F: Float>(
         .into());
     }
 
-    check_stack(stack, par_dst_2d_scratch_req(plan))?;
-    check_cancelled(&opts)?;
-
     if rows == 1 || cols == 1 || total <= PAR_2D_SERIAL_THRESHOLD {
+        check_cancelled(&opts)?;
         plan.process_with_stack(input, output, stack)?;
         return Ok(());
     }
+
+    check_stack(stack, par_dst_2d_scratch_req(plan))?;
+    check_cancelled(&opts)?;
 
     let trans_stride = padded_trans_stride(rows);
     let (transposed, _) = stack.make_uninit::<F>(cols * trans_stride);
@@ -967,13 +984,14 @@ pub fn par_dst_2d_in_place_with_stack<F: Float>(
         .into());
     }
 
-    check_stack(stack, par_dst_2d_scratch_req(plan))?;
-    check_cancelled(&opts)?;
-
     if rows == 1 || cols == 1 || total <= PAR_2D_SERIAL_THRESHOLD {
+        check_cancelled(&opts)?;
         plan.process_in_place_with_stack(data, stack)?;
         return Ok(());
     }
+
+    check_stack(stack, par_dst_2d_scratch_req(plan))?;
+    check_cancelled(&opts)?;
 
     let row_plan = plan.row_plan();
     scheduler

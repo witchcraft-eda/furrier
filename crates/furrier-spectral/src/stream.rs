@@ -29,19 +29,25 @@ use crate::streaming::PartitionedConvolver;
 // Wait-Free Safe SPSC Ring Buffer (`#![forbid(unsafe_code)]`)
 // ============================================================================
 
+/// 64-byte cache-line-padded wrapper preventing SPSC false sharing between producer `head` and
+/// consumer `tail` indices.
+#[repr(align(64))]
+#[derive(Debug)]
+struct CachePadded<T>(T);
+
 /// Wait-free single-producer / single-consumer (`SPSC`) ring buffer for real-time `f32`/`f64`
 /// sample streams.
 ///
-/// Uses `Acquire`/`Release` atomic head/tail indices over atomic bit-storage slots so both
-/// [`Self::push_slice`] and [`Self::pop_slice`] execute lock-free with zero heap allocations and
-/// `#![forbid(unsafe_code)]`.
+/// Uses `Acquire`/`Release` atomic head/tail indices (isolated on separate 64-byte cache lines)
+/// over atomic bit-storage slots so both [`Self::push_slice`] and [`Self::pop_slice`] execute
+/// lock-free with zero heap allocations and `#![forbid(unsafe_code)]`.
 #[derive(Debug)]
 pub struct LockFreeRingBuffer<F: Float> {
     slots: Vec<AtomicU64>,
     mask: usize,
     capacity: usize,
-    head: AtomicUsize,
-    tail: AtomicUsize,
+    head: CachePadded<AtomicUsize>,
+    tail: CachePadded<AtomicUsize>,
     _marker: PhantomData<F>,
 }
 
@@ -75,8 +81,8 @@ impl<F: Float> LockFreeRingBuffer<F> {
             slots,
             mask: cap - 1,
             capacity: cap,
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
+            head: CachePadded(AtomicUsize::new(0)),
+            tail: CachePadded(AtomicUsize::new(0)),
             _marker: PhantomData,
         })
     }
@@ -92,8 +98,8 @@ impl<F: Float> LockFreeRingBuffer<F> {
     #[must_use]
     #[inline]
     pub fn len(&self) -> usize {
-        let head = self.head.load(Ordering::Acquire);
-        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.head.0.load(Ordering::Acquire);
+        let tail = self.tail.0.load(Ordering::Acquire);
         head.wrapping_sub(tail)
     }
 
@@ -114,37 +120,37 @@ impl<F: Float> LockFreeRingBuffer<F> {
     /// Push a single sample if space is available; returns `false` when full.
     #[inline]
     pub fn push(&self, sample: F) -> bool {
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.head.0.load(Ordering::Relaxed);
+        let tail = self.tail.0.load(Ordering::Acquire);
 
         if head.wrapping_sub(tail) >= self.capacity {
             return false;
         }
 
         self.slots[head & self.mask].store(sample.to_f64().to_bits(), Ordering::Relaxed);
-        self.head.store(head.wrapping_add(1), Ordering::Release);
+        self.head.0.store(head.wrapping_add(1), Ordering::Release);
         true
     }
 
     /// Pop a single sample if available; returns `None` when empty.
     #[inline]
     pub fn pop(&self) -> Option<F> {
-        let tail = self.tail.load(Ordering::Relaxed);
-        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.0.load(Ordering::Relaxed);
+        let head = self.head.0.load(Ordering::Acquire);
 
         if head == tail {
             return None;
         }
 
         let bits = self.slots[tail & self.mask].load(Ordering::Relaxed);
-        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        self.tail.0.store(tail.wrapping_add(1), Ordering::Release);
         Some(F::from_f64(f64::from_bits(bits)))
     }
 
     /// Push as many samples from `src` as fit without blocking, returning the count written.
     pub fn push_slice(&self, src: &[F]) -> usize {
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.head.0.load(Ordering::Relaxed);
+        let tail = self.tail.0.load(Ordering::Acquire);
         let free = self.capacity.saturating_sub(head.wrapping_sub(tail));
         let count = src.len().min(free);
 
@@ -154,7 +160,9 @@ impl<F: Float> LockFreeRingBuffer<F> {
         }
 
         if count > 0 {
-            self.head.store(head.wrapping_add(count), Ordering::Release);
+            self.head
+                .0
+                .store(head.wrapping_add(count), Ordering::Release);
         }
 
         count
@@ -162,8 +170,8 @@ impl<F: Float> LockFreeRingBuffer<F> {
 
     /// Pop up to `dst.len()` buffered samples into `dst`, returning the count read.
     pub fn pop_slice(&self, dst: &mut [F]) -> usize {
-        let tail = self.tail.load(Ordering::Relaxed);
-        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.0.load(Ordering::Relaxed);
+        let head = self.head.0.load(Ordering::Acquire);
         let avail = head.wrapping_sub(tail);
         let count = dst.len().min(avail);
 
@@ -174,7 +182,9 @@ impl<F: Float> LockFreeRingBuffer<F> {
         }
 
         if count > 0 {
-            self.tail.store(tail.wrapping_add(count), Ordering::Release);
+            self.tail
+                .0
+                .store(tail.wrapping_add(count), Ordering::Release);
         }
 
         count
@@ -182,8 +192,8 @@ impl<F: Float> LockFreeRingBuffer<F> {
 
     /// Reset the ring buffer to empty (must only be called when quiescent).
     pub fn clear(&self) {
-        self.head.store(0, Ordering::Release);
-        self.tail.store(0, Ordering::Release);
+        self.head.0.store(0, Ordering::Release);
+        self.tail.0.store(0, Ordering::Release);
     }
 }
 

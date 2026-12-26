@@ -449,9 +449,9 @@ pub fn analyze_tone_spectrum<F: Float>(
     // One-sided power normalized by `N * sum(w^2)` so integrating a window mainlobe yields exact
     // mean-square tone power `A^2 / 2` (Parseval identity for windowed tones).
     let norm = (n as f64) * win.power_sum();
+    let inv_norm = 1.0 / norm;
     let even = n.is_multiple_of(2);
     let mut power = Vec::with_capacity(spec_len);
-    let mut mag = Vec::with_capacity(spec_len);
     let mut raw_one_sided_power = Vec::with_capacity(spec_len);
 
     for (k, &z) in spec.iter().enumerate() {
@@ -463,9 +463,9 @@ pub fn analyze_tone_spectrum<F: Float>(
         } else {
             2.0
         };
-        raw_one_sided_power.push(factor * m2);
-        power.push(factor * m2 / norm);
-        mag.push(m2.sqrt());
+        let raw_p = factor * m2;
+        raw_one_sided_power.push(raw_p);
+        power.push(raw_p * inv_norm);
     }
 
     // Resolve active analysis bin band `[band_lo, band_hi]`.
@@ -521,17 +521,27 @@ pub fn analyze_tone_spectrum<F: Float>(
         });
     }
 
-    // Sub-bin frequency refinement (log-parabolic when interior and strictly positive).
-    let refined_bin = if opts.fundamental_bin.is_none()
-        && fund_bin > 0
-        && fund_bin + 1 < spec_len
-        && mag[fund_bin - 1] > 0.0
-        && mag[fund_bin] > 0.0
-        && mag[fund_bin + 1] > 0.0
-    {
-        refine_peak_parabolic(&mag, fund_bin, PeakScale::Log)
-            .map(|est| est.bin)
-            .unwrap_or(fund_bin as f64)
+    // Sub-bin frequency refinement (log-parabolic when interior and strictly positive),
+    // computing `sqrt` only on the 3 local bins instead of all `N/2 + 1` bins.
+    let refined_bin = if opts.fundamental_bin.is_none() && fund_bin > 0 && fund_bin + 1 < spec_len {
+        let bin_mag = |idx: usize| -> f64 {
+            let z = spec[idx];
+            let re = z.re.to_f64();
+            let im = z.im.to_f64();
+            (re * re + im * im).sqrt()
+        };
+        let m_prev = bin_mag(fund_bin - 1);
+        let m_curr = bin_mag(fund_bin);
+        let m_next = bin_mag(fund_bin + 1);
+
+        if m_prev > 0.0 && m_curr > 0.0 && m_next > 0.0 {
+            let triplet = [m_prev, m_curr, m_next];
+            refine_peak_parabolic(&triplet, 1, PeakScale::Log)
+                .map(|est| (fund_bin as f64) + (est.bin - 1.0))
+                .unwrap_or(fund_bin as f64)
+        } else {
+            fund_bin as f64
+        }
     } else {
         fund_bin as f64
     };

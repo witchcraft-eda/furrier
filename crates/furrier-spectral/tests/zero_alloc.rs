@@ -232,6 +232,13 @@ fn spectral_hot_paths_perform_zero_warm_heap_allocations() {
         }
     });
 
+    upols.reset();
+    assert_zero_allocs("PartitionedConvolver::process_block (internal ws)", || {
+        for chunk in sig_a.as_chunks::<64>().0 {
+            upols.process_block(chunk, &mut block_out).unwrap();
+        }
+    });
+
     // 5. StreamingWelch, StreamingStft, StreamingIstft with warm workspace & reserved output
     let mut sw = StreamingWelch::<f64>::new(WelchOptions::new(128).with_overlap(64)).unwrap();
     sw.push_with_workspace(&sig_a[..128], &mut ws).unwrap();
@@ -239,6 +246,13 @@ fn spectral_hot_paths_perform_zero_warm_heap_allocations() {
     assert_zero_allocs("StreamingWelch::push_with_workspace", || {
         for chunk in sig_a.chunks(64) {
             sw.push_with_workspace(chunk, &mut ws).unwrap();
+        }
+    });
+
+    sw.reset();
+    assert_zero_allocs("StreamingWelch::push (internal ws)", || {
+        for chunk in sig_a.chunks(64) {
+            sw.push(chunk).unwrap();
         }
     });
 
@@ -268,6 +282,19 @@ fn spectral_hot_paths_perform_zero_warm_heap_allocations() {
                     sistft
                         .push_frame_with_workspace(frame, &mut synth_out, &mut istft_ws)
                         .unwrap();
+                })
+                .unwrap();
+        }
+    });
+
+    sstft.reset();
+    sistft.reset();
+    synth_out.clear();
+    assert_zero_allocs("StreamingStft + StreamingIstft internal ws", || {
+        for chunk in sig_a.chunks(64) {
+            sstft
+                .push_with(chunk, |frame| {
+                    sistft.push_frame(frame, &mut synth_out).unwrap();
                 })
                 .unwrap();
         }

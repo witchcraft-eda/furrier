@@ -119,6 +119,7 @@ pub struct StftPlan<F: Float> {
     nfft: usize,
     window: WindowCoefficients<F>,
     rfft: RfftPlan<F>,
+    nola_ok: bool,
 }
 
 impl<F: Float> StftPlan<F> {
@@ -156,12 +157,16 @@ impl<F: Float> StftPlan<F> {
         )?;
         let rfft = RfftPlan::<F>::new(nfft)?;
 
-        Ok(Self {
+        let mut plan = Self {
             opts,
             nfft,
             window,
             rfft,
-        })
+            nola_ok: false,
+        };
+        plan.nola_ok = plan.check_nola();
+
+        Ok(plan)
     }
 
     /// Borrow the STFT configuration.
@@ -348,20 +353,43 @@ impl<F: Float> StftPlan<F> {
         let hop = self.opts.hop_len;
         let pad = if self.opts.center { win_len / 2 } else { 0 };
         let w = self.window.as_slice();
+        let sig_len = signal.len();
         let (mut frame_buf, rest) = stack.make_with(self.nfft, |_| F::ZERO);
 
         for f in 0..num_frames {
             let start = f * hop;
-            frame_buf.fill(F::ZERO);
 
-            for i in 0..win_len {
-                let p_idx = start + i;
-                let sample = if p_idx >= pad && (p_idx - pad) < signal.len() {
-                    signal[p_idx - pad]
-                } else {
-                    F::ZERO
-                };
-                frame_buf[i] = sample * w[i];
+            if start >= pad && (start - pad) + win_len <= sig_len {
+                // Interior frame: branchless SIMD-friendly window multiply; tail `win_len..nfft`
+                // stays zeroed across all frames.
+                let seg = &signal[(start - pad)..(start - pad) + win_len];
+                for (dst, (&x, &wi)) in frame_buf[..win_len]
+                    .iter_mut()
+                    .zip(seg.iter().zip(w.iter()))
+                {
+                    *dst = x * wi;
+                }
+            } else {
+                let left_zero = pad.saturating_sub(start).min(win_len);
+                let src_start = start.saturating_sub(pad);
+                let copy_len = (win_len - left_zero).min(sig_len.saturating_sub(src_start));
+                let right_start = left_zero + copy_len;
+
+                if left_zero > 0 {
+                    frame_buf[..left_zero].fill(F::ZERO);
+                }
+
+                for (dst, (&x, &wi)) in frame_buf[left_zero..right_start].iter_mut().zip(
+                    signal[src_start..src_start + copy_len]
+                        .iter()
+                        .zip(w[left_zero..right_start].iter()),
+                ) {
+                    *dst = x * wi;
+                }
+
+                if right_start < win_len {
+                    frame_buf[right_start..win_len].fill(F::ZERO);
+                }
             }
 
             let out = &mut out_frames[f * freq_bins..(f + 1) * freq_bins];
@@ -489,7 +517,7 @@ impl<F: Float> StftPlan<F> {
             return Ok(());
         }
 
-        if !self.check_nola() {
+        if !self.nola_ok {
             return Err(SpectralError::InvalidParameter {
                 message: "STFT window and hop_len violate NOLA (zero squared overlap-add envelope)"
                     .into(),

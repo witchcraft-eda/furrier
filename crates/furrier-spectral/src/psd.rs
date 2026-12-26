@@ -518,32 +518,46 @@ impl<'a, F: Float> SegmentPlan<'a, F> {
     }
 }
 
+/// Branchless Knuth TwoSum accumulation (`sum + comp` preserves ~106 bits of precision for
+/// arbitrary signed or unsigned inputs while enabling full SIMD auto-vectorization).
+#[inline(always)]
+pub fn knuth_two_sum(sum: &mut f64, comp: &mut f64, x: f64) {
+    let s = *sum;
+    let t = s + x;
+    let v = t - s;
+    *comp += (s - (t - v)) + (x - v);
+    *sum = t;
+}
+
 #[inline]
 fn neumaier_sum_4way<F: Float>(segment: &[F]) -> f64 {
-    let mut s = [0.0_f64; 4];
-    let mut c = [0.0_f64; 4];
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+    let mut c0 = 0.0_f64;
+    let mut c1 = 0.0_f64;
+    let mut c2 = 0.0_f64;
+    let mut c3 = 0.0_f64;
 
     let (chunks, rem) = segment.as_chunks::<4>();
 
     for ch in chunks {
-        for lane in 0..4 {
-            let x = ch[lane].to_f64();
-            let prev = s[lane];
-            let t = prev + x;
-            c[lane] += if prev.abs() >= x.abs() {
-                (prev - t) + x
-            } else {
-                (x - t) + prev
-            };
-            s[lane] = t;
-        }
+        knuth_two_sum(&mut s0, &mut c0, ch[0].to_f64());
+        knuth_two_sum(&mut s1, &mut c1, ch[1].to_f64());
+        knuth_two_sum(&mut s2, &mut c2, ch[2].to_f64());
+        knuth_two_sum(&mut s3, &mut c3, ch[3].to_f64());
     }
 
     let mut total = Accumulator::<f64, Neumaier>::new();
-    for lane in 0..4 {
-        total.add(s[lane]);
-        total.add(c[lane]);
-    }
+    total.add(s0);
+    total.add(c0);
+    total.add(s1);
+    total.add(c1);
+    total.add(s2);
+    total.add(c2);
+    total.add(s3);
+    total.add(c3);
 
     for &x in rem {
         total.add(x.to_f64());
@@ -554,7 +568,7 @@ fn neumaier_sum_4way<F: Float>(segment: &[F]) -> f64 {
 
 /// Branchless non-negative Neumaier accumulation (`sum >= 0`, `p >= 0`).
 #[inline]
-pub(crate) fn neumaier_add_nonneg(sum: &mut f64, comp: &mut f64, p: f64) {
+pub fn neumaier_add_nonneg(sum: &mut f64, comp: &mut f64, p: f64) {
     let s = *sum;
     let t = s + p;
     let c = if s >= p { (s - t) + p } else { (p - t) + s };
@@ -650,8 +664,12 @@ fn complex_detrend_params<F: Float>(
 
 /// Detrend, apply `win`, and optionally zero-pad `segment` into pre-allocated `windowed`
 /// (length `rfft.len()`), then compute its Hermitian half-spectrum into `out_half`.
+///
+/// # Errors
+///
+/// Returns [`SpectralError::Fft`] if the underlying forward real FFT fails.
 #[inline]
-pub(crate) fn transform_real_segment_into<F: Float>(
+pub fn transform_real_segment_into<F: Float>(
     segment: &[F],
     win: &WindowCoefficients<F>,
     detrend: Detrend,
@@ -747,8 +765,12 @@ pub fn transform_real_segment<F: Float>(
 /// Fused segment FFT + branchless SoA non-negative Neumaier power accumulation directly into
 /// `(accum_sum, accum_comp)`, reusing caller-owned `windowed` and `half_spec` scratch with
 /// zero per-segment zero-initialization overhead.
+///
+/// # Errors
+///
+/// Returns [`SpectralError::Fft`] if the underlying forward real FFT fails.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn accumulate_segment_power_soa<F: Float>(
+pub fn accumulate_segment_power_soa<F: Float>(
     segment: &[F],
     win: &WindowCoefficients<F>,
     detrend: Detrend,
@@ -1055,10 +1077,14 @@ impl<F: Float> WelchPlan<F> {
 
         StackReq::new::<Complex<F>>(spec_len)
             .and(StackReq::new::<Complex<F>>(spec_len))
-            .and(StackReq::new::<Accumulator<f64, Neumaier>>(spec_len))
-            .and(StackReq::new::<Accumulator<f64, Neumaier>>(spec_len))
-            .and(StackReq::new::<Accumulator<f64, Neumaier>>(spec_len))
-            .and(StackReq::new::<Accumulator<f64, Neumaier>>(spec_len))
+            .and(StackReq::new::<f64>(spec_len))
+            .and(StackReq::new::<f64>(spec_len))
+            .and(StackReq::new::<f64>(spec_len))
+            .and(StackReq::new::<f64>(spec_len))
+            .and(StackReq::new::<f64>(spec_len))
+            .and(StackReq::new::<f64>(spec_len))
+            .and(StackReq::new::<f64>(spec_len))
+            .and(StackReq::new::<f64>(spec_len))
             .and(StackReq::new::<F>(self.nfft))
             .and(self.rfft.forward_scratch_req())
     }
@@ -1199,21 +1225,20 @@ impl<F: Float> WelchPlan<F> {
         self.rfft.spectrum_len()
     }
 
-    /// Accumulate one-sided `P_xx`, `P_yy`, `Re(P_xy)`, `Im(P_xy)` on `stack` with zero heap
-    /// allocations and pass the accumulated slices to `finish`.
+    /// Accumulate unscaled half-spectrum `P_xx`, `P_yy`, `Re(P_xy)`, `Im(P_xy)` in branchless
+    /// SoA compensated `f64` buffers on `stack` with zero heap allocations and pass the summed
+    /// slices to `finish`.
+    ///
+    /// Note: one-sided `2.0` interior-bin scaling is deliberately NOT applied per segment; callers
+    /// that output scaled power/CSD apply it once in `finish`, while ratio estimators (`H1`, `H2`,
+    /// `Hv`, coherence) omit it because the constant factor cancels algebraically.
     pub(crate) fn with_cross_accum_on_stack<R>(
         &self,
         x: &[F],
         y: &[F],
         sample_rate_hz: F,
         stack: &mut MemStack,
-        finish: impl FnOnce(
-            &[Accumulator<f64, Neumaier>],
-            &[Accumulator<f64, Neumaier>],
-            &[Accumulator<f64, Neumaier>],
-            &[Accumulator<f64, Neumaier>],
-            usize,
-        ) -> R,
+        finish: impl FnOnce(&[f64], &[f64], &[f64], &[f64], usize) -> R,
     ) -> Result<R, SpectralError> {
         if x.len() != y.len() {
             return Err(SpectralError::LengthMismatch {
@@ -1228,31 +1253,33 @@ impl<F: Float> WelchPlan<F> {
         let spec_len = self.rfft.spectrum_len();
         let (mut sx, rest) = stack.make_with(spec_len, |_| Complex::new(F::ZERO, F::ZERO));
         let (mut sy, rest) = rest.make_with(spec_len, |_| Complex::new(F::ZERO, F::ZERO));
-        let (mut pxx_acc, rest) = rest.make_with(spec_len, |_| Accumulator::<f64, Neumaier>::new());
-        let (mut pyy_acc, rest) = rest.make_with(spec_len, |_| Accumulator::<f64, Neumaier>::new());
-        let (mut pxy_re_acc, rest) =
-            rest.make_with(spec_len, |_| Accumulator::<f64, Neumaier>::new());
-        let (mut pxy_im_acc, rest) =
-            rest.make_with(spec_len, |_| Accumulator::<f64, Neumaier>::new());
-
-        let one_sided = self.opts.sides == SpectrumSides::OneSided;
-        let even = self.nfft.is_multiple_of(2);
+        let (mut pxx_s, rest) = rest.make_with(spec_len, |_| 0.0_f64);
+        let (mut pxx_c, rest) = rest.make_with(spec_len, |_| 0.0_f64);
+        let (mut pyy_s, rest) = rest.make_with(spec_len, |_| 0.0_f64);
+        let (mut pyy_c, rest) = rest.make_with(spec_len, |_| 0.0_f64);
+        let (mut pxy_re_s, rest) = rest.make_with(spec_len, |_| 0.0_f64);
+        let (mut pxy_re_c, rest) = rest.make_with(spec_len, |_| 0.0_f64);
+        let (mut pxy_im_s, rest) = rest.make_with(spec_len, |_| 0.0_f64);
+        let (mut pxy_im_c, rest) = rest.make_with(spec_len, |_| 0.0_f64);
+        let (mut windowed, rest) = rest.make_with(self.nfft, |_| F::ZERO);
 
         for s in 0..n_segments {
             let start = s * self.step;
-            transform_real_segment(
+            transform_real_segment_into(
                 &x[start..start + n_seg],
                 &self.window,
                 self.opts.detrend,
                 &self.rfft,
+                &mut windowed,
                 rest,
                 &mut sx,
             )?;
-            transform_real_segment(
+            transform_real_segment_into(
                 &y[start..start + n_seg],
                 &self.window,
                 self.opts.detrend,
                 &self.rfft,
+                &mut windowed,
                 rest,
                 &mut sy,
             )?;
@@ -1262,28 +1289,24 @@ impl<F: Float> WelchPlan<F> {
                 let xi = sx[k].im.to_f64();
                 let yr = sy[k].re.to_f64();
                 let yi = sy[k].im.to_f64();
-                let factor = if one_sided && !(k == 0 || (even && k == spec_len - 1)) {
-                    2.0
-                } else {
-                    1.0
-                };
 
-                pxx_acc[k].add(factor * (xr * xr + xi * xi));
-                pyy_acc[k].add(factor * (yr * yr + yi * yi));
+                knuth_two_sum(&mut pxx_s[k], &mut pxx_c[k], xr * xr + xi * xi);
+                knuth_two_sum(&mut pyy_s[k], &mut pyy_c[k], yr * yr + yi * yi);
 
                 // conj(X) * Y = (xr - i*xi)(yr + i*yi) = (xr*yr + xi*yi) + i*(xr*yi - xi*yr)
-                pxy_re_acc[k].add(factor * (xr * yr + xi * yi));
-                pxy_im_acc[k].add(factor * (xr * yi - xi * yr));
+                knuth_two_sum(&mut pxy_re_s[k], &mut pxy_re_c[k], xr * yr + xi * yi);
+                knuth_two_sum(&mut pxy_im_s[k], &mut pxy_im_c[k], xr * yi - xi * yr);
             }
         }
 
-        Ok(finish(
-            &pxx_acc,
-            &pyy_acc,
-            &pxy_re_acc,
-            &pxy_im_acc,
-            n_segments,
-        ))
+        for k in 0..spec_len {
+            pxx_s[k] += pxx_c[k];
+            pyy_s[k] += pyy_c[k];
+            pxy_re_s[k] += pxy_re_c[k];
+            pxy_im_s[k] += pxy_im_c[k];
+        }
+
+        Ok(finish(&pxx_s, &pyy_s, &pxy_re_s, &pxy_im_s, n_segments))
     }
 
     /// Estimate cross-spectral density `P_xy(f)` directly into `out_values` (length [`Self::bins`])
@@ -1312,34 +1335,104 @@ impl<F: Float> WelchPlan<F> {
             });
         }
 
+        if x.len() != y.len() {
+            return Err(SpectralError::LengthMismatch {
+                expected: x.len(),
+                actual: y.len(),
+            });
+        }
+
+        let (n_seg, _, _, n_segments) = validate_welch_input(x.len(), sample_rate_hz, self.opts)?;
+        check_stack(stack, self.cross_scratch_req())?;
+
         let spec_len = self.rfft.spectrum_len();
+        let (mut sx, rest) = stack.make_with(spec_len, |_| Complex::new(F::ZERO, F::ZERO));
+        let (mut sy, rest) = rest.make_with(spec_len, |_| Complex::new(F::ZERO, F::ZERO));
+        let (mut pxy_re_s, rest) = rest.make_with(spec_len, |_| 0.0_f64);
+        let (mut pxy_re_c, rest) = rest.make_with(spec_len, |_| 0.0_f64);
+        let (mut pxy_im_s, rest) = rest.make_with(spec_len, |_| 0.0_f64);
+        let (mut pxy_im_c, rest) = rest.make_with(spec_len, |_| 0.0_f64);
+        let (mut windowed, rest) = rest.make_with(self.nfft, |_| F::ZERO);
+
+        for s in 0..n_segments {
+            let start = s * self.step;
+            transform_real_segment_into(
+                &x[start..start + n_seg],
+                &self.window,
+                self.opts.detrend,
+                &self.rfft,
+                &mut windowed,
+                rest,
+                &mut sx,
+            )?;
+            transform_real_segment_into(
+                &y[start..start + n_seg],
+                &self.window,
+                self.opts.detrend,
+                &self.rfft,
+                &mut windowed,
+                rest,
+                &mut sy,
+            )?;
+
+            for k in 0..spec_len {
+                let xr = sx[k].re.to_f64();
+                let xi = sx[k].im.to_f64();
+                let yr = sy[k].re.to_f64();
+                let yi = sy[k].im.to_f64();
+
+                knuth_two_sum(&mut pxy_re_s[k], &mut pxy_re_c[k], xr * yr + xi * yi);
+                knuth_two_sum(&mut pxy_im_s[k], &mut pxy_im_c[k], xr * yi - xi * yr);
+            }
+        }
+
         let one_sided = self.opts.sides == SpectrumSides::OneSided;
+        let even = self.nfft.is_multiple_of(2);
         let fs = sample_rate_hz.to_f64();
         let norm = match self.opts.scaling {
             SpectrumScaling::Density => fs * self.window.power_sum(),
             SpectrumScaling::Power => self.window.sum() * self.window.sum(),
         };
+        let inv_scale = 1.0 / (norm * (n_segments as f64));
+        let interior_scale = if one_sided {
+            2.0 * inv_scale
+        } else {
+            inv_scale
+        };
+        let interior_end = if one_sided && even && spec_len > 1 {
+            spec_len - 1
+        } else {
+            spec_len
+        };
 
-        self.with_cross_accum_on_stack(x, y, sample_rate_hz, stack, |_, _, re, im, n_segments| {
-            let inv_scale = 1.0 / (norm * (n_segments as f64));
+        out_values[0] = Complex::new(
+            F::from_f64((pxy_re_s[0] + pxy_re_c[0]) * inv_scale),
+            F::from_f64((pxy_im_s[0] + pxy_im_c[0]) * inv_scale),
+        );
 
-            for k in 0..spec_len {
-                out_values[k] = Complex::new(
-                    F::from_f64(re[k].total() * inv_scale),
-                    F::from_f64(im[k].total() * inv_scale),
-                );
+        for k in 1..interior_end {
+            out_values[k] = Complex::new(
+                F::from_f64((pxy_re_s[k] + pxy_re_c[k]) * interior_scale),
+                F::from_f64((pxy_im_s[k] + pxy_im_c[k]) * interior_scale),
+            );
+        }
+
+        if interior_end < spec_len {
+            out_values[interior_end] = Complex::new(
+                F::from_f64((pxy_re_s[interior_end] + pxy_re_c[interior_end]) * inv_scale),
+                F::from_f64((pxy_im_s[interior_end] + pxy_im_c[interior_end]) * inv_scale),
+            );
+        }
+
+        if !one_sided {
+            let mirror_end = self.nfft.div_ceil(2);
+            for k in 1..mirror_end {
+                let v = out_values[k];
+                out_values[self.nfft - k] = Complex::new(v.re, -v.im);
             }
+        }
 
-            if !one_sided {
-                let mirror_end = self.nfft.div_ceil(2);
-                for k in 1..mirror_end {
-                    let v = out_values[k];
-                    out_values[self.nfft - k] = Complex::new(v.re, -v.im);
-                }
-            }
-
-            n_segments
-        })
+        Ok(n_segments)
     }
 
     /// Estimate cross-spectral density `P_xy(f)` directly into `out_values` reusing [`FftWorkspace`].
@@ -1427,10 +1520,10 @@ impl<F: Float> WelchPlan<F> {
             stack,
             |pxx, pyy, re, im, n_segments| {
                 for k in 0..spec_len {
-                    let xx = pxx[k].total();
-                    let yy = pyy[k].total();
-                    let r = re[k].total();
-                    let i = im[k].total();
+                    let xx = pxx[k];
+                    let yy = pyy[k];
+                    let r = re[k];
+                    let i = im[k];
                     let denom = xx * yy;
 
                     out_values[k] = if denom > 0.0 {
@@ -1552,10 +1645,10 @@ impl<F: Float> WelchPlan<F> {
             stack,
             |pxx, pyy, re, im, n_segments| {
                 for k in 0..spec_len {
-                    let xx = pxx[k].total();
-                    let yy = pyy[k].total();
-                    let r = re[k].total();
-                    let i = im[k].total();
+                    let xx = pxx[k];
+                    let yy = pyy[k];
+                    let r = re[k];
+                    let i = im[k];
 
                     out_response[k] = if xx > 0.0 {
                         Complex::new(F::from_f64(r / xx), F::from_f64(i / xx))

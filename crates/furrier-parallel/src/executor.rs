@@ -9,8 +9,8 @@ use furrier_core::{
 
 use crate::ParallelFftError;
 use crate::batch::{
-    par_czt_batch, par_czt_real_batch, par_dct_batch, par_dst_batch, par_fft_batch,
-    par_ifft_normalized_batch, par_irfft_batch, par_rfft_batch,
+    par_czt_batch_with, par_czt_real_batch_with, par_dct_batch_with, par_dst_batch_with,
+    par_fft_batch_with, par_ifft_normalized_batch_with, par_irfft_batch_with, par_rfft_batch_with,
 };
 use crate::fft1d::{
     par_fft_1d, par_fft_1d_with, par_ifft_1d_normalized, par_ifft_1d_normalized_with,
@@ -203,7 +203,7 @@ impl<'a> FftExecutor<'a> {
         self.fft_batch_with(plan, data, direction, &mut ws)
     }
 
-    /// Execute a contiguous batch of 1D complex FFTs reusing `workspace` in sequential mode.
+    /// Execute a contiguous batch of 1D complex FFTs reusing `workspace`.
     ///
     /// # Errors
     ///
@@ -222,7 +222,7 @@ impl<'a> FftExecutor<'a> {
                 Ok(())
             }
             Self::Parallel { scheduler, options } => {
-                par_fft_batch(scheduler, plan, data, direction, options.clone())
+                par_fft_batch_with(scheduler, plan, data, direction, workspace, options.clone())
             }
         }
     }
@@ -260,7 +260,7 @@ impl<'a> FftExecutor<'a> {
                 Ok(())
             }
             Self::Parallel { scheduler, options } => {
-                par_ifft_normalized_batch(scheduler, plan, data, options.clone())
+                par_ifft_normalized_batch_with(scheduler, plan, data, workspace, options.clone())
             }
         }
     }
@@ -304,7 +304,7 @@ impl<'a> FftExecutor<'a> {
                 Ok(())
             }
             Self::Parallel { scheduler, options } => {
-                par_rfft_batch(scheduler, plan, input, output, options.clone())
+                par_rfft_batch_with(scheduler, plan, input, output, workspace, options.clone())
             }
         }
     }
@@ -349,12 +349,13 @@ impl<'a> FftExecutor<'a> {
                 plan.inverse_batch_with(spectra, output, normalization, workspace)?;
                 Ok(())
             }
-            Self::Parallel { scheduler, options } => par_irfft_batch(
+            Self::Parallel { scheduler, options } => par_irfft_batch_with(
                 scheduler,
                 plan,
                 spectra,
                 output,
                 normalization,
+                workspace,
                 options.clone(),
             ),
         }
@@ -844,7 +845,7 @@ impl<'a> FftExecutor<'a> {
                 Ok(())
             }
             Self::Parallel { scheduler, options } => {
-                par_dct_batch(scheduler, plan, input, output, options.clone())
+                par_dct_batch_with(scheduler, plan, input, output, workspace, options.clone())
             }
         }
     }
@@ -909,7 +910,7 @@ impl<'a> FftExecutor<'a> {
                 Ok(())
             }
             Self::Parallel { scheduler, options } => {
-                par_dst_batch(scheduler, plan, input, output, options.clone())
+                par_dst_batch_with(scheduler, plan, input, output, workspace, options.clone())
             }
         }
     }
@@ -1454,9 +1455,29 @@ impl<'a> FftExecutor<'a> {
         specs: &[Complex<F>],
         out_samples: &mut [F],
     ) -> Result<(), ParallelFftError> {
+        let mut ws = FftWorkspace::new();
+        self.torus_ifft_batch_with(plan, specs, out_samples, &mut ws)
+    }
+
+    /// Execute a contiguous batch of inverse 1-tone or 2-tone real torus transforms reusing `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `specs.len()` is not a multiple of
+    /// `plan.num_tones()`, the expected output length overflows `usize`, or `out_samples.len()`
+    /// does not match `batch * plan.num_samples()`; [`ParallelFftError::Spectral`] if an
+    /// underlying torus transform fails; or [`ParallelFftError::Cancelled`] if cancelled in
+    /// parallel mode.
+    #[cfg(feature = "spectral")]
+    pub fn torus_ifft_batch_with<F: Float>(
+        &self,
+        plan: &furrier_spectral::RealTorusPlan<F>,
+        specs: &[Complex<F>],
+        out_samples: &mut [F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), ParallelFftError> {
         match self {
             Self::Seq => {
-                let mut ws = FftWorkspace::new();
                 let num_tones = plan.num_tones();
                 let num_samples = plan.num_samples();
 
@@ -1481,7 +1502,7 @@ impl<'a> FftExecutor<'a> {
                     .into());
                 }
 
-                let stack = ws.stack_for(plan.scratch_req());
+                let stack = workspace.stack_for(plan.scratch_req());
                 for (spec, out) in specs
                     .chunks_exact(num_tones)
                     .zip(out_samples.chunks_exact_mut(num_samples))
@@ -1491,11 +1512,12 @@ impl<'a> FftExecutor<'a> {
 
                 Ok(())
             }
-            Self::Parallel { scheduler, options } => crate::spectral::par_torus_ifft_batch(
+            Self::Parallel { scheduler, options } => crate::spectral::par_torus_ifft_batch_with(
                 scheduler,
                 plan,
                 specs,
                 out_samples,
+                workspace,
                 options.clone(),
             ),
         }
@@ -1517,9 +1539,29 @@ impl<'a> FftExecutor<'a> {
         samples: &[F],
         out_specs: &mut [Complex<F>],
     ) -> Result<(), ParallelFftError> {
+        let mut ws = FftWorkspace::new();
+        self.torus_fft_batch_with(plan, samples, out_specs, &mut ws)
+    }
+
+    /// Execute a contiguous batch of forward 1-tone or 2-tone real torus transforms reusing `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `samples.len()` is not a multiple of
+    /// `plan.num_samples()`, the expected output length overflows `usize`, or `out_specs.len()`
+    /// does not match `batch * plan.num_tones()`; [`ParallelFftError::Spectral`] if an
+    /// underlying torus transform fails; or [`ParallelFftError::Cancelled`] if cancelled in
+    /// parallel mode.
+    #[cfg(feature = "spectral")]
+    pub fn torus_fft_batch_with<F: Float>(
+        &self,
+        plan: &furrier_spectral::RealTorusPlan<F>,
+        samples: &[F],
+        out_specs: &mut [Complex<F>],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), ParallelFftError> {
         match self {
             Self::Seq => {
-                let mut ws = FftWorkspace::new();
                 let num_tones = plan.num_tones();
                 let num_samples = plan.num_samples();
 
@@ -1542,7 +1584,7 @@ impl<'a> FftExecutor<'a> {
                     .into());
                 }
 
-                let stack = ws.stack_for(plan.scratch_req());
+                let stack = workspace.stack_for(plan.scratch_req());
                 for (samp, spec) in samples
                     .chunks_exact(num_samples)
                     .zip(out_specs.chunks_exact_mut(num_tones))
@@ -1552,11 +1594,12 @@ impl<'a> FftExecutor<'a> {
 
                 Ok(())
             }
-            Self::Parallel { scheduler, options } => crate::spectral::par_torus_fft_batch(
+            Self::Parallel { scheduler, options } => crate::spectral::par_torus_fft_batch_with(
                 scheduler,
                 plan,
                 samples,
                 out_specs,
+                workspace,
                 options.clone(),
             ),
         }
@@ -1578,9 +1621,29 @@ impl<'a> FftExecutor<'a> {
         specs: &[Complex<F>],
         out_samples: &mut [F],
     ) -> Result<(), ParallelFftError> {
+        let mut ws = FftWorkspace::new();
+        self.torus_nd_ifft_batch_with(plan, specs, out_samples, &mut ws)
+    }
+
+    /// Execute a contiguous batch of inverse N-dimensional real torus transforms reusing `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `specs.len()` is not a multiple of
+    /// `plan.num_tones()`, the expected output length overflows `usize`, or `out_samples.len()`
+    /// does not match `batch * plan.num_samples()`; [`ParallelFftError::Spectral`] if an
+    /// underlying torus transform fails; or [`ParallelFftError::Cancelled`] if cancelled in
+    /// parallel mode.
+    #[cfg(feature = "spectral")]
+    pub fn torus_nd_ifft_batch_with<F: Float>(
+        &self,
+        plan: &furrier_spectral::RealTorusPlanNd<F>,
+        specs: &[Complex<F>],
+        out_samples: &mut [F],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), ParallelFftError> {
         match self {
             Self::Seq => {
-                let mut ws = FftWorkspace::new();
                 let num_tones = plan.num_tones();
                 let num_samples = plan.num_samples();
 
@@ -1605,7 +1668,7 @@ impl<'a> FftExecutor<'a> {
                     .into());
                 }
 
-                let stack = ws.stack_for(plan.scratch_req());
+                let stack = workspace.stack_for(plan.scratch_req());
                 for (spec, out) in specs
                     .chunks_exact(num_tones)
                     .zip(out_samples.chunks_exact_mut(num_samples))
@@ -1615,11 +1678,12 @@ impl<'a> FftExecutor<'a> {
 
                 Ok(())
             }
-            Self::Parallel { scheduler, options } => crate::spectral::par_torus_nd_ifft_batch(
+            Self::Parallel { scheduler, options } => crate::spectral::par_torus_nd_ifft_batch_with(
                 scheduler,
                 plan,
                 specs,
                 out_samples,
+                workspace,
                 options.clone(),
             ),
         }
@@ -1641,9 +1705,29 @@ impl<'a> FftExecutor<'a> {
         samples: &[F],
         out_specs: &mut [Complex<F>],
     ) -> Result<(), ParallelFftError> {
+        let mut ws = FftWorkspace::new();
+        self.torus_nd_fft_batch_with(plan, samples, out_specs, &mut ws)
+    }
+
+    /// Execute a contiguous batch of forward N-dimensional real torus transforms reusing `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParallelFftError::Fft`] if `samples.len()` is not a multiple of
+    /// `plan.num_samples()`, the expected output length overflows `usize`, or `out_specs.len()`
+    /// does not match `batch * plan.num_tones()`; [`ParallelFftError::Spectral`] if an
+    /// underlying torus transform fails; or [`ParallelFftError::Cancelled`] if cancelled in
+    /// parallel mode.
+    #[cfg(feature = "spectral")]
+    pub fn torus_nd_fft_batch_with<F: Float>(
+        &self,
+        plan: &furrier_spectral::RealTorusPlanNd<F>,
+        samples: &[F],
+        out_specs: &mut [Complex<F>],
+        workspace: &mut FftWorkspace,
+    ) -> Result<(), ParallelFftError> {
         match self {
             Self::Seq => {
-                let mut ws = FftWorkspace::new();
                 let num_tones = plan.num_tones();
                 let num_samples = plan.num_samples();
 
@@ -1666,7 +1750,7 @@ impl<'a> FftExecutor<'a> {
                     .into());
                 }
 
-                let stack = ws.stack_for(plan.scratch_req());
+                let stack = workspace.stack_for(plan.scratch_req());
                 for (samp, spec) in samples
                     .chunks_exact(num_samples)
                     .zip(out_specs.chunks_exact_mut(num_tones))
@@ -1676,11 +1760,12 @@ impl<'a> FftExecutor<'a> {
 
                 Ok(())
             }
-            Self::Parallel { scheduler, options } => crate::spectral::par_torus_nd_fft_batch(
+            Self::Parallel { scheduler, options } => crate::spectral::par_torus_nd_fft_batch_with(
                 scheduler,
                 plan,
                 samples,
                 out_specs,
+                workspace,
                 options.clone(),
             ),
         }
@@ -1751,7 +1836,7 @@ impl<'a> FftExecutor<'a> {
                 Ok(())
             }
             Self::Parallel { scheduler, options } => {
-                par_czt_batch(scheduler, plan, input, output, options.clone())
+                par_czt_batch_with(scheduler, plan, input, output, workspace, options.clone())
             }
         }
     }
@@ -1821,7 +1906,7 @@ impl<'a> FftExecutor<'a> {
                 Ok(())
             }
             Self::Parallel { scheduler, options } => {
-                par_czt_real_batch(scheduler, plan, input, output, options.clone())
+                par_czt_real_batch_with(scheduler, plan, input, output, workspace, options.clone())
             }
         }
     }

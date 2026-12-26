@@ -4,10 +4,8 @@
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::mem::MaybeUninit;
-
-#[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
 use core::any::TypeId;
+use core::mem::MaybeUninit;
 
 use broomstick_complex::Complex;
 use broomstick_core::Float;
@@ -2994,6 +2992,92 @@ unsafe fn transpose_real_strided_raw<F: Float>(
             }
             return;
         }
+    }
+
+    // SAFETY: caller upholds all raw transpose preconditions.
+    unsafe { transpose_strided_raw(src, src_stride, dst, dst_stride, rows, cols) };
+}
+
+/// Type-dispatched SIMD/cache-blocked strided transpose over raw pointers.
+///
+/// Routes `Complex<f64>`, `Complex<f32>`, `f64`, and `f32` to the platform's SIMD transpose
+/// microkernels (NEON on AArch64, AVX-512F/AVX2 on x86_64) and falls back to the portable
+/// 8×8 cache-blocked kernel for other `Copy` types.
+///
+/// # Safety
+/// - `src` must be valid to read for all `r * src_stride + c` (`r < rows`, `c < cols`).
+/// - `dst` must be valid to write for all `c * dst_stride + r` (`c < cols`, `r < rows`).
+/// - `src` and `dst` must not overlap.
+pub unsafe fn transpose_strided_raw_dispatch<T: Copy + 'static>(
+    src: *const T,
+    src_stride: usize,
+    dst: *mut T,
+    dst_stride: usize,
+    rows: usize,
+    cols: usize,
+) {
+    if rows == 0 || cols == 0 {
+        return;
+    }
+
+    if TypeId::of::<T>() == TypeId::of::<Complex<f64>>() {
+        // SAFETY: `TypeId` proves `T == Complex<f64>`; caller upholds pointer bounds and non-overlap.
+        unsafe {
+            transpose_complex_strided_raw::<f64>(
+                src.cast::<Complex<f64>>(),
+                src_stride,
+                dst.cast::<Complex<f64>>(),
+                dst_stride,
+                rows,
+                cols,
+            );
+        }
+        return;
+    }
+
+    if TypeId::of::<T>() == TypeId::of::<Complex<f32>>() {
+        // SAFETY: `TypeId` proves `T == Complex<f32>`; caller upholds pointer bounds and non-overlap.
+        unsafe {
+            transpose_complex_strided_raw::<f32>(
+                src.cast::<Complex<f32>>(),
+                src_stride,
+                dst.cast::<Complex<f32>>(),
+                dst_stride,
+                rows,
+                cols,
+            );
+        }
+        return;
+    }
+
+    if TypeId::of::<T>() == TypeId::of::<f64>() {
+        // SAFETY: `TypeId` proves `T == f64`; caller upholds pointer bounds and non-overlap.
+        unsafe {
+            transpose_real_strided_raw::<f64>(
+                src.cast::<f64>(),
+                src_stride,
+                dst.cast::<f64>(),
+                dst_stride,
+                rows,
+                cols,
+            );
+        }
+        return;
+    }
+
+    if TypeId::of::<T>() == TypeId::of::<f32>() {
+        // SAFETY: `TypeId` proves `T == f32`; caller upholds pointer bounds and non-overlap.
+        unsafe {
+            transpose_real_strided_raw::<f32>(
+                src.cast::<f32>(),
+                src_stride,
+                dst.cast::<f32>(),
+                dst_stride,
+                rows,
+                cols,
+            );
+        }
+        return;
     }
 
     // SAFETY: caller upholds all raw transpose preconditions.

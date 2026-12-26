@@ -149,6 +149,9 @@ pub struct FrfPlan<F: Float> {
     opts: FrfOptions,
     welch: WelchPlan<F>,
     z_score: f64,
+    inv_noise_ratio: f64,
+    inv_sqrt_noise_ratio: f64,
+    overlap_corr_sq: Vec<f64>,
 }
 
 impl<F: Float> FrfPlan<F> {
@@ -177,11 +180,39 @@ impl<F: Float> FrfPlan<F> {
         let welch = WelchPlan::<F>::new(opts.welch)?;
         let alpha_half = 0.5 * (1.0 - opts.confidence_level);
         let z_score = -normal_inv_cdf(alpha_half);
+        let inv_noise_ratio = 1.0 / opts.noise_ratio;
+        let inv_sqrt_noise_ratio = 1.0 / Elementary::sqrt(opts.noise_ratio);
+
+        // Precompute Welch (1967 Eq. 11) window overlap autocorrelation factors `c_r^2`.
+        let w = welch.window().as_slice();
+        let n_seg = w.len();
+        let step = welch.step();
+        let pow_sum = welch.window().power_sum();
+        let mut overlap_corr_sq = Vec::new();
+
+        if pow_sum > 0.0 && step > 0 {
+            let mut r = 1usize;
+            while r * step < n_seg {
+                let lag = r * step;
+                let mut dot = 0.0_f64;
+
+                for i in 0..(n_seg - lag) {
+                    dot += w[i].to_f64() * w[i + lag].to_f64();
+                }
+
+                let c = dot / pow_sum;
+                overlap_corr_sq.push(c * c);
+                r += 1;
+            }
+        }
 
         Ok(Self {
             opts,
             welch,
             z_score,
+            inv_noise_ratio,
+            inv_sqrt_noise_ratio,
+            overlap_corr_sq,
         })
     }
 
@@ -206,36 +237,22 @@ impl<F: Float> FrfPlan<F> {
     }
 
     /// Compute effective independent Welch averages `n_eff` for `n_segments` overlapped blocks
-    /// (Welch 1967 Eq. 11).
+    /// (Welch 1967 Eq. 11) in `O(overlap_lags)` time using precomputed window correlations.
+    #[inline]
     fn effective_averages(&self, n_segments: usize) -> f64 {
-        if n_segments <= 1 {
+        if n_segments <= 1 || self.overlap_corr_sq.is_empty() {
             return n_segments as f64;
         }
 
-        let w = self.welch.window().as_slice();
-        let n_seg = w.len();
-        let step = self.welch.step();
-        let pow_sum = self.welch.window().power_sum();
-
-        if pow_sum <= 0.0 || step == 0 {
-            return n_segments as f64;
-        }
-
+        let inv_n = 1.0 / (n_segments as f64);
         let mut corr_sum = 0.0_f64;
-        let mut r = 1usize;
 
-        while r < n_segments && r * step < n_seg {
-            let lag = r * step;
-            let mut dot = 0.0_f64;
-
-            for i in 0..(n_seg - lag) {
-                dot += w[i].to_f64() * w[i + lag].to_f64();
+        for (idx, &c_sq) in self.overlap_corr_sq.iter().enumerate() {
+            let r = idx + 1;
+            if r >= n_segments {
+                break;
             }
-
-            let c = dot / pow_sum;
-            let weight = 1.0 - (r as f64) / (n_segments as f64);
-            corr_sum += weight * c * c;
-            r += 1;
+            corr_sum += (1.0 - (r as f64) * inv_n) * c_sq;
         }
 
         let denom = (1.0 + 2.0 * corr_sum).max(1.0);
@@ -280,7 +297,8 @@ impl<F: Float> FrfPlan<F> {
         let spec_len = self.welch.rfft_spectrum_len();
         let one_sided = self.opts.welch.sides == SpectrumSides::OneSided;
         let nfft = self.welch.nfft();
-        let noise_ratio = self.opts.noise_ratio;
+        let inv_nr = self.inv_noise_ratio;
+        let inv_sqrt_nr = self.inv_sqrt_noise_ratio;
 
         let n_segments = self.welch.with_cross_accum_on_stack(
             x,
@@ -289,12 +307,12 @@ impl<F: Float> FrfPlan<F> {
             stack,
             |pxx, pyy, pxy_re, pxy_im, n_segments| {
                 for k in 0..spec_len {
-                    let sxx = pxx[k].total().max(0.0);
-                    let syy = pyy[k].total().max(0.0);
-                    let re = pxy_re[k].total();
-                    let im = pxy_im[k].total();
+                    let sxx = pxx[k].max(0.0);
+                    let syy = pyy[k].max(0.0);
+                    let re = pxy_re[k];
+                    let im = pxy_im[k];
 
-                    let bin = eval_frf_bin(sxx, syy, re, im, noise_ratio);
+                    let bin = eval_frf_bin(sxx, syy, re, im, inv_nr, inv_sqrt_nr);
                     out_h1[k] = Complex::new(F::from_f64(bin.h1.0), F::from_f64(bin.h1.1));
                     out_h2[k] = Complex::new(F::from_f64(bin.h2.0), F::from_f64(bin.h2.1));
                     out_hv[k] = Complex::new(F::from_f64(bin.hv.0), F::from_f64(bin.hv.1));
@@ -390,33 +408,51 @@ impl<F: Float> FrfPlan<F> {
         let mut phase_ci_deg = vec![F::ZERO; bins];
 
         let mut mem = MemBuffer::new(self.scratch_req());
-        let noise_ratio = self.opts.noise_ratio;
+        let inv_nr = self.inv_noise_ratio;
+        let inv_sqrt_nr = self.inv_sqrt_noise_ratio;
         let z_score = self.z_score;
+        let even = nfft.is_multiple_of(2);
 
-        let n_segments = self.welch.with_cross_accum_on_stack(
+        let (n_segments, effective_averages) = self.welch.with_cross_accum_on_stack(
             x,
             y,
             sample_rate_hz,
             MemStack::new(&mut mem),
             |pxx, pyy, pxy_re, pxy_im, n_segments| {
                 let inv_scale = 1.0 / (norm * (n_segments as f64));
-                let n_eff = self.effective_averages(n_segments).max(1.0);
+                let interior_scale = if one_sided {
+                    2.0 * inv_scale
+                } else {
+                    inv_scale
+                };
+                let interior_end = if one_sided && even && spec_len > 1 {
+                    spec_len - 1
+                } else {
+                    spec_len
+                };
+                let effective_averages = self.effective_averages(n_segments);
+                let n_eff = effective_averages.max(1.0);
 
                 for k in 0..spec_len {
-                    let sxx = pxx[k].total().max(0.0);
-                    let syy = pyy[k].total().max(0.0);
-                    let re = pxy_re[k].total();
-                    let im = pxy_im[k].total();
+                    let sxx = pxx[k].max(0.0);
+                    let syy = pyy[k].max(0.0);
+                    let re = pxy_re[k];
+                    let im = pxy_im[k];
+                    let bin_scale = if k > 0 && k < interior_end {
+                        interior_scale
+                    } else {
+                        inv_scale
+                    };
 
-                    let bin = eval_frf_bin(sxx, syy, re, im, noise_ratio);
+                    let bin = eval_frf_bin(sxx, syy, re, im, inv_nr, inv_sqrt_nr);
 
                     h1[k] = Complex::new(F::from_f64(bin.h1.0), F::from_f64(bin.h1.1));
                     h2[k] = Complex::new(F::from_f64(bin.h2.0), F::from_f64(bin.h2.1));
                     hv[k] = Complex::new(F::from_f64(bin.hv.0), F::from_f64(bin.hv.1));
                     csd_xy[k] =
-                        Complex::new(F::from_f64(re * inv_scale), F::from_f64(im * inv_scale));
-                    psd_xx[k] = F::from_f64(sxx * inv_scale);
-                    psd_yy[k] = F::from_f64(syy * inv_scale);
+                        Complex::new(F::from_f64(re * bin_scale), F::from_f64(im * bin_scale));
+                    psd_xx[k] = F::from_f64(sxx * bin_scale);
+                    psd_yy[k] = F::from_f64(syy * bin_scale);
                     coherence[k] = F::from_f64(bin.coh);
 
                     let (eps_r, sig_phi, m_db, p_deg) =
@@ -445,11 +481,10 @@ impl<F: Float> FrfPlan<F> {
                     }
                 }
 
-                n_segments
+                (n_segments, effective_averages)
             },
         )?;
 
-        let effective_averages = self.effective_averages(n_segments);
         let freqs = build_psd_freqs(nfft, sample_rate_hz, self.opts.welch.sides);
         let df = fs / (nfft as f64);
         let df_win = fs / (self.opts.welch.segment_len as f64);
@@ -492,11 +527,19 @@ struct FrfBin {
 /// - `Hv` solves the exact 2x2 Hermitian TLS minimum-eigenvalue equation (Rocklin–Crowley–Vold),
 ///   guaranteeing `|H1| <= |Hv| <= |H2|` identically.
 #[inline]
-fn eval_frf_bin(sxx: f64, syy: f64, pxy_re: f64, pxy_im: f64, noise_ratio: f64) -> FrfBin {
+fn eval_frf_bin(
+    sxx: f64,
+    syy: f64,
+    pxy_re: f64,
+    pxy_im: f64,
+    inv_noise_ratio: f64,
+    inv_sqrt_noise_ratio: f64,
+) -> FrfBin {
     let pxy_sq = pxy_re * pxy_re + pxy_im * pxy_im;
 
     let h1 = if sxx > 1e-300 {
-        (pxy_re / sxx, pxy_im / sxx)
+        let inv = 1.0 / sxx;
+        (pxy_re * inv, pxy_im * inv)
     } else {
         (0.0, 0.0)
     };
@@ -516,34 +559,36 @@ fn eval_frf_bin(sxx: f64, syy: f64, pxy_re: f64, pxy_im: f64, noise_ratio: f64) 
     };
 
     // Weighted TLS scaling: x' = x / sqrt(alpha) -> sxx' = sxx / alpha, pxy' = pxy / sqrt(alpha).
-    let sqrt_a = Elementary::sqrt(noise_ratio);
-    let pxx_w = sxx / noise_ratio;
-    let pxy_w_re = pxy_re / sqrt_a;
-    let pxy_w_im = pxy_im / sqrt_a;
-    let pxy_w_abs = pxy_w_re.hypot(pxy_w_im);
+    let pxx_w = sxx * inv_noise_ratio;
+    let pxy_w_re = pxy_re * inv_sqrt_noise_ratio;
+    let pxy_w_im = pxy_im * inv_sqrt_noise_ratio;
+    let pxy_w_sq = pxy_sq * inv_noise_ratio;
 
     let delta = syy - pxx_w;
-    let disc = delta.hypot(2.0 * pxy_w_abs);
+    let disc =
+        if delta.abs() < 1e150 && pxy_w_sq < 1e295 && (delta * delta + 4.0 * pxy_w_sq) > 1e-295 {
+            Elementary::sqrt(delta * delta + 4.0 * pxy_w_sq)
+        } else {
+            delta.hypot(2.0 * pxy_w_re.hypot(pxy_w_im))
+        };
 
     // Choose the cancellation-free branch of the exact 2x2 eigenvector equation.
     let hv_w = if delta <= 0.0 {
         let denom = disc - delta; // disc + |delta| > 0
         if denom > 1e-300 {
-            (2.0 * pxy_w_re / denom, 2.0 * pxy_w_im / denom)
-        } else {
-            (0.0, 0.0)
-        }
-    } else {
-        let pxy_w_sq = pxy_w_re * pxy_w_re + pxy_w_im * pxy_w_im;
-        if pxy_w_sq > 1e-300 {
-            let scale = (disc + delta) / (2.0 * pxy_w_sq);
+            let scale = 2.0 / denom;
             (pxy_w_re * scale, pxy_w_im * scale)
         } else {
             (0.0, 0.0)
         }
+    } else if pxy_w_sq > 1e-300 {
+        let scale = (disc + delta) / (2.0 * pxy_w_sq);
+        (pxy_w_re * scale, pxy_w_im * scale)
+    } else {
+        (0.0, 0.0)
     };
 
-    let hv = (hv_w.0 / sqrt_a, hv_w.1 / sqrt_a);
+    let hv = (hv_w.0 * inv_sqrt_noise_ratio, hv_w.1 * inv_sqrt_noise_ratio);
     FrfBin { h1, h2, hv, coh }
 }
 

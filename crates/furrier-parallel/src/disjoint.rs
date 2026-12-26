@@ -4,10 +4,10 @@ use std::mem::MaybeUninit;
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use cauldrun_scheduler::{DispatchOptions, WorkScheduler};
-use furrier_core::__internal::scale_slice;
+use furrier_core::__internal::{scale_slice, transpose_strided_raw_dispatch};
 use furrier_core::{DctPlan, DstPlan, FftPlan};
 
-use crate::ParallelFftError;
+use crate::{ParallelFftError, check_cancelled};
 
 #[derive(Clone, Copy)]
 pub(crate) struct SendConstPtr<T>(*const T);
@@ -171,15 +171,19 @@ impl<'a, T: Copy> DisjointNdFibersMut<'a, T> {
     }
 }
 
-/// Core parallel cache-blocked 8×8 tiled transpose from `rows x cols` (`src_stride`)
+/// Core parallel SIMD/cache-blocked tiled transpose from `rows x cols` (`src_stride`)
 /// into `cols x rows` (`dst_stride`) over raw pointers.
+///
+/// Dispatches each column strip to `furrier-core`'s SIMD transpose microkernels (NEON on
+/// AArch64, AVX-512F/AVX2 on x86_64) for `Complex<f64>`, `Complex<f32>`, `f64`, and `f32`,
+/// falling back to the 8×8 cache-blocked kernel for other `Copy` types.
 ///
 /// # Safety
 /// - Every source element `src[r * src_stride + c]` (`r < rows, c < cols`) must be initialized and readable.
 /// - `dst` must point to a valid writable allocation of at least `cols * dst_stride` elements,
 ///   non-overlapping with `src`.
 #[allow(clippy::too_many_arguments)]
-unsafe fn par_transpose_strided_raw<T: Copy + Send + Sync>(
+unsafe fn par_transpose_strided_raw<T: Copy + Send + Sync + 'static>(
     scheduler: &WorkScheduler,
     src: *const T,
     src_stride: usize,
@@ -189,88 +193,53 @@ unsafe fn par_transpose_strided_raw<T: Copy + Send + Sync>(
     cols: usize,
     opts: DispatchOptions,
 ) -> Result<(), ParallelFftError> {
-    const STRIP: usize = 16;
-    const TILE: usize = 8;
+    if rows == 0 || cols == 0 {
+        return Ok(());
+    }
+
+    let n_lanes = scheduler.total_lanes().max(1);
+    let strip = (cols.div_ceil(n_lanes * 2).max(16) + 7) & !7;
+    let num_strips = cols.div_ceil(strip);
+
+    if num_strips <= 1 {
+        check_cancelled(&opts)?;
+
+        // SAFETY: caller upholds pointer bounds, initialization, and non-overlap.
+        unsafe {
+            transpose_strided_raw_dispatch(src, src_stride, dst, dst_stride, rows, cols);
+        }
+
+        return Ok(());
+    }
 
     let src_p = SendConstPtr::new(src);
     let dst_p = SendMutPtr::new(dst);
-    let num_strips = cols.div_ceil(STRIP);
 
     scheduler.par_for_each_with_options(num_strips, opts, move |strip_idx, _| {
-        let src_base = src_p.ptr();
-        let dst_base = dst_p.ptr();
-        let c_start = strip_idx * STRIP;
-        let c_count = STRIP.min(cols - c_start);
-        let mut tile = [[MaybeUninit::<T>::uninit(); TILE]; TILE];
+        let c_start = strip_idx * strip;
+        let c_count = strip.min(cols - c_start);
 
-        let mut c_rel = 0;
-
-        while c_rel + TILE <= c_count {
-            let c0 = c_start + c_rel;
-            let mut r0 = 0;
-
-            while r0 + TILE <= rows {
-                for r in 0..TILE {
-                    let s_off = (r0 + r) * src_stride + c0;
-                    for (c, tile_col) in tile.iter_mut().enumerate() {
-                        // SAFETY: `(r0 + r) < rows` and `c0 + c < cols`; caller guarantees initialized.
-                        tile_col[r].write(unsafe { src_base.add(s_off + c).read() });
-                    }
-                }
-
-                for (c, tile_col) in tile.iter().enumerate() {
-                    let d_off = (c0 + c) * dst_stride + r0;
-                    for (r, slot) in tile_col.iter().enumerate() {
-                        // SAFETY: `tile[c][r]` initialized above; `(c0 + c)` is disjoint per strip.
-                        unsafe {
-                            dst_base.add(d_off + r).write(slot.assume_init());
-                        }
-                    }
-                }
-
-                r0 += TILE;
-            }
-
-            if r0 < rows {
-                for r in r0..rows {
-                    let s_off = r * src_stride + c0;
-                    for c in 0..TILE {
-                        // SAFETY: in-bounds initialized read and disjoint strip write.
-                        unsafe {
-                            let val = src_base.add(s_off + c).read();
-                            dst_base.add((c0 + c) * dst_stride + r).write(val);
-                        }
-                    }
-                }
-            }
-
-            c_rel += TILE;
-        }
-
-        if c_rel < c_count {
-            let c0 = c_start + c_rel;
-            let rem = c_count - c_rel;
-
-            for r in 0..rows {
-                let s_off = r * src_stride + c0;
-                for c in 0..rem {
-                    // SAFETY: in-bounds initialized read and disjoint strip write.
-                    unsafe {
-                        let val = src_base.add(s_off + c).read();
-                        dst_base.add((c0 + c) * dst_stride + r).write(val);
-                    }
-                }
-            }
+        // SAFETY: `c_start + c_count <= cols`; each strip owns strictly disjoint output rows
+        // `c_start..c_start + c_count` in `dst` and reads valid initialized elements from `src`.
+        unsafe {
+            transpose_strided_raw_dispatch(
+                src_p.ptr().add(c_start),
+                src_stride,
+                dst_p.ptr().add(c_start * dst_stride),
+                dst_stride,
+                rows,
+                c_count,
+            );
         }
     })?;
 
     Ok(())
 }
 
-/// Parallel cache-blocked 8×8 tiled transpose from `rows x cols` (`src_stride`) into
+/// Parallel SIMD/cache-blocked tiled transpose from `rows x cols` (`src_stride`) into
 /// `cols x rows` (`dst_stride`) without pre-initializing `dst`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn par_transpose_strided_uninit<T: Copy + Send + Sync>(
+pub(crate) fn par_transpose_strided_uninit<T: Copy + Send + Sync + 'static>(
     scheduler: &WorkScheduler,
     src: &[T],
     src_stride: usize,
@@ -298,13 +267,13 @@ pub(crate) fn par_transpose_strided_uninit<T: Copy + Send + Sync>(
     }
 }
 
-/// Parallel cache-blocked 8×8 tiled transpose from initialized prefix `rows x cols`
+/// Parallel SIMD/cache-blocked tiled transpose from initialized prefix `rows x cols`
 /// (`src_stride`) inside `&[MaybeUninit<T>]` into `&mut [T]` (`cols x rows`, `dst_stride`).
 ///
 /// # Safety
 /// Every element `src[r * src_stride + c]` for `r in 0..rows, c in 0..cols` must be initialized.
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn par_transpose_strided_from_uninit<T: Copy + Send + Sync>(
+pub(crate) unsafe fn par_transpose_strided_from_uninit<T: Copy + Send + Sync + 'static>(
     scheduler: &WorkScheduler,
     src: &[MaybeUninit<T>],
     src_stride: usize,
@@ -332,13 +301,13 @@ pub(crate) unsafe fn par_transpose_strided_from_uninit<T: Copy + Send + Sync>(
     }
 }
 
-/// Parallel cache-blocked 8×8 tiled transpose from initialized prefix `rows x cols`
+/// Parallel SIMD/cache-blocked tiled transpose from initialized prefix `rows x cols`
 /// (`src_stride`) inside `&[MaybeUninit<T>]` into `&mut [MaybeUninit<T>]` (`cols x rows`, `dst_stride`).
 ///
 /// # Safety
 /// Every element `src[r * src_stride + c]` for `r in 0..rows, c in 0..cols` must be initialized.
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn par_transpose_strided_uninit_to_uninit<T: Copy + Send + Sync>(
+pub(crate) unsafe fn par_transpose_strided_uninit_to_uninit<T: Copy + Send + Sync + 'static>(
     scheduler: &WorkScheduler,
     src: &[MaybeUninit<T>],
     src_stride: usize,

@@ -1,14 +1,13 @@
-use std::sync::Mutex;
-
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use broomstick_sum::{Accumulator, Neumaier};
 use cauldrun_scheduler::{DispatchOptions, WorkScheduler};
 use furrier_core::{
-    FftError, MemBuffer, MemStack, Normalization, RfftPlan2D, StackReq, next_fast_len,
+    FftError, FftWorkspace, MemBuffer, MemStack, Normalization, RfftPlan2D, StackReq, next_fast_len,
 };
 use furrier_spectral::__internal::{
-    build_psd_freqs, compute_segment_power, segment_power_scratch_req, transform_real_segment,
+    accumulate_segment_power_soa, build_psd_freqs, knuth_two_sum, neumaier_add_nonneg,
+    transform_real_segment_into,
 };
 use furrier_spectral::{
     CoherenceReport, ConvolveMode, CsdReport, PsdReport, RealTorusPlan, RealTorusPlanNd,
@@ -22,10 +21,47 @@ use crate::grid2d::{
 };
 use crate::{PAR_1D_SERIAL_THRESHOLD, PAR_2D_SERIAL_THRESHOLD, ParallelFftError, check_cancelled};
 
+/// Minimum total FFT elements (`segments * nfft` or `frames * nfft`) before spawning
+/// multi-threaded spectral work. Smaller workloads stay on the calling thread.
+const PAR_SPECTRAL_WORK_THRESHOLD: usize = 16_384;
+
+/// Lock-free per-worker SoA compensated bin accumulator (`sum + comp`).
+struct SoaBinAccum {
+    sum: Vec<f64>,
+    comp: Vec<f64>,
+}
+
+impl SoaBinAccum {
+    fn new(bins: usize) -> Self {
+        Self {
+            sum: vec![0.0; bins],
+            comp: vec![0.0; bins],
+        }
+    }
+}
+
+/// Merge disjoint per-chunk SoA compensated accumulators in deterministic order.
+fn merge_soa_bin_accums(chunks: &[SoaBinAccum], bins: usize) -> Vec<f64> {
+    let mut out = Vec::with_capacity(bins);
+
+    for k in 0..bins {
+        let mut acc = Accumulator::<f64, Neumaier>::new();
+
+        for chunk in chunks {
+            acc.add(chunk.sum[k]);
+            acc.add(chunk.comp[k]);
+        }
+
+        out.push(acc.total());
+    }
+
+    out
+}
+
 /// Parallel Welch PSD estimation over [`WorkScheduler`] using a precomputed [`WelchPlan`].
 ///
-/// Accumulates each worker's segments into per-lane compensated [`Accumulator`]s and
-/// merges them without premature rounding.
+/// Partitions segments into disjoint per-worker ranges accumulated lock-free into SoA
+/// compensated buffers, then merges them deterministically without premature rounding.
 ///
 /// # Errors
 ///
@@ -60,63 +96,54 @@ pub fn par_welch<F: Float>(
 
     let step = n - welch_opts.overlap;
     let n_segments = (samples.len() - welch_opts.overlap) / step;
+    let nfft = plan.nfft();
 
-    if n_segments <= 1 {
+    if n_segments <= 1 || n_segments.saturating_mul(nfft) < PAR_SPECTRAL_WORK_THRESHOLD {
         return Ok(plan.welch(samples, sample_rate_hz)?);
     }
 
-    let nfft = plan.nfft();
     let seg_plan = plan.segment_plan();
+    let spec_len = seg_plan.rfft.spectrum_len();
     let bins = seg_plan.bins();
     let win = plan.window();
 
-    let seg_req = segment_power_scratch_req(seg_plan);
-    let total_req = StackReq::new::<f64>(bins).and(seg_req);
-    let n_acc = scheduler.total_lanes().max(1).min(n_segments);
-    let lane_accum: Vec<Mutex<Vec<Accumulator<f64, Neumaier>>>> = (0..n_acc)
-        .map(|_| Mutex::new((0..bins).map(|_| Accumulator::new()).collect()))
-        .collect();
+    let worker_req = StackReq::new::<F>(nfft)
+        .and(StackReq::new::<Complex<F>>(spec_len))
+        .and(seg_plan.rfft.forward_scratch_req());
+    let n_chunks = scheduler.total_lanes().max(1).min(n_segments);
+    let mut chunk_accums: Vec<SoaBinAccum> =
+        (0..n_chunks).map(|_| SoaBinAccum::new(bins)).collect();
 
-    scheduler.par_for_each_with_options(
-        n_segments,
-        dispatch_opts.with_scratch(total_req),
-        |s, ctx| {
-            let start = s * step;
-            let (mut power_buf, rest) = ctx.stack.make_with(bins, |_| 0.0_f64);
+    scheduler
+        .dispatch(dispatch_opts)
+        .scratch(worker_req)
+        .for_each_chunks_mut(&mut chunk_accums, 1, |chunk_idx, slot, ctx| {
+            let seg_start = chunk_idx * n_segments / n_chunks;
+            let seg_end = (chunk_idx + 1) * n_segments / n_chunks;
 
-            compute_segment_power(
-                &samples[start..start + n],
-                win,
-                welch_opts.detrend,
-                seg_plan,
-                rest,
-                &mut power_buf,
-            )
-            .expect("validated Welch segment parameters");
+            let (mut windowed, rest) = ctx.stack.make_with(nfft, |_| F::ZERO);
+            let (mut half_spec, fft_stack) =
+                rest.make_with(spec_len, |_| Complex::new(F::ZERO, F::ZERO));
+            let acc = &mut slot[0];
 
-            let lane = ctx.lane_id % lane_accum.len();
-            let mut guard = lane_accum[lane]
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-            for (acc, &p) in guard.iter_mut().zip(power_buf.iter()) {
-                acc.add(p);
+            for s in seg_start..seg_end {
+                let start = s * step;
+                accumulate_segment_power_soa(
+                    &samples[start..start + n],
+                    win,
+                    welch_opts.detrend,
+                    seg_plan,
+                    &mut windowed,
+                    &mut half_spec,
+                    fft_stack,
+                    &mut acc.sum,
+                    &mut acc.comp,
+                )
+                .expect("validated Welch segment parameters");
             }
-        },
-    )?;
+        })?;
 
-    let mut merged: Vec<Accumulator<f64, Neumaier>> =
-        (0..bins).map(|_| Accumulator::new()).collect();
-
-    for lane_mutex in lane_accum {
-        let lane_vec = lane_mutex
-            .into_inner()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        for (dst, src) in merged.iter_mut().zip(lane_vec) {
-            dst.merge(src);
-        }
-    }
+    let merged = merge_soa_bin_accums(&chunk_accums, bins);
 
     let fs = sample_rate_hz.to_f64();
     let norm = match welch_opts.scaling {
@@ -127,7 +154,7 @@ pub fn par_welch<F: Float>(
 
     let values: Vec<F> = merged
         .into_iter()
-        .map(|acc| F::from_f64(acc.total() * inv_scale))
+        .map(|v| F::from_f64(v * inv_scale))
         .collect();
     let freqs = build_psd_freqs(nfft, sample_rate_hz, welch_opts.sides);
     let df = fs / (nfft as f64);
@@ -150,7 +177,7 @@ pub fn par_welch<F: Float>(
 ///
 /// Streams fixed macro-chunks of at most `macro_chunk_len` samples (carrying exact overlap across
 /// macro-chunk boundaries so zero Welch segments are dropped or duplicated) and evaluates each
-/// macro-chunk's segments in parallel across [`WorkScheduler`] lanes with compensated `Neumaier`
+/// macro-chunk's segments lock-free across [`WorkScheduler`] workers with compensated SoA
 /// accumulation. Matches offline [`WelchPlan::welch`] within `< 1e-13` while keeping working RAM
 /// strictly `O(macro_chunk_len + nfft)`.
 ///
@@ -190,14 +217,18 @@ pub fn par_out_of_core_welch<F: Float, S: SampleChunkSource<F>>(
 
     let nfft = plan.nfft();
     let seg_plan = plan.segment_plan();
+    let spec_len = seg_plan.rfft.spectrum_len();
     let bins = seg_plan.bins();
     let win = plan.window();
 
-    let seg_req = segment_power_scratch_req(seg_plan);
-    let total_req = StackReq::new::<f64>(bins).and(seg_req);
+    let worker_req = StackReq::new::<F>(nfft)
+        .and(StackReq::new::<Complex<F>>(spec_len))
+        .and(seg_plan.rfft.forward_scratch_req());
 
-    let mut global_accum: Vec<Accumulator<f64, Neumaier>> =
-        (0..bins).map(|_| Accumulator::new()).collect();
+    let max_chunks = scheduler.total_lanes().max(1);
+    let mut chunk_accums: Vec<SoaBinAccum> =
+        (0..max_chunks).map(|_| SoaBinAccum::new(bins)).collect();
+    let mut serial_mem = MemBuffer::new(worker_req);
     let mut total_segments = 0usize;
 
     // Buffer holds `[carry_over_samples | newly_read_samples]` with hard cap `macro_chunk_len`.
@@ -222,65 +253,62 @@ pub fn par_out_of_core_welch<F: Float, S: SampleChunkSource<F>>(
             let n_seg = (valid - overlap) / step;
             let active_slice = &buf[..valid];
 
-            if n_seg <= 1 {
-                let mut mem = MemBuffer::new(total_req);
-                let stack = MemStack::new(&mut mem);
-                let (mut power_buf, rest) = stack.make_with(bins, |_| 0.0_f64);
+            if n_seg <= 1 || n_seg.saturating_mul(nfft) < PAR_SPECTRAL_WORK_THRESHOLD {
+                let stack = MemStack::new(&mut serial_mem);
+                let (mut windowed, rest) = stack.make_with(nfft, |_| F::ZERO);
+                let (mut half_spec, fft_stack) =
+                    rest.make_with(spec_len, |_| Complex::new(F::ZERO, F::ZERO));
+                let acc = &mut chunk_accums[0];
 
-                compute_segment_power(
-                    &active_slice[..seg_len],
-                    win,
-                    welch_opts.detrend,
-                    seg_plan,
-                    rest,
-                    &mut power_buf,
-                )?;
-
-                for (acc, &p) in global_accum.iter_mut().zip(power_buf.iter()) {
-                    acc.add(p);
+                for s in 0..n_seg {
+                    let start = s * step;
+                    accumulate_segment_power_soa(
+                        &active_slice[start..start + seg_len],
+                        win,
+                        welch_opts.detrend,
+                        seg_plan,
+                        &mut windowed,
+                        &mut half_spec,
+                        fft_stack,
+                        &mut acc.sum,
+                        &mut acc.comp,
+                    )?;
                 }
             } else {
-                let n_acc = scheduler.total_lanes().max(1).min(n_seg);
-                let lane_accum: Vec<Mutex<Vec<Accumulator<f64, Neumaier>>>> = (0..n_acc)
-                    .map(|_| Mutex::new((0..bins).map(|_| Accumulator::new()).collect()))
-                    .collect();
+                let active_chunks = max_chunks.min(n_seg);
 
-                scheduler.par_for_each_with_options(
-                    n_seg,
-                    dispatch_opts.clone().with_scratch(total_req),
-                    |s, ctx| {
-                        let start = s * step;
-                        let (mut power_buf, rest) = ctx.stack.make_with(bins, |_| 0.0_f64);
+                scheduler
+                    .dispatch(dispatch_opts.clone())
+                    .scratch(worker_req)
+                    .for_each_chunks_mut(
+                        &mut chunk_accums[..active_chunks],
+                        1,
+                        |chunk_idx, slot, ctx| {
+                            let seg_start = chunk_idx * n_seg / active_chunks;
+                            let seg_end = (chunk_idx + 1) * n_seg / active_chunks;
 
-                        compute_segment_power(
-                            &active_slice[start..start + seg_len],
-                            win,
-                            welch_opts.detrend,
-                            seg_plan,
-                            rest,
-                            &mut power_buf,
-                        )
-                        .expect("validated out-of-core Welch segment parameters");
+                            let (mut windowed, rest) = ctx.stack.make_with(nfft, |_| F::ZERO);
+                            let (mut half_spec, fft_stack) =
+                                rest.make_with(spec_len, |_| Complex::new(F::ZERO, F::ZERO));
+                            let acc = &mut slot[0];
 
-                        let lane = ctx.lane_id % lane_accum.len();
-                        let mut guard = lane_accum[lane]
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-                        for (acc, &p) in guard.iter_mut().zip(power_buf.iter()) {
-                            acc.add(p);
-                        }
-                    },
-                )?;
-
-                for lane_mutex in lane_accum {
-                    let lane_vec = lane_mutex
-                        .into_inner()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    for (dst, src) in global_accum.iter_mut().zip(lane_vec) {
-                        dst.merge(src);
-                    }
-                }
+                            for s in seg_start..seg_end {
+                                let start = s * step;
+                                accumulate_segment_power_soa(
+                                    &active_slice[start..start + seg_len],
+                                    win,
+                                    welch_opts.detrend,
+                                    seg_plan,
+                                    &mut windowed,
+                                    &mut half_spec,
+                                    fft_stack,
+                                    &mut acc.sum,
+                                    &mut acc.comp,
+                                )
+                                .expect("validated out-of-core Welch segment parameters");
+                            }
+                        },
+                    )?;
             }
 
             total_segments += n_seg;
@@ -304,6 +332,8 @@ pub fn par_out_of_core_welch<F: Float, S: SampleChunkSource<F>>(
         .into());
     }
 
+    let merged = merge_soa_bin_accums(&chunk_accums, bins);
+
     let fs = sample_rate_hz.to_f64();
     let norm = match welch_opts.scaling {
         SpectrumScaling::Density => fs * win.power_sum(),
@@ -311,9 +341,9 @@ pub fn par_out_of_core_welch<F: Float, S: SampleChunkSource<F>>(
     };
     let inv_scale = 1.0 / (norm * (total_segments as f64));
 
-    let values: Vec<F> = global_accum
+    let values: Vec<F> = merged
         .into_iter()
-        .map(|acc| F::from_f64(acc.total() * inv_scale))
+        .map(|v| F::from_f64(v * inv_scale))
         .collect();
     let freqs = build_psd_freqs(nfft, sample_rate_hz, welch_opts.sides);
     let df = fs / (nfft as f64);
@@ -361,7 +391,9 @@ pub fn par_stft<F: Float>(
     }
 
     let num_frames = plan.frame_count(signal.len());
-    if num_frames <= 2 {
+    let nfft = plan.nfft();
+
+    if num_frames <= 2 || num_frames.saturating_mul(nfft) < PAR_SPECTRAL_WORK_THRESHOLD {
         return Ok(plan.stft(signal, sample_rate_hz)?);
     }
 
@@ -369,7 +401,6 @@ pub fn par_stft<F: Float>(
     let win_len = opts.window_len;
     let hop = opts.hop_len;
     let pad = if opts.center { win_len / 2 } else { 0 };
-    let nfft = plan.nfft();
     let freq_bins = plan.freq_bins();
     let w = plan.window().as_slice();
     let rfft = plan.rfft();
@@ -384,14 +415,25 @@ pub fn par_stft<F: Float>(
             let start = f * hop;
             let (mut frame_buf, rest) = ctx.stack.make_with(nfft, |_| F::ZERO);
 
-            for i in 0..win_len {
-                let p_idx = start + i;
-                let sample = if p_idx >= pad && (p_idx - pad) < signal.len() {
-                    signal[p_idx - pad]
-                } else {
-                    F::ZERO
-                };
-                frame_buf[i] = sample * w[i];
+            if start >= pad && (start - pad) + win_len <= signal.len() {
+                let sig = &signal[start - pad..start - pad + win_len];
+
+                for (dst, (&s, &wi)) in frame_buf[..win_len]
+                    .iter_mut()
+                    .zip(sig.iter().zip(w.iter()))
+                {
+                    *dst = s * wi;
+                }
+            } else {
+                for i in 0..win_len {
+                    let p_idx = start + i;
+                    let sample = if p_idx >= pad && (p_idx - pad) < signal.len() {
+                        signal[p_idx - pad]
+                    } else {
+                        F::ZERO
+                    };
+                    frame_buf[i] = sample * w[i];
+                }
             }
 
             rfft.forward_with_stack(&frame_buf, out, rest)
@@ -421,20 +463,31 @@ pub fn par_stft<F: Float>(
     })
 }
 
-struct CrossLaneAccum {
-    pxx: Vec<Accumulator<f64, Neumaier>>,
-    pyy: Vec<Accumulator<f64, Neumaier>>,
-    pxy_re: Vec<Accumulator<f64, Neumaier>>,
-    pxy_im: Vec<Accumulator<f64, Neumaier>>,
+/// Lock-free per-worker SoA cross-spectral accumulators.
+struct CrossChunkAccum {
+    pxx_sum: Vec<f64>,
+    pxx_comp: Vec<f64>,
+    pyy_sum: Vec<f64>,
+    pyy_comp: Vec<f64>,
+    pxy_re_sum: Vec<f64>,
+    pxy_re_comp: Vec<f64>,
+    pxy_im_sum: Vec<f64>,
+    pxy_im_comp: Vec<f64>,
 }
 
-impl CrossLaneAccum {
-    fn new(spec_len: usize) -> Self {
+impl CrossChunkAccum {
+    fn new(spec_len: usize, need_auto: bool) -> Self {
+        let auto_len = if need_auto { spec_len } else { 0 };
+
         Self {
-            pxx: (0..spec_len).map(|_| Accumulator::new()).collect(),
-            pyy: (0..spec_len).map(|_| Accumulator::new()).collect(),
-            pxy_re: (0..spec_len).map(|_| Accumulator::new()).collect(),
-            pxy_im: (0..spec_len).map(|_| Accumulator::new()).collect(),
+            pxx_sum: vec![0.0; auto_len],
+            pxx_comp: vec![0.0; auto_len],
+            pyy_sum: vec![0.0; auto_len],
+            pyy_comp: vec![0.0; auto_len],
+            pxy_re_sum: vec![0.0; spec_len],
+            pxy_re_comp: vec![0.0; spec_len],
+            pxy_im_sum: vec![0.0; spec_len],
+            pxy_im_comp: vec![0.0; spec_len],
         }
     }
 }
@@ -446,6 +499,7 @@ fn par_accumulate_cross<F: Float>(
     x: &[F],
     y: &[F],
     sample_rate_hz: F,
+    need_auto: bool,
     dispatch_opts: DispatchOptions,
 ) -> Result<(Vec<f64>, Vec<f64>, Vec<(f64, f64)>, usize), ParallelFftError> {
     check_cancelled(&dispatch_opts)?;
@@ -491,110 +545,181 @@ fn par_accumulate_cross<F: Float>(
         .and(StackReq::new::<F>(nfft))
         .and(rfft.forward_scratch_req());
 
-    let n_acc = scheduler.total_lanes().max(1).min(n_segments.max(1));
-    let lane_accum: Vec<Mutex<CrossLaneAccum>> = (0..n_acc)
-        .map(|_| Mutex::new(CrossLaneAccum::new(spec_len)))
+    let n_chunks = scheduler.total_lanes().max(1).min(n_segments.max(1));
+    let mut chunk_accums: Vec<CrossChunkAccum> = (0..n_chunks)
+        .map(|_| CrossChunkAccum::new(spec_len, need_auto))
         .collect();
 
-    scheduler.par_for_each_with_options(
-        n_segments,
-        dispatch_opts.with_scratch(total_req),
-        |s, ctx| {
-            let start = s * step;
+    scheduler
+        .dispatch(dispatch_opts)
+        .scratch(total_req)
+        .for_each_chunks_mut(&mut chunk_accums, 1, |chunk_idx, slot, ctx| {
+            let seg_start = chunk_idx * n_segments / n_chunks;
+            let seg_end = (chunk_idx + 1) * n_segments / n_chunks;
+
             let (mut sx, rest) = ctx
                 .stack
                 .make_with(spec_len, |_| Complex::new(F::ZERO, F::ZERO));
             let (mut sy, rest) = rest.make_with(spec_len, |_| Complex::new(F::ZERO, F::ZERO));
+            let (mut windowed, fft_stack) = rest.make_with(nfft, |_| F::ZERO);
+            let acc = &mut slot[0];
 
-            transform_real_segment(
-                &x[start..start + n],
-                win,
-                welch_opts.detrend,
-                rfft,
-                rest,
-                &mut sx,
-            )
-            .expect("validated cross-spectral segment parameters");
+            for s in seg_start..seg_end {
+                let start = s * step;
 
-            transform_real_segment(
-                &y[start..start + n],
-                win,
-                welch_opts.detrend,
-                rfft,
-                rest,
-                &mut sy,
-            )
-            .expect("validated cross-spectral segment parameters");
+                transform_real_segment_into(
+                    &x[start..start + n],
+                    win,
+                    welch_opts.detrend,
+                    rfft,
+                    &mut windowed,
+                    fft_stack,
+                    &mut sx,
+                )
+                .expect("validated cross-spectral segment parameters");
 
-            let lane = ctx.lane_id % lane_accum.len();
-            let mut guard = lane_accum[lane]
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                transform_real_segment_into(
+                    &y[start..start + n],
+                    win,
+                    welch_opts.detrend,
+                    rfft,
+                    &mut windowed,
+                    fft_stack,
+                    &mut sy,
+                )
+                .expect("validated cross-spectral segment parameters");
 
-            for k in 0..spec_len {
-                let xr = sx[k].re.to_f64();
-                let xi = sx[k].im.to_f64();
-                let yr = sy[k].re.to_f64();
-                let yi = sy[k].im.to_f64();
-                let factor = if one_sided && !(k == 0 || (even && k == spec_len - 1)) {
-                    2.0
+                if need_auto {
+                    for k in 0..spec_len {
+                        let xr = sx[k].re.to_f64();
+                        let xi = sx[k].im.to_f64();
+                        let yr = sy[k].re.to_f64();
+                        let yi = sy[k].im.to_f64();
+
+                        neumaier_add_nonneg(
+                            &mut acc.pxx_sum[k],
+                            &mut acc.pxx_comp[k],
+                            xr * xr + xi * xi,
+                        );
+                        neumaier_add_nonneg(
+                            &mut acc.pyy_sum[k],
+                            &mut acc.pyy_comp[k],
+                            yr * yr + yi * yi,
+                        );
+                        knuth_two_sum(
+                            &mut acc.pxy_re_sum[k],
+                            &mut acc.pxy_re_comp[k],
+                            xr * yr + xi * yi,
+                        );
+                        knuth_two_sum(
+                            &mut acc.pxy_im_sum[k],
+                            &mut acc.pxy_im_comp[k],
+                            xr * yi - xi * yr,
+                        );
+                    }
                 } else {
-                    1.0
-                };
+                    for k in 0..spec_len {
+                        let xr = sx[k].re.to_f64();
+                        let xi = sx[k].im.to_f64();
+                        let yr = sy[k].re.to_f64();
+                        let yi = sy[k].im.to_f64();
 
-                guard.pxx[k].add(factor * (xr * xr + xi * xi));
-                guard.pyy[k].add(factor * (yr * yr + yi * yi));
-                guard.pxy_re[k].add(factor * (xr * yr + xi * yi));
-                guard.pxy_im[k].add(factor * (xr * yi - xi * yr));
+                        knuth_two_sum(
+                            &mut acc.pxy_re_sum[k],
+                            &mut acc.pxy_re_comp[k],
+                            xr * yr + xi * yi,
+                        );
+                        knuth_two_sum(
+                            &mut acc.pxy_im_sum[k],
+                            &mut acc.pxy_im_comp[k],
+                            xr * yi - xi * yr,
+                        );
+                    }
+                }
             }
-        },
-    )?;
+        })?;
 
-    let mut merged = CrossLaneAccum::new(spec_len);
+    let mut pxx = if need_auto {
+        Vec::with_capacity(bins)
+    } else {
+        Vec::new()
+    };
+    let mut pyy = if need_auto {
+        Vec::with_capacity(bins)
+    } else {
+        Vec::new()
+    };
+    let mut pxy: Vec<(f64, f64)> = Vec::with_capacity(bins);
 
-    for lane_mutex in lane_accum {
-        let lane = lane_mutex
-            .into_inner()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for k in 0..spec_len {
+        let factor = if one_sided && !(k == 0 || (even && k == spec_len - 1)) {
+            2.0
+        } else {
+            1.0
+        };
 
-        for k in 0..spec_len {
-            merged.pxx[k].merge(lane.pxx[k]);
-            merged.pyy[k].merge(lane.pyy[k]);
-            merged.pxy_re[k].merge(lane.pxy_re[k]);
-            merged.pxy_im[k].merge(lane.pxy_im[k]);
+        if need_auto {
+            let mut acc_xx = Accumulator::<f64, Neumaier>::new();
+            let mut acc_yy = Accumulator::<f64, Neumaier>::new();
+
+            for ch in &chunk_accums {
+                acc_xx.add(ch.pxx_sum[k]);
+                acc_xx.add(ch.pxx_comp[k]);
+                acc_yy.add(ch.pyy_sum[k]);
+                acc_yy.add(ch.pyy_comp[k]);
+            }
+
+            pxx.push(factor * acc_xx.total());
+            pyy.push(factor * acc_yy.total());
         }
+
+        let mut acc_re = Accumulator::<f64, Neumaier>::new();
+        let mut acc_im = Accumulator::<f64, Neumaier>::new();
+
+        for ch in &chunk_accums {
+            acc_re.add(ch.pxy_re_sum[k]);
+            acc_re.add(ch.pxy_re_comp[k]);
+            acc_im.add(ch.pxy_im_sum[k]);
+            acc_im.add(ch.pxy_im_comp[k]);
+        }
+
+        pxy.push((factor * acc_re.total(), factor * acc_im.total()));
     }
 
-    let mut pxx: Vec<f64> = Vec::with_capacity(bins);
-    pxx.extend(merged.pxx.into_iter().map(Accumulator::total));
-
-    let mut pyy: Vec<f64> = Vec::with_capacity(bins);
-    pyy.extend(merged.pyy.into_iter().map(Accumulator::total));
-
-    let mut pxy: Vec<(f64, f64)> = Vec::with_capacity(bins);
-    pxy.extend(
-        merged
-            .pxy_re
-            .into_iter()
-            .zip(merged.pxy_im)
-            .map(|(r, i)| (r.total(), i.total())),
-    );
-
     if !one_sided {
-        pxx.resize(bins, 0.0);
-        pyy.resize(bins, 0.0);
+        if need_auto {
+            pxx.resize(bins, 0.0);
+            pyy.resize(bins, 0.0);
+        }
         pxy.resize(bins, (0.0, 0.0));
 
         let mirror_end = nfft.div_ceil(2);
         for k in 1..mirror_end {
             let m = nfft - k;
-            pxx[m] = pxx[k];
-            pyy[m] = pyy[k];
+
+            if need_auto {
+                pxx[m] = pxx[k];
+                pyy[m] = pyy[k];
+            }
+
             pxy[m] = (pxy[k].0, -pxy[k].1);
         }
     }
 
     Ok((pxx, pyy, pxy, n_segments))
+}
+
+#[inline]
+fn should_run_cross_serial<F: Float>(plan: &WelchPlan<F>, x: &[F], y: &[F]) -> bool {
+    let welch_opts = plan.options();
+    let step = welch_opts.segment_len - welch_opts.overlap;
+
+    if x.len() != y.len() || welch_opts.segment_len > x.len() {
+        return false;
+    }
+
+    let n_segments = (x.len() - welch_opts.overlap) / step;
+    n_segments <= 1 || n_segments.saturating_mul(plan.nfft()) < PAR_SPECTRAL_WORK_THRESHOLD
 }
 
 /// Parallel cross-spectral density `P_xy(f) = E[conj(X(f)) * Y(f)]` over [`WorkScheduler`].
@@ -612,20 +737,15 @@ pub fn par_csd<F: Float>(
     sample_rate_hz: F,
     dispatch_opts: DispatchOptions,
 ) -> Result<CsdReport<F>, ParallelFftError> {
-    let welch_opts = plan.options();
-    let step = welch_opts.segment_len - welch_opts.overlap;
-
-    if x.len() == y.len()
-        && welch_opts.segment_len <= x.len()
-        && (x.len() - welch_opts.overlap) / step <= 1
-    {
+    if should_run_cross_serial(plan, x, y) {
         check_cancelled(&dispatch_opts)?;
         return Ok(plan.csd(x, y, sample_rate_hz)?);
     }
 
     let (_, _, pxy, n_segments) =
-        par_accumulate_cross(scheduler, plan, x, y, sample_rate_hz, dispatch_opts)?;
+        par_accumulate_cross(scheduler, plan, x, y, sample_rate_hz, false, dispatch_opts)?;
 
+    let welch_opts = plan.options();
     let fs = sample_rate_hz.to_f64();
     let win = plan.window();
     let norm = match welch_opts.scaling {
@@ -667,19 +787,13 @@ pub fn par_coherence<F: Float>(
     sample_rate_hz: F,
     dispatch_opts: DispatchOptions,
 ) -> Result<CoherenceReport<F>, ParallelFftError> {
-    let welch_opts = plan.options();
-    let step = welch_opts.segment_len - welch_opts.overlap;
-
-    if x.len() == y.len()
-        && welch_opts.segment_len <= x.len()
-        && (x.len() - welch_opts.overlap) / step <= 1
-    {
+    if should_run_cross_serial(plan, x, y) {
         check_cancelled(&dispatch_opts)?;
         return Ok(plan.coherence(x, y, sample_rate_hz)?);
     }
 
     let (pxx, pyy, pxy, n_segments) =
-        par_accumulate_cross(scheduler, plan, x, y, sample_rate_hz, dispatch_opts)?;
+        par_accumulate_cross(scheduler, plan, x, y, sample_rate_hz, true, dispatch_opts)?;
 
     let values: Vec<F> = pxx
         .iter()
@@ -695,7 +809,7 @@ pub fn par_coherence<F: Float>(
         })
         .collect();
 
-    let freqs = build_psd_freqs(plan.nfft(), sample_rate_hz, welch_opts.sides);
+    let freqs = build_psd_freqs(plan.nfft(), sample_rate_hz, plan.options().sides);
     let df = sample_rate_hz.to_f64() / (plan.nfft() as f64);
 
     Ok(CoherenceReport {
@@ -722,19 +836,13 @@ pub fn par_tfestimate<F: Float>(
     sample_rate_hz: F,
     dispatch_opts: DispatchOptions,
 ) -> Result<TransferFunctionReport<F>, ParallelFftError> {
-    let welch_opts = plan.options();
-    let step = welch_opts.segment_len - welch_opts.overlap;
-
-    if x.len() == y.len()
-        && welch_opts.segment_len <= x.len()
-        && (x.len() - welch_opts.overlap) / step <= 1
-    {
+    if should_run_cross_serial(plan, x, y) {
         check_cancelled(&dispatch_opts)?;
         return Ok(plan.tfestimate(x, y, sample_rate_hz)?);
     }
 
     let (pxx, pyy, pxy, n_segments) =
-        par_accumulate_cross(scheduler, plan, x, y, sample_rate_hz, dispatch_opts)?;
+        par_accumulate_cross(scheduler, plan, x, y, sample_rate_hz, true, dispatch_opts)?;
 
     let mut response = Vec::with_capacity(pxx.len());
     let mut coh = Vec::with_capacity(pxx.len());
@@ -754,7 +862,7 @@ pub fn par_tfestimate<F: Float>(
         }
     }
 
-    let freqs = build_psd_freqs(plan.nfft(), sample_rate_hz, welch_opts.sides);
+    let freqs = build_psd_freqs(plan.nfft(), sample_rate_hz, plan.options().sides);
     let df = sample_rate_hz.to_f64() / (plan.nfft() as f64);
 
     Ok(TransferFunctionReport {
@@ -767,10 +875,7 @@ pub fn par_tfestimate<F: Float>(
 }
 
 /// Parallel batched inverse real torus synthesis (`batch * num_tones -> batch * num_samples`)
-/// for a 1-tone or 2-tone [`RealTorusPlan`].
-///
-/// Designed for Harmonic Balance residual and matrix-free Jacobian matvecs transforming
-/// multiple nonlinear-active circuit nodes simultaneously across worker threads.
+/// for a 1-tone or 2-tone [`RealTorusPlan`], reusing caller-owned `stack` scratch on the serial path.
 ///
 /// # Errors
 ///
@@ -778,11 +883,12 @@ pub fn par_tfestimate<F: Float>(
 /// the expected output length overflows `usize`, or `out_samples.len()` does not match
 /// `batch * plan.num_samples()`; [`ParallelFftError::Spectral`] if an underlying torus
 /// transform fails; or [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
-pub fn par_torus_ifft_batch<F: Float>(
+pub fn par_torus_ifft_batch_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RealTorusPlan<F>,
     specs: &[Complex<F>],
     out_samples: &mut [F],
+    stack: &mut MemStack,
     dispatch_opts: DispatchOptions,
 ) -> Result<(), ParallelFftError> {
     check_cancelled(&dispatch_opts)?;
@@ -815,10 +921,77 @@ pub fn par_torus_ifft_batch<F: Float>(
         return Ok(());
     }
 
-    let req = plan.scratch_req();
     if batch == 1 || expected_out < PAR_1D_SERIAL_THRESHOLD {
-        let mut mem = MemBuffer::new(req);
-        let stack = MemStack::new(&mut mem);
+        for (spec, out) in specs
+            .chunks_exact(num_tones)
+            .zip(out_samples.chunks_exact_mut(num_samples))
+        {
+            plan.ifft_real_with_stack(spec, out, stack)?;
+        }
+
+        return Ok(());
+    }
+
+    scheduler
+        .dispatch(dispatch_opts)
+        .scratch(plan.scratch_req())
+        .for_each_chunks_mut(out_samples, num_samples, |b, out_slice, ctx| {
+            let spec = &specs[b * num_tones..(b + 1) * num_tones];
+            plan.ifft_real_with_stack(spec, out_slice, ctx.stack)
+                .expect("validated torus batch dimensions and scheduler scratch");
+        })?;
+
+    Ok(())
+}
+
+/// Parallel batched inverse real torus synthesis reusing `workspace` on the serial path.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `specs.len()` is not a multiple of `plan.num_tones()`,
+/// the expected output length overflows `usize`, or `out_samples.len()` does not match
+/// `batch * plan.num_samples()`; [`ParallelFftError::Spectral`] if an underlying torus
+/// transform fails; or [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
+pub fn par_torus_ifft_batch_with<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &RealTorusPlan<F>,
+    specs: &[Complex<F>],
+    out_samples: &mut [F],
+    workspace: &mut FftWorkspace,
+    dispatch_opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    check_cancelled(&dispatch_opts)?;
+
+    let num_tones = plan.num_tones();
+    let num_samples = plan.num_samples();
+
+    if !specs.len().is_multiple_of(num_tones) {
+        return Err(FftError::BatchLengthMismatch {
+            stride: num_tones,
+            actual: specs.len(),
+        }
+        .into());
+    }
+
+    let batch = specs.len() / num_tones;
+    let expected_out = batch
+        .checked_mul(num_samples)
+        .ok_or(FftError::SizeOverflow)?;
+
+    if out_samples.len() != expected_out {
+        return Err(FftError::LengthMismatch {
+            expected: expected_out,
+            actual: out_samples.len(),
+        }
+        .into());
+    }
+
+    if batch == 0 {
+        return Ok(());
+    }
+
+    if batch == 1 || expected_out < PAR_1D_SERIAL_THRESHOLD {
+        let stack = workspace.stack_for(plan.scratch_req());
 
         for (spec, out) in specs
             .chunks_exact(num_tones)
@@ -832,10 +1005,170 @@ pub fn par_torus_ifft_batch<F: Float>(
 
     scheduler
         .dispatch(dispatch_opts)
-        .scratch(req)
+        .scratch(plan.scratch_req())
         .for_each_chunks_mut(out_samples, num_samples, |b, out_slice, ctx| {
             let spec = &specs[b * num_tones..(b + 1) * num_tones];
             plan.ifft_real_with_stack(spec, out_slice, ctx.stack)
+                .expect("validated torus batch dimensions and scheduler scratch");
+        })?;
+
+    Ok(())
+}
+
+/// Parallel batched inverse real torus synthesis (`batch * num_tones -> batch * num_samples`)
+/// for a 1-tone or 2-tone [`RealTorusPlan`].
+///
+/// Designed for Harmonic Balance residual and matrix-free Jacobian matvecs transforming
+/// multiple nonlinear-active circuit nodes simultaneously across worker threads.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `specs.len()` is not a multiple of `plan.num_tones()`,
+/// the expected output length overflows `usize`, or `out_samples.len()` does not match
+/// `batch * plan.num_samples()`; [`ParallelFftError::Spectral`] if an underlying torus
+/// transform fails; or [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
+pub fn par_torus_ifft_batch<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &RealTorusPlan<F>,
+    specs: &[Complex<F>],
+    out_samples: &mut [F],
+    dispatch_opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    let mut ws = FftWorkspace::new();
+    par_torus_ifft_batch_with(scheduler, plan, specs, out_samples, &mut ws, dispatch_opts)
+}
+
+/// Parallel batched forward real torus analysis (`batch * num_samples -> batch * num_tones`)
+/// for a 1-tone or 2-tone [`RealTorusPlan`], reusing caller-owned `stack` scratch on the serial path.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `samples.len()` is not a multiple of
+/// `plan.num_samples()`, the expected output length overflows `usize`, or `out_specs.len()`
+/// does not match `batch * plan.num_tones()`; [`ParallelFftError::Spectral`] if an underlying
+/// torus transform fails; or [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
+pub fn par_torus_fft_batch_with_stack<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &RealTorusPlan<F>,
+    samples: &[F],
+    out_specs: &mut [Complex<F>],
+    stack: &mut MemStack,
+    dispatch_opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    check_cancelled(&dispatch_opts)?;
+
+    let num_tones = plan.num_tones();
+    let num_samples = plan.num_samples();
+
+    if !samples.len().is_multiple_of(num_samples) {
+        return Err(FftError::BatchLengthMismatch {
+            stride: num_samples,
+            actual: samples.len(),
+        }
+        .into());
+    }
+
+    let batch = samples.len() / num_samples;
+    let expected_out = batch.checked_mul(num_tones).ok_or(FftError::SizeOverflow)?;
+
+    if out_specs.len() != expected_out {
+        return Err(FftError::LengthMismatch {
+            expected: expected_out,
+            actual: out_specs.len(),
+        }
+        .into());
+    }
+
+    if batch == 0 {
+        return Ok(());
+    }
+
+    if batch == 1 || samples.len() < PAR_1D_SERIAL_THRESHOLD {
+        for (samp, spec) in samples
+            .chunks_exact(num_samples)
+            .zip(out_specs.chunks_exact_mut(num_tones))
+        {
+            plan.fft_real_with_stack(samp, spec, stack)?;
+        }
+
+        return Ok(());
+    }
+
+    scheduler
+        .dispatch(dispatch_opts)
+        .scratch(plan.scratch_req())
+        .for_each_chunks_mut(out_specs, num_tones, |b, spec_slice, ctx| {
+            let samp = &samples[b * num_samples..(b + 1) * num_samples];
+            plan.fft_real_with_stack(samp, spec_slice, ctx.stack)
+                .expect("validated torus batch dimensions and scheduler scratch");
+        })?;
+
+    Ok(())
+}
+
+/// Parallel batched forward real torus analysis reusing `workspace` on the serial path.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `samples.len()` is not a multiple of
+/// `plan.num_samples()`, the expected output length overflows `usize`, or `out_specs.len()`
+/// does not match `batch * plan.num_tones()`; [`ParallelFftError::Spectral`] if an underlying
+/// torus transform fails; or [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
+pub fn par_torus_fft_batch_with<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &RealTorusPlan<F>,
+    samples: &[F],
+    out_specs: &mut [Complex<F>],
+    workspace: &mut FftWorkspace,
+    dispatch_opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    check_cancelled(&dispatch_opts)?;
+
+    let num_tones = plan.num_tones();
+    let num_samples = plan.num_samples();
+
+    if !samples.len().is_multiple_of(num_samples) {
+        return Err(FftError::BatchLengthMismatch {
+            stride: num_samples,
+            actual: samples.len(),
+        }
+        .into());
+    }
+
+    let batch = samples.len() / num_samples;
+    let expected_out = batch.checked_mul(num_tones).ok_or(FftError::SizeOverflow)?;
+
+    if out_specs.len() != expected_out {
+        return Err(FftError::LengthMismatch {
+            expected: expected_out,
+            actual: out_specs.len(),
+        }
+        .into());
+    }
+
+    if batch == 0 {
+        return Ok(());
+    }
+
+    if batch == 1 || samples.len() < PAR_1D_SERIAL_THRESHOLD {
+        let stack = workspace.stack_for(plan.scratch_req());
+
+        for (samp, spec) in samples
+            .chunks_exact(num_samples)
+            .zip(out_specs.chunks_exact_mut(num_tones))
+        {
+            plan.fft_real_with_stack(samp, spec, stack)?;
+        }
+
+        return Ok(());
+    }
+
+    scheduler
+        .dispatch(dispatch_opts)
+        .scratch(plan.scratch_req())
+        .for_each_chunks_mut(out_specs, num_tones, |b, spec_slice, ctx| {
+            let samp = &samples[b * num_samples..(b + 1) * num_samples];
+            plan.fft_real_with_stack(samp, spec_slice, ctx.stack)
                 .expect("validated torus batch dimensions and scheduler scratch");
         })?;
 
@@ -858,63 +1191,11 @@ pub fn par_torus_fft_batch<F: Float>(
     out_specs: &mut [Complex<F>],
     dispatch_opts: DispatchOptions,
 ) -> Result<(), ParallelFftError> {
-    check_cancelled(&dispatch_opts)?;
-
-    let num_tones = plan.num_tones();
-    let num_samples = plan.num_samples();
-
-    if !samples.len().is_multiple_of(num_samples) {
-        return Err(FftError::BatchLengthMismatch {
-            stride: num_samples,
-            actual: samples.len(),
-        }
-        .into());
-    }
-
-    let batch = samples.len() / num_samples;
-    let expected_out = batch.checked_mul(num_tones).ok_or(FftError::SizeOverflow)?;
-
-    if out_specs.len() != expected_out {
-        return Err(FftError::LengthMismatch {
-            expected: expected_out,
-            actual: out_specs.len(),
-        }
-        .into());
-    }
-
-    if batch == 0 {
-        return Ok(());
-    }
-
-    let req = plan.scratch_req();
-    if batch == 1 || samples.len() < PAR_1D_SERIAL_THRESHOLD {
-        let mut mem = MemBuffer::new(req);
-        let stack = MemStack::new(&mut mem);
-
-        for (samp, spec) in samples
-            .chunks_exact(num_samples)
-            .zip(out_specs.chunks_exact_mut(num_tones))
-        {
-            plan.fft_real_with_stack(samp, spec, stack)?;
-        }
-
-        return Ok(());
-    }
-
-    scheduler
-        .dispatch(dispatch_opts)
-        .scratch(req)
-        .for_each_chunks_mut(out_specs, num_tones, |b, spec_slice, ctx| {
-            let samp = &samples[b * num_samples..(b + 1) * num_samples];
-            plan.fft_real_with_stack(samp, spec_slice, ctx.stack)
-                .expect("validated torus batch dimensions and scheduler scratch");
-        })?;
-
-    Ok(())
+    let mut ws = FftWorkspace::new();
+    par_torus_fft_batch_with(scheduler, plan, samples, out_specs, &mut ws, dispatch_opts)
 }
 
-/// Parallel batched inverse N-dimensional real torus synthesis
-/// (`batch * num_tones -> batch * num_samples`) for an arbitrary-tone [`RealTorusPlanNd`].
+/// Parallel batched inverse N-dimensional real torus synthesis reusing caller-owned `stack` scratch.
 ///
 /// # Errors
 ///
@@ -922,11 +1203,12 @@ pub fn par_torus_fft_batch<F: Float>(
 /// the expected output length overflows `usize`, or `out_samples.len()` does not match
 /// `batch * plan.num_samples()`; [`ParallelFftError::Spectral`] if an underlying torus
 /// transform fails; or [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
-pub fn par_torus_nd_ifft_batch<F: Float>(
+pub fn par_torus_nd_ifft_batch_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RealTorusPlanNd<F>,
     specs: &[Complex<F>],
     out_samples: &mut [F],
+    stack: &mut MemStack,
     dispatch_opts: DispatchOptions,
 ) -> Result<(), ParallelFftError> {
     check_cancelled(&dispatch_opts)?;
@@ -959,10 +1241,77 @@ pub fn par_torus_nd_ifft_batch<F: Float>(
         return Ok(());
     }
 
-    let req = plan.scratch_req();
     if batch == 1 || expected_out < PAR_1D_SERIAL_THRESHOLD {
-        let mut mem = MemBuffer::new(req);
-        let stack = MemStack::new(&mut mem);
+        for (spec, out) in specs
+            .chunks_exact(num_tones)
+            .zip(out_samples.chunks_exact_mut(num_samples))
+        {
+            plan.ifft_real_with_stack(spec, out, stack)?;
+        }
+
+        return Ok(());
+    }
+
+    scheduler
+        .dispatch(dispatch_opts)
+        .scratch(plan.scratch_req())
+        .for_each_chunks_mut(out_samples, num_samples, |b, out_slice, ctx| {
+            let spec = &specs[b * num_tones..(b + 1) * num_tones];
+            plan.ifft_real_with_stack(spec, out_slice, ctx.stack)
+                .expect("validated ND torus batch dimensions and scheduler scratch");
+        })?;
+
+    Ok(())
+}
+
+/// Parallel batched inverse N-dimensional real torus synthesis reusing `workspace`.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `specs.len()` is not a multiple of `plan.num_tones()`,
+/// the expected output length overflows `usize`, or `out_samples.len()` does not match
+/// `batch * plan.num_samples()`; [`ParallelFftError::Spectral`] if an underlying torus
+/// transform fails; or [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
+pub fn par_torus_nd_ifft_batch_with<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &RealTorusPlanNd<F>,
+    specs: &[Complex<F>],
+    out_samples: &mut [F],
+    workspace: &mut FftWorkspace,
+    dispatch_opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    check_cancelled(&dispatch_opts)?;
+
+    let num_tones = plan.num_tones();
+    let num_samples = plan.num_samples();
+
+    if !specs.len().is_multiple_of(num_tones) {
+        return Err(FftError::BatchLengthMismatch {
+            stride: num_tones,
+            actual: specs.len(),
+        }
+        .into());
+    }
+
+    let batch = specs.len() / num_tones;
+    let expected_out = batch
+        .checked_mul(num_samples)
+        .ok_or(FftError::SizeOverflow)?;
+
+    if out_samples.len() != expected_out {
+        return Err(FftError::LengthMismatch {
+            expected: expected_out,
+            actual: out_samples.len(),
+        }
+        .into());
+    }
+
+    if batch == 0 {
+        return Ok(());
+    }
+
+    if batch == 1 || expected_out < PAR_1D_SERIAL_THRESHOLD {
+        let stack = workspace.stack_for(plan.scratch_req());
 
         for (spec, out) in specs
             .chunks_exact(num_tones)
@@ -976,7 +1325,7 @@ pub fn par_torus_nd_ifft_batch<F: Float>(
 
     scheduler
         .dispatch(dispatch_opts)
-        .scratch(req)
+        .scratch(plan.scratch_req())
         .for_each_chunks_mut(out_samples, num_samples, |b, out_slice, ctx| {
             let spec = &specs[b * num_tones..(b + 1) * num_tones];
             plan.ifft_real_with_stack(spec, out_slice, ctx.stack)
@@ -986,8 +1335,27 @@ pub fn par_torus_nd_ifft_batch<F: Float>(
     Ok(())
 }
 
-/// Parallel batched forward N-dimensional real torus analysis
-/// (`batch * num_samples -> batch * num_tones`) for an arbitrary-tone [`RealTorusPlanNd`].
+/// Parallel batched inverse N-dimensional real torus synthesis
+/// (`batch * num_tones -> batch * num_samples`) for an arbitrary-tone [`RealTorusPlanNd`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `specs.len()` is not a multiple of `plan.num_tones()`,
+/// the expected output length overflows `usize`, or `out_samples.len()` does not match
+/// `batch * plan.num_samples()`; [`ParallelFftError::Spectral`] if an underlying torus
+/// transform fails; or [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
+pub fn par_torus_nd_ifft_batch<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &RealTorusPlanNd<F>,
+    specs: &[Complex<F>],
+    out_samples: &mut [F],
+    dispatch_opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    let mut ws = FftWorkspace::new();
+    par_torus_nd_ifft_batch_with(scheduler, plan, specs, out_samples, &mut ws, dispatch_opts)
+}
+
+/// Parallel batched forward N-dimensional real torus analysis reusing caller-owned `stack` scratch.
 ///
 /// # Errors
 ///
@@ -995,11 +1363,12 @@ pub fn par_torus_nd_ifft_batch<F: Float>(
 /// `plan.num_samples()`, the expected output length overflows `usize`, or `out_specs.len()`
 /// does not match `batch * plan.num_tones()`; [`ParallelFftError::Spectral`] if an underlying
 /// torus transform fails; or [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
-pub fn par_torus_nd_fft_batch<F: Float>(
+pub fn par_torus_nd_fft_batch_with_stack<F: Float>(
     scheduler: &WorkScheduler,
     plan: &RealTorusPlanNd<F>,
     samples: &[F],
     out_specs: &mut [Complex<F>],
+    stack: &mut MemStack,
     dispatch_opts: DispatchOptions,
 ) -> Result<(), ParallelFftError> {
     check_cancelled(&dispatch_opts)?;
@@ -1030,10 +1399,75 @@ pub fn par_torus_nd_fft_batch<F: Float>(
         return Ok(());
     }
 
-    let req = plan.scratch_req();
     if batch == 1 || samples.len() < PAR_1D_SERIAL_THRESHOLD {
-        let mut mem = MemBuffer::new(req);
-        let stack = MemStack::new(&mut mem);
+        for (samp, spec) in samples
+            .chunks_exact(num_samples)
+            .zip(out_specs.chunks_exact_mut(num_tones))
+        {
+            plan.fft_real_with_stack(samp, spec, stack)?;
+        }
+
+        return Ok(());
+    }
+
+    scheduler
+        .dispatch(dispatch_opts)
+        .scratch(plan.scratch_req())
+        .for_each_chunks_mut(out_specs, num_tones, |b, spec_slice, ctx| {
+            let samp = &samples[b * num_samples..(b + 1) * num_samples];
+            plan.fft_real_with_stack(samp, spec_slice, ctx.stack)
+                .expect("validated ND torus batch dimensions and scheduler scratch");
+        })?;
+
+    Ok(())
+}
+
+/// Parallel batched forward N-dimensional real torus analysis reusing `workspace`.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `samples.len()` is not a multiple of
+/// `plan.num_samples()`, the expected output length overflows `usize`, or `out_specs.len()`
+/// does not match `batch * plan.num_tones()`; [`ParallelFftError::Spectral`] if an underlying
+/// torus transform fails; or [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
+pub fn par_torus_nd_fft_batch_with<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &RealTorusPlanNd<F>,
+    samples: &[F],
+    out_specs: &mut [Complex<F>],
+    workspace: &mut FftWorkspace,
+    dispatch_opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    check_cancelled(&dispatch_opts)?;
+
+    let num_tones = plan.num_tones();
+    let num_samples = plan.num_samples();
+
+    if !samples.len().is_multiple_of(num_samples) {
+        return Err(FftError::BatchLengthMismatch {
+            stride: num_samples,
+            actual: samples.len(),
+        }
+        .into());
+    }
+
+    let batch = samples.len() / num_samples;
+    let expected_out = batch.checked_mul(num_tones).ok_or(FftError::SizeOverflow)?;
+
+    if out_specs.len() != expected_out {
+        return Err(FftError::LengthMismatch {
+            expected: expected_out,
+            actual: out_specs.len(),
+        }
+        .into());
+    }
+
+    if batch == 0 {
+        return Ok(());
+    }
+
+    if batch == 1 || samples.len() < PAR_1D_SERIAL_THRESHOLD {
+        let stack = workspace.stack_for(plan.scratch_req());
 
         for (samp, spec) in samples
             .chunks_exact(num_samples)
@@ -1047,7 +1481,7 @@ pub fn par_torus_nd_fft_batch<F: Float>(
 
     scheduler
         .dispatch(dispatch_opts)
-        .scratch(req)
+        .scratch(plan.scratch_req())
         .for_each_chunks_mut(out_specs, num_tones, |b, spec_slice, ctx| {
             let samp = &samples[b * num_samples..(b + 1) * num_samples];
             plan.fft_real_with_stack(samp, spec_slice, ctx.stack)
@@ -1055,6 +1489,26 @@ pub fn par_torus_nd_fft_batch<F: Float>(
         })?;
 
     Ok(())
+}
+
+/// Parallel batched forward N-dimensional real torus analysis
+/// (`batch * num_samples -> batch * num_tones`) for an arbitrary-tone [`RealTorusPlanNd`].
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Fft`] if `samples.len()` is not a multiple of
+/// `plan.num_samples()`, the expected output length overflows `usize`, or `out_specs.len()`
+/// does not match `batch * plan.num_tones()`; [`ParallelFftError::Spectral`] if an underlying
+/// torus transform fails; or [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
+pub fn par_torus_nd_fft_batch<F: Float>(
+    scheduler: &WorkScheduler,
+    plan: &RealTorusPlanNd<F>,
+    samples: &[F],
+    out_specs: &mut [Complex<F>],
+    dispatch_opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    let mut ws = FftWorkspace::new();
+    par_torus_nd_fft_batch_with(scheduler, plan, samples, out_specs, &mut ws, dispatch_opts)
 }
 
 #[inline]

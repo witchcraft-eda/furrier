@@ -20,8 +20,13 @@ pub use cauldrun_scheduler::{
 };
 
 pub use batch::{
-    par_czt_batch, par_czt_real_batch, par_dct_batch, par_dst_batch, par_fft_batch,
-    par_ifft_normalized_batch, par_irfft_batch, par_rfft_batch,
+    par_czt_batch, par_czt_batch_with, par_czt_batch_with_stack, par_czt_real_batch,
+    par_czt_real_batch_with, par_czt_real_batch_with_stack, par_dct_batch, par_dct_batch_with,
+    par_dct_batch_with_stack, par_dst_batch, par_dst_batch_with, par_dst_batch_with_stack,
+    par_fft_batch, par_fft_batch_with, par_fft_batch_with_stack, par_ifft_normalized_batch,
+    par_ifft_normalized_batch_with, par_ifft_normalized_batch_with_stack, par_irfft_batch,
+    par_irfft_batch_with, par_irfft_batch_with_stack, par_rfft_batch, par_rfft_batch_with,
+    par_rfft_batch_with_stack,
 };
 pub use executor::FftExecutor;
 pub use fft1d::{
@@ -58,7 +63,10 @@ pub use nufft::{
 #[cfg(feature = "spectral")]
 pub use spectral::{
     par_coherence, par_convolve_fft_2d, par_csd, par_out_of_core_welch, par_stft, par_tfestimate,
-    par_torus_fft_batch, par_torus_ifft_batch, par_torus_nd_fft_batch, par_torus_nd_ifft_batch,
+    par_torus_fft_batch, par_torus_fft_batch_with, par_torus_fft_batch_with_stack,
+    par_torus_ifft_batch, par_torus_ifft_batch_with, par_torus_ifft_batch_with_stack,
+    par_torus_nd_fft_batch, par_torus_nd_fft_batch_with, par_torus_nd_fft_batch_with_stack,
+    par_torus_nd_ifft_batch, par_torus_nd_ifft_batch_with, par_torus_nd_ifft_batch_with_stack,
     par_welch,
 };
 
@@ -70,7 +78,7 @@ pub(crate) const PAR_1D_SERIAL_THRESHOLD: usize = 2048;
 
 /// Minimum 2D/3D grid element count to dispatch across worker threads.
 /// Smaller grids execute serially with zero thread wake-up overhead.
-pub(crate) const PAR_2D_SERIAL_THRESHOLD: usize = 4096;
+pub(crate) const PAR_2D_SERIAL_THRESHOLD: usize = 16_384;
 
 #[inline]
 pub(crate) fn check_cancelled(opts: &DispatchOptions) -> Result<(), ParallelFftError> {

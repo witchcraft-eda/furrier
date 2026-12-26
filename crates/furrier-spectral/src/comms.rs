@@ -189,15 +189,45 @@ impl Modulation {
         ))
     }
 
-    /// Hard-decision slice a received symbol to its nearest constellation point and demodulated
-    /// bits.
-    pub fn slice_symbol<F: Float>(self, sym: Complex<F>) -> (Complex<F>, Vec<u8>) {
+    /// Hard-decision slice a received symbol to its nearest constellation point without heap
+    /// allocation.
+    #[inline]
+    pub fn slice_symbol_hard<F: Float>(self, sym: Complex<F>) -> Complex<F> {
+        let sr = sym.re.to_f64();
+        let si = sym.im.to_f64();
+
+        if self == Self::Bpsk {
+            let dec = if sr >= 0.0 { 1.0 } else { -1.0 };
+            return Complex::new(F::from_f64(dec), F::ZERO);
+        }
+
+        let l = self.pam_order() as isize;
+        let scale = self.norm_scale();
+        let inv_scale = 1.0 / scale;
+
+        let idx_i = quantize_pam(sr * inv_scale, l);
+        let idx_q = quantize_pam(si * inv_scale, l);
+        let level_i = (2 * (idx_i as isize) - (l - 1)) as f64;
+        let level_q = (2 * (idx_q as isize) - (l - 1)) as f64;
+
+        Complex::new(F::from_f64(level_i * scale), F::from_f64(level_q * scale))
+    }
+
+    /// Hard-decision slice a received symbol to its nearest constellation point and append its
+    /// demodulated bits into `out_bits` with zero per-symbol heap allocation.
+    #[inline]
+    pub fn slice_symbol_into<F: Float>(
+        self,
+        sym: Complex<F>,
+        out_bits: &mut Vec<u8>,
+    ) -> Complex<F> {
         let sr = sym.re.to_f64();
         let si = sym.im.to_f64();
 
         if self == Self::Bpsk {
             let (dec, bit) = if sr >= 0.0 { (1.0, 1_u8) } else { (-1.0, 0_u8) };
-            return (Complex::new(F::from_f64(dec), F::ZERO), vec![bit]);
+            out_bits.push(bit);
+            return Complex::new(F::from_f64(dec), F::ZERO);
         }
 
         let half = self.bits_per_symbol() / 2;
@@ -212,14 +242,18 @@ impl Modulation {
 
         let gray_i = binary_to_gray(idx_i);
         let gray_q = binary_to_gray(idx_q);
-        let mut bits = Vec::with_capacity(self.bits_per_symbol());
-        push_bits_msb(&mut bits, gray_i, half);
-        push_bits_msb(&mut bits, gray_q, half);
+        push_bits_msb(out_bits, gray_i, half);
+        push_bits_msb(out_bits, gray_q, half);
 
-        (
-            Complex::new(F::from_f64(level_i * scale), F::from_f64(level_q * scale)),
-            bits,
-        )
+        Complex::new(F::from_f64(level_i * scale), F::from_f64(level_q * scale))
+    }
+
+    /// Hard-decision slice a received symbol to its nearest constellation point and demodulated
+    /// bits.
+    pub fn slice_symbol<F: Float>(self, sym: Complex<F>) -> (Complex<F>, Vec<u8>) {
+        let mut bits = Vec::with_capacity(self.bits_per_symbol());
+        let dec = self.slice_symbol_into(sym, &mut bits);
+        (dec, bits)
     }
 
     /// Map a bit vector (length divisible by `self.bits_per_symbol()`) into unit-power symbols.
@@ -636,16 +670,26 @@ fn sinc_interp_complex(samples: &[Complex<f64>], t: f64) -> Complex<f64> {
     let mut w_sum = 0.0_f64;
     let span = HALF_TAPS as f64;
 
-    for k in (1 - HALF_TAPS)..=HALF_TAPS {
+    // `sin(pi * (mu - k)) = (-1)^k * sin(pi * mu)` and `cos(pi * (mu - k) / span)` advances via
+    // a single phasor recurrence (2 trig calls total instead of 72 per interpolated symbol).
+    let sin_pi_mu = (PI * mu).sin();
+    let k_start = 1 - HALF_TAPS;
+    let mut sign = if (k_start & 1) == 0 { 1.0 } else { -1.0 };
+    let arg0 = PI * (mu - (k_start as f64)) / span;
+    let (mut s_arg, mut c_arg) = arg0.sin_cos();
+    let step = -PI / span;
+    let (s_step, c_step) = step.sin_cos();
+
+    for k in k_start..=HALF_TAPS {
         let x = mu - (k as f64);
         let pi_x = PI * x;
         let sinc = if pi_x.abs() < 1e-12 {
             1.0
         } else {
-            pi_x.sin() / pi_x
+            (sign * sin_pi_mu) / pi_x
         };
-        let arg = PI * x / span;
-        let win = 0.42 + 0.5 * arg.cos() + 0.08 * (2.0 * arg).cos();
+        let cos_2arg = 2.0 * c_arg * c_arg - 1.0;
+        let win = 0.42 + 0.5 * c_arg + 0.08 * cos_2arg;
         let w = sinc * win;
         let idx = (center + k).clamp(0, (n - 1) as isize) as usize;
         let s = samples[idx];
@@ -653,6 +697,12 @@ fn sinc_interp_complex(samples: &[Complex<f64>], t: f64) -> Complex<f64> {
         re += w * s.re;
         im += w * s.im;
         w_sum += w;
+
+        sign = -sign;
+        let next_c = c_arg * c_step - s_arg * s_step;
+        let next_s = s_arg * c_step + c_arg * s_step;
+        c_arg = next_c;
+        s_arg = next_s;
     }
 
     let inv = if w_sum.abs() > 1e-12 {
@@ -830,7 +880,7 @@ pub fn costas_carrier_recovery<F: Float>(
         let rot = Complex::new(sr * cos_p + si * sin_p, -sr * sin_p + si * cos_p);
         out.push(Complex::new(F::from_f64(rot.re), F::from_f64(rot.im)));
 
-        let (dec, _) = modulation.slice_symbol(Complex::new(rot.re, rot.im));
+        let dec = modulation.slice_symbol_hard(Complex::new(rot.re, rot.im));
         let dec_pow = dec.norm_sqr().max(1e-12);
         // Decision-directed phase error Im(rot * conj(dec)) / |dec|^2.
         let err = (rot.im * dec.re - rot.re * dec.im) / dec_pow;
@@ -1052,9 +1102,8 @@ pub fn demodulate_qam_packet<F: Float>(
         Vec::with_capacity(num_payload_symbols * cfg.modulation.bits_per_symbol());
 
     for &sym in &equalized_symbols {
-        let (dec, bits) = cfg.modulation.slice_symbol(sym);
+        let dec = cfg.modulation.slice_symbol_into(sym, &mut demodulated_bits);
         decided_symbols.push(dec);
-        demodulated_bits.extend_from_slice(&bits);
     }
 
     let evm_ref = reference_symbols.unwrap_or(&decided_symbols);
@@ -1564,11 +1613,12 @@ pub fn demodulate_ofdm_packet<F: Float>(
                 F::from_f64(eq.re * cpe_c + eq.im * cpe_s),
                 F::from_f64(-eq.re * cpe_s + eq.im * cpe_c),
             );
-            let (dec, bits) = cfg.modulation.slice_symbol(corr_sym);
+            let dec = cfg
+                .modulation
+                .slice_symbol_into(corr_sym, &mut demodulated_bits);
 
             equalized_symbols.push(corr_sym);
             decided_symbols.push(dec);
-            demodulated_bits.extend_from_slice(&bits);
         }
     }
 

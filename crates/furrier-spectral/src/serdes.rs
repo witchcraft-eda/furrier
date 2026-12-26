@@ -373,6 +373,7 @@ pub struct SerdesEyeAccumulator {
     v_max: f64,
     dt: f64,
     nominal_ui: f64,
+    cached_inv_ui: f64,
     sample_index: u64,
     prev_sample: Option<f64>,
     // Unwrapped crossing state
@@ -436,6 +437,7 @@ impl SerdesEyeAccumulator {
             v_max,
             dt: 1.0 / opts.sample_rate_hz,
             nominal_ui: 1.0 / opts.bit_rate_bps,
+            cached_inv_ui: opts.bit_rate_bps,
             sample_index: 0,
             prev_sample: None,
             first_crossing_s: None,
@@ -525,8 +527,7 @@ impl SerdesEyeAccumulator {
 
             // Fold sample into the eye diagram once the first edge phase anchor is locked.
             if let Some(t0) = self.first_crossing_s {
-                let ui_now = self.current_ui_estimate();
-                let mut phase = (t_now - t0) / ui_now;
+                let mut phase = (t_now - t0) * self.cached_inv_ui;
                 phase -= Float::floor(phase);
 
                 let ix = ((phase * (nx as f64)) as usize).min(nx - 1);
@@ -608,6 +609,7 @@ impl SerdesEyeAccumulator {
         self.cdr_sum_t += t_rel;
         self.cdr_sum_nn += nf * nf;
         self.cdr_sum_nt += nf * t_rel;
+        self.cached_inv_ui = 1.0 / self.current_ui_estimate();
 
         self.total_crossings += 1;
         if is_rising {
@@ -1348,7 +1350,7 @@ fn validate_pam4_options(opts: &Pam4EyeOptions) -> Result<(), SpectralError> {
 }
 
 /// Deterministic 1D 4-means level clustering initialized at `[v_min, v_max]` interior quarters.
-fn estimate_pam4_levels(samples: &[f64], v_min: f64, v_max: f64) -> [f64; 4] {
+fn estimate_pam4_levels<F: Float>(samples: &[F], v_min: f64, v_max: f64) -> [f64; 4] {
     let span = v_max - v_min;
     let mut centers = [
         v_min + 0.125 * span,
@@ -1365,7 +1367,8 @@ fn estimate_pam4_levels(samples: &[f64], v_min: f64, v_max: f64) -> [f64; 4] {
         let mut sums = [0.0_f64; 4];
         let mut counts = [0u64; 4];
 
-        for &v in samples {
+        for &s in samples {
+            let v = s.to_f64();
             let idx = if v < b0 {
                 0
             } else if v < b1 {
@@ -1492,6 +1495,7 @@ pub struct Pam4EyeAccumulator {
     v_max: f64,
     dt: f64,
     nominal_ui: f64,
+    cached_inv_ui: f64,
     sample_index: u64,
     prev_sample: Option<f64>,
     // Shared CDR anchored on middle-eye crossings (threshold `thresholds[1]`)
@@ -1565,6 +1569,7 @@ impl Pam4EyeAccumulator {
             v_max,
             dt: 1.0 / opts.sample_rate_hz,
             nominal_ui: 1.0 / opts.symbol_rate_hz,
+            cached_inv_ui: opts.symbol_rate_hz,
             sample_index: 0,
             prev_sample: None,
             first_crossing_s: None,
@@ -1704,6 +1709,7 @@ impl Pam4EyeAccumulator {
                         self.cdr_sum_t += t_rel;
                         self.cdr_sum_nn += nf * nf;
                         self.cdr_sum_nt += nf * t_rel;
+                        self.cached_inv_ui = 1.0 / self.current_ui_estimate();
                         self.push_sub_crossing(1, t_rel, mid_rise);
                     }
                 }
@@ -1730,8 +1736,7 @@ impl Pam4EyeAccumulator {
             }
 
             if let Some(t0) = self.first_crossing_s {
-                let ui_now = self.current_ui_estimate();
-                let mut phase = (t_now - t0) / ui_now;
+                let mut phase = (t_now - t0) * self.cached_inv_ui;
                 phase -= Float::floor(phase);
 
                 let ix = ((phase * (nx as f64)) as usize).min(nx - 1);
@@ -2057,7 +2062,6 @@ pub fn analyze_pam4_eye<F: Float>(
 
     let mut v_min = f64::INFINITY;
     let mut v_max = f64::NEG_INFINITY;
-    let mut vals = Vec::with_capacity(samples.len());
 
     for &s in samples {
         let v = s.to_f64();
@@ -2068,7 +2072,6 @@ pub fn analyze_pam4_eye<F: Float>(
         }
         v_min = v_min.min(v);
         v_max = v_max.max(v);
-        vals.push(v);
     }
 
     if (v_max - v_min).abs() <= 1e-15 {
@@ -2079,7 +2082,7 @@ pub fn analyze_pam4_eye<F: Float>(
 
     let levels = match opts.levels {
         Some(l) => l,
-        None => estimate_pam4_levels(&vals, v_min, v_max),
+        None => estimate_pam4_levels(samples, v_min, v_max),
     };
 
     let mut acc = Pam4EyeAccumulator::new(opts, levels, v_min, v_max)?;

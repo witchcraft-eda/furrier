@@ -139,8 +139,9 @@ pub use serdes::{
 #[doc(hidden)]
 pub mod __internal {
     pub use crate::psd::{
-        SegmentPlan, build_psd_freqs, compute_segment_power, segment_power_scratch_req,
-        transform_real_segment,
+        SegmentPlan, accumulate_segment_power_soa, build_psd_freqs, compute_segment_power,
+        knuth_two_sum, neumaier_add_nonneg, segment_power_scratch_req, transform_real_segment,
+        transform_real_segment_into,
     };
 }
 

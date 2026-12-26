@@ -1046,22 +1046,79 @@ fn parallel_out_of_core_welch_matches_monolithic_within_1e_13() {
     let plan = WelchPlan::<f64>::new(w_opts).unwrap();
     let ref_psd = plan.welch(&sig, fs).unwrap();
 
-    let mut src = SliceChunkSource::new(&sig);
-    let par_psd = par_out_of_core_welch(
+    for macro_chunk_len in [4096usize, 20_480usize] {
+        let mut src = SliceChunkSource::new(&sig);
+        let par_psd = par_out_of_core_welch(
+            sched,
+            &plan,
+            &mut src,
+            fs,
+            macro_chunk_len,
+            DispatchOptions::interactive(),
+        )
+        .unwrap();
+
+        assert_eq!(par_psd.segments, ref_psd.segments);
+        for (&a, &b) in par_psd.values.iter().zip(ref_psd.values.iter()) {
+            assert!(
+                (a - b).abs() / b.abs().max(1e-30) < 1e-13,
+                "par_out_of_core_welch (chunk={macro_chunk_len}) mismatch: {a} vs {b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn par_rfft_2d_single_column_and_batch_with_workspace() {
+    use furrier_core::{FftWorkspace, Normalization, RfftPlan2D};
+    use furrier_parallel::{par_fft_batch_with, par_irfft_2d_with, par_rfft_2d_with};
+
+    let sched = WorkScheduler::global();
+    let opts = DispatchOptions::interactive();
+    let mut ws = FftWorkspace::new();
+
+    // Large degenerate single-column 2D RFFT takes the serial no-transpose fast path.
+    let plan2d = RfftPlan2D::<f64>::new(20_000, 1).unwrap();
+    let input: Vec<f64> = (0..20_000).map(|i| ((i as f64) * 0.03).sin()).collect();
+    let mut spec = vec![Complex64::new(0.0, 0.0); 20_000];
+    let mut back = vec![0.0_f64; 20_000];
+
+    par_rfft_2d_with(sched, &plan2d, &input, &mut spec, &mut ws, opts.clone()).unwrap();
+    par_irfft_2d_with(
         sched,
-        &plan,
-        &mut src,
-        fs,
-        4096,
-        DispatchOptions::interactive(),
+        &plan2d,
+        &spec,
+        &mut back,
+        Normalization::Normalized,
+        &mut ws,
+        opts.clone(),
     )
     .unwrap();
 
-    assert_eq!(par_psd.segments, ref_psd.segments);
-    for (&a, &b) in par_psd.values.iter().zip(ref_psd.values.iter()) {
-        assert!(
-            (a - b).abs() / b.abs().max(1e-30) < 1e-13,
-            "par_out_of_core_welch mismatch: {a} vs {b}"
-        );
+    for (&a, &b) in back.iter().zip(input.iter()) {
+        assert!((a - b).abs() < 1e-12);
+    }
+
+    // Small batch reusing workspace exercises the zero-alloc serial fast path.
+    let plan1d = FftPlan::<f64>::new(64).unwrap();
+    let mut buf: Vec<Complex64> = (0..64 * 4)
+        .map(|i| Complex64::new(((i as f64) * 0.7).sin(), ((i as f64) * 0.3).cos()))
+        .collect();
+    let orig = buf.clone();
+
+    par_fft_batch_with(
+        sched,
+        &plan1d,
+        &mut buf,
+        Direction::Forward,
+        &mut ws,
+        opts.clone(),
+    )
+    .unwrap();
+    par_fft_batch_with(sched, &plan1d, &mut buf, Direction::Inverse, &mut ws, opts).unwrap();
+
+    for (a, b) in buf.iter().zip(orig.iter()) {
+        assert!((a.re / 64.0 - b.re).abs() < 1e-12);
+        assert!((a.im / 64.0 - b.im).abs() < 1e-12);
     }
 }
