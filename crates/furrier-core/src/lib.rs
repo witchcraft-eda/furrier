@@ -9,6 +9,10 @@ use alloc::string::String;
 
 mod czt;
 mod dct;
+#[cfg(feature = "double-double")]
+mod dd_fft;
+#[cfg(feature = "interval")]
+mod interval_fft;
 mod kernels;
 mod nufft;
 mod plan1d;
@@ -23,7 +27,11 @@ mod wisdom;
 mod workspace;
 
 pub use broomstick_complex::{Complex, Complex32, Complex64};
+#[cfg(feature = "double-double")]
+pub use broomstick_core::DoubleDouble;
 pub use broomstick_core::Float;
+#[cfg(feature = "interval")]
+pub use broomstick_interval::{EnclosureError, Interval};
 pub use broomstick_views::{MatrixView, MatrixViewMut, ShapeError};
 pub use dyn_stack::{MemBuffer, MemStack, StackReq};
 
@@ -31,6 +39,10 @@ pub use czt::{CztPlan, zoom_fft_freqs};
 pub use dct::{
     DctNorm, DctPlan, DctPlan2D, DctPlanNd, DctType, DstPlan, DstPlan2D, DstPlanNd, DstType,
 };
+#[cfg(feature = "double-double")]
+pub use dd_fft::{ComplexDd, DoubleDoubleFftPlan};
+#[cfg(feature = "interval")]
+pub use interval_fft::{IntervalComplex, IntervalFftPlan, IntervalScalar};
 pub use nufft::{
     NufftOptions, NufftPlan1D, NufftPlan2D, NufftPlan3D, nufft_mode_indices, nufft1d1, nufft1d2,
     nufft1d3, nufft1d3_with_options, nufft2d1, nufft2d2, nufft2d3, nufft2d3_with_options, nufft3d1,

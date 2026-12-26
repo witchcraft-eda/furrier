@@ -12,10 +12,11 @@ repository = "https://github.com/witchcraft-eda/furrier"
 categories = ["algorithms", "mathematics", "science"]
 
 [workspace.dependencies]
-broomstick-core = { path = "../broomstick/crates/broomstick-core", version = "0.2.0", default-features = false, features = ["alloc"] }
-broomstick-complex = { path = "../broomstick/crates/broomstick-complex", version = "0.2.0" }
-broomstick-sum = { path = "../broomstick/crates/broomstick-sum", version = "0.2.0", default-features = false }
-broomstick-views = { path = "../broomstick/crates/broomstick-views", version = "0.2.0" }
+broomstick-core = { path = "../broomstick/crates/broomstick-core", version = "0.3.0", default-features = false, features = ["alloc"] }
+broomstick-complex = { path = "../broomstick/crates/broomstick-complex", version = "0.3.0" }
+broomstick-interval = { path = "../broomstick/crates/broomstick-interval", version = "0.3.0", default-features = false, features = ["alloc"] }
+broomstick-sum = { path = "../broomstick/crates/broomstick-sum", version = "0.3.0", default-features = false }
+broomstick-views = { path = "../broomstick/crates/broomstick-views", version = "0.3.0" }
 cauldrun-scheduler = { path = "../cauldrun/crates/cauldrun-scheduler", version = "0.2.0" }
 cauldrun-metal = { path = "../cauldrun/crates/cauldrun-metal", version = "0.2.0" }
 furrier-core = { path = "crates/furrier-core", version = "0.1.0", default-features = false }
@@ -62,6 +63,8 @@ simd = ["furrier-core/simd"]
 spectral = ["dep:furrier-spectral", "furrier-parallel?/spectral"]
 parallel = ["std", "dep:furrier-parallel"]
 metal = ["std", "dep:furrier-metal"]
+interval = ["furrier-core/interval"]
+double-double = ["furrier-core/double-double"]
 serde = ["furrier-core/serde", "furrier-spectral?/serde"]
 full = ["std", "simd", "spectral", "parallel", "metal"]
 

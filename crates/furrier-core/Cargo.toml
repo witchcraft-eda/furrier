@@ -18,13 +18,22 @@ all-features = true
 
 [features]
 default = ["std", "simd"]
-std = ["broomstick-core/std", "dyn-stack/std", "thiserror/std", "serde?/std"]
+std = [
+    "broomstick-core/std",
+    "broomstick-interval?/std",
+    "dyn-stack/std",
+    "thiserror/std",
+    "serde?/std",
+]
 simd = []
-serde = ["dep:serde", "broomstick-complex/serde"]
+interval = ["dep:broomstick-interval"]
+double-double = []
+serde = ["dep:serde", "broomstick-complex/serde", "broomstick-core/serde", "broomstick-interval?/serde"]
 
 [dependencies]
 broomstick-core.workspace = true
 broomstick-complex.workspace = true
+broomstick-interval = { workspace = true, optional = true }
 broomstick-views.workspace = true
 dyn-stack.workspace = true
 thiserror.workspace = true

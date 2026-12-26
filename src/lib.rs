@@ -57,6 +57,12 @@ pub mod metal {
 
 #[cfg(feature = "std")]
 pub use furrier_core::Planner;
+#[cfg(feature = "double-double")]
+pub use furrier_core::{ComplexDd, DoubleDouble, DoubleDoubleFftPlan};
+#[cfg(feature = "interval")]
+pub use furrier_core::{
+    EnclosureError, Interval, IntervalComplex, IntervalFftPlan, IntervalScalar,
+};
 
 pub use furrier_core::{
     Complex, Complex32, Complex64, CztPlan, DctNorm, DctPlan, DctPlan2D, DctPlanNd, DctType,
@@ -75,6 +81,12 @@ pub use furrier_core::{
 pub mod prelude {
     #[cfg(feature = "std")]
     pub use crate::core::Planner;
+    #[cfg(feature = "double-double")]
+    pub use crate::core::{ComplexDd, DoubleDouble, DoubleDoubleFftPlan};
+    #[cfg(feature = "interval")]
+    pub use crate::core::{
+        EnclosureError, Interval, IntervalComplex, IntervalFftPlan, IntervalScalar,
+    };
 
     pub use crate::core::{
         Complex, Complex32, Complex64, CztPlan, DctNorm, DctPlan, DctPlan2D, DctPlanNd, DctType,
@@ -93,28 +105,29 @@ pub mod prelude {
     #[cfg(feature = "spectral")]
     pub use crate::spectral::{
         ArModel, ArPsdReport, BoundaryMode, CoherenceReport, ConvolveMode, CsdReport, CwtReport,
-        CwtWavelet, Detrend, DpssResult, Dwt1D, Dwt2D, EspritReport, FftConvolver,
+        CwtWavelet, Detrend, DpssResult, Dwt1D, Dwt2D, EspritReport, FftConvolver, FhtPlan,
         FilonHarmonicPlan, FilterBand, HarmonicDistortionReport, IirDesign, LombScargleNorm,
-        LombScargleReport, Modwt1D, MultitaperOptions, MusicReport, PartitionedConvolver,
-        PeakEstimate, PeakScale, PhaseNoiseReport, PolyphaseResampler, PsdReport, RealTorusPlan,
-        RealTorusPlanNd, ReassignedReport, RemezBand, SosFilter, SosSection, SpectrumScaling,
-        SpectrumSides, StftOptions, StftPlan, StftReport, StreamingIstft, StreamingStft,
-        StreamingWelch, SynchrosqueezedReport, ToneMetrics, ToneMetricsOptions, TorusConfig,
-        TorusConfigNd, TorusTruncation, TransferFunctionReport, TwoToneIp3Report, Wavedec1D,
-        WaveletFamily, WelchOptions, WelchPlan, Window, WindowCoefficients, WindowSymmetry,
-        analyze_tone_spectrum, ar_burg, ar_psd, ar_yule_walker, autocorrelate_fft,
-        autocorrelate_fft_complex, bessel_i0, bessel_i0e, coherence, complex_cepstrum,
-        convolve_fft, convolve_fft_2d, convolve_fft_complex, convolve_overlap_add, correlate_fft,
-        correlate_fft_complex, csd, cwt, dpss, dwt_1d, dwt_2d, esprit, esprit_complex,
-        estimate_flicker_corner_hz, fourier_tone, fourier_tone_steady_tail, fractional_delay,
-        goertzel, goertzel_freq, group_delay, group_delay_deg_hz, group_delay_from_response,
-        group_delay_hz, harmonic_distortion_from_phasors, harmonic_distortion_from_series, hilbert,
-        hilbert_padded, idwt_1d, idwt_2d, imodwt_1d, integrate_ssb_rms_jitter_band_s,
-        integrate_ssb_rms_jitter_s, log_band_slope_db_per_decade, lomb_scargle, lomb_scargle_fast,
-        lomb_scargle_fast_grid, minimum_phase_from_magnitude, modwt_1d, multitaper_psd,
-        music_pseudospectrum, music_pseudospectrum_complex, periodogram, periodogram_complex,
-        real_cepstrum, reassigned_spectrogram, refine_peak_jacobsen, refine_peak_parabolic,
-        remez_fir, resample_fft, resample_fft_complex, resample_poly, resample_uniform,
+        LombScargleReport, Modwt1D, MultitaperOptions, MusicReport, OgataHankelPlan,
+        PartitionedConvolver, PeakEstimate, PeakScale, PhaseNoiseReport, PolyphaseResampler,
+        PsdReport, RealTorusPlan, RealTorusPlanNd, ReassignedReport, RemezBand, ShtGrid, ShtPlan,
+        SosFilter, SosSection, SpectrumScaling, SpectrumSides, StftOptions, StftPlan, StftReport,
+        StreamingIstft, StreamingStft, StreamingWelch, SynchrosqueezedReport, ToneMetrics,
+        ToneMetricsOptions, TorusConfig, TorusConfigNd, TorusTruncation, TransferFunctionReport,
+        TwoToneIp3Report, Wavedec1D, WaveletFamily, WelchOptions, WelchPlan, Window,
+        WindowCoefficients, WindowSymmetry, analyze_tone_spectrum, ar_burg, ar_psd, ar_yule_walker,
+        autocorrelate_fft, autocorrelate_fft_complex, bessel_i0, bessel_i0e, coherence,
+        complex_cepstrum, convolve_fft, convolve_fft_2d, convolve_fft_complex,
+        convolve_overlap_add, correlate_fft, correlate_fft_complex, csd, cwt, dpss, dwt_1d, dwt_2d,
+        esprit, esprit_complex, estimate_flicker_corner_hz, fht_offset, fourier_tone,
+        fourier_tone_steady_tail, fractional_delay, goertzel, goertzel_freq, group_delay,
+        group_delay_deg_hz, group_delay_from_response, group_delay_hz, hankel_ogata,
+        harmonic_distortion_from_phasors, harmonic_distortion_from_series, hilbert, hilbert_padded,
+        idwt_1d, idwt_2d, imodwt_1d, integrate_ssb_rms_jitter_band_s, integrate_ssb_rms_jitter_s,
+        log_band_slope_db_per_decade, lomb_scargle, lomb_scargle_fast, lomb_scargle_fast_grid,
+        minimum_phase_from_magnitude, modwt_1d, multitaper_psd, music_pseudospectrum,
+        music_pseudospectrum_complex, periodogram, periodogram_complex, real_cepstrum,
+        reassigned_spectrogram, refine_peak_jacobsen, refine_peak_parabolic, remez_fir,
+        resample_fft, resample_fft_complex, resample_poly, resample_uniform, spherical_harmonic,
         ssb_phase_noise_from_psd, synchrosqueezed_stft, tfestimate, two_tone_ip3, unwrap_phase,
         unwrap_phase_deg, wavedec_1d, waverec_1d, welch, welch_complex,
     };

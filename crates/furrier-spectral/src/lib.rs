@@ -10,11 +10,13 @@ use alloc::string::String;
 pub mod cepstrum;
 pub mod conv;
 pub mod filter;
+pub mod hankel;
 pub mod lomb;
 pub mod metrics;
 pub mod multitaper;
 pub mod phase;
 pub mod psd;
+pub mod sht;
 pub mod stft;
 pub mod streaming;
 pub mod subspace;
@@ -36,6 +38,7 @@ pub use filter::{
     FilterBand, IirDesign, PolyphaseResampler, RemezBand, SosFilter, SosSection, remez_fir,
     resample_poly,
 };
+pub use hankel::{FhtPlan, OgataHankelPlan, fht_offset, hankel_ogata};
 pub use lomb::{
     LombScargleNorm, LombScargleReport, lomb_scargle, lomb_scargle_fast, lomb_scargle_fast_grid,
 };
@@ -65,6 +68,7 @@ pub mod __internal {
     };
 }
 
+pub use sht::{ShtGrid, ShtPlan, spherical_harmonic};
 pub use stft::{StftOptions, StftPlan, StftReport};
 pub use streaming::{PartitionedConvolver, StreamingIstft, StreamingStft, StreamingWelch};
 pub use subspace::{
