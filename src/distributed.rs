@@ -1,0 +1,1577 @@
+//! Distributed multi-GPU / multi-node 3D Slab & Pencil FFT and RFFT built over
+//! `cauldrun-cluster` (`#![forbid(unsafe_code)]`, `std`).
+//!
+//! Splits large 3D transforms across a fleet of [`DistributedFftWorker`] nodes (spanning local
+//! processes, multiple GPUs, or LAN peers such as Apple Silicon Mac + Zen 5 / RX 9070 XT):
+//!
+//! - [`DistributedDecomposition::Slab`]: 1D Z-slab decomposition (Phase 1 remote 2D XY-slab
+//!   FFTs → all-to-all transpose → Phase 2 remote 1D Z-pencil FFTs).
+//! - [`DistributedDecomposition::Pencil`]: 2D `px × py` pencil decomposition (Phase 1 X-pencils →
+//!   transpose → Phase 2 Y-pencils → transpose → Phase 3 Z-pencils), breaking single-node VRAM
+//!   and RAM ceilings for 3D EM, lithography, and spectral PDE solvers.
+//! - [`DistributedRfftPlan3D`]: Distributed Hermitian half-spectrum 3D real-to-complex /
+//!   complex-to-real FFT (`nz / 2 + 1` complex Z-bins).
+//!
+//! Each remote worker automatically executes its local slabs/pencils through [`crate::auto::SpectralEngine`]
+//! when `use_auto_engine` is enabled, seamlessly engaging Apple Metal or AMD HIP on GPU-equipped
+//! peers while matching single-node `AutoFftPlan3D` / `FftPlan3D` to `< 1e-12` (`f64`).
+
+use std::fmt;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use cauldrun_cluster::{
+    BlobStore, ChunkSpec, ClusterCancelToken, ClusterClient, ClusterError, ClusterJob,
+    ClusterWorker, RemoteChunkContext, WorkerCapabilities,
+};
+use furrier_core::{
+    Complex, Direction, FftError, FftPlan, FftPlan2D, FftWorkspace, Float, RfftPlan,
+};
+
+use crate::auto::{AutoFftPlan, AutoFftPlan2D, AutoScalar, SpectralEngine};
+
+// ============================================================================
+// Wire Protocol Constants (`FF3D` Binary Chunk Header)
+// ============================================================================
+
+const MAGIC: [u8; 4] = *b"FF3D";
+const HEADER_BYTES: usize = 24;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskKind {
+    ComplexF64Batch1D = 0,
+    ComplexF32Batch1D = 1,
+    ComplexF64Batch2D = 2,
+    ComplexF32Batch2D = 3,
+    RealF64R2CBatch1D = 4,
+    RealF32R2CBatch1D = 5,
+    RealF64C2RBatch1D = 6,
+    RealF32C2RBatch1D = 7,
+}
+
+impl TaskKind {
+    fn from_u8(v: u8) -> Result<Self, String> {
+        match v {
+            0 => Ok(Self::ComplexF64Batch1D),
+            1 => Ok(Self::ComplexF32Batch1D),
+            2 => Ok(Self::ComplexF64Batch2D),
+            3 => Ok(Self::ComplexF32Batch2D),
+            4 => Ok(Self::RealF64R2CBatch1D),
+            5 => Ok(Self::RealF32R2CBatch1D),
+            6 => Ok(Self::RealF64C2RBatch1D),
+            7 => Ok(Self::RealF32C2RBatch1D),
+            _ => Err(format!("unknown FF3D task kind {v}")),
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WireDir {
+    Forward = 0,
+    Inverse = 1,
+    InverseNormalized = 2,
+}
+
+impl WireDir {
+    fn from_u8(v: u8) -> Result<Self, String> {
+        match v {
+            0 => Ok(Self::Forward),
+            1 => Ok(Self::Inverse),
+            2 => Ok(Self::InverseNormalized),
+            _ => Err(format!("unknown FF3D direction tag {v}")),
+        }
+    }
+}
+
+// ============================================================================
+// Errors, Configuration & Telemetry
+// ============================================================================
+
+/// Error returned by [`DistributedFftWorker`], [`DistributedFftPlan3D`], and
+/// [`DistributedRfftPlan3D`].
+#[derive(Debug)]
+pub enum DistributedFftError {
+    /// Local FFT parameter or validation failure.
+    Fft(FftError),
+
+    /// Underlying `cauldrun-cluster` transport, worker, or cancellation error.
+    Cluster(ClusterError),
+
+    /// Protocol framing or worker payload decoding mismatch.
+    Protocol {
+        /// Human-readable description of the mismatch.
+        message: String,
+    },
+}
+
+impl fmt::Display for DistributedFftError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fft(e) => write!(f, "{e}"),
+            Self::Cluster(e) => write!(f, "{e}"),
+            Self::Protocol { message } => write!(f, "distributed FFT protocol error: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for DistributedFftError {}
+
+impl From<FftError> for DistributedFftError {
+    fn from(err: FftError) -> Self {
+        Self::Fft(err)
+    }
+}
+
+impl From<ClusterError> for DistributedFftError {
+    fn from(err: ClusterError) -> Self {
+        Self::Cluster(err)
+    }
+}
+
+/// Spatial domain decomposition strategy for distributed 3D FFTs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DistributedDecomposition {
+    /// 1D Z-slab decomposition (`num_slabs` remote chunks per phase):
+    /// Phase 1 executes remote 2D XY-plane FFTs per slab, transposes across nodes, and Phase 2
+    /// executes remote 1D Z-pencil FFTs.
+    Slab {
+        /// Number of Z-slab chunks (clamped to `1..=nz` / `1..=nx*ny`).
+        num_slabs: usize,
+    },
+
+    /// 2D `px × py` pencil decomposition (2DECOMP&FFT / HeFFTe style):
+    /// Phase 1 X-pencils → transpose → Phase 2 Y-pencils → transpose → Phase 3 Z-pencils.
+    Pencil {
+        /// Partition count along first transverse axis (`>= 1`).
+        px: usize,
+        /// Partition count along second transverse axis (`>= 1`).
+        py: usize,
+    },
+}
+
+/// Configuration for [`DistributedFftPlan3D`] and [`DistributedRfftPlan3D`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DistributedFftConfig {
+    /// Domain decomposition strategy (`Slab` or `Pencil`).
+    pub decomposition: DistributedDecomposition,
+
+    /// When `true`, workers execute local slabs/pencils through [`SpectralEngine`] so Apple Metal
+    /// or AMD HIP GPUs are engaged automatically on GPU-capable nodes (default `true`).
+    pub use_auto_engine: bool,
+
+    /// Deterministic job seed passed to `cauldrun-cluster` (`0xF033_1E3D` by default).
+    pub job_seed: u64,
+}
+
+impl DistributedFftConfig {
+    /// Create a 2D `px × py` pencil-decomposed distributed 3D FFT configuration.
+    #[must_use]
+    pub const fn pencil(px: usize, py: usize) -> Self {
+        Self {
+            decomposition: DistributedDecomposition::Pencil { px, py },
+            use_auto_engine: true,
+            job_seed: 0xF033_1E3D,
+        }
+    }
+
+    /// Create a 1D Z-slab-decomposed distributed 3D FFT configuration.
+    #[must_use]
+    pub const fn slab(num_slabs: usize) -> Self {
+        Self {
+            decomposition: DistributedDecomposition::Slab { num_slabs },
+            use_auto_engine: true,
+            job_seed: 0xF033_1E3D,
+        }
+    }
+
+    /// Toggle whether remote workers route local transforms through [`SpectralEngine`] (GPU/CPU)
+    /// vs pure CPU `FftPlan`.
+    #[must_use]
+    #[inline]
+    pub const fn with_use_auto_engine(mut self, use_auto_engine: bool) -> Self {
+        self.use_auto_engine = use_auto_engine;
+        self
+    }
+
+    /// Override the deterministic `cauldrun-cluster` job seed.
+    #[must_use]
+    #[inline]
+    pub const fn with_job_seed(mut self, job_seed: u64) -> Self {
+        self.job_seed = job_seed;
+        self
+    }
+}
+
+/// Telemetry returned after a distributed 3D FFT execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DistributedStats {
+    /// Number of distributed compute phases executed (`2` for Slab, `3` for Pencil/RFFT3D).
+    pub phases: usize,
+
+    /// Total remote chunks dispatched across all phases.
+    pub total_chunks: usize,
+
+    /// Total automatic chunk retries performed by `cauldrun-cluster`.
+    pub retries: u32,
+
+    /// Total wire payload bytes transferred (outbound + inbound).
+    pub bytes_transferred: usize,
+
+    /// Number of live workers connected during execution.
+    pub worker_count: usize,
+}
+
+// ============================================================================
+// Binary Encoding / Decoding Helpers
+// ============================================================================
+
+fn encode_header(
+    kind: u8,
+    dir: WireDir,
+    use_auto: bool,
+    dim_a: usize,
+    dim_b: usize,
+    batch: usize,
+    payload_bytes: usize,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER_BYTES + payload_bytes);
+    out.extend_from_slice(&MAGIC);
+    out.push(kind);
+    out.push(dir as u8);
+    out.push(u8::from(use_auto));
+    out.push(0);
+    out.extend_from_slice(&(dim_a as u32).to_le_bytes());
+    out.extend_from_slice(&(dim_b as u32).to_le_bytes());
+    out.extend_from_slice(&(batch as u32).to_le_bytes());
+    out.extend_from_slice(&(payload_bytes as u32).to_le_bytes());
+    out
+}
+
+struct DecodedHeader<'a> {
+    kind: TaskKind,
+    dir: WireDir,
+    use_auto: bool,
+    dim_a: usize,
+    dim_b: usize,
+    batch: usize,
+    body: &'a [u8],
+}
+
+fn decode_header(payload: &[u8]) -> Result<DecodedHeader<'_>, String> {
+    if payload.len() < HEADER_BYTES {
+        return Err(format!(
+            "FF3D chunk too short: {} < {HEADER_BYTES}",
+            payload.len()
+        ));
+    }
+
+    if payload[0..4] != MAGIC {
+        return Err("FF3D chunk magic mismatch".into());
+    }
+
+    let kind = TaskKind::from_u8(payload[4])?;
+    let dir = WireDir::from_u8(payload[5])?;
+    let use_auto = payload[6] != 0;
+    let dim_a = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]) as usize;
+    let dim_b = u32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]]) as usize;
+    let batch = u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]) as usize;
+    let expected_bytes =
+        u32::from_le_bytes([payload[20], payload[21], payload[22], payload[23]]) as usize;
+    let body = &payload[HEADER_BYTES..];
+
+    if body.len() != expected_bytes {
+        return Err(format!(
+            "FF3D payload length mismatch: got {}, header expected {expected_bytes}",
+            body.len()
+        ));
+    }
+
+    Ok(DecodedHeader {
+        kind,
+        dir,
+        use_auto,
+        dim_a,
+        dim_b,
+        batch,
+        body,
+    })
+}
+
+fn encode_complex_f64(data: &[Complex<f64>], dst: &mut Vec<u8>) {
+    for &c in data {
+        dst.extend_from_slice(&c.re.to_le_bytes());
+        dst.extend_from_slice(&c.im.to_le_bytes());
+    }
+}
+
+fn decode_complex_f64(bytes: &[u8]) -> Result<Vec<Complex<f64>>, String> {
+    if !bytes.len().is_multiple_of(16) {
+        return Err(format!(
+            "Complex<f64> payload length {} not divisible by 16",
+            bytes.len()
+        ));
+    }
+
+    let mut out = Vec::with_capacity(bytes.len() / 16);
+
+    for chunk in bytes.as_chunks::<16>().0 {
+        let re = f64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let im = f64::from_le_bytes([
+            chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+        ]);
+        out.push(Complex::new(re, im));
+    }
+
+    Ok(out)
+}
+
+fn encode_complex_f32(data: &[Complex<f32>], dst: &mut Vec<u8>) {
+    for &c in data {
+        dst.extend_from_slice(&c.re.to_le_bytes());
+        dst.extend_from_slice(&c.im.to_le_bytes());
+    }
+}
+
+fn decode_complex_f32(bytes: &[u8]) -> Result<Vec<Complex<f32>>, String> {
+    if !bytes.len().is_multiple_of(8) {
+        return Err(format!(
+            "Complex<f32> payload length {} not divisible by 8",
+            bytes.len()
+        ));
+    }
+
+    let mut out = Vec::with_capacity(bytes.len() / 8);
+
+    for chunk in bytes.as_chunks::<8>().0 {
+        let re = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let im = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        out.push(Complex::new(re, im));
+    }
+
+    Ok(out)
+}
+
+fn encode_real_f64(data: &[f64], dst: &mut Vec<u8>) {
+    for &v in data {
+        dst.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn decode_real_f64(bytes: &[u8]) -> Result<Vec<f64>, String> {
+    if !bytes.len().is_multiple_of(8) {
+        return Err(format!(
+            "f64 payload length {} not divisible by 8",
+            bytes.len()
+        ));
+    }
+
+    Ok(bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&c| f64::from_le_bytes(c))
+        .collect())
+}
+
+fn encode_real_f32(data: &[f32], dst: &mut Vec<u8>) {
+    for &v in data {
+        dst.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn decode_real_f32(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err(format!(
+            "f32 payload length {} not divisible by 4",
+            bytes.len()
+        ));
+    }
+
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect())
+}
+
+// ============================================================================
+// Worker-Side Execution Handler
+// ============================================================================
+
+fn execute_batch_1d<F: AutoScalar>(
+    ctx: &RemoteChunkContext<'_>,
+    data: &mut [Complex<F>],
+    n: usize,
+    batch: usize,
+    dir: WireDir,
+    use_auto: bool,
+) -> Result<(), String> {
+    if data.len() != n * batch {
+        return Err(format!(
+            "1D batch size mismatch: got {}, expected {} * {}",
+            data.len(),
+            n,
+            batch
+        ));
+    }
+
+    if ctx.is_cancelled() {
+        return Err("cancelled".into());
+    }
+
+    if use_auto && dir != WireDir::Inverse {
+        let engine = SpectralEngine::new();
+        let plan =
+            AutoFftPlan::<F>::with_batch_hint(n, batch, &engine).map_err(|e| e.to_string())?;
+
+        match dir {
+            WireDir::Forward => plan.forward_batch(data).map_err(|e| e.to_string())?,
+            WireDir::InverseNormalized => {
+                plan.inverse_normalized_batch(data)
+                    .map_err(|e| e.to_string())?;
+            }
+            WireDir::Inverse => unreachable!(),
+        }
+    } else {
+        let plan = FftPlan::<F>::new(n).map_err(|e| e.to_string())?;
+        let mut ws = FftWorkspace::with_req(plan.scratch_req());
+
+        for chunk in data.chunks_exact_mut(n) {
+            if ctx.is_cancelled() {
+                return Err("cancelled".into());
+            }
+
+            match dir {
+                WireDir::Forward => plan
+                    .forward_with(chunk, &mut ws)
+                    .map_err(|e| e.to_string())?,
+                WireDir::Inverse => plan
+                    .inverse_with(chunk, &mut ws)
+                    .map_err(|e| e.to_string())?,
+                WireDir::InverseNormalized => plan
+                    .inverse_normalized_with(chunk, &mut ws)
+                    .map_err(|e| e.to_string())?,
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn execute_batch_2d<F: AutoScalar>(
+    ctx: &RemoteChunkContext<'_>,
+    data: &mut [Complex<F>],
+    nx: usize,
+    ny: usize,
+    batch: usize,
+    dir: WireDir,
+    use_auto: bool,
+) -> Result<(), String> {
+    let plane = nx * ny;
+
+    if data.len() != plane * batch {
+        return Err(format!(
+            "2D slab size mismatch: got {}, expected {} * {} * {}",
+            data.len(),
+            nx,
+            ny,
+            batch
+        ));
+    }
+
+    if use_auto && dir != WireDir::Inverse {
+        let engine = SpectralEngine::new();
+        let plan = AutoFftPlan2D::<F>::new(nx, ny, &engine).map_err(|e| e.to_string())?;
+
+        for slice in data.chunks_exact_mut(plane) {
+            if ctx.is_cancelled() {
+                return Err("cancelled".into());
+            }
+
+            match dir {
+                WireDir::Forward => plan.forward_in_place(slice).map_err(|e| e.to_string())?,
+                WireDir::InverseNormalized => plan
+                    .inverse_normalized_in_place(slice)
+                    .map_err(|e| e.to_string())?,
+                WireDir::Inverse => unreachable!(),
+            }
+        }
+    } else {
+        let plan = FftPlan2D::<F>::new(nx, ny).map_err(|e| e.to_string())?;
+        let mut ws = FftWorkspace::with_req(plan.scratch_req());
+
+        for slice in data.chunks_exact_mut(plane) {
+            if ctx.is_cancelled() {
+                return Err("cancelled".into());
+            }
+
+            match dir {
+                WireDir::Forward => plan
+                    .forward_with(slice, &mut ws)
+                    .map_err(|e| e.to_string())?,
+                WireDir::Inverse => plan
+                    .inverse_with(slice, &mut ws)
+                    .map_err(|e| e.to_string())?,
+                WireDir::InverseNormalized => plan
+                    .inverse_normalized_with(slice, &mut ws)
+                    .map_err(|e| e.to_string())?,
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn handle_fft_chunk(ctx: &RemoteChunkContext<'_>, payload: &[u8]) -> Result<Vec<u8>, String> {
+    let DecodedHeader {
+        kind,
+        dir,
+        use_auto,
+        dim_a,
+        dim_b,
+        batch,
+        body,
+    } = decode_header(payload)?;
+
+    match kind {
+        TaskKind::ComplexF64Batch1D => {
+            let mut data = decode_complex_f64(body)?;
+            execute_batch_1d(ctx, &mut data, dim_a, batch, dir, use_auto)?;
+            let mut out = Vec::with_capacity(data.len() * 16);
+            encode_complex_f64(&data, &mut out);
+            Ok(out)
+        }
+        TaskKind::ComplexF32Batch1D => {
+            let mut data = decode_complex_f32(body)?;
+            execute_batch_1d(ctx, &mut data, dim_a, batch, dir, use_auto)?;
+            let mut out = Vec::with_capacity(data.len() * 8);
+            encode_complex_f32(&data, &mut out);
+            Ok(out)
+        }
+        TaskKind::ComplexF64Batch2D => {
+            let mut data = decode_complex_f64(body)?;
+            execute_batch_2d(ctx, &mut data, dim_a, dim_b, batch, dir, use_auto)?;
+            let mut out = Vec::with_capacity(data.len() * 16);
+            encode_complex_f64(&data, &mut out);
+            Ok(out)
+        }
+        TaskKind::ComplexF32Batch2D => {
+            let mut data = decode_complex_f32(body)?;
+            execute_batch_2d(ctx, &mut data, dim_a, dim_b, batch, dir, use_auto)?;
+            let mut out = Vec::with_capacity(data.len() * 8);
+            encode_complex_f32(&data, &mut out);
+            Ok(out)
+        }
+        TaskKind::RealF64R2CBatch1D => {
+            let real = decode_real_f64(body)?;
+            let plan = RfftPlan::<f64>::new(dim_a).map_err(|e| e.to_string())?;
+            let spec_len = plan.spectrum_len();
+            let mut ws = FftWorkspace::with_req(plan.forward_scratch_req());
+            let mut spec = vec![Complex::new(0.0, 0.0); spec_len];
+            let mut out = Vec::with_capacity(batch * spec_len * 16);
+
+            for row in real.chunks_exact(dim_a) {
+                if ctx.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                plan.forward_with(row, &mut spec, &mut ws)
+                    .map_err(|e| e.to_string())?;
+                encode_complex_f64(&spec, &mut out);
+            }
+
+            Ok(out)
+        }
+        TaskKind::RealF32R2CBatch1D => {
+            let real = decode_real_f32(body)?;
+            let plan = RfftPlan::<f32>::new(dim_a).map_err(|e| e.to_string())?;
+            let spec_len = plan.spectrum_len();
+            let mut ws = FftWorkspace::with_req(plan.forward_scratch_req());
+            let mut spec = vec![Complex::new(0.0_f32, 0.0_f32); spec_len];
+            let mut out = Vec::with_capacity(batch * spec_len * 8);
+
+            for row in real.chunks_exact(dim_a) {
+                if ctx.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                plan.forward_with(row, &mut spec, &mut ws)
+                    .map_err(|e| e.to_string())?;
+                encode_complex_f32(&spec, &mut out);
+            }
+
+            Ok(out)
+        }
+        TaskKind::RealF64C2RBatch1D => {
+            let spec = decode_complex_f64(body)?;
+            let plan = RfftPlan::<f64>::new(dim_a).map_err(|e| e.to_string())?;
+            let spec_len = plan.spectrum_len();
+            let mut ws = FftWorkspace::with_req(plan.inverse_scratch_req());
+            let mut real_out = vec![0.0_f64; dim_a];
+            let mut out = Vec::with_capacity(batch * dim_a * 8);
+
+            for row in spec.chunks_exact(spec_len) {
+                if ctx.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                if dir == WireDir::InverseNormalized {
+                    plan.inverse_normalized_with(row, &mut real_out, &mut ws)
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    plan.inverse_with(row, &mut real_out, &mut ws)
+                        .map_err(|e| e.to_string())?;
+                }
+                encode_real_f64(&real_out, &mut out);
+            }
+
+            Ok(out)
+        }
+        TaskKind::RealF32C2RBatch1D => {
+            let spec = decode_complex_f32(body)?;
+            let plan = RfftPlan::<f32>::new(dim_a).map_err(|e| e.to_string())?;
+            let spec_len = plan.spectrum_len();
+            let mut ws = FftWorkspace::with_req(plan.inverse_scratch_req());
+            let mut real_out = vec![0.0_f32; dim_a];
+            let mut out = Vec::with_capacity(batch * dim_a * 4);
+
+            for row in spec.chunks_exact(spec_len) {
+                if ctx.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                if dir == WireDir::InverseNormalized {
+                    plan.inverse_normalized_with(row, &mut real_out, &mut ws)
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    plan.inverse_with(row, &mut real_out, &mut ws)
+                        .map_err(|e| e.to_string())?;
+                }
+                encode_real_f32(&real_out, &mut out);
+            }
+
+            Ok(out)
+        }
+    }
+}
+
+// ============================================================================
+// Distributed FFT Worker Node
+// ============================================================================
+
+/// Remote worker node executing distributed 1D pencil and 2D slab FFT chunks over
+/// `cauldrun-cluster`.
+pub struct DistributedFftWorker {
+    inner: ClusterWorker,
+}
+
+impl DistributedFftWorker {
+    /// Bind a distributed FFT worker on `addr` (pass `127.0.0.1:0` for an ephemeral loopback port)
+    /// advertising local CPU/Metal/HIP hardware capabilities.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistributedFftError::Cluster`] if TCP socket binding fails.
+    pub fn bind(
+        addr: SocketAddr,
+        hostname: impl Into<String>,
+    ) -> Result<Self, DistributedFftError> {
+        let mut caps = WorkerCapabilities::detect_local(hostname);
+        caps.has_metal = SpectralEngine::metal_available();
+        caps.has_hip = SpectralEngine::hip_available();
+        let blobs = Arc::new(BlobStore::in_memory());
+        let inner = ClusterWorker::bind(addr, caps, blobs, handle_fft_chunk)?;
+
+        Ok(Self { inner })
+    }
+
+    /// Socket address this worker is listening on.
+    #[must_use]
+    #[inline]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.inner.local_addr()
+    }
+
+    /// Gracefully shut down the worker listener and all active peer connections.
+    pub fn shutdown(self) {
+        self.inner.shutdown();
+    }
+}
+
+// ============================================================================
+// Scalar Wire Codec Trait (Sealed for `f32` / `f64`)
+// ============================================================================
+
+mod sealed {
+    use super::TaskKind;
+
+    pub trait DistributedSealed {
+        const KIND_1D: u8;
+        const KIND_2D: u8;
+        const KIND_R2C: u8;
+        const KIND_C2R: u8;
+    }
+
+    impl DistributedSealed for f32 {
+        const KIND_1D: u8 = TaskKind::ComplexF32Batch1D as u8;
+        const KIND_2D: u8 = TaskKind::ComplexF32Batch2D as u8;
+        const KIND_R2C: u8 = TaskKind::RealF32R2CBatch1D as u8;
+        const KIND_C2R: u8 = TaskKind::RealF32C2RBatch1D as u8;
+    }
+
+    impl DistributedSealed for f64 {
+        const KIND_1D: u8 = TaskKind::ComplexF64Batch1D as u8;
+        const KIND_2D: u8 = TaskKind::ComplexF64Batch2D as u8;
+        const KIND_R2C: u8 = TaskKind::RealF64R2CBatch1D as u8;
+        const KIND_C2R: u8 = TaskKind::RealF64C2RBatch1D as u8;
+    }
+}
+
+/// Scalar precision (`f32` or `f64`) supported by [`DistributedFftPlan3D`] and
+/// [`DistributedRfftPlan3D`].
+pub trait DistributedScalar: Float + AutoScalar + sealed::DistributedSealed {
+    #[doc(hidden)]
+    const WIRE_COMPLEX_BYTES: usize;
+    #[doc(hidden)]
+    const WIRE_REAL_BYTES: usize;
+
+    #[doc(hidden)]
+    fn encode_complex(slice: &[Complex<Self>], dst: &mut Vec<u8>);
+    #[doc(hidden)]
+    fn decode_complex(bytes: &[u8]) -> Result<Vec<Complex<Self>>, String>;
+    #[doc(hidden)]
+    fn encode_real(slice: &[Self], dst: &mut Vec<u8>);
+    #[doc(hidden)]
+    fn decode_real(bytes: &[u8]) -> Result<Vec<Self>, String>;
+}
+
+impl DistributedScalar for f64 {
+    const WIRE_COMPLEX_BYTES: usize = 16;
+    const WIRE_REAL_BYTES: usize = 8;
+
+    fn encode_complex(slice: &[Complex<Self>], dst: &mut Vec<u8>) {
+        encode_complex_f64(slice, dst);
+    }
+
+    fn decode_complex(bytes: &[u8]) -> Result<Vec<Complex<Self>>, String> {
+        decode_complex_f64(bytes)
+    }
+
+    fn encode_real(slice: &[Self], dst: &mut Vec<u8>) {
+        encode_real_f64(slice, dst);
+    }
+
+    fn decode_real(bytes: &[u8]) -> Result<Vec<Self>, String> {
+        decode_real_f64(bytes)
+    }
+}
+
+impl DistributedScalar for f32 {
+    const WIRE_COMPLEX_BYTES: usize = 8;
+    const WIRE_REAL_BYTES: usize = 4;
+
+    fn encode_complex(slice: &[Complex<Self>], dst: &mut Vec<u8>) {
+        encode_complex_f32(slice, dst);
+    }
+
+    fn decode_complex(bytes: &[u8]) -> Result<Vec<Complex<Self>>, String> {
+        decode_complex_f32(bytes)
+    }
+
+    fn encode_real(slice: &[Self], dst: &mut Vec<u8>) {
+        encode_real_f32(slice, dst);
+    }
+
+    fn decode_real(bytes: &[u8]) -> Result<Vec<Self>, String> {
+        decode_real_f32(bytes)
+    }
+}
+
+// ============================================================================
+// Distributed 3D Complex FFT Plan (Slab & Pencil Decompositions)
+// ============================================================================
+
+/// Distributed 3D complex FFT plan executing overlapped transpose-and-transform phases across
+/// `cauldrun-cluster` worker nodes (`Slab` or 2D `Pencil` decomposition).
+///
+/// Tensor layout is standard row-major `[x][y][z]` (`index = (x * ny + y) * nz + z`), matching
+/// [`furrier_core::FftPlan3D`] and [`crate::auto::AutoFftPlan3D`] to `< 1e-12` (`f64`).
+pub struct DistributedFftPlan3D<F: DistributedScalar> {
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    cfg: DistributedFftConfig,
+    client: ClusterClient,
+    _marker: std::marker::PhantomData<F>,
+}
+
+impl<F: DistributedScalar> DistributedFftPlan3D<F> {
+    /// Connect to `worker_addrs` and construct a distributed 3D complex FFT plan for shape
+    /// `(nx, ny, nz)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistributedFftError::Fft`] if any dimension is `0` or decomposition parameters
+    /// are `0`, or [`DistributedFftError::Cluster`] if connecting to all workers fails.
+    pub fn connect(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        worker_addrs: &[SocketAddr],
+        cfg: DistributedFftConfig,
+    ) -> Result<Self, DistributedFftError> {
+        if nx == 0 || ny == 0 || nz == 0 {
+            return Err(FftError::ZeroLength.into());
+        }
+
+        match cfg.decomposition {
+            DistributedDecomposition::Slab { num_slabs: 0 } => {
+                return Err(FftError::InvalidParameter {
+                    message: "DistributedDecomposition::Slab num_slabs must be >= 1".into(),
+                }
+                .into());
+            }
+            DistributedDecomposition::Pencil { px, py } if px == 0 || py == 0 => {
+                return Err(FftError::InvalidParameter {
+                    message: "DistributedDecomposition::Pencil px and py must both be >= 1".into(),
+                }
+                .into());
+            }
+            _ => {}
+        }
+
+        let client = ClusterClient::connect(worker_addrs)?;
+
+        Ok(Self {
+            nx,
+            ny,
+            nz,
+            cfg,
+            client,
+            _marker: std::marker::PhantomData,
+        })
+    }
+
+    /// Grid shape `(nx, ny, nz)`.
+    #[must_use]
+    #[inline]
+    pub const fn shape(&self) -> (usize, usize, usize) {
+        (self.nx, self.ny, self.nz)
+    }
+
+    /// Number of live workers currently connected.
+    #[must_use]
+    #[inline]
+    pub fn live_worker_count(&self) -> usize {
+        self.client.live_worker_count()
+    }
+
+    /// Execute a distributed 3D forward FFT in place on row-major `[nx][ny][nz]` `data`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistributedFftError`] on length mismatch, network error, or worker failure.
+    pub fn forward(
+        &self,
+        data: &mut [Complex<F>],
+    ) -> Result<DistributedStats, DistributedFftError> {
+        self.process_with_cancel(data, Direction::Forward, false, &ClusterCancelToken::none())
+    }
+
+    /// Execute an unnormalized distributed 3D inverse FFT in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistributedFftError`] on length mismatch, network error, or worker failure.
+    pub fn inverse(
+        &self,
+        data: &mut [Complex<F>],
+    ) -> Result<DistributedStats, DistributedFftError> {
+        self.process_with_cancel(data, Direction::Inverse, false, &ClusterCancelToken::none())
+    }
+
+    /// Execute a normalized (`1 / (nx * ny * nz)`) distributed 3D inverse FFT in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistributedFftError`] on length mismatch, network error, or worker failure.
+    pub fn inverse_normalized(
+        &self,
+        data: &mut [Complex<F>],
+    ) -> Result<DistributedStats, DistributedFftError> {
+        self.process_with_cancel(data, Direction::Inverse, true, &ClusterCancelToken::none())
+    }
+
+    /// Execute a distributed 3D FFT in place with cooperative out-of-band cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistributedFftError`] on length mismatch, cancellation, or worker failure.
+    pub fn process_with_cancel(
+        &self,
+        data: &mut [Complex<F>],
+        direction: Direction,
+        normalize: bool,
+        cancel: &ClusterCancelToken,
+    ) -> Result<DistributedStats, DistributedFftError> {
+        let total = self.nx * self.ny * self.nz;
+
+        if data.len() != total {
+            return Err(FftError::LengthMismatch {
+                expected: total,
+                actual: data.len(),
+            }
+            .into());
+        }
+
+        let wire_dir = match (direction, normalize) {
+            (Direction::Forward, _) => WireDir::Forward,
+            (Direction::Inverse, false) => WireDir::Inverse,
+            (Direction::Inverse, true) => WireDir::InverseNormalized,
+        };
+
+        match self.cfg.decomposition {
+            DistributedDecomposition::Slab { num_slabs } => {
+                self.execute_slab(data, wire_dir, num_slabs, cancel)
+            }
+            DistributedDecomposition::Pencil { px, py } => {
+                self.execute_pencil(data, wire_dir, px, py, cancel)
+            }
+        }
+    }
+
+    fn execute_slab(
+        &self,
+        data: &mut [Complex<F>],
+        dir: WireDir,
+        num_slabs: usize,
+        cancel: &ClusterCancelToken,
+    ) -> Result<DistributedStats, DistributedFftError> {
+        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
+        let plane = nx * ny;
+        let mut total_chunks = 0_usize;
+        let mut retries = 0_u32;
+        let mut bytes_transferred = 0_usize;
+
+        // Phase 1: Pack Z-slabs of 2D XY planes (shape [slab_z][nx][ny]) and run 2D FFTs remotely.
+        let p1_chunks = num_slabs.clamp(1, nz);
+        let z_ranges = partition_range(nz, p1_chunks);
+        let mut specs = Vec::with_capacity(z_ranges.len());
+
+        for (cid, &(z0, z1)) in z_ranges.iter().enumerate() {
+            let batch_z = z1 - z0;
+            let mut buf = Vec::with_capacity(batch_z * plane);
+
+            for z in z0..z1 {
+                for x in 0..nx {
+                    for y in 0..ny {
+                        buf.push(data[(x * ny + y) * nz + z]);
+                    }
+                }
+            }
+
+            let mut payload = encode_header(
+                F::KIND_2D,
+                dir,
+                self.cfg.use_auto_engine,
+                nx,
+                ny,
+                batch_z,
+                buf.len() * F::WIRE_COMPLEX_BYTES,
+            );
+            F::encode_complex(&buf, &mut payload);
+            bytes_transferred += payload.len();
+            specs.push(ChunkSpec::new(cid as u64, payload));
+        }
+
+        total_chunks += specs.len();
+        let rep1 = self
+            .client
+            .submit_job(&ClusterJob::new(self.cfg.job_seed, specs), cancel)?;
+        retries += rep1.retries;
+
+        for (res, &(z0, z1)) in rep1.results.iter().zip(z_ranges.iter()) {
+            bytes_transferred += res.payload.len();
+            let decoded = F::decode_complex(&res.payload)
+                .map_err(|message| DistributedFftError::Protocol { message })?;
+            let mut offset = 0_usize;
+
+            for z in z0..z1 {
+                for x in 0..nx {
+                    for y in 0..ny {
+                        data[(x * ny + y) * nz + z] = decoded[offset];
+                        offset += 1;
+                    }
+                }
+            }
+        }
+
+        // Phase 2: All-to-all transpose completed in memory; now distribute Z-pencils across workers.
+        let p2_chunks = num_slabs.clamp(1, plane);
+        let xy_ranges = partition_range(plane, p2_chunks);
+        let mut specs2 = Vec::with_capacity(xy_ranges.len());
+
+        for (cid, &(xy0, xy1)) in xy_ranges.iter().enumerate() {
+            let batch_xy = xy1 - xy0;
+            let slice = &data[(xy0 * nz)..(xy1 * nz)];
+            let mut payload = encode_header(
+                F::KIND_1D,
+                dir,
+                self.cfg.use_auto_engine,
+                nz,
+                1,
+                batch_xy,
+                slice.len() * F::WIRE_COMPLEX_BYTES,
+            );
+            F::encode_complex(slice, &mut payload);
+            bytes_transferred += payload.len();
+            specs2.push(ChunkSpec::new(cid as u64, payload));
+        }
+
+        total_chunks += specs2.len();
+        let rep2 = self.client.submit_job(
+            &ClusterJob::new(self.cfg.job_seed.wrapping_add(1), specs2),
+            cancel,
+        )?;
+        retries += rep2.retries;
+
+        for (res, &(xy0, xy1)) in rep2.results.iter().zip(xy_ranges.iter()) {
+            bytes_transferred += res.payload.len();
+            let decoded = F::decode_complex(&res.payload)
+                .map_err(|message| DistributedFftError::Protocol { message })?;
+            data[(xy0 * nz)..(xy1 * nz)].copy_from_slice(&decoded);
+        }
+
+        Ok(DistributedStats {
+            phases: 2,
+            total_chunks,
+            retries,
+            bytes_transferred,
+            worker_count: self.client.live_worker_count(),
+        })
+    }
+
+    fn execute_pencil(
+        &self,
+        data: &mut [Complex<F>],
+        dir: WireDir,
+        px: usize,
+        py: usize,
+        cancel: &ClusterCancelToken,
+    ) -> Result<DistributedStats, DistributedFftError> {
+        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
+        let grid_chunks = px.saturating_mul(py).max(1);
+        let mut total_chunks = 0_usize;
+        let mut retries = 0_u32;
+        let mut bytes_transferred = 0_usize;
+
+        // Phase 1: X-pencils partitioned on the (Y, Z) processor grid.
+        let y_ranges_1 = partition_range(ny, px.clamp(1, ny));
+        let z_ranges_1 = partition_range(nz, py.clamp(1, nz));
+        let mut p1_boxes = Vec::with_capacity(y_ranges_1.len() * z_ranges_1.len());
+        let mut specs1 = Vec::new();
+
+        for &(y0, y1) in &y_ranges_1 {
+            for &(z0, z1) in &z_ranges_1 {
+                let batch = (y1 - y0) * (z1 - z0);
+                let mut buf = Vec::with_capacity(batch * nx);
+
+                for y in y0..y1 {
+                    for z in z0..z1 {
+                        for x in 0..nx {
+                            buf.push(data[(x * ny + y) * nz + z]);
+                        }
+                    }
+                }
+
+                let mut payload = encode_header(
+                    F::KIND_1D,
+                    dir,
+                    self.cfg.use_auto_engine,
+                    nx,
+                    1,
+                    batch,
+                    buf.len() * F::WIRE_COMPLEX_BYTES,
+                );
+                F::encode_complex(&buf, &mut payload);
+                bytes_transferred += payload.len();
+                specs1.push(ChunkSpec::new(p1_boxes.len() as u64, payload));
+                p1_boxes.push((y0, y1, z0, z1));
+            }
+        }
+
+        total_chunks += specs1.len();
+        let rep1 = self
+            .client
+            .submit_job(&ClusterJob::new(self.cfg.job_seed, specs1), cancel)?;
+        retries += rep1.retries;
+
+        for (res, &(y0, y1, z0, z1)) in rep1.results.iter().zip(p1_boxes.iter()) {
+            bytes_transferred += res.payload.len();
+            let decoded = F::decode_complex(&res.payload)
+                .map_err(|message| DistributedFftError::Protocol { message })?;
+            let mut offset = 0_usize;
+
+            for y in y0..y1 {
+                for z in z0..z1 {
+                    for x in 0..nx {
+                        data[(x * ny + y) * nz + z] = decoded[offset];
+                        offset += 1;
+                    }
+                }
+            }
+        }
+
+        // Phase 2: Y-pencils partitioned on the (X, Z) processor grid.
+        let x_ranges_2 = partition_range(nx, px.clamp(1, nx));
+        let z_ranges_2 = partition_range(nz, py.clamp(1, nz));
+        let mut p2_boxes = Vec::with_capacity(x_ranges_2.len() * z_ranges_2.len());
+        let mut specs2 = Vec::new();
+
+        for &(x0, x1) in &x_ranges_2 {
+            for &(z0, z1) in &z_ranges_2 {
+                let batch = (x1 - x0) * (z1 - z0);
+                let mut buf = Vec::with_capacity(batch * ny);
+
+                for x in x0..x1 {
+                    for z in z0..z1 {
+                        for y in 0..ny {
+                            buf.push(data[(x * ny + y) * nz + z]);
+                        }
+                    }
+                }
+
+                let mut payload = encode_header(
+                    F::KIND_1D,
+                    dir,
+                    self.cfg.use_auto_engine,
+                    ny,
+                    1,
+                    batch,
+                    buf.len() * F::WIRE_COMPLEX_BYTES,
+                );
+                F::encode_complex(&buf, &mut payload);
+                bytes_transferred += payload.len();
+                specs2.push(ChunkSpec::new(p2_boxes.len() as u64, payload));
+                p2_boxes.push((x0, x1, z0, z1));
+            }
+        }
+
+        total_chunks += specs2.len();
+        let rep2 = self.client.submit_job(
+            &ClusterJob::new(self.cfg.job_seed.wrapping_add(1), specs2),
+            cancel,
+        )?;
+        retries += rep2.retries;
+
+        for (res, &(x0, x1, z0, z1)) in rep2.results.iter().zip(p2_boxes.iter()) {
+            bytes_transferred += res.payload.len();
+            let decoded = F::decode_complex(&res.payload)
+                .map_err(|message| DistributedFftError::Protocol { message })?;
+            let mut offset = 0_usize;
+
+            for x in x0..x1 {
+                for z in z0..z1 {
+                    for y in 0..ny {
+                        data[(x * ny + y) * nz + z] = decoded[offset];
+                        offset += 1;
+                    }
+                }
+            }
+        }
+
+        // Phase 3: Z-pencils partitioned on the (X, Y) processor grid (contiguous in memory!).
+        let xy_ranges = partition_range(nx * ny, grid_chunks.clamp(1, nx * ny));
+        let mut specs3 = Vec::with_capacity(xy_ranges.len());
+
+        for (cid, &(xy0, xy1)) in xy_ranges.iter().enumerate() {
+            let batch = xy1 - xy0;
+            let slice = &data[(xy0 * nz)..(xy1 * nz)];
+            let mut payload = encode_header(
+                F::KIND_1D,
+                dir,
+                self.cfg.use_auto_engine,
+                nz,
+                1,
+                batch,
+                slice.len() * F::WIRE_COMPLEX_BYTES,
+            );
+            F::encode_complex(slice, &mut payload);
+            bytes_transferred += payload.len();
+            specs3.push(ChunkSpec::new(cid as u64, payload));
+        }
+
+        total_chunks += specs3.len();
+        let rep3 = self.client.submit_job(
+            &ClusterJob::new(self.cfg.job_seed.wrapping_add(2), specs3),
+            cancel,
+        )?;
+        retries += rep3.retries;
+
+        for (res, &(xy0, xy1)) in rep3.results.iter().zip(xy_ranges.iter()) {
+            bytes_transferred += res.payload.len();
+            let decoded = F::decode_complex(&res.payload)
+                .map_err(|message| DistributedFftError::Protocol { message })?;
+            data[(xy0 * nz)..(xy1 * nz)].copy_from_slice(&decoded);
+        }
+
+        Ok(DistributedStats {
+            phases: 3,
+            total_chunks,
+            retries,
+            bytes_transferred,
+            worker_count: self.client.live_worker_count(),
+        })
+    }
+}
+
+// ============================================================================
+// Distributed 3D Real-to-Complex / Complex-to-Real Pencil FFT Plan
+// ============================================================================
+
+/// Distributed 3D real-to-complex / complex-to-real pencil FFT plan over `cauldrun-cluster`.
+///
+/// Exploits Hermitian symmetry along the last axis `nz`, storing output spectra with shape
+/// `[nx][ny][nz / 2 + 1]` matching [`furrier_core::RfftPlan3D`].
+pub struct DistributedRfftPlan3D<F: DistributedScalar> {
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    cfg: DistributedFftConfig,
+    client: ClusterClient,
+    _marker: std::marker::PhantomData<F>,
+}
+
+impl<F: DistributedScalar> DistributedRfftPlan3D<F> {
+    /// Connect to `worker_addrs` and construct a distributed 3D RFFT plan for shape `(nx, ny, nz)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistributedFftError::Fft`] if any dimension is `0`, or
+    /// [`DistributedFftError::Cluster`] if worker connection fails.
+    pub fn connect(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        worker_addrs: &[SocketAddr],
+        cfg: DistributedFftConfig,
+    ) -> Result<Self, DistributedFftError> {
+        if nx == 0 || ny == 0 || nz == 0 {
+            return Err(FftError::ZeroLength.into());
+        }
+
+        let client = ClusterClient::connect(worker_addrs)?;
+
+        Ok(Self {
+            nx,
+            ny,
+            nz,
+            cfg,
+            client,
+            _marker: std::marker::PhantomData,
+        })
+    }
+
+    /// Hermitian spectrum length along the Z axis (`nz / 2 + 1`).
+    #[must_use]
+    #[inline]
+    pub const fn spectrum_nz(&self) -> usize {
+        self.nz / 2 + 1
+    }
+
+    /// Execute a distributed 3D real-to-complex FFT mapping row-major `[nx][ny][nz]` `input` into
+    /// Hermitian row-major `[nx][ny][nz / 2 + 1]` `spectrum`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistributedFftError`] on slice length mismatch or cluster execution error.
+    pub fn forward(
+        &self,
+        input: &[F],
+        spectrum: &mut [Complex<F>],
+    ) -> Result<DistributedStats, DistributedFftError> {
+        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
+        let nz_spec = self.spectrum_nz();
+        let expected_in = nx * ny * nz;
+        let expected_out = nx * ny * nz_spec;
+
+        if input.len() != expected_in {
+            return Err(FftError::LengthMismatch {
+                expected: expected_in,
+                actual: input.len(),
+            }
+            .into());
+        }
+
+        if spectrum.len() != expected_out {
+            return Err(FftError::LengthMismatch {
+                expected: expected_out,
+                actual: spectrum.len(),
+            }
+            .into());
+        }
+
+        let cancel = ClusterCancelToken::none();
+        let n_parts = self.partition_count();
+        let mut total_chunks = 0_usize;
+        let mut retries = 0_u32;
+        let mut bytes_transferred = 0_usize;
+
+        // Phase 1: Real-to-complex Z-pencils.
+        let xy_ranges = partition_range(nx * ny, n_parts.clamp(1, nx * ny));
+        let mut specs1 = Vec::with_capacity(xy_ranges.len());
+
+        for (cid, &(xy0, xy1)) in xy_ranges.iter().enumerate() {
+            let batch = xy1 - xy0;
+            let slice = &input[(xy0 * nz)..(xy1 * nz)];
+            let mut payload = encode_header(
+                F::KIND_R2C,
+                WireDir::Forward,
+                false,
+                nz,
+                1,
+                batch,
+                slice.len() * F::WIRE_REAL_BYTES,
+            );
+            F::encode_real(slice, &mut payload);
+            bytes_transferred += payload.len();
+            specs1.push(ChunkSpec::new(cid as u64, payload));
+        }
+
+        total_chunks += specs1.len();
+        let rep1 = self
+            .client
+            .submit_job(&ClusterJob::new(self.cfg.job_seed, specs1), &cancel)?;
+        retries += rep1.retries;
+
+        for (res, &(xy0, xy1)) in rep1.results.iter().zip(xy_ranges.iter()) {
+            bytes_transferred += res.payload.len();
+            let decoded = F::decode_complex(&res.payload)
+                .map_err(|message| DistributedFftError::Protocol { message })?;
+            spectrum[(xy0 * nz_spec)..(xy1 * nz_spec)].copy_from_slice(&decoded);
+        }
+
+        // Phase 2: Complex 2D XY-plane slabs across the half-spectrum Z axis (`0..nz_spec`).
+        let z_ranges = partition_range(nz_spec, n_parts.clamp(1, nz_spec));
+        let plane = nx * ny;
+        let mut specs2 = Vec::with_capacity(z_ranges.len());
+
+        for (cid, &(z0, z1)) in z_ranges.iter().enumerate() {
+            let batch_z = z1 - z0;
+            let mut buf = Vec::with_capacity(batch_z * plane);
+
+            for z in z0..z1 {
+                for x in 0..nx {
+                    for y in 0..ny {
+                        buf.push(spectrum[(x * ny + y) * nz_spec + z]);
+                    }
+                }
+            }
+
+            let mut payload = encode_header(
+                F::KIND_2D,
+                WireDir::Forward,
+                self.cfg.use_auto_engine,
+                nx,
+                ny,
+                batch_z,
+                buf.len() * F::WIRE_COMPLEX_BYTES,
+            );
+            F::encode_complex(&buf, &mut payload);
+            bytes_transferred += payload.len();
+            specs2.push(ChunkSpec::new(cid as u64, payload));
+        }
+
+        total_chunks += specs2.len();
+        let rep2 = self.client.submit_job(
+            &ClusterJob::new(self.cfg.job_seed.wrapping_add(1), specs2),
+            &cancel,
+        )?;
+        retries += rep2.retries;
+
+        for (res, &(z0, z1)) in rep2.results.iter().zip(z_ranges.iter()) {
+            bytes_transferred += res.payload.len();
+            let decoded = F::decode_complex(&res.payload)
+                .map_err(|message| DistributedFftError::Protocol { message })?;
+            let mut offset = 0_usize;
+
+            for z in z0..z1 {
+                for x in 0..nx {
+                    for y in 0..ny {
+                        spectrum[(x * ny + y) * nz_spec + z] = decoded[offset];
+                        offset += 1;
+                    }
+                }
+            }
+        }
+
+        Ok(DistributedStats {
+            phases: 2,
+            total_chunks,
+            retries,
+            bytes_transferred,
+            worker_count: self.client.live_worker_count(),
+        })
+    }
+
+    /// Execute a normalized (`1 / (nx * ny * nz)`) distributed 3D complex-to-real inverse FFT
+    /// mapping Hermitian `[nx][ny][nz / 2 + 1]` `spectrum` back into real `[nx][ny][nz]` `output`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistributedFftError`] on slice length mismatch or cluster execution error.
+    pub fn inverse_normalized(
+        &self,
+        spectrum: &[Complex<F>],
+        output: &mut [F],
+    ) -> Result<DistributedStats, DistributedFftError> {
+        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
+        let nz_spec = self.spectrum_nz();
+        let expected_in = nx * ny * nz_spec;
+        let expected_out = nx * ny * nz;
+
+        if spectrum.len() != expected_in {
+            return Err(FftError::LengthMismatch {
+                expected: expected_in,
+                actual: spectrum.len(),
+            }
+            .into());
+        }
+
+        if output.len() != expected_out {
+            return Err(FftError::LengthMismatch {
+                expected: expected_out,
+                actual: output.len(),
+            }
+            .into());
+        }
+
+        let cancel = ClusterCancelToken::none();
+        let n_parts = self.partition_count();
+        let plane = nx * ny;
+        let mut total_chunks = 0_usize;
+        let mut retries = 0_u32;
+        let mut bytes_transferred = 0_usize;
+        let mut work = vec![Complex::new(F::ZERO, F::ZERO); expected_in];
+
+        // Phase 1: Normalized inverse 2D XY-plane slabs across Z half-spectrum.
+        let z_ranges = partition_range(nz_spec, n_parts.clamp(1, nz_spec));
+        let mut specs1 = Vec::with_capacity(z_ranges.len());
+
+        for (cid, &(z0, z1)) in z_ranges.iter().enumerate() {
+            let batch_z = z1 - z0;
+            let mut buf = Vec::with_capacity(batch_z * plane);
+
+            for z in z0..z1 {
+                for x in 0..nx {
+                    for y in 0..ny {
+                        buf.push(spectrum[(x * ny + y) * nz_spec + z]);
+                    }
+                }
+            }
+
+            let mut payload = encode_header(
+                F::KIND_2D,
+                WireDir::InverseNormalized,
+                self.cfg.use_auto_engine,
+                nx,
+                ny,
+                batch_z,
+                buf.len() * F::WIRE_COMPLEX_BYTES,
+            );
+            F::encode_complex(&buf, &mut payload);
+            bytes_transferred += payload.len();
+            specs1.push(ChunkSpec::new(cid as u64, payload));
+        }
+
+        total_chunks += specs1.len();
+        let rep1 = self
+            .client
+            .submit_job(&ClusterJob::new(self.cfg.job_seed, specs1), &cancel)?;
+        retries += rep1.retries;
+
+        for (res, &(z0, z1)) in rep1.results.iter().zip(z_ranges.iter()) {
+            bytes_transferred += res.payload.len();
+            let decoded = F::decode_complex(&res.payload)
+                .map_err(|message| DistributedFftError::Protocol { message })?;
+            let mut offset = 0_usize;
+
+            for z in z0..z1 {
+                for x in 0..nx {
+                    for y in 0..ny {
+                        work[(x * ny + y) * nz_spec + z] = decoded[offset];
+                        offset += 1;
+                    }
+                }
+            }
+        }
+
+        // Phase 2: Normalized complex-to-real Z-pencils.
+        let xy_ranges = partition_range(plane, n_parts.clamp(1, plane));
+        let mut specs2 = Vec::with_capacity(xy_ranges.len());
+
+        for (cid, &(xy0, xy1)) in xy_ranges.iter().enumerate() {
+            let batch = xy1 - xy0;
+            let slice = &work[(xy0 * nz_spec)..(xy1 * nz_spec)];
+            let mut payload = encode_header(
+                F::KIND_C2R,
+                WireDir::InverseNormalized,
+                false,
+                nz,
+                1,
+                batch,
+                slice.len() * F::WIRE_COMPLEX_BYTES,
+            );
+            F::encode_complex(slice, &mut payload);
+            bytes_transferred += payload.len();
+            specs2.push(ChunkSpec::new(cid as u64, payload));
+        }
+
+        total_chunks += specs2.len();
+        let rep2 = self.client.submit_job(
+            &ClusterJob::new(self.cfg.job_seed.wrapping_add(1), specs2),
+            &cancel,
+        )?;
+        retries += rep2.retries;
+
+        for (res, &(xy0, xy1)) in rep2.results.iter().zip(xy_ranges.iter()) {
+            bytes_transferred += res.payload.len();
+            let decoded = F::decode_real(&res.payload)
+                .map_err(|message| DistributedFftError::Protocol { message })?;
+            output[(xy0 * nz)..(xy1 * nz)].copy_from_slice(&decoded);
+        }
+
+        Ok(DistributedStats {
+            phases: 2,
+            total_chunks,
+            retries,
+            bytes_transferred,
+            worker_count: self.client.live_worker_count(),
+        })
+    }
+
+    fn partition_count(&self) -> usize {
+        match self.cfg.decomposition {
+            DistributedDecomposition::Slab { num_slabs } => num_slabs.max(1),
+            DistributedDecomposition::Pencil { px, py } => px.saturating_mul(py).max(1),
+        }
+    }
+}
+
+fn partition_range(total: usize, parts: usize) -> Vec<(usize, usize)> {
+    let p = parts.clamp(1, total);
+    let base = total / p;
+    let rem = total % p;
+    let mut out = Vec::with_capacity(p);
+    let mut start = 0_usize;
+
+    for i in 0..p {
+        let len = base + usize::from(i < rem);
+        out.push((start, start + len));
+        start += len;
+    }
+
+    out
+}

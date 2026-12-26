@@ -20,6 +20,7 @@ broomstick-views = "0.4.0"
 cauldrun-scheduler = "0.2.0"
 cauldrun-metal = "0.2.0"
 cauldrun-hip = { path = "../cauldrun/crates/cauldrun-hip", version = "0.3.0" }
+cauldrun-cluster = { path = "../cauldrun/crates/cauldrun-cluster", version = "0.3.0" }
 furrier-core = { path = "crates/furrier-core", version = "0.3.0", default-features = false }
 furrier-spectral = { path = "crates/furrier-spectral", version = "0.3.0", default-features = false }
 furrier-parallel = { path = "crates/furrier-parallel", version = "0.3.0", default-features = false }
@@ -66,6 +67,7 @@ spectral = ["dep:furrier-spectral", "furrier-parallel?/spectral"]
 parallel = ["std", "dep:furrier-parallel"]
 metal = ["std", "dep:furrier-metal"]
 hip = ["std", "spectral", "dep:furrier-hip"]
+distributed = ["std", "dep:cauldrun-cluster"]
 interval = ["furrier-core/interval"]
 double-double = ["furrier-core/double-double"]
 serde = ["furrier-core/serde", "furrier-spectral?/serde"]
@@ -77,6 +79,7 @@ furrier-spectral = { workspace = true, optional = true }
 furrier-parallel = { workspace = true, optional = true }
 furrier-metal = { workspace = true, optional = true }
 furrier-hip = { workspace = true, optional = true }
+cauldrun-cluster = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

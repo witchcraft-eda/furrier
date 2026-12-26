@@ -31,6 +31,7 @@ pub mod rf_metrics;
 pub mod serdes;
 pub mod sht;
 pub mod snp_causal;
+pub mod sparse;
 pub mod stft;
 pub mod stream;
 pub mod streaming;
@@ -147,6 +148,11 @@ pub use sht::{ShtGrid, ShtPlan, spherical_harmonic};
 pub use snp_causal::{
     CausalImpulseOptions, CausalImpulseReport, MinimumExcessPhaseReport, extract_causal_impulse,
     separate_minimum_and_excess_phase,
+};
+pub use sparse::{
+    FistaLassoReport, FistaOptions, OmpOptions, ReweightedL1Options, SparseRecoveryReport,
+    SparseTone, sparse_fista_lasso, sparse_omp_spectrum, sparse_omp_spectrum_real,
+    sparse_reweighted_l1,
 };
 pub use stft::{StftOptions, StftPlan, StftReport};
 pub use stream::{LockFreeRingBuffer, NupolsConfig, NupolsConvolver, StreamingConvolver};

@@ -534,4 +534,34 @@ fn adversarial_fuzz_smoke_spectral_nufft_and_wisdom_never_panic() {
                 .with_stopband_attenuation_db(rng.next_hostile_f64()),
         );
     }
+
+    // 14. Off-grid sparse spectral recovery (NOMP, FISTA, Reweighted-L1): short/NaN/degenerate times.
+    for iter in 0..40 {
+        let len = (rng.next_u64() as usize) % 32;
+        let times: Vec<f64> = (0..len)
+            .map(|_| {
+                if iter % 3 == 0 {
+                    rng.next_hostile_f64()
+                } else {
+                    rng.next_finite_f64(0.0, 1.0)
+                }
+            })
+            .collect();
+        let c_samples: Vec<Complex64> = (0..len)
+            .map(|_| Complex64::new(rng.next_hostile_f64(), rng.next_hostile_f64()))
+            .collect();
+        let r_samples: Vec<f64> = (0..len).map(|_| rng.next_hostile_f64()).collect();
+        let omp_opts = OmpOptions::new(2, 0.0, 16.0).with_oversample(2);
+        let fista_opts = FistaOptions::new(0.0, 16.0)
+            .with_oversample(2)
+            .with_max_iterations(10);
+        let rw_opts = ReweightedL1Options::new(0.0, 16.0)
+            .with_fista(fista_opts)
+            .with_rounds(2);
+
+        let _ = sparse_omp_spectrum(&times, &c_samples, &omp_opts);
+        let _ = sparse_omp_spectrum_real(&times, &r_samples, &omp_opts);
+        let _ = sparse_fista_lasso(&times, &c_samples, &fista_opts);
+        let _ = sparse_reweighted_l1(&times, &c_samples, &rw_opts);
+    }
 }
