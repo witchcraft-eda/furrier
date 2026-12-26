@@ -1,19 +1,29 @@
 //! Generic 1D & batched AMD HIP GPU complex FFT plan (`HipFftPlan<f32>` for FP32,
 //! `HipFftPlan<f64>` for ~48-bit `ds_float2` on RDNA or native `FP64` on CDNA).
+//!
+//! Optimized for AMD RDNA 4 (`gfx1201`) with `wave32` `__shfl_xor`/`__shfl` intra-wavefront
+//! butterflies, 32-bank conflict-free SoA `64 KiB` LDS padding (`pad32`), fused 2-pass 4-step
+//! FFTs up to `N = 65536`, hardware `HipGraph` capture/replay for multi-pass plans, and
+//! triple-buffered pinned-host streaming via [`cauldrun_hip::HipTripleBufferedPipeline`].
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::fmt;
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use broomstick_complex::{Complex, Complex64};
 use broomstick_core::Float;
-use cauldrun_hip::{Dim3, HipBuffer, HipContext, HipError, HipFlight};
+use cauldrun_hip::{
+    Dim3, HipBuffer, HipContext, HipError, HipFlight, HipPipeline, HipPipelineTelemetry,
+};
 use furrier_core::{Direction, FftError, Normalization, next_fast_len};
 
 use crate::HipFftError;
+use crate::graph::{DispatchTarget, GraphCacheKey, HipCapturedPlan, PlanGraphCache};
 use crate::kernels::{
-    BluesteinParams, FourStepTwiddleParams, GpuPrecision, LdsMixedParams, MAX_LDS_MIXED_STAGES,
-    PrecisionKernels, ScaleCopyParams, StockhamParams, TransposeParams, launch_1d, launch_explicit,
+    BluesteinParams, FourStepPassParams, FourStepTwiddleParams, GpuPrecision, LdsMixedParams,
+    MAX_LDS_MIXED_STAGES, PrecisionKernels, ScaleCopyParams, StockhamParams, TransposeParams,
+    Wave32FftParams, lds_padded_cap,
 };
 use crate::scalar::{HipFftPrecision, HipScalar};
 use crate::workspace::HipWorkspace;
@@ -36,14 +46,14 @@ pub(crate) fn is_unit_scale(scale: f64) -> bool {
     (scale - 1.0).abs() == 0.0
 }
 
-/// Encode a bank-conflict-free 16x16 LDS batched 2D complex transpose on `flight`.
+/// Encode a bank-conflict-free 32x32 SoA LDS batched 2D complex transpose onto `target`.
 ///
 /// # Safety
 /// Caller must ensure `src` (at `src_offset`) and `dst` (at `dst_offset`) do not alias,
-/// cover `batch * rows * cols` complex elements, and remain alive until `flight.synchronize()`.
+/// cover `batch * rows * cols` complex elements, and remain alive until execution completes.
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn encode_transpose(
-    flight: &HipFlight,
+pub(crate) unsafe fn encode_transpose_target(
+    target: &mut DispatchTarget<'_>,
     kernels: &PrecisionKernels,
     src: &HipBuffer,
     src_offset: usize,
@@ -65,8 +75,8 @@ pub(crate) unsafe fn encode_transpose(
         .ok_or(FftError::SizeOverflow)?;
     let _ = to_u32(total)?;
 
-    let gx = to_u32(cols.div_ceil(16))?;
-    let gy = to_u32(rows.div_ceil(16))?;
+    let gx = to_u32(cols.div_ceil(32))?;
+    let gy = to_u32(rows.div_ceil(32))?;
     let params = TransposeParams {
         rows: r_u32,
         cols: c_u32,
@@ -74,23 +84,56 @@ pub(crate) unsafe fn encode_transpose(
         _pad: 0,
     };
 
-    // SAFETY: Caller guarantees non-overlapping, in-bounds buffers alive across the stream.
+    // SAFETY: Caller guarantees non-overlapping, in-bounds buffers alive across execution.
     unsafe {
-        launch_explicit(
-            flight,
+        target.launch_explicit(
             &kernels.transpose_2d,
             &[(src, src_offset), (dst, dst_offset)],
             &params,
             Dim3::new_3d(gx, gy, b_u32),
-            Dim3::new_3d(16, 16, 1),
+            Dim3::new_3d(32, 8, 1),
             0,
         )?;
     }
     Ok(())
 }
 
+/// Encode a bank-conflict-free 32x32 SoA LDS batched 2D complex transpose onto `flight`.
+///
+/// # Safety
+/// Caller must ensure `src` and `dst` do not alias, cover `batch * rows * cols` complex elements,
+/// and remain alive until `flight.synchronize()`.
+#[allow(clippy::too_many_arguments, dead_code)]
+pub(crate) unsafe fn encode_transpose(
+    flight: &HipFlight,
+    kernels: &PrecisionKernels,
+    src: &HipBuffer,
+    src_offset: usize,
+    dst: &HipBuffer,
+    dst_offset: usize,
+    rows: usize,
+    cols: usize,
+    batch: usize,
+) -> Result<(), HipFftError> {
+    let mut target = DispatchTarget::Flight(flight);
+    // SAFETY: Caller guarantees non-overlapping, in-bounds buffers alive through `flight.synchronize()`.
+    unsafe {
+        encode_transpose_target(
+            &mut target,
+            kernels,
+            src,
+            src_offset,
+            dst,
+            dst_offset,
+            rows,
+            cols,
+            batch,
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
-enum GpuRadix {
+pub(crate) enum GpuRadix {
     R2,
     R3,
     R4,
@@ -101,7 +144,7 @@ enum GpuRadix {
 
 impl GpuRadix {
     #[inline]
-    const fn factor(self) -> usize {
+    pub(crate) const fn factor(self) -> usize {
         match self {
             Self::R2 => 2,
             Self::R3 => 3,
@@ -114,14 +157,14 @@ impl GpuRadix {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct GpuStage {
-    radix: GpuRadix,
-    m: usize,
-    q: usize,
-    tw_offset: usize,
+pub(crate) struct GpuStage {
+    pub(crate) radix: GpuRadix,
+    pub(crate) m: usize,
+    pub(crate) q: usize,
+    pub(crate) tw_offset: usize,
 }
 
-fn factor_7_smooth(mut n: usize) -> Option<Vec<GpuRadix>> {
+pub(crate) fn factor_7_smooth(mut n: usize) -> Option<Vec<GpuRadix>> {
     let mut out = Vec::new();
     while n.is_multiple_of(7) {
         out.push(GpuRadix::R7);
@@ -202,8 +245,49 @@ fn bluestein_chirp_f64(n: usize, len: usize) -> (f64, f64) {
     (c, -s)
 }
 
+fn fs_tile_and_block(r: usize, prec: GpuPrecision) -> (usize, u32) {
+    match (r, prec) {
+        (64, GpuPrecision::Fp32) => (32, 256),
+        (128, GpuPrecision::Fp32) => (16, 256),
+        (256, GpuPrecision::Fp32) => (8, 256),
+        (64, _) => (16, 256),
+        (128, _) => (8, 256),
+        (256, _) => (4, 128),
+        _ => unreachable!(),
+    }
+}
+
+struct FourStepWave32Data {
+    n1: usize,
+    n2: usize,
+    pass1: Arc<HipPipeline>,
+    pass2: Arc<HipPipeline>,
+    tile1: usize,
+    tile2: usize,
+    block1: u32,
+    block2: u32,
+    p_cap1: u32,
+    p_cap2: u32,
+    smem1: usize,
+    smem2: usize,
+    twiddles: HipBuffer,
+}
+
 enum PlanKind<S: HipScalar> {
     Trivial,
+    Wave32Small {
+        pipeline: Arc<HipPipeline>,
+        waves_per_blk: u32,
+        p_cap: u32,
+        smem_bytes: usize,
+    },
+    Wave32Lds {
+        pipeline: Arc<HipPipeline>,
+        twiddles: HipBuffer,
+        p_cap: u32,
+        smem_bytes: usize,
+    },
+    FourStepWave32(Box<FourStepWave32Data>),
     LdsMixed {
         stages: Vec<GpuStage>,
         twiddles: HipBuffer,
@@ -237,10 +321,16 @@ enum PlanKind<S: HipScalar> {
 ///   or native IEEE-754 `FP64` automatically on CDNA (`gfx9*`) GPUs (or when forced via
 ///   [`Self::with_precision`]).
 ///
-/// Execution strategy (all passes enqueued asynchronously onto a single [`HipFlight`]):
-/// - 7-smooth `N <= 2048` (`f32`) / `N <= 1024` (`f64`): single-pass 64 KiB LDS register-blocked
-///   radix-8/4/2/3/5/7 kernel (zero global scratch).
-/// - Large 7-smooth lengths: global Stockham mixed-radix `(8, 4, 2, 3, 5, 7)`.
+/// Execution strategy (all passes enqueued asynchronously onto a single [`HipFlight`] or captured
+/// into a replayable [`HipCapturedPlan`]):
+/// - Power-of-2 `N = 32..256`: multi-FFT-per-block pure `wave32` shuffle butterflies (zero scratch).
+/// - Power-of-2 `N = 512..4096` (`f32`) / `512..2048` (`f64`): single-pass 1x SoA `pad32` 64 KiB
+///   LDS + `wave32` shuffle kernel (zero global scratch, zero bank conflicts).
+/// - Power-of-2 `N = 4096` (`f64`) / `8192..65536`: 2-pass fused 4-step `wave32` + SoA LDS kernels
+///   (only 2 kernel launches, fused twiddle & transpose, auto-captured into `HipGraph`).
+/// - General 7-smooth `N <= 2048` (`f32`) / `<= 1024` (`f64`): 32-bank conflict-free SoA `pad32`
+///   LDS mixed-radix `(8, 4, 2, 3, 5, 7)` kernel.
+/// - Larger 7-smooth: global Stockham mixed-radix `(8, 4, 2, 3, 5, 7)` + `HipGraph` replay.
 /// - Non-7-smooth composites: GPU 4-step Cooley-Tukey decomposition.
 /// - Primes `>= 11`: GPU Bluestein chirp-z convolution over the next 7-smooth length `>= 2*N - 1`.
 pub struct HipFftPlan<S: HipScalar> {
@@ -249,6 +339,7 @@ pub struct HipFftPlan<S: HipScalar> {
     prec: GpuPrecision,
     kernels: &'static PrecisionKernels,
     kind: PlanKind<S>,
+    graph_cache: PlanGraphCache,
     _scalar: PhantomData<S>,
 }
 
@@ -256,6 +347,9 @@ impl<S: HipScalar> fmt::Debug for HipFftPlan<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let strategy = match &self.kind {
             PlanKind::Trivial => "Trivial",
+            PlanKind::Wave32Small { .. } => "Wave32Small",
+            PlanKind::Wave32Lds { .. } => "Wave32Lds",
+            PlanKind::FourStepWave32(_) => "FourStepWave32",
             PlanKind::LdsMixed { .. } => "LdsMixed",
             PlanKind::Stockham { .. } => "Stockham",
             PlanKind::FourStep { .. } => "FourStep",
@@ -308,6 +402,7 @@ impl<S: HipScalar> HipFftPlan<S> {
         let _ = to_u32(len)?;
         let prec = S::resolve_precision(ctx, precision);
         let kernels = PrecisionKernels::for_precision(prec)?;
+        let max_smem = ctx.info().shared_mem_per_block;
 
         if len == 1 {
             return Ok(Self {
@@ -316,10 +411,155 @@ impl<S: HipScalar> HipFftPlan<S> {
                 prec,
                 kernels,
                 kind: PlanKind::Trivial,
+                graph_cache: PlanGraphCache::new(),
                 _scalar: PhantomData,
             });
         }
 
+        // 1. Multi-FFT-per-block wave32 kernels for N = 32, 64, 128, 256.
+        if matches!(len, 32 | 64 | 128 | 256) {
+            let (pipeline, waves_per_blk) = match len {
+                32 => (Arc::clone(&kernels.fft_w32_32), 8u32),
+                64 => (Arc::clone(&kernels.fft_w32_64), 8u32),
+                128 => (Arc::clone(&kernels.fft_w32_128), 8u32),
+                256 => (
+                    Arc::clone(&kernels.fft_w32_256),
+                    if prec == GpuPrecision::Fp32 {
+                        8u32
+                    } else {
+                        4u32
+                    },
+                ),
+                _ => unreachable!(),
+            };
+            let p_cap = if len == 32 {
+                0
+            } else {
+                lds_padded_cap((waves_per_blk as usize) * len)
+            };
+            let smem_bytes = p_cap * prec.complex_bytes();
+            if max_smem == 0 || smem_bytes <= max_smem {
+                return Ok(Self {
+                    len,
+                    ctx,
+                    prec,
+                    kernels,
+                    kind: PlanKind::Wave32Small {
+                        pipeline,
+                        waves_per_blk,
+                        p_cap: to_u32(p_cap)?,
+                        smem_bytes,
+                    },
+                    graph_cache: PlanGraphCache::new(),
+                    _scalar: PhantomData,
+                });
+            }
+        }
+
+        // 2. Single-pass 1x SoA pad32 64 KiB LDS + wave32 kernels:
+        //    N = 512, 1024, 2048 (all precisions) and N = 4096 (FP32).
+        let w32_lds_spec = match (len, prec) {
+            (512, _) => Some((16usize, 32usize, Arc::clone(&kernels.fft_w32_512))),
+            (1024, _) => Some((32, 32, Arc::clone(&kernels.fft_w32_1024))),
+            (2048, _) => Some((64, 32, Arc::clone(&kernels.fft_w32_2048))),
+            (4096, GpuPrecision::Fp32) => kernels
+                .fft_w32_4096
+                .as_ref()
+                .map(|p| (64, 64, Arc::clone(p))),
+            _ => None,
+        };
+        if let Some((n1, n2, pipeline)) = w32_lds_spec {
+            let p_cap = lds_padded_cap(len);
+            let smem_bytes = p_cap * prec.complex_bytes();
+            if max_smem == 0 || smem_bytes <= max_smem {
+                let mut host_tw = Vec::with_capacity(len);
+                for k1 in 0..n1 {
+                    for n2_i in 0..n2 {
+                        host_tw.push(twiddle_f64(k1 * n2_i, len));
+                    }
+                }
+                let twiddles = S::upload_complex_table(ctx, prec, &host_tw)?;
+                return Ok(Self {
+                    len,
+                    ctx,
+                    prec,
+                    kernels,
+                    kind: PlanKind::Wave32Lds {
+                        pipeline,
+                        twiddles,
+                        p_cap: to_u32(p_cap)?,
+                        smem_bytes,
+                    },
+                    graph_cache: PlanGraphCache::new(),
+                    _scalar: PhantomData,
+                });
+            }
+        }
+
+        // 3. Fused 2-pass 4-step wave32 FFT for large powers of 2:
+        //    4096 (DS/FP64), 8192, 16384, 32768, 65536 (all precisions).
+        let fs_spec = match len {
+            4096 => Some((64usize, 64usize)),
+            8192 => Some((128, 64)),
+            16384 => Some((128, 128)),
+            32768 => Some((256, 128)),
+            65536 => Some((256, 256)),
+            _ => None,
+        };
+        if let Some((n1, n2)) = fs_spec {
+            let (tile1, block1) = fs_tile_and_block(n1, prec);
+            let (tile2, block2) = fs_tile_and_block(n2, prec);
+            let p_cap1 = lds_padded_cap(tile1 * n1);
+            let p_cap2 = lds_padded_cap(tile2 * n2);
+            let smem1 = p_cap1 * prec.complex_bytes();
+            let smem2 = p_cap2 * prec.complex_bytes();
+            if max_smem == 0 || (smem1 <= max_smem && smem2 <= max_smem) {
+                let pass1 = match n1 {
+                    64 => Arc::clone(&kernels.fft_fs_p1_64),
+                    128 => Arc::clone(&kernels.fft_fs_p1_128),
+                    256 => Arc::clone(&kernels.fft_fs_p1_256),
+                    _ => unreachable!(),
+                };
+                let pass2 = match n2 {
+                    64 => Arc::clone(&kernels.fft_fs_p2_64),
+                    128 => Arc::clone(&kernels.fft_fs_p2_128),
+                    256 => Arc::clone(&kernels.fft_fs_p2_256),
+                    _ => unreachable!(),
+                };
+                let mut host_tw = Vec::with_capacity(len);
+                for n2_i in 0..n2 {
+                    for k1 in 0..n1 {
+                        host_tw.push(twiddle_f64(n2_i * k1, len));
+                    }
+                }
+                let twiddles = S::upload_complex_table(ctx, prec, &host_tw)?;
+                return Ok(Self {
+                    len,
+                    ctx,
+                    prec,
+                    kernels,
+                    kind: PlanKind::FourStepWave32(Box::new(FourStepWave32Data {
+                        n1,
+                        n2,
+                        pass1,
+                        pass2,
+                        tile1,
+                        tile2,
+                        block1,
+                        block2,
+                        p_cap1: to_u32(p_cap1)?,
+                        p_cap2: to_u32(p_cap2)?,
+                        smem1,
+                        smem2,
+                        twiddles,
+                    })),
+                    graph_cache: PlanGraphCache::new(),
+                    _scalar: PhantomData,
+                });
+            }
+        }
+
+        // 4. General 7-smooth lengths: 32-bank conflict-free SoA LDS mixed-radix or global Stockham.
         if let Some(radices) = factor_7_smooth(len) {
             let mut stages = Vec::with_capacity(radices.len());
             let mut host_tw: Vec<(f64, f64)> = Vec::new();
@@ -345,8 +585,7 @@ impl<S: HipScalar> HipFftPlan<S> {
             }
 
             let twiddles = S::upload_complex_table(ctx, prec, &host_tw)?;
-            let smem_bytes = 2 * len * prec.complex_bytes();
-            let max_smem = ctx.info().shared_mem_per_block;
+            let smem_bytes = lds_padded_cap(2 * len) * prec.complex_bytes();
             let wave = ctx.info().wavefront_size.max(32);
             let max_blk = kernels.fft_lds_mixed.max_threads_per_block().min(256) as u32;
 
@@ -377,10 +616,12 @@ impl<S: HipScalar> HipFftPlan<S> {
                 prec,
                 kernels,
                 kind,
+                graph_cache: PlanGraphCache::new(),
                 _scalar: PhantomData,
             });
         }
 
+        // 5. Non-7-smooth composite lengths: 4-step Cooley-Tukey.
         if let Some((n1, n2)) = split_composite(len) {
             let plan1 = Box::new(Self::with_context_and_precision(ctx, n1, precision)?);
             let plan2 = Box::new(Self::with_context_and_precision(ctx, n2, precision)?);
@@ -403,11 +644,12 @@ impl<S: HipScalar> HipFftPlan<S> {
                     plan2,
                     twiddles,
                 },
+                graph_cache: PlanGraphCache::new(),
                 _scalar: PhantomData,
             });
         }
 
-        // Prime >= 11: Bluestein over smallest 7-smooth length >= 2*len - 1.
+        // 6. Prime >= 11: Bluestein over smallest 7-smooth length >= 2*len - 1.
         let min_conv = len
             .checked_mul(2)
             .and_then(|v| v.checked_sub(1))
@@ -450,6 +692,7 @@ impl<S: HipScalar> HipFftPlan<S> {
                 kernel_fft_scaled,
                 inner,
             },
+            graph_cache: PlanGraphCache::new(),
             _scalar: PhantomData,
         })
     }
@@ -489,6 +732,19 @@ impl<S: HipScalar> HipFftPlan<S> {
         self.prec == GpuPrecision::Fp64
     }
 
+    /// Return `true` if this plan uses multiple kernel launches (benefiting from `HipGraph` replay).
+    #[must_use]
+    #[inline]
+    pub fn is_multi_pass(&self) -> bool {
+        matches!(
+            self.kind,
+            PlanKind::FourStepWave32(_)
+                | PlanKind::Stockham { .. }
+                | PlanKind::FourStep { .. }
+                | PlanKind::Bluestein { .. }
+        )
+    }
+
     #[inline]
     pub(crate) fn gpu_precision(&self) -> GpuPrecision {
         self.prec
@@ -499,14 +755,31 @@ impl<S: HipScalar> HipFftPlan<S> {
         self.kernels
     }
 
+    /// If this plan uses `Wave32Lds` (`512`, `1024`, `2048`, or `4096` FP32), return its
+    /// precomputed 2D Cooley-Tukey twiddle buffer and `p_cap`/`smem_bytes` for fused RFFT/IRFFT.
+    pub(crate) fn wave32_lds_twiddles(&self) -> Option<(&HipBuffer, u32, usize)> {
+        match &self.kind {
+            PlanKind::Wave32Lds {
+                twiddles,
+                p_cap,
+                smem_bytes,
+                ..
+            } => Some((twiddles, *p_cap, *smem_bytes)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn checked_scratch_bytes(&self, batch: usize) -> Result<usize, HipFftError> {
         if batch == 0 {
             return Ok(0);
         }
         let cbytes = self.prec.complex_bytes();
         match &self.kind {
-            PlanKind::Trivial | PlanKind::LdsMixed { .. } => Ok(0),
-            PlanKind::Stockham { .. } => {
+            PlanKind::Trivial
+            | PlanKind::Wave32Small { .. }
+            | PlanKind::Wave32Lds { .. }
+            | PlanKind::LdsMixed { .. } => Ok(0),
+            PlanKind::FourStepWave32(_) | PlanKind::Stockham { .. } => {
                 let raw = batch
                     .checked_mul(self.len)
                     .and_then(|v| v.checked_mul(cbytes))
@@ -556,16 +829,15 @@ impl<S: HipScalar> HipFftPlan<S> {
         self.checked_scratch_bytes(batch).unwrap_or(usize::MAX)
     }
 
-    /// Enqueue all GPU passes for `batch` transforms in-place on `data_buf[data_offset..]`
-    /// onto `flight`.
+    /// Enqueue all GPU passes onto `target` (either a live [`HipFlight`] or fallback recorder).
     ///
     /// # Safety
     /// Caller must ensure `data_buf` and `scratch_buf` have sufficient capacity, do not overlap
-    /// unlawfully, and remain alive until `flight.synchronize()`.
+    /// unlawfully, and remain alive until execution completes.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn encode_passes(
+    pub(crate) unsafe fn encode_passes_target(
         &self,
-        flight: &HipFlight,
+        target: &mut DispatchTarget<'_>,
         data_buf: &HipBuffer,
         data_offset: usize,
         scratch_buf: Option<&HipBuffer>,
@@ -598,14 +870,144 @@ impl<S: HipScalar> HipFftPlan<S> {
                     };
                     // SAFETY: Caller guarantees buffer bounds and lifetimes.
                     unsafe {
-                        launch_1d(
-                            flight,
+                        target.launch_1d(
                             &self.kernels.scale_copy,
                             &[(data_buf, data_offset), (data_buf, data_offset)],
                             &params,
                             total,
                         )?;
                     }
+                }
+                Ok(())
+            }
+
+            PlanKind::Wave32Small {
+                pipeline,
+                waves_per_blk,
+                p_cap,
+                smem_bytes,
+            } => {
+                let grid_x = batch_u32.div_ceil(*waves_per_blk);
+                let block_x = waves_per_blk * 32;
+                let params = Wave32FftParams {
+                    n: n_u32,
+                    batch: batch_u32,
+                    inverse: inv_u32,
+                    p_cap: *p_cap,
+                    scale_hi,
+                    scale_lo,
+                    scale_f64,
+                };
+                // SAFETY: Caller guarantees buffer bounds and lifetimes.
+                unsafe {
+                    target.launch_explicit(
+                        pipeline,
+                        &[(data_buf, data_offset)],
+                        &params,
+                        Dim3::new_1d(grid_x),
+                        Dim3::new_1d(block_x),
+                        *smem_bytes,
+                    )?;
+                }
+                Ok(())
+            }
+
+            PlanKind::Wave32Lds {
+                pipeline,
+                twiddles,
+                p_cap,
+                smem_bytes,
+            } => {
+                let params = Wave32FftParams {
+                    n: n_u32,
+                    batch: batch_u32,
+                    inverse: inv_u32,
+                    p_cap: *p_cap,
+                    scale_hi,
+                    scale_lo,
+                    scale_f64,
+                };
+                // SAFETY: `twiddles` lives in `self`; `data_buf` and `smem_bytes` validated.
+                unsafe {
+                    target.launch_explicit(
+                        pipeline,
+                        &[(data_buf, data_offset), (twiddles, 0)],
+                        &params,
+                        Dim3::new_1d(batch_u32),
+                        Dim3::new_1d(256),
+                        *smem_bytes,
+                    )?;
+                }
+                Ok(())
+            }
+
+            PlanKind::FourStepWave32(fs) => {
+                let FourStepWave32Data {
+                    n1,
+                    n2,
+                    pass1,
+                    pass2,
+                    tile1,
+                    tile2,
+                    block1,
+                    block2,
+                    p_cap1,
+                    p_cap2,
+                    smem1,
+                    smem2,
+                    twiddles,
+                } = fs.as_ref();
+                let scratch = scratch_buf.ok_or_else(|| {
+                    HipFftError::Hip(HipError::InvalidArgument {
+                        message: "missing VRAM scratch buffer for 2-pass 4-step FFT".into(),
+                    })
+                })?;
+                let p1_params = FourStepPassParams {
+                    n1: to_u32(*n1)?,
+                    n2: to_u32(*n2)?,
+                    batch: batch_u32,
+                    inverse: inv_u32,
+                    p_cap: *p_cap1,
+                    need_scale: 0,
+                    scale_hi: 1.0,
+                    scale_lo: 0.0,
+                    scale_f64: 1.0,
+                };
+                let p2_params = FourStepPassParams {
+                    n1: to_u32(*n1)?,
+                    n2: to_u32(*n2)?,
+                    batch: batch_u32,
+                    inverse: inv_u32,
+                    p_cap: *p_cap2,
+                    need_scale: u32::from(need_scale),
+                    scale_hi,
+                    scale_lo,
+                    scale_f64,
+                };
+                let gx1 = to_u32(n2.div_ceil(*tile1))?;
+                let gx2 = to_u32(n1.div_ceil(*tile2))?;
+                // SAFETY: `data_buf` and `scratch` are disjoint, sized for `batch * len` complexes.
+                unsafe {
+                    target.launch_explicit(
+                        pass1,
+                        &[
+                            (data_buf, data_offset),
+                            (scratch, scratch_offset),
+                            (twiddles, 0),
+                        ],
+                        &p1_params,
+                        Dim3::new_2d(gx1, batch_u32),
+                        Dim3::new_1d(*block1),
+                        *smem1,
+                    )?;
+                    target.launch_explicit(
+                        pass2,
+                        &[(scratch, scratch_offset), (data_buf, data_offset)],
+                        &p2_params,
+                        Dim3::new_2d(gx2, batch_u32),
+                        Dim3::new_1d(*block2),
+                        *smem2,
+                    )?;
                 }
                 Ok(())
             }
@@ -641,8 +1043,7 @@ impl<S: HipScalar> HipFftPlan<S> {
                 };
                 // SAFETY: `twiddles` lives in `self`; `data_buf` and `smem_bytes` are validated.
                 unsafe {
-                    launch_explicit(
-                        flight,
+                    target.launch_explicit(
                         &self.kernels.fft_lds_mixed,
                         &[(data_buf, data_offset), (twiddles, 0)],
                         &params,
@@ -689,8 +1090,7 @@ impl<S: HipScalar> HipFftPlan<S> {
                     let threads = batch * (self.len / st.radix.factor());
                     // SAFETY: Non-overlapping ping-pong buffers; lifetimes held by caller.
                     unsafe {
-                        launch_1d(
-                            flight,
+                        target.launch_1d(
                             pipe,
                             &[(src_b, src_o), (dst_b, dst_o), (twiddles, 0)],
                             &params,
@@ -701,7 +1101,6 @@ impl<S: HipScalar> HipFftPlan<S> {
                 }
 
                 if !src_is_data {
-                    // Result is in scratch: copy back to data (folding scale).
                     let params = ScaleCopyParams {
                         count: total_u32,
                         _pad0: 0,
@@ -711,8 +1110,7 @@ impl<S: HipScalar> HipFftPlan<S> {
                     };
                     // SAFETY: Disjoint buffers covering `total` complex elements.
                     unsafe {
-                        launch_1d(
-                            flight,
+                        target.launch_1d(
                             &self.kernels.scale_copy,
                             &[(scratch, scratch_offset), (data_buf, data_offset)],
                             &params,
@@ -729,8 +1127,7 @@ impl<S: HipScalar> HipFftPlan<S> {
                     };
                     // SAFETY: Elementwise in-place scale on `data_buf`.
                     unsafe {
-                        launch_1d(
-                            flight,
+                        target.launch_1d(
                             &self.kernels.scale_copy,
                             &[(data_buf, data_offset), (data_buf, data_offset)],
                             &params,
@@ -763,9 +1160,8 @@ impl<S: HipScalar> HipFftPlan<S> {
                 // SAFETY: `scratch[scratch_offset..inner_off]` is disjoint from `data` and
                 // `scratch[inner_off..]`.
                 unsafe {
-                    // 1. Transpose (n1, n2) -> (n2, n1): data -> scratch[0..trans_span].
-                    encode_transpose(
-                        flight,
+                    encode_transpose_target(
+                        target,
                         self.kernels,
                         data_buf,
                         data_offset,
@@ -775,10 +1171,9 @@ impl<S: HipScalar> HipFftPlan<S> {
                         *n2,
                         batch,
                     )?;
-                    // 2. Column FFTs of length n1 along contiguous rows (batch * n2).
                     let b1 = batch.checked_mul(*n2).ok_or(FftError::SizeOverflow)?;
-                    plan1.encode_passes(
-                        flight,
+                    plan1.encode_passes_target(
+                        target,
                         scratch,
                         scratch_offset,
                         Some(scratch),
@@ -787,23 +1182,20 @@ impl<S: HipScalar> HipFftPlan<S> {
                         inverse,
                         1.0,
                     )?;
-                    // 3. Multiply by W_n^{t2 * k1}.
                     let tw_params = FourStepTwiddleParams {
                         total: total_u32,
                         mat_len: n_u32,
                         inverse: inv_u32,
                         _pad0: 0,
                     };
-                    launch_1d(
-                        flight,
+                    target.launch_1d(
                         &self.kernels.four_step_twiddle,
                         &[(scratch, scratch_offset), (twiddles, 0)],
                         &tw_params,
                         total,
                     )?;
-                    // 4. Transpose (n2, n1) -> (n1, n2): scratch -> data.
-                    encode_transpose(
-                        flight,
+                    encode_transpose_target(
+                        target,
                         self.kernels,
                         scratch,
                         scratch_offset,
@@ -813,10 +1205,9 @@ impl<S: HipScalar> HipFftPlan<S> {
                         *n1,
                         batch,
                     )?;
-                    // 5. Row FFTs of length n2 along contiguous rows (batch * n1).
                     let b2 = batch.checked_mul(*n1).ok_or(FftError::SizeOverflow)?;
-                    plan2.encode_passes(
-                        flight,
+                    plan2.encode_passes_target(
+                        target,
                         data_buf,
                         data_offset,
                         Some(scratch),
@@ -825,9 +1216,8 @@ impl<S: HipScalar> HipFftPlan<S> {
                         inverse,
                         1.0,
                     )?;
-                    // 6. Final transpose (n1, n2) -> (n2, n1): data -> scratch.
-                    encode_transpose(
-                        flight,
+                    encode_transpose_target(
+                        target,
                         self.kernels,
                         data_buf,
                         data_offset,
@@ -837,7 +1227,6 @@ impl<S: HipScalar> HipFftPlan<S> {
                         *n2,
                         batch,
                     )?;
-                    // 7. Copy back to data folding scale.
                     let sc_params = ScaleCopyParams {
                         count: total_u32,
                         _pad0: 0,
@@ -845,8 +1234,7 @@ impl<S: HipScalar> HipFftPlan<S> {
                         scale_lo,
                         scale_f64,
                     };
-                    launch_1d(
-                        flight,
+                    target.launch_1d(
                         &self.kernels.scale_copy,
                         &[(scratch, scratch_offset), (data_buf, data_offset)],
                         &sc_params,
@@ -890,8 +1278,7 @@ impl<S: HipScalar> HipFftPlan<S> {
                 // SAFETY: `scratch[scratch_offset..inner_off]` holds the padded batch of length
                 // `fft_len`, disjoint from `data` and `scratch[inner_off..]`.
                 unsafe {
-                    launch_1d(
-                        flight,
+                    target.launch_1d(
                         &self.kernels.bluestein_prep,
                         &[
                             (data_buf, data_offset),
@@ -901,8 +1288,8 @@ impl<S: HipScalar> HipFftPlan<S> {
                         &b_params,
                         total_m,
                     )?;
-                    inner.encode_passes(
-                        flight,
+                    inner.encode_passes_target(
+                        target,
                         scratch,
                         scratch_offset,
                         Some(scratch),
@@ -911,15 +1298,14 @@ impl<S: HipScalar> HipFftPlan<S> {
                         false,
                         1.0,
                     )?;
-                    launch_1d(
-                        flight,
+                    target.launch_1d(
                         &self.kernels.bluestein_mul,
                         &[(scratch, scratch_offset), (kernel_fft_scaled, 0)],
                         &b_params,
                         total_m,
                     )?;
-                    inner.encode_passes(
-                        flight,
+                    inner.encode_passes_target(
+                        target,
                         scratch,
                         scratch_offset,
                         Some(scratch),
@@ -928,8 +1314,7 @@ impl<S: HipScalar> HipFftPlan<S> {
                         true,
                         1.0,
                     )?;
-                    launch_1d(
-                        flight,
+                    target.launch_1d(
                         &self.kernels.bluestein_finish,
                         &[
                             (scratch, scratch_offset),
@@ -942,6 +1327,40 @@ impl<S: HipScalar> HipFftPlan<S> {
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// Enqueue all GPU passes for `batch` transforms in-place on `data_buf[data_offset..]`
+    /// onto `flight`.
+    ///
+    /// # Safety
+    /// Caller must ensure `data_buf` and `scratch_buf` have sufficient capacity, do not overlap
+    /// unlawfully, and remain alive until `flight.synchronize()`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn encode_passes(
+        &self,
+        flight: &HipFlight,
+        data_buf: &HipBuffer,
+        data_offset: usize,
+        scratch_buf: Option<&HipBuffer>,
+        scratch_offset: usize,
+        batch: usize,
+        inverse: bool,
+        scale: f64,
+    ) -> Result<(), HipFftError> {
+        let mut target = DispatchTarget::Flight(flight);
+        // SAFETY: Caller guarantees buffer bounds and lifetimes through `flight.synchronize()`.
+        unsafe {
+            self.encode_passes_target(
+                &mut target,
+                data_buf,
+                data_offset,
+                scratch_buf,
+                scratch_offset,
+                batch,
+                inverse,
+                scale,
+            )
         }
     }
 
@@ -1053,7 +1472,7 @@ impl<S: HipScalar> HipFftPlan<S> {
         self.execute_batch_internal(buf, Direction::Inverse, Normalization::Normalized, ws)
     }
 
-    /// Execute a single in-place forward 1D FFT (allocating a temporary workspace).
+    /// Execute a single in-place forward 1D FFT (allocating a temporary arena-backed workspace).
     ///
     /// # Errors
     ///
@@ -1063,7 +1482,7 @@ impl<S: HipScalar> HipFftPlan<S> {
         self.forward_with(buf, &mut ws)
     }
 
-    /// Execute a single in-place unnormalized inverse 1D FFT (allocating a temporary workspace).
+    /// Execute a single in-place unnormalized inverse 1D FFT.
     ///
     /// # Errors
     ///
@@ -1073,7 +1492,7 @@ impl<S: HipScalar> HipFftPlan<S> {
         self.inverse_with(buf, &mut ws)
     }
 
-    /// Execute a single in-place normalized (`1 / N`) inverse 1D FFT (allocating a temporary workspace).
+    /// Execute a single in-place normalized (`1 / N`) inverse 1D FFT.
     ///
     /// # Errors
     ///
@@ -1138,7 +1557,7 @@ impl<S: HipScalar> HipFftPlan<S> {
         )
     }
 
-    /// Execute a contiguous batch of forward 1D FFTs in-place (allocating a temporary workspace).
+    /// Execute a contiguous batch of forward 1D FFTs in-place.
     ///
     /// # Errors
     ///
@@ -1171,8 +1590,284 @@ impl<S: HipScalar> HipFftPlan<S> {
         self.inverse_normalized_batch_with(batch_data, &mut ws)
     }
 
+    /// Execute a large batch of 1D FFTs via a 3-stream triple-buffered pinned-host
+    /// [`cauldrun_hip::HipTripleBufferedPipeline`] pooled in `ws`, overlapping H2D upload, GPU compute, D2H
+    /// download, and host packing/unpacking across chunks of `chunk_batch` transforms.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`].
+    pub fn forward_batch_streaming_with(
+        &self,
+        batch_data: &mut [Complex<S>],
+        chunk_batch: usize,
+        ws: &mut HipWorkspace,
+    ) -> Result<HipPipelineTelemetry, HipFftError> {
+        self.execute_batch_streaming_with(
+            batch_data,
+            Direction::Forward,
+            Normalization::Unnormalized,
+            chunk_batch,
+            ws,
+        )
+    }
+
+    /// Execute a large batch of normalized inverse 1D FFTs via a 3-stream triple-buffered
+    /// pinned-host [`cauldrun_hip::HipTripleBufferedPipeline`] pooled in `ws`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`].
+    pub fn inverse_normalized_batch_streaming_with(
+        &self,
+        batch_data: &mut [Complex<S>],
+        chunk_batch: usize,
+        ws: &mut HipWorkspace,
+    ) -> Result<HipPipelineTelemetry, HipFftError> {
+        self.execute_batch_streaming_with(
+            batch_data,
+            Direction::Inverse,
+            Normalization::Normalized,
+            chunk_batch,
+            ws,
+        )
+    }
+
+    /// Execute a large batch of 1D FFTs via a 3-stream triple-buffered pinned-host
+    /// [`cauldrun_hip::HipTripleBufferedPipeline`] (convenience wrapper allocating a temporary workspace).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`].
+    pub fn forward_batch_streaming(
+        &self,
+        batch_data: &mut [Complex<S>],
+        chunk_batch: usize,
+    ) -> Result<HipPipelineTelemetry, HipFftError> {
+        let mut ws = HipWorkspace::with_context(self.ctx)?;
+        self.forward_batch_streaming_with(batch_data, chunk_batch, &mut ws)
+    }
+
+    /// Execute a large batch of normalized inverse 1D FFTs via a 3-stream triple-buffered
+    /// pinned-host [`cauldrun_hip::HipTripleBufferedPipeline`] (convenience wrapper allocating a workspace).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`].
+    pub fn inverse_normalized_batch_streaming(
+        &self,
+        batch_data: &mut [Complex<S>],
+        chunk_batch: usize,
+    ) -> Result<HipPipelineTelemetry, HipFftError> {
+        let mut ws = HipWorkspace::with_context(self.ctx)?;
+        self.inverse_normalized_batch_streaming_with(batch_data, chunk_batch, &mut ws)
+    }
+
+    fn execute_batch_streaming_with(
+        &self,
+        batch_data: &mut [Complex<S>],
+        dir: Direction,
+        norm: Normalization,
+        chunk_batch: usize,
+        ws: &mut HipWorkspace,
+    ) -> Result<HipPipelineTelemetry, HipFftError> {
+        if batch_data.is_empty() {
+            return Ok(HipPipelineTelemetry::default());
+        }
+        if !batch_data.len().is_multiple_of(self.len) {
+            return Err(FftError::BatchLengthMismatch {
+                stride: self.len,
+                actual: batch_data.len(),
+            }
+            .into());
+        }
+        let total_batch = batch_data.len() / self.len;
+        let chunk = chunk_batch.max(1).min(total_batch);
+        let num_chunks = total_batch.div_ceil(chunk);
+        let cbytes = self.prec.complex_bytes();
+        let max_bytes = chunk
+            .checked_mul(self.len)
+            .and_then(|v| v.checked_mul(cbytes))
+            .ok_or(FftError::SizeOverflow)?;
+        let scratch_bytes = self.checked_scratch_bytes(chunk)?;
+
+        let inverse = matches!(dir, Direction::Inverse);
+        let scale = match (dir, norm) {
+            (Direction::Inverse, Normalization::Normalized) => 1.0 / (self.len as f64),
+            _ => 1.0,
+        };
+
+        let (pipe, scratch) = ws.acquire_streaming(max_bytes, max_bytes, scratch_bytes)?;
+        let len = self.len;
+        let prec = self.prec;
+        let data_ptr = batch_data.as_mut_ptr();
+        let data_len = batch_data.len();
+
+        let telemetry = pipe.run_batches(
+            num_chunks,
+            |c_idx, pin_in| {
+                let b0 = c_idx * chunk;
+                let cur_b = (total_batch - b0).min(chunk);
+                let off = b0 * len;
+                let elems = cur_b * len;
+                debug_assert!(off + elems <= data_len);
+                // SAFETY: `run_batches` invokes `fill_input` and `consume_output` sequentially on
+                // the calling thread in strict FIFO order (`fill_input(c)` completes before
+                // `consume_output(c)` begins), and chunks `[off..off+elems]` are pairwise disjoint.
+                let src = unsafe { std::slice::from_raw_parts(data_ptr.add(off), elems) };
+                S::pack_complex_pinned(prec, src, pin_in);
+                Ok(elems * cbytes)
+            },
+            |c_idx, compute_flight, dev_in, dev_out| {
+                let b0 = c_idx * chunk;
+                let cur_b = (total_batch - b0).min(chunk);
+                let bytes = cur_b * len * cbytes;
+                // SAFETY: `dev_in`, `dev_out`, and `scratch` are disjoint and live across the
+                // compute stream until `HipTripleBufferedPipeline` drains all slots.
+                unsafe {
+                    compute_flight.copy_device_async(dev_in, dev_out, bytes)?;
+                    self.encode_passes(
+                        compute_flight,
+                        dev_out,
+                        0,
+                        scratch.as_deref(),
+                        0,
+                        cur_b,
+                        inverse,
+                        scale,
+                    )
+                    .map_err(|e| match e {
+                        HipFftError::Hip(h) => h,
+                        other => HipError::InvalidArgument {
+                            message: other.to_string(),
+                        },
+                    })?;
+                }
+                Ok(bytes)
+            },
+            |c_idx, pin_out, out_bytes| {
+                let b0 = c_idx * chunk;
+                let off = b0 * len;
+                let elems = out_bytes / cbytes;
+                debug_assert!(off + elems <= data_len);
+                // SAFETY: `fill_input(c_idx)` already finished copying chunk `c_idx` into pinned
+                // staging; no other reference aliases `[off..off+elems]`.
+                let dst = unsafe { std::slice::from_raw_parts_mut(data_ptr.add(off), elems) };
+                S::unpack_complex_pinned(prec, pin_out, dst);
+                Ok(())
+            },
+        )?;
+        Ok(telemetry)
+    }
+
+    fn validate_device_buffers(
+        &self,
+        data: &HipBuffer,
+        scratch: Option<&HipBuffer>,
+        batch: usize,
+        op: &str,
+    ) -> Result<(), HipFftError> {
+        let need_data = batch
+            .checked_mul(self.len)
+            .and_then(|v| v.checked_mul(self.prec.complex_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+        if data.logical_bytes() < need_data {
+            return Err(HipError::InvalidArgument {
+                message: format!(
+                    "HipFftPlan::{op} data buffer too small ({} < {need_data})",
+                    data.logical_bytes()
+                ),
+            }
+            .into());
+        }
+        let need_scratch = self.checked_scratch_bytes(batch)?;
+        if need_scratch > 0 {
+            let avail = scratch.map_or(0, HipBuffer::logical_bytes);
+            if avail < need_scratch {
+                return Err(HipError::InvalidArgument {
+                    message: format!(
+                        "HipFftPlan::{op} scratch buffer too small ({avail} < {need_scratch})"
+                    ),
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Asynchronously enqueue `batch` transforms in-place on VRAM `data` onto `flight` without
+    /// synchronizing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if `data` or `scratch` is too small or launch fails.
+    ///
+    /// # Safety
+    /// Caller must keep `self`, `data`, and `scratch` alive and race-free until `flight`
+    /// synchronizes.
+    pub unsafe fn enqueue_device(
+        &self,
+        data: &mut HipBuffer,
+        scratch: Option<&mut HipBuffer>,
+        batch: usize,
+        dir: Direction,
+        norm: Normalization,
+        flight: &HipFlight,
+    ) -> Result<(), HipFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+        self.validate_device_buffers(data, scratch.as_deref(), batch, "enqueue_device")?;
+        let inverse = matches!(dir, Direction::Inverse);
+        let scale = match (dir, norm) {
+            (Direction::Inverse, Normalization::Normalized) => 1.0 / (self.len as f64),
+            _ => 1.0,
+        };
+        // SAFETY: Caller guarantees buffer lifetimes through `flight` completion; sizes verified above.
+        unsafe {
+            self.encode_passes(
+                flight,
+                data,
+                0,
+                scratch.as_deref(),
+                0,
+                batch,
+                inverse,
+                scale,
+            )
+        }
+    }
+
+    /// Capture the full GPU FFT dispatch DAG (single-pass or multi-pass) over persistent VRAM
+    /// buffers into a replayable [`HipCapturedPlan`] (`HipGraphExec` with automatic non-graph
+    /// fallback).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if `data` or `scratch` is too small or graph capture fails.
+    pub fn capture_device_graph(
+        &self,
+        data: &HipBuffer,
+        scratch: Option<&HipBuffer>,
+        batch: usize,
+        dir: Direction,
+        norm: Normalization,
+    ) -> Result<HipCapturedPlan, HipFftError> {
+        self.validate_device_buffers(data, scratch, batch, "capture_device_graph")?;
+        let inverse = matches!(dir, Direction::Inverse);
+        let scale = match (dir, norm) {
+            (Direction::Inverse, Normalization::Normalized) => 1.0 / (self.len as f64),
+            _ => 1.0,
+        };
+        HipCapturedPlan::capture(self.ctx, |target| {
+            // SAFETY: Caller upholds lifetime of `self`, `data`, and `scratch` across launches.
+            unsafe { self.encode_passes_target(target, data, 0, scratch, 0, batch, inverse, scale) }
+        })
+    }
+
     /// Execute `batch` transforms directly in-place on device-resident VRAM `data` (zero PCIe DMA),
-    /// synchronizing `flight` before returning and reporting GPU elapsed milliseconds when available.
+    /// automatically accelerating repeated multi-pass calls via an internal `HipGraphExec` cache
+    /// when `ctx.supports_graphs()` is `true`.
     ///
     /// # Errors
     ///
@@ -1190,37 +1885,45 @@ impl<S: HipScalar> HipFftPlan<S> {
         if batch == 0 {
             return Ok(Some(0.0));
         }
-        let need_data = batch
-            .checked_mul(self.len)
-            .and_then(|v| v.checked_mul(self.prec.complex_bytes()))
-            .ok_or(FftError::SizeOverflow)?;
-        if data.logical_bytes() < need_data {
-            return Err(HipError::InvalidArgument {
-                message: format!(
-                    "HipFftPlan::process_device data buffer too small ({} < {need_data})",
-                    data.logical_bytes()
-                ),
-            }
-            .into());
-        }
-        let need_scratch = self.checked_scratch_bytes(batch)?;
-        if need_scratch > 0 {
-            let avail = scratch.as_ref().map_or(0, |b| b.logical_bytes());
-            if avail < need_scratch {
-                return Err(HipError::InvalidArgument {
-                    message: format!(
-                        "HipFftPlan::process_device scratch buffer too small ({avail} < {need_scratch})"
-                    ),
-                }
-                .into());
-            }
-        }
+        self.validate_device_buffers(data, scratch.as_deref(), batch, "process_device")?;
         let inverse = matches!(dir, Direction::Inverse);
         let scale = match (dir, norm) {
             (Direction::Inverse, Normalization::Normalized) => 1.0 / (self.len as f64),
             _ => 1.0,
         };
         let scratch_ref = scratch.as_deref();
+
+        if self.is_multi_pass() {
+            let key = GraphCacheKey {
+                op_tag: 1,
+                batch,
+                addr0: data.device_addr(),
+                addr1: scratch_ref.map_or(0, HipBuffer::device_addr),
+                addr2: 0,
+                flags: (u64::from(inverse) << 1)
+                    | u64::from(matches!(norm, Normalization::Normalized)),
+            };
+            // SAFETY: `self`, `data`, and `scratch_ref` are actively borrowed and exclusively
+            // held through `launch_or_capture_sync`'s internal `synchronize()`.
+            if let Some(ms) = unsafe {
+                self.graph_cache
+                    .launch_or_capture_sync(self.ctx, flight, key, |cap_flight| {
+                        self.encode_passes(
+                            cap_flight,
+                            data,
+                            0,
+                            scratch_ref,
+                            0,
+                            batch,
+                            inverse,
+                            scale,
+                        )
+                    })?
+            } {
+                return Ok(ms);
+            }
+        }
+
         flight.record_start()?;
         // SAFETY: `&mut HipBuffer` proofs guarantee exclusivity and disjointness; buffer sizes
         // were verified above and `flight.synchronize()` completes before returning.

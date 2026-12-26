@@ -4,15 +4,19 @@
 //! and native `FP64`), `HipConvolver`, `HipStftPlan`, `HipWelchPlan`, `HipTorusPlan`/`Nd`,
 //! `HipApftPlan`, and `HipNufftPlan1D/2D/3D` against exact CPU reference oracles.
 
+use std::sync::RwLock;
+
 use broomstick_complex::{Complex32, Complex64};
 use furrier_core::{
-    Direction, FftPlan, FftPlan2D, FftPlan3D, RfftPlan, RfftPlan2D, RfftPlan3D, nufft3d1, nufft3d2,
+    Direction, FftPlan, FftPlan2D, FftPlan3D, Normalization, RfftPlan, RfftPlan2D, RfftPlan3D,
+    nufft3d1, nufft3d2,
 };
 use furrier_hip::{
     HipApftPlan, HipContext, HipConvolver, HipError, HipFftError, HipFftPlan, HipFftPlan2D,
-    HipFftPlan3D, HipFftPrecision, HipNufftPlan1D, HipNufftPlan2D, HipNufftPlan3D, HipRfftPlan,
-    HipRfftPlan2D, HipRfftPlan3D, HipStftPlan, HipTorusPlan, HipTorusPlanNd, HipWelchPlan,
-    HipWorkspace, hip_disabled_by_env,
+    HipFftPlan3D, HipFftPlanF16, HipFftPrecision, HipNufftPlan1D, HipNufftPlan2D, HipNufftPlan3D,
+    HipRfftPlan, HipRfftPlan2D, HipRfftPlan3D, HipStftPlan, HipTorusPlan, HipTorusPlanNd,
+    HipWelchPlan, HipWorkspace, complex32_to_f16_bits, f16_bits_to_complex32, f16_bits_to_f32,
+    f32_to_f16_bits, hip_disabled_by_env,
 };
 use furrier_spectral::{
     ConvolveMode, Detrend, FftConvolver, RealTorusPlan, RealTorusPlanNd, SpectrumScaling,
@@ -81,6 +85,9 @@ fn rel_l2_f64(a: &[f64], b: &[f64]) -> f64 {
     (num / den.max(1e-30)).sqrt()
 }
 
+/// Serializes HIP stream graph capture against concurrent test-thread `hipMemset` zero-init.
+static GPU_CAPTURE_RW: RwLock<()> = RwLock::new(());
+
 fn require_hip() -> Option<&'static HipContext> {
     if hip_disabled_by_env() {
         assert!(HipContext::global().is_none());
@@ -95,6 +102,7 @@ fn require_hip() -> Option<&'static HipContext> {
 
 #[test]
 fn hip_1d_fft_accuracy_all_strategies_and_precisions() {
+    let _g = GPU_CAPTURE_RW.read().unwrap();
     let Some(ctx) = require_hip() else {
         return;
     };
@@ -173,6 +181,7 @@ fn hip_1d_fft_accuracy_all_strategies_and_precisions() {
 
 #[test]
 fn hip_1d_ergun_identities_and_batched_fft() {
+    let _g = GPU_CAPTURE_RW.read().unwrap();
     let Some(ctx) = require_hip() else {
         return;
     };
@@ -248,6 +257,7 @@ fn hip_1d_ergun_identities_and_batched_fft() {
 
 #[test]
 fn hip_rfft_1d_2d_3d_and_complex_2d_3d_parity() {
+    let _g = GPU_CAPTURE_RW.read().unwrap();
     let Some(ctx) = require_hip() else {
         return;
     };
@@ -340,6 +350,7 @@ fn hip_rfft_1d_2d_3d_and_complex_2d_3d_parity() {
 
 #[test]
 fn hip_convolver_stft_welch_parity() {
+    let _g = GPU_CAPTURE_RW.read().unwrap();
     let Some(ctx) = require_hip() else {
         return;
     };
@@ -420,6 +431,7 @@ fn hip_convolver_stft_welch_parity() {
 
 #[test]
 fn hip_torus_1d_2d_3d_4d_parity() {
+    let _g = GPU_CAPTURE_RW.read().unwrap();
     let Some(ctx) = require_hip() else {
         return;
     };
@@ -512,6 +524,7 @@ fn hip_torus_1d_2d_3d_4d_parity() {
 
 #[test]
 fn hip_nufft_1d_and_2d_exact_dft_parity() {
+    let _g = GPU_CAPTURE_RW.read().unwrap();
     let Some(ctx) = require_hip() else {
         return;
     };
@@ -645,6 +658,7 @@ fn hip_nufft_1d_and_2d_exact_dft_parity() {
 
 #[test]
 fn hip_nufft_3d_exact_dft_and_cpu_parity() {
+    let _g = GPU_CAPTURE_RW.read().unwrap();
     let Some(ctx) = require_hip() else {
         assert!(matches!(
             HipNufftPlan3D::<f64>::new(8, 8, 8, -1),
@@ -756,6 +770,7 @@ fn hip_nufft_3d_exact_dft_and_cpu_parity() {
 
 #[test]
 fn hip_apft_near_orthogonal_widely_spaced_and_pipelined_parity() {
+    let _g = GPU_CAPTURE_RW.read().unwrap();
     // Widely spaced 3-tone RF mixer spectrum: DC + 1 kHz baseband + 1.0001 MHz IF + 2.412 GHz LO + intermods.
     let freqs = [
         0.0_f64,
@@ -871,4 +886,872 @@ fn hip_apft_near_orthogonal_widely_spaced_and_pipelined_parity() {
     let t32 = plan32.inverse_real(&spec32).unwrap();
     let s32_back = plan32.forward_real(&t32).unwrap();
     assert!(rel_l2_c32(&s32_back, s0) < 2e-5);
+}
+
+#[test]
+fn hip_fp16_fft_accuracy_ergun_device_and_streaming() {
+    let _g = GPU_CAPTURE_RW.write().unwrap();
+    // Pure-Rust IEEE-754 binary16 conversion edge cases (works even with CAULDRUN_DISABLE_HIP=1).
+    assert_eq!(f32_to_f16_bits(0.0), 0x0000);
+    assert_eq!(f32_to_f16_bits(-0.0), 0x8000);
+    assert_eq!(f32_to_f16_bits(1.0), 0x3C00);
+    assert_eq!(f32_to_f16_bits(-2.0), 0xC000);
+    assert_eq!(f16_bits_to_f32(0x3C00), 1.0);
+    assert_eq!(f16_bits_to_f32(0xC000), -2.0);
+    assert_eq!(f16_bits_to_f32(0x0001), 2.0_f32.powi(-24)); // min subnormal
+    assert_eq!(f32_to_f16_bits(2.0_f32.powi(-24)), 0x0001);
+    assert!(f16_bits_to_f32(f32_to_f16_bits(1e6)).is_infinite());
+    assert!(f16_bits_to_f32(f32_to_f16_bits(f32::NAN)).is_nan());
+    let c_bits = complex32_to_f16_bits(Complex32::new(1.5, -0.25));
+    let c_rt = f16_bits_to_complex32(c_bits);
+    assert_eq!(c_rt, Complex32::new(1.5, -0.25));
+
+    let Some(ctx) = require_hip() else {
+        assert!(matches!(
+            HipFftPlanF16::new(1024),
+            Err(HipFftError::Hip(HipError::Unavailable))
+        ));
+        return;
+    };
+
+    // Lengths > 8192 are rejected cleanly.
+    assert!(matches!(
+        HipFftPlanF16::with_context(ctx, 16384),
+        Err(HipFftError::Hip(HipError::InvalidArgument { .. }))
+    ));
+
+    let mut ws = HipWorkspace::with_context(ctx).expect("workspace");
+    let lengths = [1usize, 2, 12, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192];
+
+    for &n in &lengths {
+        // Scale input by 1/sqrt(N) so FFT output magnitudes stay well inside FP16 finite range.
+        let scale = 1.0 / (n as f64).sqrt();
+        let input_raw: Vec<Complex64> = deterministic_complex64(n, 2100 + n as u64)
+            .into_iter()
+            .map(|z| Complex64::new(z.re * scale, z.im * scale))
+            .collect();
+        // Quantize input to exact FP16 values so oracle compares against identical inputs.
+        let input_bits: Vec<[u16; 2]> = input_raw
+            .iter()
+            .map(|z| complex32_to_f16_bits(Complex32::new(z.re as f32, z.im as f32)))
+            .collect();
+        let input_q64: Vec<Complex64> = input_bits
+            .iter()
+            .map(|&b| {
+                let c = f16_bits_to_complex32(b);
+                Complex64::new(c.re as f64, c.im as f64)
+            })
+            .collect();
+
+        let cpu = FftPlan::<f64>::new(n).unwrap();
+        let mut cpu_fwd = input_q64.clone();
+        cpu.forward_in_place(&mut cpu_fwd).unwrap();
+
+        let plan = HipFftPlanF16::with_context(ctx, n).expect("fp16 plan");
+        assert_eq!(plan.len(), n);
+
+        let mut gpu_bits = input_bits.clone();
+        plan.forward_bits_batch_with(&mut gpu_bits, &mut ws)
+            .expect("fp16 fwd");
+        let gpu_c32: Vec<Complex32> = gpu_bits.iter().map(|&b| f16_bits_to_complex32(b)).collect();
+        let err = rel_l2_c32(&gpu_c32, &cpu_fwd);
+        assert!(
+            err < 2e-3,
+            "FP16 1D FFT len={n}: rel_l2={err:.3e} (must be < 2e-3)"
+        );
+
+        plan.inverse_normalized_bits_batch_with(&mut gpu_bits, &mut ws)
+            .expect("fp16 inv");
+        let rt_c32: Vec<Complex32> = gpu_bits.iter().map(|&b| f16_bits_to_complex32(b)).collect();
+        let rt_err = rel_l2_c32(&rt_c32, &input_q64);
+        assert!(
+            rt_err < 2e-3,
+            "FP16 1D round-trip len={n}: rel_l2={rt_err:.3e}"
+        );
+    }
+
+    // Ergün checks (linearity, impulse, circular shift) + f32 convenience + device/graph/streaming at N=8192.
+    let n = 8192usize;
+    let plan = HipFftPlanF16::with_context(ctx, n).unwrap();
+    let s = 1.0 / (n as f64).sqrt();
+    let x32: Vec<Complex32> = deterministic_complex64(n, 2501)
+        .into_iter()
+        .map(|z| Complex32::new((z.re * s) as f32, (z.im * s) as f32))
+        .collect();
+    let y32: Vec<Complex32> = deterministic_complex64(n, 2502)
+        .into_iter()
+        .map(|z| Complex32::new((z.re * s) as f32, (z.im * s) as f32))
+        .collect();
+    let alpha = Complex32::new(0.6, -0.35);
+    let beta = Complex32::new(-0.25, 0.7);
+    let mut fx = x32.clone();
+    let mut fy = y32.clone();
+    let mut fxy: Vec<Complex32> = x32
+        .iter()
+        .zip(y32.iter())
+        .map(|(&a, &b)| alpha * a + beta * b)
+        .collect();
+    plan.forward_f32_batch_with(&mut fx, &mut ws).unwrap();
+    plan.forward_f32_batch_with(&mut fy, &mut ws).unwrap();
+    plan.forward_f32_batch_with(&mut fxy, &mut ws).unwrap();
+    let expected_lin: Vec<Complex64> = fx
+        .iter()
+        .zip(fy.iter())
+        .map(|(&a, &b)| {
+            let z = alpha * a + beta * b;
+            Complex64::new(z.re as f64, z.im as f64)
+        })
+        .collect();
+    assert!(rel_l2_c32(&fxy, &expected_lin) < 2e-3);
+
+    // Impulse -> constant 1
+    let mut imp = vec![[0u16, 0u16]; n];
+    imp[0] = [f32_to_f16_bits(1.0), 0];
+    plan.forward_bits_batch_with(&mut imp, &mut ws).unwrap();
+    let ones = vec![Complex64::new(1.0, 0.0); n];
+    let imp_c32: Vec<Complex32> = imp.iter().map(|&b| f16_bits_to_complex32(b)).collect();
+    assert!(rel_l2_c32(&imp_c32, &ones) < 1e-4);
+
+    // VRAM-resident + HipCapturedPlan bit-identical replay vs direct device execution
+    let batch = 16usize;
+    let host_bits: Vec<[u16; 2]> = deterministic_complex64(batch * n, 2601)
+        .into_iter()
+        .map(|z| complex32_to_f16_bits(Complex32::new((z.re * s) as f32, (z.im * s) as f32)))
+        .collect();
+    let flight = ctx.create_flight().unwrap();
+    let mut dev_direct = ctx.alloc_device_bytes(host_bits.len() * 4).unwrap();
+    let mut dev_graph = ctx.alloc_device_bytes(host_bits.len() * 4).unwrap();
+    dev_direct.copy_from_host(&host_bits).unwrap();
+    dev_graph.copy_from_host(&host_bits).unwrap();
+
+    plan.execute_f16_bits_device(
+        &mut dev_direct,
+        batch,
+        Direction::Forward,
+        Normalization::Unnormalized,
+        &flight,
+    )
+    .unwrap();
+    let cap = plan
+        .capture_device_graph(
+            &dev_graph,
+            batch,
+            Direction::Forward,
+            Normalization::Unnormalized,
+        )
+        .unwrap();
+    assert_eq!(cap.uses_graph(), ctx.supports_graphs());
+    assert!(cap.node_count() >= 1);
+    cap.upload(&flight).unwrap();
+    // SAFETY: `plan` and `dev_graph` stay live through `launch_and_sync`.
+    unsafe { cap.launch_and_sync(&flight).unwrap() };
+
+    let mut out_direct = vec![[0u16; 2]; host_bits.len()];
+    let mut out_graph = vec![[0u16; 2]; host_bits.len()];
+    dev_direct.copy_to_host(&mut out_direct).unwrap();
+    dev_graph.copy_to_host(&mut out_graph).unwrap();
+    assert_eq!(out_direct, out_graph, "FP16 HipGraph must be bit-identical");
+
+    // Streaming FP16 parity
+    let mut stream_bits = host_bits.clone();
+    let tel = plan
+        .forward_bits_batch_streaming_with(&mut stream_bits, 4, &mut ws)
+        .unwrap();
+    assert_eq!(tel.batches, 4);
+    assert!(tel.total_h2d_bytes > 0);
+    assert_eq!(
+        stream_bits, out_direct,
+        "FP16 streaming must be bit-identical"
+    );
+}
+
+#[test]
+fn hip_graph_bit_identical_replay_and_vram_resident_plans() {
+    let _g = GPU_CAPTURE_RW.write().unwrap();
+    let Some(ctx) = require_hip() else {
+        return;
+    };
+    let flight = ctx.create_flight().unwrap();
+    let mut ws = HipWorkspace::with_context(ctx).unwrap();
+
+    // Helper: pack/unpack Complex64 <-> raw ds_float2 bytes on device via host roundtrip.
+    let c64_to_raw_u32 = |data: &[Complex64]| -> Vec<u32> {
+        let mut out = Vec::with_capacity(data.len() * 4);
+        for z in data {
+            let [rh, rl] = cauldrun_hip::f64_to_ds(z.re);
+            let [ih, il] = cauldrun_hip::f64_to_ds(z.im);
+            out.extend_from_slice(&[rh.to_bits(), rl.to_bits(), ih.to_bits(), il.to_bits()]);
+        }
+        out
+    };
+    let f64_to_raw_u32 = |data: &[f64]| -> Vec<u32> {
+        let mut out = Vec::with_capacity(data.len() * 2);
+        for &v in data {
+            let [hi, lo] = cauldrun_hip::f64_to_ds(v);
+            out.extend_from_slice(&[hi.to_bits(), lo.to_bits()]);
+        }
+        out
+    };
+
+    // 1. Multi-pass 1D FFT (FourStepWave32 N=4096/8192/16384 and Stockham/composite N=3600)
+    for &(batch, n) in &[(4usize, 4096usize), (4, 8192), (2, 16384), (4, 3600)] {
+        let plan =
+            HipFftPlan::<f64>::with_context_and_precision(ctx, n, HipFftPrecision::Auto).unwrap();
+        let data = deterministic_complex64(batch * n, 3100 + n as u64);
+        let raw_in = if plan.uses_double_single() {
+            c64_to_raw_u32(&data)
+        } else {
+            data.iter()
+                .flat_map(|z| {
+                    let rb = z.re.to_bits();
+                    let ib = z.im.to_bits();
+                    [rb as u32, (rb >> 32) as u32, ib as u32, (ib >> 32) as u32]
+                })
+                .collect()
+        };
+        let bytes = raw_in.len() * 4;
+        let sb = plan.scratch_bytes(batch);
+
+        let mut dev_direct = ctx.alloc_device_bytes(bytes).unwrap();
+        let mut scr_direct = (sb > 0).then(|| ctx.alloc_device_bytes(sb).unwrap());
+        dev_direct.copy_from_host(&raw_in).unwrap();
+        // Direct ungraphed enqueue_device
+        // SAFETY: buffers live through `flight.synchronize()`.
+        unsafe {
+            plan.enqueue_device(
+                &mut dev_direct,
+                scr_direct.as_mut(),
+                batch,
+                Direction::Forward,
+                Normalization::Unnormalized,
+                &flight,
+            )
+            .unwrap();
+        }
+        flight.synchronize().unwrap();
+
+        let mut dev_graph = ctx.alloc_device_bytes(bytes).unwrap();
+        let scr_graph = (sb > 0).then(|| ctx.alloc_device_bytes(sb).unwrap());
+        dev_graph.copy_from_host(&raw_in).unwrap();
+        let cap = plan
+            .capture_device_graph(
+                &dev_graph,
+                scr_graph.as_ref(),
+                batch,
+                Direction::Forward,
+                Normalization::Unnormalized,
+            )
+            .unwrap();
+        assert_eq!(cap.uses_graph(), ctx.supports_graphs());
+        assert!(cap.node_count() >= 1);
+        cap.upload(&flight).unwrap();
+        // SAFETY: `plan`, `dev_graph`, `scr_graph` stay live through `launch_and_sync`.
+        unsafe { cap.launch_and_sync(&flight).unwrap() };
+
+        let mut out_direct = vec![0u32; raw_in.len()];
+        let mut out_graph = vec![0u32; raw_in.len()];
+        dev_direct.copy_to_host(&mut out_direct).unwrap();
+        dev_graph.copy_to_host(&mut out_graph).unwrap();
+        assert_eq!(
+            out_direct, out_graph,
+            "1D FFT len={n} HipGraph replay must be bit-identical to direct enqueue"
+        );
+    }
+
+    // 2. RFFT 1D (fused N=4096 and multi-pass N=8192) forward & inverse graphs + device parity
+    for &n in &[4096usize, 8192] {
+        let batch = 4usize;
+        let plan =
+            HipRfftPlan::<f64>::with_context_and_precision(ctx, n, HipFftPrecision::Auto).unwrap();
+        if n == 4096 {
+            assert!(plan.uses_fused_lds());
+        }
+        let real_in = deterministic_real64(batch * n, 3200 + n as u64);
+        let raw_in = if !ctx.prefers_native_fp64() {
+            f64_to_raw_u32(&real_in)
+        } else {
+            real_in
+                .iter()
+                .flat_map(|v| {
+                    let b = v.to_bits();
+                    [b as u32, (b >> 32) as u32]
+                })
+                .collect()
+        };
+        let in_bytes = raw_in.len() * 4;
+        let out_bytes = batch * plan.spectrum_len() * 16;
+        let sb = plan.scratch_bytes(batch);
+
+        let mut dev_in = ctx.alloc_device_bytes(in_bytes).unwrap();
+        let mut dev_spec1 = ctx.alloc_device_bytes(out_bytes).unwrap();
+        let dev_spec2 = ctx.alloc_device_bytes(out_bytes).unwrap();
+        let mut dev_scr = (sb > 0).then(|| ctx.alloc_device_bytes(sb).unwrap());
+        dev_in.copy_from_host(&raw_in).unwrap();
+
+        plan.forward_device(&dev_in, &mut dev_spec1, dev_scr.as_mut(), batch, &flight)
+            .unwrap();
+        let cap_fwd = plan
+            .capture_forward_graph(&dev_in, &dev_spec2, dev_scr.as_ref(), batch)
+            .unwrap();
+        assert_eq!(cap_fwd.uses_graph(), ctx.supports_graphs());
+        // SAFETY: plan & buffers live through sync.
+        unsafe { cap_fwd.launch_and_sync(&flight).unwrap() };
+
+        let mut s1 = vec![0u32; out_bytes / 4];
+        let mut s2 = vec![0u32; out_bytes / 4];
+        dev_spec1.copy_to_host(&mut s1).unwrap();
+        dev_spec2.copy_to_host(&mut s2).unwrap();
+        assert_eq!(s1, s2, "RFFT len={n} graph must be bit-identical");
+
+        let mut dev_rt1 = ctx.alloc_device_bytes(in_bytes).unwrap();
+        let dev_rt2 = ctx.alloc_device_bytes(in_bytes).unwrap();
+        plan.inverse_device(
+            &dev_spec1,
+            &mut dev_rt1,
+            dev_scr.as_mut(),
+            batch,
+            Normalization::Normalized,
+            &flight,
+        )
+        .unwrap();
+        let cap_inv = plan
+            .capture_inverse_graph(
+                &dev_spec1,
+                &dev_rt2,
+                dev_scr.as_ref(),
+                batch,
+                Normalization::Normalized,
+            )
+            .unwrap();
+        // SAFETY: plan & buffers live through sync.
+        unsafe { cap_inv.launch_and_sync(&flight).unwrap() };
+        let mut r1 = vec![0u32; in_bytes / 4];
+        let mut r2 = vec![0u32; in_bytes / 4];
+        dev_rt1.copy_to_host(&mut r1).unwrap();
+        dev_rt2.copy_to_host(&mut r2).unwrap();
+        assert_eq!(r1, r2, "IRFFT len={n} graph must be bit-identical");
+    }
+
+    // 3. 2D Complex FFT & RFFT + 3D Complex FFT VRAM-resident & HipGraph bit-identical
+    let read_u32 = |buf: &cauldrun_hip::HipBuffer, count_u32: usize| -> Vec<u32> {
+        let mut out = vec![0u32; count_u32];
+        buf.copy_to_host(&mut out).unwrap();
+        out
+    };
+    let c32_to_pairs =
+        |v: &[Complex32]| -> Vec<[f32; 2]> { v.iter().map(|z| [z.re, z.im]).collect() };
+    {
+        let p2d = HipFftPlan2D::<f32>::new(64, 64).unwrap();
+        let data: Vec<[f32; 2]> = deterministic_complex64(64 * 64, 3301)
+            .into_iter()
+            .map(|z| [z.re as f32, z.im as f32])
+            .collect();
+        let mut d1 = ctx.alloc_device_bytes(data.len() * 8).unwrap();
+        let mut d2 = ctx.alloc_device_bytes(data.len() * 8).unwrap();
+        let mut scr = ctx.alloc_device_bytes(p2d.scratch_bytes(1)).unwrap();
+        d1.copy_from_host(&data).unwrap();
+        d2.copy_from_host(&data).unwrap();
+        p2d.process_device(
+            &mut d1,
+            &mut scr,
+            1,
+            Direction::Forward,
+            Normalization::Unnormalized,
+            &flight,
+        )
+        .unwrap();
+        let cap = p2d
+            .capture_device_graph(
+                &d2,
+                &scr,
+                1,
+                Direction::Forward,
+                Normalization::Unnormalized,
+            )
+            .unwrap();
+        assert!(cap.node_count() >= 4);
+        // SAFETY: buffers live through sync.
+        unsafe { cap.launch_and_sync(&flight).unwrap() };
+        assert_eq!(
+            read_u32(&d1, data.len() * 2),
+            read_u32(&d2, data.len() * 2),
+            "2D FFT HipGraph must be bit-identical"
+        );
+
+        let pr2d = HipRfftPlan2D::<f32>::new(32, 48).unwrap();
+        let rdata: Vec<f32> = deterministic_real64(32 * 48, 3302)
+            .into_iter()
+            .map(|v| v as f32)
+            .collect();
+        let mut dr = ctx.alloc_device_bytes(rdata.len() * 4).unwrap();
+        let mut ds1 = ctx.alloc_device_bytes(pr2d.spectrum_len() * 8).unwrap();
+        let ds2 = ctx.alloc_device_bytes(pr2d.spectrum_len() * 8).unwrap();
+        let mut sr = ctx.alloc_device_bytes(pr2d.scratch_bytes(1)).unwrap();
+        dr.copy_from_host(&rdata).unwrap();
+        pr2d.forward_device(&dr, &mut ds1, &mut sr, 1, &flight)
+            .unwrap();
+        let cap_r2 = pr2d.capture_forward_graph(&dr, &ds2, &sr, 1).unwrap();
+        // SAFETY: buffers live through sync.
+        unsafe { cap_r2.launch_and_sync(&flight).unwrap() };
+        assert_eq!(
+            read_u32(&ds1, pr2d.spectrum_len() * 2),
+            read_u32(&ds2, pr2d.spectrum_len() * 2),
+            "2D RFFT HipGraph must be bit-identical"
+        );
+    }
+    {
+        let p3d = HipFftPlan3D::<f32>::new(16, 16, 16).unwrap();
+        let data: Vec<[f32; 2]> = deterministic_complex64(16 * 16 * 16, 3303)
+            .into_iter()
+            .map(|z| [z.re as f32, z.im as f32])
+            .collect();
+        let mut d1 = ctx.alloc_device_bytes(data.len() * 8).unwrap();
+        let mut d2 = ctx.alloc_device_bytes(data.len() * 8).unwrap();
+        let mut scr = ctx.alloc_device_bytes(p3d.scratch_bytes(1)).unwrap();
+        d1.copy_from_host(&data).unwrap();
+        d2.copy_from_host(&data).unwrap();
+        p3d.process_device(
+            &mut d1,
+            &mut scr,
+            1,
+            Direction::Forward,
+            Normalization::Unnormalized,
+            &flight,
+        )
+        .unwrap();
+        let cap = p3d
+            .capture_device_graph(
+                &d2,
+                &scr,
+                1,
+                Direction::Forward,
+                Normalization::Unnormalized,
+            )
+            .unwrap();
+        assert!(cap.node_count() >= 5);
+        // SAFETY: buffers live through sync.
+        unsafe { cap.launch_and_sync(&flight).unwrap() };
+        assert_eq!(
+            read_u32(&d1, data.len() * 2),
+            read_u32(&d2, data.len() * 2),
+            "3D FFT HipGraph must be bit-identical"
+        );
+    }
+
+    // 4. Convolver, STFT, Torus 2T, TorusNd 3T, APFT, NUFFT 1D/2D VRAM-resident + HipGraph
+    {
+        let ker: Vec<f32> = deterministic_real64(45, 3401)
+            .into_iter()
+            .map(|v| v as f32)
+            .collect();
+        let sig: Vec<f32> = deterministic_real64(1024, 3402)
+            .into_iter()
+            .map(|v| v as f32)
+            .collect();
+        let conv = HipConvolver::<f32>::new(&ker, Some(128)).unwrap();
+        let full_len = sig.len() + ker.len() - 1;
+        let host_ref = conv
+            .convolve_with(&sig, ConvolveMode::Full, &mut ws)
+            .unwrap();
+        let mut d_in = ctx.alloc_device_bytes(sig.len() * 4).unwrap();
+        let mut d_out1 = ctx.alloc_device_bytes(full_len * 4).unwrap();
+        let d_out2 = ctx.alloc_device_bytes(full_len * 4).unwrap();
+        let mut d_scr = ctx
+            .alloc_device_bytes(conv.device_scratch_bytes(sig.len()))
+            .unwrap();
+        d_in.copy_from_host(&sig).unwrap();
+        conv.convolve_full_device(&d_in, sig.len(), &mut d_out1, &mut d_scr, &flight)
+            .unwrap();
+        let cap = conv
+            .capture_convolve_graph(&d_in, sig.len(), &d_out2, &d_scr)
+            .unwrap();
+        // SAFETY: buffers live through sync.
+        unsafe { cap.launch_and_sync(&flight).unwrap() };
+        assert_eq!(
+            read_u32(&d_out1, full_len),
+            read_u32(&d_out2, full_len),
+            "HipConvolver HipGraph must be bit-identical"
+        );
+        let mut o1 = vec![0.0f32; full_len];
+        d_out1.copy_to_host(&mut o1).unwrap();
+        assert_eq!(o1, host_ref);
+    }
+    {
+        let opts = StftOptions::new(256, 64)
+            .with_nfft(512)
+            .with_window(Window::Hann);
+        let stft = HipStftPlan::<f32>::new(opts).unwrap();
+        let sig: Vec<f32> = deterministic_real64(1500, 3403)
+            .into_iter()
+            .map(|v| v as f32)
+            .collect();
+        let host_rep = stft.stft_with(&sig, 48_000.0, &mut ws).unwrap();
+        let mut d_in = ctx.alloc_device_bytes(sig.len() * 4).unwrap();
+        let mut d_out1 = ctx.alloc_device_bytes(host_rep.frames.len() * 8).unwrap();
+        let d_out2 = ctx.alloc_device_bytes(host_rep.frames.len() * 8).unwrap();
+        let mut d_scr = ctx
+            .alloc_device_bytes(stft.stft_scratch_bytes(sig.len()))
+            .unwrap();
+        d_in.copy_from_host(&sig).unwrap();
+        stft.stft_device(&d_in, sig.len(), &mut d_out1, &mut d_scr, &flight)
+            .unwrap();
+        let cap = stft
+            .capture_stft_graph(&d_in, sig.len(), &d_out2, &d_scr)
+            .unwrap();
+        // SAFETY: buffers live through sync.
+        unsafe { cap.launch_and_sync(&flight).unwrap() };
+        assert_eq!(
+            read_u32(&d_out1, host_rep.frames.len() * 2),
+            read_u32(&d_out2, host_rep.frames.len() * 2),
+            "HipStftPlan HipGraph must be bit-identical"
+        );
+        let mut o1 = vec![[0.0f32; 2]; host_rep.frames.len()];
+        d_out1.copy_to_host(&mut o1).unwrap();
+        assert_eq!(o1, c32_to_pairs(&host_rep.frames));
+
+        // VRAM-resident ISTFT
+        let mut d_rec = ctx.alloc_device_bytes(sig.len() * 4).unwrap();
+        let mut d_iscr = ctx
+            .alloc_device_bytes(stft.istft_scratch_bytes(host_rep.num_frames))
+            .unwrap();
+        stft.istft_device(
+            &d_out1,
+            host_rep.num_frames,
+            &mut d_rec,
+            sig.len(),
+            &mut d_iscr,
+            &flight,
+        )
+        .unwrap();
+        let mut rec = vec![0.0f32; sig.len()];
+        d_rec.copy_to_host(&mut rec).unwrap();
+        let host_rec = stft.istft_with(&host_rep, None, &mut ws).unwrap();
+        assert_eq!(rec, host_rec);
+    }
+    {
+        // Torus 2T + TorusNd 3T VRAM-resident & HipGraph bit-identical
+        let cfg = TorusConfig::two_tone(1e9, 7, 1.01e9, 5, TorusTruncation::Diamond);
+        let tp = HipTorusPlan::<f32>::new(cfg).unwrap();
+        let batch = 8usize;
+        let mut spec: Vec<[f32; 2]> = deterministic_complex64(batch * tp.num_tones(), 3404)
+            .into_iter()
+            .map(|z| [z.re as f32, z.im as f32])
+            .collect();
+        for b in 0..batch {
+            spec[b * tp.num_tones()][1] = 0.0;
+        }
+        let mut d_sp = ctx.alloc_device_bytes(spec.len() * 8).unwrap();
+        let mut d_tm1 = ctx
+            .alloc_device_bytes(batch * tp.num_samples() * 4)
+            .unwrap();
+        let d_tm2 = ctx
+            .alloc_device_bytes(batch * tp.num_samples() * 4)
+            .unwrap();
+        let mut d_sc = ctx.alloc_device_bytes(tp.scratch_bytes(batch)).unwrap();
+        d_sp.copy_from_host(&spec).unwrap();
+        tp.ifft_real_batch_device(&d_sp, &mut d_tm1, &mut d_sc, batch, &flight)
+            .unwrap();
+        let cap_i = tp.capture_ifft_graph(&d_sp, &d_tm2, &d_sc, batch).unwrap();
+        // SAFETY: buffers live through sync.
+        unsafe { cap_i.launch_and_sync(&flight).unwrap() };
+        assert_eq!(
+            read_u32(&d_tm1, batch * tp.num_samples()),
+            read_u32(&d_tm2, batch * tp.num_samples()),
+            "HipTorusPlan ifft HipGraph must be bit-identical"
+        );
+
+        let mut d_so1 = ctx.alloc_device_bytes(spec.len() * 8).unwrap();
+        let d_so2 = ctx.alloc_device_bytes(spec.len() * 8).unwrap();
+        tp.fft_real_batch_device(&d_tm1, &mut d_so1, &mut d_sc, batch, &flight)
+            .unwrap();
+        let cap_f = tp.capture_fft_graph(&d_tm1, &d_so2, &d_sc, batch).unwrap();
+        // SAFETY: buffers live through sync.
+        unsafe { cap_f.launch_and_sync(&flight).unwrap() };
+        assert_eq!(
+            read_u32(&d_so1, spec.len() * 2),
+            read_u32(&d_so2, spec.len() * 2),
+            "HipTorusPlan fft HipGraph must be bit-identical"
+        );
+
+        // 3-tone TorusNd
+        let cfg3 = TorusConfigNd::new(
+            vec![1e9, 1.05e9, 10e6],
+            vec![3, 2, 2],
+            TorusTruncation::Diamond,
+        );
+        let tp3 = HipTorusPlanNd::<f32>::new(cfg3).unwrap();
+        let mut spec3: Vec<[f32; 2]> = deterministic_complex64(4 * tp3.num_tones(), 3405)
+            .into_iter()
+            .map(|z| [z.re as f32, z.im as f32])
+            .collect();
+        for b in 0..4 {
+            spec3[b * tp3.num_tones()][1] = 0.0;
+        }
+        let mut d_sp3 = ctx.alloc_device_bytes(spec3.len() * 8).unwrap();
+        let mut d_tm3_1 = ctx.alloc_device_bytes(4 * tp3.num_samples() * 4).unwrap();
+        let d_tm3_2 = ctx.alloc_device_bytes(4 * tp3.num_samples() * 4).unwrap();
+        let mut d_sc3 = ctx.alloc_device_bytes(tp3.scratch_bytes(4)).unwrap();
+        d_sp3.copy_from_host(&spec3).unwrap();
+        tp3.ifft_real_batch_device(&d_sp3, &mut d_tm3_1, &mut d_sc3, 4, &flight)
+            .unwrap();
+        let cap3 = tp3.capture_ifft_graph(&d_sp3, &d_tm3_2, &d_sc3, 4).unwrap();
+        // SAFETY: buffers live through sync.
+        unsafe { cap3.launch_and_sync(&flight).unwrap() };
+        assert_eq!(
+            read_u32(&d_tm3_1, 4 * tp3.num_samples()),
+            read_u32(&d_tm3_2, 4 * tp3.num_samples()),
+            "HipTorusPlanNd HipGraph must be bit-identical"
+        );
+    }
+    {
+        // APFT VRAM-resident + HipGraph bit-identical
+        let freqs = [0.0, 1e6, 2e6, 2.4e9, 2.401e9];
+        let apft = HipApftPlan::<f32>::new(&freqs).unwrap();
+        let batch = 32usize;
+        let mut spec: Vec<[f32; 2]> = deterministic_complex64(batch * apft.num_tones(), 3406)
+            .into_iter()
+            .map(|z| [z.re as f32, z.im as f32])
+            .collect();
+        for b in 0..batch {
+            spec[b * apft.num_tones()][1] = 0.0;
+        }
+        let mut d_sp = ctx.alloc_device_bytes(spec.len() * 8).unwrap();
+        let mut d_t1 = ctx
+            .alloc_device_bytes(batch * apft.num_samples() * 4)
+            .unwrap();
+        let d_t2 = ctx
+            .alloc_device_bytes(batch * apft.num_samples() * 4)
+            .unwrap();
+        d_sp.copy_from_host(&spec).unwrap();
+        apft.inverse_real_batch_device(&d_sp, &mut d_t1, batch, &flight)
+            .unwrap();
+        let cap_i = apft.capture_inverse_graph(&d_sp, &d_t2, batch).unwrap();
+        // SAFETY: buffers live through sync.
+        unsafe { cap_i.launch_and_sync(&flight).unwrap() };
+        assert_eq!(
+            read_u32(&d_t1, batch * apft.num_samples()),
+            read_u32(&d_t2, batch * apft.num_samples()),
+            "HipApftPlan inverse HipGraph must be bit-identical"
+        );
+
+        let mut d_f1 = ctx.alloc_device_bytes(spec.len() * 8).unwrap();
+        let d_f2 = ctx.alloc_device_bytes(spec.len() * 8).unwrap();
+        apft.forward_real_batch_device(&d_t1, &mut d_f1, batch, &flight)
+            .unwrap();
+        let cap_f = apft.capture_forward_graph(&d_t1, &d_f2, batch).unwrap();
+        // SAFETY: buffers live through sync.
+        unsafe { cap_f.launch_and_sync(&flight).unwrap() };
+        assert_eq!(
+            read_u32(&d_f1, spec.len() * 2),
+            read_u32(&d_f2, spec.len() * 2),
+            "HipApftPlan forward HipGraph must be bit-identical"
+        );
+    }
+    {
+        // NUFFT 1D & 2D VRAM-resident + HipGraph (Type 1 & Type 2)
+        let n_pts = 128usize;
+        let x1: Vec<f64> = deterministic_real64(n_pts, 3501)
+            .into_iter()
+            .map(|v| v * std::f64::consts::PI)
+            .collect();
+        let x2: Vec<f64> = deterministic_real64(n_pts, 3502)
+            .into_iter()
+            .map(|v| v * std::f64::consts::PI)
+            .collect();
+        let c32: Vec<[f32; 2]> = deterministic_complex64(n_pts, 3503)
+            .into_iter()
+            .map(|z| [z.re as f32, z.im as f32])
+            .collect();
+
+        let p1 = HipNufftPlan1D::<f32>::new(64, -1).unwrap();
+        let m1_in: Vec<[f32; 2]> = deterministic_complex64(64, 3504)
+            .into_iter()
+            .map(|z| [z.re as f32, z.im as f32])
+            .collect();
+        let mut d_x1 = ctx.alloc_device_bytes(n_pts * 8).unwrap();
+        let mut d_c = ctx.alloc_device_bytes(n_pts * 8).unwrap();
+        let mut d_m = ctx.alloc_device_bytes(64 * 8).unwrap();
+        let mut d_o1 = ctx.alloc_device_bytes(64 * 8).unwrap();
+        let d_o2 = ctx.alloc_device_bytes(64 * 8).unwrap();
+        let mut d_s = ctx.alloc_device_bytes(p1.device_scratch_bytes()).unwrap();
+        d_x1.copy_from_host(&x1).unwrap();
+        d_c.copy_from_host(&c32).unwrap();
+        d_m.copy_from_host(&m1_in).unwrap();
+
+        p1.type1_device(&d_x1, &d_c, n_pts, &mut d_o1, &mut d_s, &flight)
+            .unwrap();
+        let cap1 = p1
+            .capture_type1_graph(&d_x1, &d_c, n_pts, &d_o2, &d_s)
+            .unwrap();
+        // SAFETY: buffers live through sync.
+        unsafe { cap1.launch_and_sync(&flight).unwrap() };
+        let mut h1 = vec![[0.0f32; 2]; 64];
+        let mut h2 = vec![[0.0f32; 2]; 64];
+        d_o1.copy_to_host(&mut h1).unwrap();
+        d_o2.copy_to_host(&mut h2).unwrap();
+        let h1_64: Vec<Complex64> = h1
+            .iter()
+            .map(|&[r, i]| Complex64::new(r as f64, i as f64))
+            .collect();
+        let h2_32: Vec<Complex32> = h2.iter().map(|&[r, i]| Complex32::new(r, i)).collect();
+        assert!(rel_l2_c32(&h2_32, &h1_64) < 1e-6);
+
+        let mut d_t2_1 = ctx.alloc_device_bytes(n_pts * 8).unwrap();
+        let d_t2_2 = ctx.alloc_device_bytes(n_pts * 8).unwrap();
+        p1.type2_device(&d_m, &d_x1, n_pts, &mut d_t2_1, &mut d_s, &flight)
+            .unwrap();
+        let cap2 = p1
+            .capture_type2_graph(&d_m, &d_x1, n_pts, &d_t2_2, &d_s)
+            .unwrap();
+        // SAFETY: buffers live through sync.
+        unsafe { cap2.launch_and_sync(&flight).unwrap() };
+        assert_eq!(
+            read_u32(&d_t2_1, n_pts * 2),
+            read_u32(&d_t2_2, n_pts * 2),
+            "NUFFT 1D Type-2 HipGraph must be bit-identical"
+        );
+
+        // 2D NUFFT Type-2 HipGraph bit-identical
+        let p2 = HipNufftPlan2D::<f32>::new(16, 16, -1).unwrap();
+        let m2_in: Vec<[f32; 2]> = deterministic_complex64(256, 3505)
+            .into_iter()
+            .map(|z| [z.re as f32, z.im as f32])
+            .collect();
+        let mut d_x2 = ctx.alloc_device_bytes(n_pts * 8).unwrap();
+        let mut d_m2 = ctx.alloc_device_bytes(256 * 8).unwrap();
+        let mut d_s2 = ctx.alloc_device_bytes(p2.device_scratch_bytes()).unwrap();
+        d_x2.copy_from_host(&x2).unwrap();
+        d_m2.copy_from_host(&m2_in).unwrap();
+        p2.type2_device(&d_m2, &d_x1, &d_x2, n_pts, &mut d_t2_1, &mut d_s2, &flight)
+            .unwrap();
+        let cap2_2d = p2
+            .capture_type2_graph(&d_m2, &d_x1, &d_x2, n_pts, &d_t2_2, &d_s2)
+            .unwrap();
+        // SAFETY: buffers live through sync.
+        unsafe { cap2_2d.launch_and_sync(&flight).unwrap() };
+        assert_eq!(
+            read_u32(&d_t2_1, n_pts * 2),
+            read_u32(&d_t2_2, n_pts * 2),
+            "NUFFT 2D Type-2 HipGraph must be bit-identical"
+        );
+    }
+}
+
+#[test]
+fn hip_triple_buffered_streaming_parity() {
+    let _g = GPU_CAPTURE_RW.read().unwrap();
+    let Some(ctx) = require_hip() else {
+        return;
+    };
+    let mut ws = HipWorkspace::with_context(ctx).unwrap();
+
+    // 1. 1D FFT streaming (f32 and ds64)
+    {
+        let n = 1024usize;
+        let batch = 32usize;
+        let plan = HipFftPlan::<f64>::new(n).unwrap();
+        let orig = deterministic_complex64(batch * n, 4101);
+        let mut ref_out = orig.clone();
+        plan.forward_batch_with(&mut ref_out, &mut ws).unwrap();
+
+        let mut stream_out = orig.clone();
+        let tel = plan
+            .forward_batch_streaming_with(&mut stream_out, 8, &mut ws)
+            .unwrap();
+        assert_eq!(tel.batches, 4);
+        assert!(tel.total_h2d_bytes > 0 && tel.total_d2h_bytes > 0);
+        assert!(rel_l2_c64(&stream_out, &ref_out) < 1e-13);
+
+        let tel_inv = plan
+            .inverse_normalized_batch_streaming_with(&mut stream_out, 8, &mut ws)
+            .unwrap();
+        assert_eq!(tel_inv.batches, 4);
+        assert!(rel_l2_c64(&stream_out, &orig) < 1e-11);
+    }
+
+    // 2. RFFT / IRFFT streaming
+    {
+        let n = 2048usize;
+        let batch = 24usize;
+        let plan = HipRfftPlan::<f64>::new(n).unwrap();
+        let sig = deterministic_real64(batch * n, 4102);
+        let mut ref_spec = vec![Complex64::new(0.0, 0.0); batch * plan.spectrum_len()];
+        let mut stream_spec = vec![Complex64::new(0.0, 0.0); batch * plan.spectrum_len()];
+        plan.forward_batch_with(&sig, &mut ref_spec, &mut ws)
+            .unwrap();
+        let tel = plan
+            .forward_batch_streaming_with(&sig, &mut stream_spec, 6, &mut ws)
+            .unwrap();
+        assert_eq!(tel.batches, 4);
+        assert!(rel_l2_c64(&stream_spec, &ref_spec) < 1e-13);
+
+        let mut rt = vec![0.0_f64; batch * n];
+        let tel_inv = plan
+            .inverse_normalized_batch_streaming_with(&stream_spec, &mut rt, 6, &mut ws)
+            .unwrap();
+        assert_eq!(tel_inv.batches, 4);
+        assert!(rel_l2_f64(&rt, &sig) < 1e-11);
+    }
+
+    // 3. Convolver streaming
+    {
+        let ker = deterministic_real64(63, 4103);
+        let sig = deterministic_real64(8000, 4104);
+        let conv = HipConvolver::<f64>::new(&ker, Some(128)).unwrap();
+        for mode in [ConvolveMode::Full, ConvolveMode::Same, ConvolveMode::Valid] {
+            let ref_out = conv.convolve_with(&sig, mode, &mut ws).unwrap();
+            let (stream_out, tel) = conv
+                .convolve_streaming_with(&sig, mode, 16, &mut ws)
+                .unwrap();
+            assert!(tel.batches >= 4);
+            assert!(rel_l2_f64(&stream_out, &ref_out) < 1e-12);
+        }
+    }
+
+    // 4. STFT streaming (centered and uncentered)
+    {
+        let sig = deterministic_real64(12_000, 4105);
+        for center in [true, false] {
+            let opts = StftOptions::new(256, 64)
+                .with_nfft(512)
+                .with_window(Window::Hann)
+                .with_center(center);
+            let stft = HipStftPlan::<f64>::new(opts).unwrap();
+            let ref_rep = stft.stft_with(&sig, 48_000.0, &mut ws).unwrap();
+            let (stream_rep, tel) = stft
+                .stft_streaming_with(&sig, 48_000.0, 40, &mut ws)
+                .unwrap();
+            assert!(tel.batches >= 4);
+            assert_eq!(stream_rep.num_frames, ref_rep.num_frames);
+            assert_eq!(stream_rep.freq_bins, ref_rep.freq_bins);
+            assert!(rel_l2_c64(&stream_rep.frames, &ref_rep.frames) < 1e-13);
+        }
+    }
+
+    // 5. APFT streaming
+    {
+        let freqs = [0.0, 1e3, 1.0001e6, 2.412e9, 4.824e9];
+        let apft = HipApftPlan::<f64>::new(&freqs).unwrap();
+        let batch = 64usize;
+        let mut spec = deterministic_complex64(batch * apft.num_tones(), 4106);
+        for b in 0..batch {
+            spec[b * apft.num_tones()].im = 0.0;
+        }
+        let mut time_ref = vec![0.0_f64; batch * apft.num_samples()];
+        let mut time_stream = vec![0.0_f64; batch * apft.num_samples()];
+        apft.inverse_real_batch_with(&spec, &mut time_ref, &mut ws)
+            .unwrap();
+        let tel_i = apft
+            .inverse_real_batch_streaming_with(&spec, &mut time_stream, 16, &mut ws)
+            .unwrap();
+        assert_eq!(tel_i.batches, 4);
+        assert!(rel_l2_f64(&time_stream, &time_ref) < 1e-13);
+
+        let mut spec_back = vec![Complex64::new(0.0, 0.0); batch * apft.num_tones()];
+        let tel_f = apft
+            .forward_real_batch_streaming_with(&time_stream, &mut spec_back, 16, &mut ws)
+            .unwrap();
+        assert_eq!(tel_f.batches, 4);
+        assert!(rel_l2_c64(&spec_back, &spec) < 1e-12);
+    }
 }

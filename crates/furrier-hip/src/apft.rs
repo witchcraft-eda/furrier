@@ -3,9 +3,9 @@
 //! RF Harmonic Balance and Quasi-Periodic Steady-State (QPSS) simulations.
 //!
 //! Uses pure-Rust `f64` pivoted Modified Gram-Schmidt time-point selection and Householder QR
-//! pseudoinverse (zero `gemmstone*` dependencies) on setup, then executes batched forward and
-//! inverse transforms on the GPU in native `FP32`, ~48-bit `ds_float2`, or native `FP64` (CDNA)
-//! with optional [`HipFlight`] double-buffered pinned-host pipelining.
+//! pseudoinverse (zero `gemmstone*` dependencies) on setup, stores coalesced column-major
+//! transform matrices in GPU VRAM, and supports VRAM-resident [`HipCapturedPlan`] (`HipGraphExec`)
+//! replay as well as 3-stream [`cauldrun_hip::HipTripleBufferedPipeline`] pinned-host streaming.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::f64::consts::{SQRT_2, TAU};
@@ -13,12 +13,13 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use broomstick_complex::Complex;
-use cauldrun_hip::{HipBuffer, HipContext, HipError};
+use cauldrun_hip::{HipBuffer, HipContext, HipError, HipFlight, HipPipelineTelemetry};
 use furrier_core::FftError;
 use furrier_spectral::SpectralError;
 
 use crate::HipFftError;
-use crate::kernels::{ApftBatchParams, GpuPrecision, PrecisionKernels, launch_1d};
+use crate::graph::{DispatchTarget, HipCapturedPlan};
+use crate::kernels::{ApftBatchParams, GpuPrecision, PrecisionKernels};
 use crate::plan1d::to_u32;
 use crate::scalar::{HipFftPrecision, HipScalar};
 use crate::workspace::HipWorkspace;
@@ -26,8 +27,6 @@ use crate::workspace::HipWorkspace;
 /// Golden-ratio conjugate `(sqrt(5) - 1) / 2` for deterministic low-discrepancy candidate times.
 const PHI_INV: f64 = 0.618_033_988_749_894_9;
 
-/// Evaluate `cos(2*pi*f*t)` and `sin(2*pi*f*t)` with cycle-reduced phase so widely spaced
-/// RF carriers (e.g. `2.412 GHz` over `1 ms` spans) retain full `f64` phase accuracy.
 #[inline]
 fn reduced_sin_cos(freq_hz: f64, t: f64) -> (f64, f64) {
     let cycles = freq_hz * t;
@@ -35,8 +34,6 @@ fn reduced_sin_cos(freq_hz: f64, t: f64) -> (f64, f64) {
     (TAU * frac).sin_cos()
 }
 
-/// Validate `frequencies_hz`: must start with DC (`0.0`), followed by strictly positive finite
-/// pairwise-distinct frequencies.
 fn validate_frequencies(frequencies_hz: &[f64]) -> Result<(), HipFftError> {
     if frequencies_hz.is_empty() {
         return Err(FftError::ZeroLength.into());
@@ -68,9 +65,6 @@ fn validate_frequencies(frequencies_hz: &[f64]) -> Result<(), HipFftError> {
     Ok(())
 }
 
-/// Build the real synthesis basis row (`len == 2*K - 1`) for sample time `t`:
-/// `[1, 2*cos(2*pi*f_1*t), -2*sin(2*pi*f_1*t), ...]` matching `RealTorusPlan`'s single-sided
-/// complex spectrum convention `x(t) = c_0 + 2 * Re(sum_{k>=1} c_k * exp(+i * 2*pi*f_k*t))`.
 fn fill_synthesis_row(frequencies_hz: &[f64], t: f64, row: &mut [f64]) {
     row[0] = 1.0;
     for (k, &fk) in frequencies_hz.iter().enumerate().skip(1) {
@@ -80,8 +74,6 @@ fn fill_synthesis_row(frequencies_hz: &[f64], t: f64, row: &mut [f64]) {
     }
 }
 
-/// Build a unit-RMS basis row (`[1, sqrt(2)*cos, -sqrt(2)*sin, ...]`) for near-orthogonal
-/// Kundert time-point selection so DC and AC harmonics carry equal weight in Gram-Schmidt.
 fn build_orthonormal_candidate_row(frequencies_hz: &[f64], t: f64) -> Vec<f64> {
     let m = 2 * frequencies_hz.len() - 1;
     let mut row = vec![0.0_f64; m];
@@ -94,9 +86,6 @@ fn build_orthonormal_candidate_row(frequencies_hz: &[f64], t: f64) -> Vec<f64> {
     row
 }
 
-/// Select `M = 2*K - 1` near-orthogonal sample times via Kundert–White–Sangiovanni-Vincentelli
-/// pivoted Modified Gram-Schmidt (with re-orthogonalization) over a deterministic quasi-random
-/// candidate pool spanning all beat periods.
 fn select_near_orthogonal_times(frequencies_hz: &[f64]) -> Vec<f64> {
     let k = frequencies_hz.len();
     let m = 2 * k - 1;
@@ -127,9 +116,6 @@ fn select_near_orthogonal_times(frequencies_hz: &[f64]) -> Vec<f64> {
     cand_t.push(0.0);
     cand_rows.push(build_orthonormal_candidate_row(frequencies_hz, 0.0));
     for i in 1..n_cand {
-        // Combine golden-ratio low-discrepancy coverage across both the slow beat span and
-        // local fractional carrier cycles so tightly clustered and wildly spaced tones stay
-        // uniformly well-conditioned.
         let frac = ((i as f64) * PHI_INV).fract();
         let t = span * frac;
         cand_t.push(t);
@@ -145,7 +131,6 @@ fn select_near_orthogonal_times(frequencies_hz: &[f64]) -> Vec<f64> {
         .collect();
 
     for _step in 0..m {
-        // Pick candidate with maximum remaining orthogonal residual norm.
         let mut best_idx = 0usize;
         let mut best_n2 = -1.0_f64;
         for idx in 0..n_cand {
@@ -157,7 +142,6 @@ fn select_near_orthogonal_times(frequencies_hz: &[f64]) -> Vec<f64> {
         used[best_idx] = true;
         selected_times.push(cand_t[best_idx]);
 
-        // Re-orthogonalize the chosen vector against existing basis vectors for full FP64 accuracy.
         let mut q = cand_rows[best_idx].clone();
         for _pass in 0..2 {
             for qb in &q_basis {
@@ -175,7 +159,6 @@ fn select_near_orthogonal_times(frequencies_hz: &[f64]) -> Vec<f64> {
             }
         }
 
-        // Deflate all remaining candidates by the newly selected basis vector.
         for idx in 0..n_cand {
             if !used[idx] {
                 let r = &mut cand_rows[idx];
@@ -195,9 +178,6 @@ fn select_near_orthogonal_times(frequencies_hz: &[f64]) -> Vec<f64> {
     selected_times
 }
 
-/// Compute the exact Moore-Penrose pseudoinverse `A = (S^+)` (`M x N`, row-major) of a tall or
-/// square full-column-rank synthesis matrix `S` (`N x M`, row-major, `N >= M`) via Householder QR,
-/// returning `(analysis_row_major, condition_number_est)`.
 fn householder_qr_pseudoinverse(
     synth: &[f64],
     n: usize,
@@ -206,7 +186,6 @@ fn householder_qr_pseudoinverse(
     debug_assert_eq!(synth.len(), n * m);
     debug_assert!(n >= m && m >= 1);
 
-    // Work in column-major layout for cache-friendly Householder reflectors.
     let mut r = vec![0.0_f64; n * m];
     for row in 0..n {
         for col in 0..m {
@@ -214,7 +193,6 @@ fn householder_qr_pseudoinverse(
         }
     }
 
-    // Store Householder vectors `v_k` and scalars `tau_k` to apply `Q^T` directly to `I_n`.
     let mut vs: Vec<Vec<f64>> = Vec::with_capacity(m);
     let mut taus: Vec<f64> = Vec::with_capacity(m);
 
@@ -241,7 +219,6 @@ fn householder_qr_pseudoinverse(
         let v_norm2: f64 = v.iter().map(|&val| val * val).sum();
         let tau = if v_norm2 > 0.0 { 2.0 / v_norm2 } else { 0.0 };
 
-        // Apply reflector to trailing columns `k..m`.
         for col in k..m {
             let mut dot = 0.0_f64;
             for i in 0..(n - k) {
@@ -256,7 +233,6 @@ fn householder_qr_pseudoinverse(
         taus.push(tau);
     }
 
-    // Check numerical rank via R diagonal.
     let mut max_diag = 0.0_f64;
     let mut min_diag = f64::INFINITY;
     for k in 0..m {
@@ -271,7 +247,6 @@ fn householder_qr_pseudoinverse(
         .into());
     }
 
-    // Apply `Q^T` to `I_n` column-by-column to obtain `Q^T` (`m x n`), then back-substitute `R X = Q^T`.
     let mut analysis = vec![0.0_f64; m * n];
     let mut work = vec![0.0_f64; n];
     for j in 0..n {
@@ -289,7 +264,6 @@ fn householder_qr_pseudoinverse(
                 work[k + i] -= s * v[i];
             }
         }
-        // Back-substitution on upper-triangular `R[0..m, 0..m]`.
         for row in (0..m).rev() {
             let mut rhs = work[row];
             for col in (row + 1)..m {
@@ -299,7 +273,6 @@ fn householder_qr_pseudoinverse(
         }
     }
 
-    // Estimate 1-norm condition number `||S||_1 * ||A||_1` (upper bound on spectral conditioning).
     let mut s_norm1 = 0.0_f64;
     for col in 0..m {
         let mut col_sum = 0.0_f64;
@@ -333,7 +306,9 @@ pub struct HipApftPlan<S: HipScalar> {
     frequencies_hz: Vec<f64>,
     sample_times: Vec<f64>,
     condition_number: f64,
+    /// Coalesced `num_dof x num_samples` synthesis matrix in VRAM.
     dev_synth: HipBuffer,
+    /// Coalesced `num_samples x num_dof` analysis matrix in VRAM.
     dev_analysis: HipBuffer,
     _marker: PhantomData<S>,
 }
@@ -445,10 +420,26 @@ impl<S: HipScalar> HipApftPlan<S> {
         }
         let (analysis, condition_number) = householder_qr_pseudoinverse(&synth, n, m)?;
 
+        // Store coalesced column-major layouts in VRAM:
+        // - synth_cm:    (m x n) so `apft_inverse_batch` reads `synth_cm[col * n + sample]` unit-stride
+        // - analysis_cm: (n x m) so `apft_forward_batch` reads `analysis_cm[sample * m + dof]` coalesced
+        let mut synth_cm = vec![0.0_f64; m * n];
+        for row in 0..n {
+            for col in 0..m {
+                synth_cm[col * n + row] = synth[row * m + col];
+            }
+        }
+        let mut analysis_cm = vec![0.0_f64; n * m];
+        for dof in 0..m {
+            for sample in 0..n {
+                analysis_cm[sample * m + dof] = analysis[dof * n + sample];
+            }
+        }
+
         let prec = S::resolve_precision(ctx, precision);
         let _ = PrecisionKernels::for_precision(prec)?;
-        let dev_synth = S::upload_real_table(ctx, prec, &synth)?;
-        let dev_analysis = S::upload_real_table(ctx, prec, &analysis)?;
+        let dev_synth = S::upload_real_table(ctx, prec, &synth_cm)?;
+        let dev_analysis = S::upload_real_table(ctx, prec, &analysis_cm)?;
 
         Ok(Self {
             ctx,
@@ -509,6 +500,194 @@ impl<S: HipScalar> HipApftPlan<S> {
     #[inline]
     pub fn condition_number(&self) -> f64 {
         self.condition_number
+    }
+
+    fn validate_device_io(
+        &self,
+        dev_spec: &HipBuffer,
+        dev_samples: &HipBuffer,
+        batch: usize,
+        op: &str,
+    ) -> Result<(), HipFftError> {
+        let need_spec = batch
+            .checked_mul(self.num_tones())
+            .and_then(|v| v.checked_mul(self.prec.complex_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+        let need_samp = batch
+            .checked_mul(self.num_samples())
+            .and_then(|v| v.checked_mul(self.prec.real_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+        if dev_spec.logical_bytes() < need_spec {
+            return Err(HipError::InvalidArgument {
+                message: format!(
+                    "HipApftPlan::{op} spec buffer too small ({} < {need_spec})",
+                    dev_spec.logical_bytes()
+                ),
+            }
+            .into());
+        }
+        if dev_samples.logical_bytes() < need_samp {
+            return Err(HipError::InvalidArgument {
+                message: format!(
+                    "HipApftPlan::{op} samples buffer too small ({} < {need_samp})",
+                    dev_samples.logical_bytes()
+                ),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Execute batched inverse APFT directly on VRAM-resident buffers (zero PCIe DMA).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if buffers are too small or execution fails.
+    pub fn inverse_real_batch_device(
+        &self,
+        dev_spec: &HipBuffer,
+        dev_samples: &mut HipBuffer,
+        batch: usize,
+        flight: &HipFlight,
+    ) -> Result<Option<f32>, HipFftError> {
+        if batch == 0 {
+            return Ok(Some(0.0));
+        }
+        self.validate_device_io(dev_spec, dev_samples, batch, "inverse_real_batch_device")?;
+        let kernels = PrecisionKernels::for_precision(self.prec)?;
+        let n = self.num_samples();
+        let params = ApftBatchParams {
+            num_samples: to_u32(n)?,
+            num_tones: to_u32(self.num_tones())?,
+            num_dof: to_u32(self.num_dof())?,
+            batch: to_u32(batch)?,
+        };
+        let total = batch.checked_mul(n).ok_or(FftError::SizeOverflow)?;
+        flight.record_start()?;
+        let mut target = DispatchTarget::Flight(flight);
+        // SAFETY: Validated buffers stay live through `flight.synchronize()`.
+        unsafe {
+            target.launch_1d(
+                &kernels.apft_inverse_batch,
+                &[(&self.dev_synth, 0), (dev_spec, 0), (dev_samples, 0)],
+                &params,
+                total,
+            )?;
+        }
+        flight.record_end()?;
+        flight.synchronize()?;
+        Ok(flight.elapsed_ms().ok())
+    }
+
+    /// Execute batched forward APFT directly on VRAM-resident buffers (zero PCIe DMA).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if buffers are too small or execution fails.
+    pub fn forward_real_batch_device(
+        &self,
+        dev_samples: &HipBuffer,
+        dev_spec: &mut HipBuffer,
+        batch: usize,
+        flight: &HipFlight,
+    ) -> Result<Option<f32>, HipFftError> {
+        if batch == 0 {
+            return Ok(Some(0.0));
+        }
+        self.validate_device_io(dev_spec, dev_samples, batch, "forward_real_batch_device")?;
+        let kernels = PrecisionKernels::for_precision(self.prec)?;
+        let k = self.num_tones();
+        let params = ApftBatchParams {
+            num_samples: to_u32(self.num_samples())?,
+            num_tones: to_u32(k)?,
+            num_dof: to_u32(self.num_dof())?,
+            batch: to_u32(batch)?,
+        };
+        let total = batch.checked_mul(k).ok_or(FftError::SizeOverflow)?;
+        flight.record_start()?;
+        let mut target = DispatchTarget::Flight(flight);
+        // SAFETY: Validated buffers stay live through `flight.synchronize()`.
+        unsafe {
+            target.launch_1d(
+                &kernels.apft_forward_batch,
+                &[(&self.dev_analysis, 0), (dev_samples, 0), (dev_spec, 0)],
+                &params,
+                total,
+            )?;
+        }
+        flight.record_end()?;
+        flight.synchronize()?;
+        Ok(flight.elapsed_ms().ok())
+    }
+
+    /// Capture batched inverse APFT over persistent VRAM buffers into a [`HipCapturedPlan`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if buffers are too small or capture fails.
+    pub fn capture_inverse_graph(
+        &self,
+        dev_spec: &HipBuffer,
+        dev_samples: &HipBuffer,
+        batch: usize,
+    ) -> Result<HipCapturedPlan, HipFftError> {
+        self.validate_device_io(dev_spec, dev_samples, batch, "capture_inverse_graph")?;
+        let kernels = PrecisionKernels::for_precision(self.prec)?;
+        let n = self.num_samples();
+        let params = ApftBatchParams {
+            num_samples: to_u32(n)?,
+            num_tones: to_u32(self.num_tones())?,
+            num_dof: to_u32(self.num_dof())?,
+            batch: to_u32(batch)?,
+        };
+        let total = batch.checked_mul(n).ok_or(FftError::SizeOverflow)?;
+        HipCapturedPlan::capture(self.ctx, |target| {
+            // SAFETY: Caller guarantees `self` and buffers outlive all launches.
+            unsafe {
+                target.launch_1d(
+                    &kernels.apft_inverse_batch,
+                    &[(&self.dev_synth, 0), (dev_spec, 0), (dev_samples, 0)],
+                    &params,
+                    total,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Capture batched forward APFT over persistent VRAM buffers into a [`HipCapturedPlan`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if buffers are too small or capture fails.
+    pub fn capture_forward_graph(
+        &self,
+        dev_samples: &HipBuffer,
+        dev_spec: &HipBuffer,
+        batch: usize,
+    ) -> Result<HipCapturedPlan, HipFftError> {
+        self.validate_device_io(dev_spec, dev_samples, batch, "capture_forward_graph")?;
+        let kernels = PrecisionKernels::for_precision(self.prec)?;
+        let k = self.num_tones();
+        let params = ApftBatchParams {
+            num_samples: to_u32(self.num_samples())?,
+            num_tones: to_u32(k)?,
+            num_dof: to_u32(self.num_dof())?,
+            batch: to_u32(batch)?,
+        };
+        let total = batch.checked_mul(k).ok_or(FftError::SizeOverflow)?;
+        HipCapturedPlan::capture(self.ctx, |target| {
+            // SAFETY: Caller guarantees `self` and buffers outlive all launches.
+            unsafe {
+                target.launch_1d(
+                    &kernels.apft_forward_batch,
+                    &[(&self.dev_analysis, 0), (dev_samples, 0), (dev_spec, 0)],
+                    &params,
+                    total,
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// Inverse APFT (`spectrum -> real time samples`) for a single signal using a reusable
@@ -601,8 +780,8 @@ impl<S: HipScalar> HipApftPlan<S> {
         // until `flight.synchronize()`.
         unsafe {
             flight.upload_async(pin_in, dev_in, in_bytes)?;
-            launch_1d(
-                flight,
+            let mut target = DispatchTarget::Flight(flight);
+            target.launch_1d(
                 &kernels.apft_inverse_batch,
                 &[(&self.dev_synth, 0), (dev_in, 0), (dev_out, 0)],
                 &params,
@@ -708,8 +887,8 @@ impl<S: HipScalar> HipApftPlan<S> {
         // until `flight.synchronize()`.
         unsafe {
             flight.upload_async(pin_in, dev_in, in_bytes)?;
-            launch_1d(
-                flight,
+            let mut target = DispatchTarget::Flight(flight);
+            target.launch_1d(
                 &kernels.apft_forward_batch,
                 &[(&self.dev_analysis, 0), (dev_in, 0), (dev_out, 0)],
                 &params,
@@ -725,19 +904,20 @@ impl<S: HipScalar> HipApftPlan<S> {
         Ok(())
     }
 
-    /// Double-buffered [`cauldrun_hip::HipFlight`] pinned-host pipelined batched forward APFT
-    /// overlapping host packing/unpacking with asynchronous GPU H2D/compute/D2H across chunks
-    /// of `chunk_batch` signals.
+    /// Triple-buffered 3-stream [`cauldrun_hip::HipTripleBufferedPipeline`] batched forward APFT pooled in `ws`,
+    /// overlapping host packing/unpacking with asynchronous GPU H2D, compute, and D2H across
+    /// chunks of `chunk_batch` signals, returning [`HipPipelineTelemetry`].
     ///
     /// # Errors
     ///
     /// Returns [`HipFftError::Fft`], [`HipFftError::Spectral`], or [`HipFftError::Hip`].
-    pub fn forward_real_batch_pipelined(
+    pub fn forward_real_batch_streaming_with(
         &self,
         samples_batch: &[S],
         out_spec: &mut [Complex<S>],
         chunk_batch: usize,
-    ) -> Result<(), HipFftError> {
+        ws: &mut HipWorkspace,
+    ) -> Result<HipPipelineTelemetry, HipFftError> {
         let k = self.num_tones();
         let n = self.num_samples();
         if !samples_batch.len().is_multiple_of(n) {
@@ -757,119 +937,100 @@ impl<S: HipScalar> HipApftPlan<S> {
             .into());
         }
         if total_batch == 0 {
-            return Ok(());
+            return Ok(HipPipelineTelemetry::default());
         }
 
         let chunk = chunk_batch.max(1).min(total_batch);
+        let num_chunks = total_batch.div_ceil(chunk);
+        let rbytes = self.prec.real_bytes();
+        let cbytes = self.prec.complex_bytes();
         let max_in_bytes = chunk
             .checked_mul(n)
-            .and_then(|v| v.checked_mul(self.prec.real_bytes()))
+            .and_then(|v| v.checked_mul(rbytes))
             .ok_or(FftError::SizeOverflow)?;
         let max_out_bytes = chunk
             .checked_mul(k)
-            .and_then(|v| v.checked_mul(self.prec.complex_bytes()))
+            .and_then(|v| v.checked_mul(cbytes))
             .ok_or(FftError::SizeOverflow)?;
         let kernels = PrecisionKernels::for_precision(self.prec)?;
+        let (pipe, _) = ws.acquire_streaming(max_in_bytes, max_out_bytes, 0)?;
+        let num_dof_u32 = to_u32(self.num_dof())?;
+        let n_u32 = to_u32(n)?;
+        let k_u32 = to_u32(k)?;
 
-        let flights = [self.ctx.create_flight()?, self.ctx.create_flight()?];
-        let mut pin_in = [
-            self.ctx.alloc_pinned_bytes(max_in_bytes)?,
-            self.ctx.alloc_pinned_bytes(max_in_bytes)?,
-        ];
-        let mut pin_out = [
-            self.ctx.alloc_pinned_bytes(max_out_bytes)?,
-            self.ctx.alloc_pinned_bytes(max_out_bytes)?,
-        ];
-        let mut dev_in = [
-            self.ctx.alloc_device_bytes(max_in_bytes)?,
-            self.ctx.alloc_device_bytes(max_in_bytes)?,
-        ];
-        let dev_out = [
-            self.ctx.alloc_device_bytes(max_out_bytes)?,
-            self.ctx.alloc_device_bytes(max_out_bytes)?,
-        ];
-
-        let mut pending: [Option<(usize, usize)>; 2] = [None, None];
-        let mut slot = 0usize;
-        let mut offset = 0usize;
-
-        while offset < total_batch {
-            // Drain previous flight on this ping-pong slot before reusing its buffers.
-            if let Some((prev_off, prev_b)) = pending[slot].take() {
-                flights[slot].synchronize()?;
+        let telemetry = pipe.run_batches(
+            num_chunks,
+            |c_idx, pin_in| {
+                let b0 = c_idx * chunk;
+                let cur_b = (total_batch - b0).min(chunk);
+                S::pack_real_pinned(self.prec, &samples_batch[b0 * n..(b0 + cur_b) * n], pin_in);
+                Ok(cur_b * n * rbytes)
+            },
+            |c_idx, compute_flight, dev_in, dev_out| {
+                let b0 = c_idx * chunk;
+                let cur_b = (total_batch - b0).min(chunk);
+                let params = ApftBatchParams {
+                    num_samples: n_u32,
+                    num_tones: k_u32,
+                    num_dof: num_dof_u32,
+                    batch: cur_b as u32,
+                };
+                // SAFETY: Pipeline owns disjoint `dev_in`/`dev_out`; `self.dev_analysis` stays live.
+                unsafe {
+                    let mut target = DispatchTarget::Flight(compute_flight);
+                    target.launch_1d(
+                        &kernels.apft_forward_batch,
+                        &[(&self.dev_analysis, 0), (dev_in, 0), (dev_out, 0)],
+                        &params,
+                        cur_b * k,
+                    )?;
+                }
+                Ok(cur_b * k * cbytes)
+            },
+            |c_idx, pin_out, _out_bytes| {
+                let b0 = c_idx * chunk;
+                let cur_b = (total_batch - b0).min(chunk);
                 S::unpack_complex_pinned(
                     self.prec,
-                    &pin_out[slot],
-                    &mut out_spec[prev_off * k..(prev_off + prev_b) * k],
+                    pin_out,
+                    &mut out_spec[b0 * k..(b0 + cur_b) * k],
                 );
-            }
-
-            let cur_b = (total_batch - offset).min(chunk);
-            let in_bytes = cur_b * n * self.prec.real_bytes();
-            let out_bytes = cur_b * k * self.prec.complex_bytes();
-            S::pack_real_pinned(
-                self.prec,
-                &samples_batch[offset * n..(offset + cur_b) * n],
-                &mut pin_in[slot],
-            );
-
-            let params = ApftBatchParams {
-                num_samples: to_u32(n)?,
-                num_tones: to_u32(k)?,
-                num_dof: to_u32(self.num_dof())?,
-                batch: to_u32(cur_b)?,
-            };
-
-            // SAFETY: Slot `slot`'s pinned and device buffers are idle and stay alive until the
-            // matching `flights[slot].synchronize()` call below.
-            unsafe {
-                flights[slot].upload_async(&pin_in[slot], &mut dev_in[slot], in_bytes)?;
-                launch_1d(
-                    &flights[slot],
-                    &kernels.apft_forward_batch,
-                    &[
-                        (&self.dev_analysis, 0),
-                        (&dev_in[slot], 0),
-                        (&dev_out[slot], 0),
-                    ],
-                    &params,
-                    cur_b * k,
-                )?;
-                flights[slot].download_async(&dev_out[slot], &mut pin_out[slot], out_bytes)?;
-            }
-            pending[slot] = Some((offset, cur_b));
-
-            offset += cur_b;
-            slot ^= 1;
-        }
-
-        // Drain both ping-pong slots.
-        for s in 0..2 {
-            if let Some((prev_off, prev_b)) = pending[s].take() {
-                flights[s].synchronize()?;
-                S::unpack_complex_pinned(
-                    self.prec,
-                    &pin_out[s],
-                    &mut out_spec[prev_off * k..(prev_off + prev_b) * k],
-                );
-            }
-        }
-        Ok(())
+                Ok(())
+            },
+        )?;
+        Ok(telemetry)
     }
 
-    /// Double-buffered [`cauldrun_hip::HipFlight`] pinned-host pipelined batched inverse APFT
-    /// overlapping host packing/unpacking with asynchronous GPU H2D/compute/D2H across chunks
-    /// of `chunk_batch` signals.
+    /// Triple-buffered 3-stream [`cauldrun_hip::HipTripleBufferedPipeline`] batched forward APFT (convenience
+    /// wrapper allocating a temporary workspace).
     ///
     /// # Errors
     ///
     /// Returns [`HipFftError::Fft`], [`HipFftError::Spectral`], or [`HipFftError::Hip`].
-    pub fn inverse_real_batch_pipelined(
+    pub fn forward_real_batch_streaming(
+        &self,
+        samples_batch: &[S],
+        out_spec: &mut [Complex<S>],
+        chunk_batch: usize,
+    ) -> Result<HipPipelineTelemetry, HipFftError> {
+        let mut ws = HipWorkspace::with_context(self.ctx)?;
+        self.forward_real_batch_streaming_with(samples_batch, out_spec, chunk_batch, &mut ws)
+    }
+
+    /// Triple-buffered 3-stream [`cauldrun_hip::HipTripleBufferedPipeline`] batched inverse APFT pooled in `ws`,
+    /// overlapping host packing/unpacking with asynchronous GPU H2D, compute, and D2H across
+    /// chunks of `chunk_batch` signals, returning [`HipPipelineTelemetry`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`], [`HipFftError::Spectral`], or [`HipFftError::Hip`].
+    pub fn inverse_real_batch_streaming_with(
         &self,
         spec_batch: &[Complex<S>],
         out_samples: &mut [S],
         chunk_batch: usize,
-    ) -> Result<(), HipFftError> {
+        ws: &mut HipWorkspace,
+    ) -> Result<HipPipelineTelemetry, HipFftError> {
         let k = self.num_tones();
         let n = self.num_samples();
         if !spec_batch.len().is_multiple_of(k) {
@@ -889,101 +1050,117 @@ impl<S: HipScalar> HipApftPlan<S> {
             .into());
         }
         if total_batch == 0 {
-            return Ok(());
+            return Ok(HipPipelineTelemetry::default());
         }
 
         let chunk = chunk_batch.max(1).min(total_batch);
+        let num_chunks = total_batch.div_ceil(chunk);
+        let rbytes = self.prec.real_bytes();
+        let cbytes = self.prec.complex_bytes();
         let max_in_bytes = chunk
             .checked_mul(k)
-            .and_then(|v| v.checked_mul(self.prec.complex_bytes()))
+            .and_then(|v| v.checked_mul(cbytes))
             .ok_or(FftError::SizeOverflow)?;
         let max_out_bytes = chunk
             .checked_mul(n)
-            .and_then(|v| v.checked_mul(self.prec.real_bytes()))
+            .and_then(|v| v.checked_mul(rbytes))
             .ok_or(FftError::SizeOverflow)?;
         let kernels = PrecisionKernels::for_precision(self.prec)?;
+        let (pipe, _) = ws.acquire_streaming(max_in_bytes, max_out_bytes, 0)?;
+        let num_dof_u32 = to_u32(self.num_dof())?;
+        let n_u32 = to_u32(n)?;
+        let k_u32 = to_u32(k)?;
 
-        let flights = [self.ctx.create_flight()?, self.ctx.create_flight()?];
-        let mut pin_in = [
-            self.ctx.alloc_pinned_bytes(max_in_bytes)?,
-            self.ctx.alloc_pinned_bytes(max_in_bytes)?,
-        ];
-        let mut pin_out = [
-            self.ctx.alloc_pinned_bytes(max_out_bytes)?,
-            self.ctx.alloc_pinned_bytes(max_out_bytes)?,
-        ];
-        let mut dev_in = [
-            self.ctx.alloc_device_bytes(max_in_bytes)?,
-            self.ctx.alloc_device_bytes(max_in_bytes)?,
-        ];
-        let dev_out = [
-            self.ctx.alloc_device_bytes(max_out_bytes)?,
-            self.ctx.alloc_device_bytes(max_out_bytes)?,
-        ];
-
-        let mut pending: [Option<(usize, usize)>; 2] = [None, None];
-        let mut slot = 0usize;
-        let mut offset = 0usize;
-
-        while offset < total_batch {
-            if let Some((prev_off, prev_b)) = pending[slot].take() {
-                flights[slot].synchronize()?;
+        let telemetry = pipe.run_batches(
+            num_chunks,
+            |c_idx, pin_in| {
+                let b0 = c_idx * chunk;
+                let cur_b = (total_batch - b0).min(chunk);
+                S::pack_complex_pinned(self.prec, &spec_batch[b0 * k..(b0 + cur_b) * k], pin_in);
+                Ok(cur_b * k * cbytes)
+            },
+            |c_idx, compute_flight, dev_in, dev_out| {
+                let b0 = c_idx * chunk;
+                let cur_b = (total_batch - b0).min(chunk);
+                let params = ApftBatchParams {
+                    num_samples: n_u32,
+                    num_tones: k_u32,
+                    num_dof: num_dof_u32,
+                    batch: cur_b as u32,
+                };
+                // SAFETY: Pipeline owns disjoint `dev_in`/`dev_out`; `self.dev_synth` stays live.
+                unsafe {
+                    let mut target = DispatchTarget::Flight(compute_flight);
+                    target.launch_1d(
+                        &kernels.apft_inverse_batch,
+                        &[(&self.dev_synth, 0), (dev_in, 0), (dev_out, 0)],
+                        &params,
+                        cur_b * n,
+                    )?;
+                }
+                Ok(cur_b * n * rbytes)
+            },
+            |c_idx, pin_out, _out_bytes| {
+                let b0 = c_idx * chunk;
+                let cur_b = (total_batch - b0).min(chunk);
                 S::unpack_real_pinned(
                     self.prec,
-                    &pin_out[slot],
-                    &mut out_samples[prev_off * n..(prev_off + prev_b) * n],
+                    pin_out,
+                    &mut out_samples[b0 * n..(b0 + cur_b) * n],
                 );
-            }
+                Ok(())
+            },
+        )?;
+        Ok(telemetry)
+    }
 
-            let cur_b = (total_batch - offset).min(chunk);
-            let in_bytes = cur_b * k * self.prec.complex_bytes();
-            let out_bytes = cur_b * n * self.prec.real_bytes();
-            S::pack_complex_pinned(
-                self.prec,
-                &spec_batch[offset * k..(offset + cur_b) * k],
-                &mut pin_in[slot],
-            );
+    /// Triple-buffered 3-stream [`cauldrun_hip::HipTripleBufferedPipeline`] batched inverse APFT (convenience
+    /// wrapper allocating a temporary workspace).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`], [`HipFftError::Spectral`], or [`HipFftError::Hip`].
+    pub fn inverse_real_batch_streaming(
+        &self,
+        spec_batch: &[Complex<S>],
+        out_samples: &mut [S],
+        chunk_batch: usize,
+    ) -> Result<HipPipelineTelemetry, HipFftError> {
+        let mut ws = HipWorkspace::with_context(self.ctx)?;
+        self.inverse_real_batch_streaming_with(spec_batch, out_samples, chunk_batch, &mut ws)
+    }
 
-            let params = ApftBatchParams {
-                num_samples: to_u32(n)?,
-                num_tones: to_u32(k)?,
-                num_dof: to_u32(self.num_dof())?,
-                batch: to_u32(cur_b)?,
-            };
+    /// Triple-buffered [`cauldrun_hip::HipTripleBufferedPipeline`] pinned-host pipelined batched forward APFT
+    /// overlapping host packing/unpacking with asynchronous GPU H2D/compute/D2H across chunks
+    /// of `chunk_batch` signals.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`], [`HipFftError::Spectral`], or [`HipFftError::Hip`].
+    pub fn forward_real_batch_pipelined(
+        &self,
+        samples_batch: &[S],
+        out_spec: &mut [Complex<S>],
+        chunk_batch: usize,
+    ) -> Result<(), HipFftError> {
+        self.forward_real_batch_streaming(samples_batch, out_spec, chunk_batch)?;
+        Ok(())
+    }
 
-            // SAFETY: Slot `slot`'s pinned and device buffers are idle and stay alive until the
-            // matching `flights[slot].synchronize()` call below.
-            unsafe {
-                flights[slot].upload_async(&pin_in[slot], &mut dev_in[slot], in_bytes)?;
-                launch_1d(
-                    &flights[slot],
-                    &kernels.apft_inverse_batch,
-                    &[
-                        (&self.dev_synth, 0),
-                        (&dev_in[slot], 0),
-                        (&dev_out[slot], 0),
-                    ],
-                    &params,
-                    cur_b * n,
-                )?;
-                flights[slot].download_async(&dev_out[slot], &mut pin_out[slot], out_bytes)?;
-            }
-            pending[slot] = Some((offset, cur_b));
-
-            offset += cur_b;
-            slot ^= 1;
-        }
-
-        for s in 0..2 {
-            if let Some((prev_off, prev_b)) = pending[s].take() {
-                flights[s].synchronize()?;
-                S::unpack_real_pinned(
-                    self.prec,
-                    &pin_out[s],
-                    &mut out_samples[prev_off * n..(prev_off + prev_b) * n],
-                );
-            }
-        }
+    /// Triple-buffered [`cauldrun_hip::HipTripleBufferedPipeline`] pinned-host pipelined batched inverse APFT
+    /// overlapping host packing/unpacking with asynchronous GPU H2D/compute/D2H across chunks
+    /// of `chunk_batch` signals.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`], [`HipFftError::Spectral`], or [`HipFftError::Hip`].
+    pub fn inverse_real_batch_pipelined(
+        &self,
+        spec_batch: &[Complex<S>],
+        out_samples: &mut [S],
+        chunk_batch: usize,
+    ) -> Result<(), HipFftError> {
+        self.inverse_real_batch_streaming(spec_batch, out_samples, chunk_batch)?;
         Ok(())
     }
 

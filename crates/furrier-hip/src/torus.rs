@@ -1,17 +1,24 @@
 //! AMD HIP GPU real quasi-periodic multi-tone torus FFT plans ([`HipTorusPlan`] and
 //! [`HipTorusPlanNd`]) matching [`furrier_spectral::RealTorusPlan`] and
-//! [`furrier_spectral::RealTorusPlanNd`], with batched transforms for GPU Harmonic Balance.
+//! [`furrier_spectral::RealTorusPlanNd`], with GPU tone scatter/gather, VRAM-resident execution,
+//! and replayable [`HipCapturedPlan`] (`HipGraphExec`) capture for GPU Harmonic Balance.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::fmt;
 
 use broomstick_complex::Complex;
-use cauldrun_hip::{HipContext, HipError};
+use cauldrun_hip::{HipBuffer, HipContext, HipError, HipFlight};
 use furrier_core::{FftError, next_fast_len};
 use furrier_spectral::{SpectralError, TorusConfig, TorusConfigNd, TorusTruncation};
 
 use crate::HipFftError;
-use crate::plan1d::{HipFftPlan, SUB_BUFFER_ALIGN, checked_align_up, encode_transpose};
+use crate::graph::{DispatchTarget, GraphCacheKey, HipCapturedPlan, PlanGraphCache};
+use crate::kernels::{
+    GpuPrecision, PrecisionKernels, TorusMapParams, TorusToneMapEntry, encode_zero_bytes,
+};
+use crate::plan1d::{
+    HipFftPlan, SUB_BUFFER_ALIGN, checked_align_up, encode_transpose_target, to_u32,
+};
 use crate::plan2d::HipRfftPlan2D;
 use crate::plan3d::HipRfftPlan3D;
 use crate::rfft::HipRfftPlan;
@@ -25,6 +32,43 @@ enum ToneMapping {
     Conjugated(usize),
 }
 
+fn upload_tone_map(ctx: &HipContext, mappings: &[ToneMapping]) -> Result<HipBuffer, HipFftError> {
+    let mut entries = Vec::with_capacity(mappings.len());
+    for (idx, &m) in mappings.iter().enumerate() {
+        let entry = if idx == 0 {
+            TorusToneMapEntry {
+                pos_idx: 0,
+                conj_idx: 0,
+                kind: 0,
+                _pad: 0,
+            }
+        } else {
+            match m {
+                ToneMapping::Direct(pos_idx) => TorusToneMapEntry {
+                    pos_idx: to_u32(pos_idx)?,
+                    conj_idx: 0,
+                    kind: 1,
+                    _pad: 0,
+                },
+                ToneMapping::Conjugated(conj_idx) => TorusToneMapEntry {
+                    pos_idx: 0,
+                    conj_idx: to_u32(conj_idx)?,
+                    kind: 2,
+                    _pad: 0,
+                },
+                ToneMapping::DcCol { pos_idx, conj_idx } => TorusToneMapEntry {
+                    pos_idx: to_u32(pos_idx)?,
+                    conj_idx: to_u32(conj_idx)?,
+                    kind: 3,
+                    _pad: 0,
+                },
+            }
+        };
+        entries.push(entry);
+    }
+    Ok(ctx.upload_device(&entries)?)
+}
+
 enum TorusBackend<S: HipScalar> {
     OneTone(HipRfftPlan<S>),
     TwoTone(HipRfftPlan2D<S>),
@@ -32,17 +76,22 @@ enum TorusBackend<S: HipScalar> {
 
 /// AMD HIP GPU 1-tone and 2-tone real quasi-periodic torus Fourier transform plan
 /// (`spec[0..K] <-> samples[0..S1*S2]`) matching [`furrier_spectral::RealTorusPlan`].
+///
+/// Tone scatter and gather run directly on the GPU, eliminating host temporary allocations,
+/// slashing PCIe traffic by ~`spec_buf_len / K`, and enabling zero-PCIe VRAM-resident
+/// Harmonic Balance iterations via [`Self::ifft_real_batch_device`],
+/// [`Self::fft_real_batch_device`], [`Self::capture_ifft_graph`], and [`Self::capture_fft_graph`].
 pub struct HipTorusPlan<S: HipScalar> {
     tones: Vec<(i32, i32)>,
     freqs_hz: Vec<f64>,
     omegas: Vec<f64>,
-    mappings: Vec<ToneMapping>,
+    dev_tone_map: HipBuffer,
     s1: usize,
     s2: usize,
     s_total: usize,
-    inv_s_total: S,
     spec_buf_len: usize,
     backend: TorusBackend<S>,
+    graph_cache: PlanGraphCache,
 }
 
 impl<S: HipScalar> fmt::Debug for HipTorusPlan<S> {
@@ -208,17 +257,18 @@ impl<S: HipScalar> HipTorusPlan<S> {
                     mappings.push(ToneMapping::Conjugated(c1 * sc + ((-k2) as usize)));
                 }
             }
+            let dev_tone_map = upload_tone_map(ctx, &mappings)?;
             Ok(Self {
                 tones,
                 freqs_hz,
                 omegas,
-                mappings,
+                dev_tone_map,
                 s1,
                 s2,
                 s_total,
-                inv_s_total: S::from_f64(1.0 / (s_total as f64)),
                 spec_buf_len: sr * sc,
                 backend: TorusBackend::TwoTone(rfft2d),
+                graph_cache: PlanGraphCache::new(),
             })
         } else {
             let rfft1d = HipRfftPlan::<S>::with_context_and_precision(ctx, s1, precision)?;
@@ -227,18 +277,19 @@ impl<S: HipScalar> HipTorusPlan<S> {
             for &(k1, _) in &tones[1..] {
                 mappings.push(ToneMapping::Direct(k1 as usize));
             }
+            let dev_tone_map = upload_tone_map(ctx, &mappings)?;
             let spec_buf_len = rfft1d.spectrum_len();
             Ok(Self {
                 tones,
                 freqs_hz,
                 omegas,
-                mappings,
+                dev_tone_map,
                 s1,
                 s2: 1,
                 s_total: s1,
-                inv_s_total: S::from_f64(1.0 / (s1 as f64)),
                 spec_buf_len,
                 backend: TorusBackend::OneTone(rfft1d),
+                graph_cache: PlanGraphCache::new(),
             })
         }
     }
@@ -295,55 +346,438 @@ impl<S: HipScalar> HipTorusPlan<S> {
         }
     }
 
-    fn scatter_tones(
-        &self,
-        spec_batch: &[Complex<S>],
-        half_batch: &mut [Complex<S>],
-        batch: usize,
-    ) {
-        half_batch.fill(Complex::new(S::ZERO, S::ZERO));
-        let k = self.tones.len();
-        for b in 0..batch {
-            let spec = &spec_batch[b * k..(b + 1) * k];
-            let half = &mut half_batch[b * self.spec_buf_len..(b + 1) * self.spec_buf_len];
-            half[0] = Complex::new(spec[0].re, S::ZERO);
-            for (&v, &map) in spec[1..].iter().zip(self.mappings[1..].iter()) {
-                match map {
-                    ToneMapping::Direct(idx) => half[idx] = v,
-                    ToneMapping::Conjugated(conj_idx) => half[conj_idx] = Complex::new(v.re, -v.im),
-                    ToneMapping::DcCol { pos_idx, conj_idx } => {
-                        half[pos_idx] = v;
-                        half[conj_idx] = Complex::new(v.re, -v.im);
-                    }
-                }
-            }
+    #[inline]
+    fn gpu_precision(&self) -> GpuPrecision {
+        match &self.backend {
+            TorusBackend::OneTone(p) => p.gpu_precision(),
+            TorusBackend::TwoTone(p) => p.gpu_precision(),
         }
     }
 
-    fn gather_tones(&self, half_batch: &[Complex<S>], spec_batch: &mut [Complex<S>], batch: usize) {
-        let k = self.tones.len();
-        let scale = self.inv_s_total;
-        for b in 0..batch {
-            let half = &half_batch[b * self.spec_buf_len..(b + 1) * self.spec_buf_len];
-            let spec_out = &mut spec_batch[b * k..(b + 1) * k];
-            spec_out[0] = Complex::new(half[0].re * scale, S::ZERO);
-            for (dst, &map) in spec_out[1..].iter_mut().zip(self.mappings[1..].iter()) {
-                match map {
-                    ToneMapping::Direct(idx) | ToneMapping::DcCol { pos_idx: idx, .. } => {
-                        let z = half[idx];
-                        *dst = Complex::new(z.re * scale, z.im * scale);
-                    }
-                    ToneMapping::Conjugated(conj_idx) => {
-                        let z = half[conj_idx];
-                        *dst = Complex::new(z.re * scale, -(z.im * scale));
-                    }
+    #[inline]
+    fn kernels(&self) -> &'static PrecisionKernels {
+        match &self.backend {
+            TorusBackend::OneTone(p) => p.kernels(),
+            TorusBackend::TwoTone(p) => p.kernels(),
+        }
+    }
+
+    fn checked_scratch_layout(&self, batch: usize) -> Result<(usize, usize, usize), HipFftError> {
+        if batch == 0 {
+            return Ok((0, 0, 0));
+        }
+        let cbytes = self.gpu_precision().complex_bytes();
+        let half_raw = batch
+            .checked_mul(self.spec_buf_len)
+            .and_then(|v| v.checked_mul(cbytes))
+            .ok_or(FftError::SizeOverflow)?;
+        let half_span =
+            checked_align_up(half_raw, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
+        let inner = match &self.backend {
+            TorusBackend::OneTone(p) => p.checked_scratch_bytes(batch)?,
+            TorusBackend::TwoTone(p) => p.checked_scratch_bytes(batch, true)?,
+        };
+        let total = half_span.checked_add(inner).ok_or(FftError::SizeOverflow)?;
+        Ok((half_span, inner, total))
+    }
+
+    /// Required VRAM scratch buffer size in bytes for VRAM-resident batched torus transforms
+    /// (`ifft_real_batch_device`, `fft_real_batch_device`, and graph capture).
+    #[must_use]
+    pub fn scratch_bytes(&self, batch: usize) -> usize {
+        self.checked_scratch_layout(batch)
+            .map_or(usize::MAX, |(_, _, total)| total)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn encode_ifft_target(
+        &self,
+        target: &mut DispatchTarget<'_>,
+        dev_spec: &HipBuffer,
+        spec_offset: usize,
+        dev_samples: &HipBuffer,
+        samples_offset: usize,
+        scratch: &HipBuffer,
+        scratch_offset: usize,
+        batch: usize,
+    ) -> Result<(), HipFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let (half_span, inner_bytes, _) = self.checked_scratch_layout(batch)?;
+        let inner_off = scratch_offset
+            .checked_add(half_span)
+            .ok_or(FftError::SizeOverflow)?;
+        let kernels = self.kernels();
+        let prec = self.gpu_precision();
+        let half_bytes = batch
+            .checked_mul(self.spec_buf_len)
+            .and_then(|v| v.checked_mul(prec.complex_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+        let total_tones = batch
+            .checked_mul(self.tones.len())
+            .ok_or(FftError::SizeOverflow)?;
+
+        let map_params = TorusMapParams {
+            num_tones: to_u32(self.tones.len())?,
+            spec_buf_len: to_u32(self.spec_buf_len)?,
+            batch: to_u32(batch)?,
+            _pad: 0,
+            scale_hi: 1.0,
+            scale_lo: 0.0,
+            scale_f64: 1.0,
+        };
+
+        // SAFETY: `scratch[scratch_offset..inner_off]` holds the half-spectrum; `scratch[inner_off..]`
+        // holds the RFFT inner scratch.
+        unsafe {
+            encode_zero_bytes(target, kernels, scratch, scratch_offset, half_bytes)?;
+            target.launch_1d(
+                &kernels.torus_scatter_tones,
+                &[
+                    (dev_spec, spec_offset),
+                    (&self.dev_tone_map, 0),
+                    (scratch, scratch_offset),
+                ],
+                &map_params,
+                total_tones,
+            )?;
+            match &self.backend {
+                TorusBackend::OneTone(p) => {
+                    let inner_scr = (inner_bytes > 0).then_some(scratch);
+                    p.encode_inverse_scaled_target(
+                        target,
+                        scratch,
+                        scratch_offset,
+                        dev_samples,
+                        samples_offset,
+                        inner_scr,
+                        inner_off,
+                        batch,
+                        1.0,
+                    )?;
+                }
+                TorusBackend::TwoTone(p) => {
+                    p.encode_inverse_scaled_target(
+                        target,
+                        scratch,
+                        scratch_offset,
+                        dev_samples,
+                        samples_offset,
+                        scratch,
+                        inner_off,
+                        batch,
+                        1.0,
+                    )?;
                 }
             }
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn encode_fft_target(
+        &self,
+        target: &mut DispatchTarget<'_>,
+        dev_samples: &HipBuffer,
+        samples_offset: usize,
+        dev_spec: &HipBuffer,
+        spec_offset: usize,
+        scratch: &HipBuffer,
+        scratch_offset: usize,
+        batch: usize,
+    ) -> Result<(), HipFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let (half_span, inner_bytes, _) = self.checked_scratch_layout(batch)?;
+        let inner_off = scratch_offset
+            .checked_add(half_span)
+            .ok_or(FftError::SizeOverflow)?;
+        let kernels = self.kernels();
+        let total_tones = batch
+            .checked_mul(self.tones.len())
+            .ok_or(FftError::SizeOverflow)?;
+        let inv_s = 1.0 / (self.s_total as f64);
+        let (scale_hi, scale_lo, scale_f64) = S::scale_components(inv_s);
+
+        let map_params = TorusMapParams {
+            num_tones: to_u32(self.tones.len())?,
+            spec_buf_len: to_u32(self.spec_buf_len)?,
+            batch: to_u32(batch)?,
+            _pad: 0,
+            scale_hi,
+            scale_lo,
+            scale_f64,
+        };
+
+        // SAFETY: `scratch[scratch_offset..inner_off]` holds the half-spectrum; `scratch[inner_off..]`
+        // holds the RFFT inner scratch.
+        unsafe {
+            match &self.backend {
+                TorusBackend::OneTone(p) => {
+                    let inner_scr = (inner_bytes > 0).then_some(scratch);
+                    p.encode_forward_target(
+                        target,
+                        dev_samples,
+                        samples_offset,
+                        scratch,
+                        scratch_offset,
+                        inner_scr,
+                        inner_off,
+                        batch,
+                    )?;
+                }
+                TorusBackend::TwoTone(p) => {
+                    p.encode_forward_target(
+                        target,
+                        dev_samples,
+                        samples_offset,
+                        scratch,
+                        scratch_offset,
+                        scratch,
+                        inner_off,
+                        batch,
+                    )?;
+                }
+            }
+            target.launch_1d(
+                &kernels.torus_gather_tones,
+                &[
+                    (scratch, scratch_offset),
+                    (&self.dev_tone_map, 0),
+                    (dev_spec, spec_offset),
+                ],
+                &map_params,
+                total_tones,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_device_io(
+        &self,
+        dev_spec: &HipBuffer,
+        dev_samples: &HipBuffer,
+        scratch: &HipBuffer,
+        batch: usize,
+        op: &str,
+    ) -> Result<(), HipFftError> {
+        let prec = self.gpu_precision();
+        let need_spec = batch
+            .checked_mul(self.tones.len())
+            .and_then(|v| v.checked_mul(prec.complex_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+        let need_samp = batch
+            .checked_mul(self.s_total)
+            .and_then(|v| v.checked_mul(prec.real_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+        let (_, _, need_scr) = self.checked_scratch_layout(batch)?;
+
+        if dev_spec.logical_bytes() < need_spec {
+            return Err(HipError::InvalidArgument {
+                message: format!(
+                    "HipTorusPlan::{op} spec buffer too small ({} < {need_spec})",
+                    dev_spec.logical_bytes()
+                ),
+            }
+            .into());
+        }
+        if dev_samples.logical_bytes() < need_samp {
+            return Err(HipError::InvalidArgument {
+                message: format!(
+                    "HipTorusPlan::{op} samples buffer too small ({} < {need_samp})",
+                    dev_samples.logical_bytes()
+                ),
+            }
+            .into());
+        }
+        if scratch.logical_bytes() < need_scr {
+            return Err(HipError::InvalidArgument {
+                message: format!(
+                    "HipTorusPlan::{op} scratch buffer too small ({} < {need_scr})",
+                    scratch.logical_bytes()
+                ),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Execute batched inverse torus transform (`dev_spec[batch * K]` -> `dev_samples[batch * S]`)
+    /// completely in GPU VRAM (zero PCIe DMA), automatically caching the multi-pass DAG in a
+    /// `HipGraphExec` when supported.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if buffers are too small or execution fails.
+    pub fn ifft_real_batch_device(
+        &self,
+        dev_spec: &HipBuffer,
+        dev_samples: &mut HipBuffer,
+        scratch: &mut HipBuffer,
+        batch: usize,
+        flight: &HipFlight,
+    ) -> Result<Option<f32>, HipFftError> {
+        if batch == 0 {
+            return Ok(Some(0.0));
+        }
+        self.validate_device_io(
+            dev_spec,
+            dev_samples,
+            scratch,
+            batch,
+            "ifft_real_batch_device",
+        )?;
+        let key = GraphCacheKey {
+            op_tag: 1,
+            batch,
+            addr0: dev_spec.device_addr(),
+            addr1: dev_samples.device_addr(),
+            addr2: scratch.device_addr(),
+            flags: 0,
+        };
+        // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
+        if let Some(ms) = unsafe {
+            self.graph_cache
+                .launch_or_capture_sync(self.context(), flight, key, |cap_flight| {
+                    let mut target = DispatchTarget::Flight(cap_flight);
+                    self.encode_ifft_target(
+                        &mut target,
+                        dev_spec,
+                        0,
+                        dev_samples,
+                        0,
+                        scratch,
+                        0,
+                        batch,
+                    )
+                })?
+        } {
+            return Ok(ms);
+        }
+
+        flight.record_start()?;
+        let mut target = DispatchTarget::Flight(flight);
+        // SAFETY: Validated buffers stay live through `flight.synchronize()`.
+        unsafe {
+            self.encode_ifft_target(&mut target, dev_spec, 0, dev_samples, 0, scratch, 0, batch)?;
+        }
+        flight.record_end()?;
+        flight.synchronize()?;
+        Ok(flight.elapsed_ms().ok())
+    }
+
+    /// Execute batched forward torus transform (`dev_samples[batch * S]` -> `dev_spec[batch * K]`)
+    /// completely in GPU VRAM (zero PCIe DMA), automatically caching the multi-pass DAG in a
+    /// `HipGraphExec` when supported.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if buffers are too small or execution fails.
+    pub fn fft_real_batch_device(
+        &self,
+        dev_samples: &HipBuffer,
+        dev_spec: &mut HipBuffer,
+        scratch: &mut HipBuffer,
+        batch: usize,
+        flight: &HipFlight,
+    ) -> Result<Option<f32>, HipFftError> {
+        if batch == 0 {
+            return Ok(Some(0.0));
+        }
+        self.validate_device_io(
+            dev_spec,
+            dev_samples,
+            scratch,
+            batch,
+            "fft_real_batch_device",
+        )?;
+        let key = GraphCacheKey {
+            op_tag: 2,
+            batch,
+            addr0: dev_samples.device_addr(),
+            addr1: dev_spec.device_addr(),
+            addr2: scratch.device_addr(),
+            flags: 0,
+        };
+        // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
+        if let Some(ms) = unsafe {
+            self.graph_cache
+                .launch_or_capture_sync(self.context(), flight, key, |cap_flight| {
+                    let mut target = DispatchTarget::Flight(cap_flight);
+                    self.encode_fft_target(
+                        &mut target,
+                        dev_samples,
+                        0,
+                        dev_spec,
+                        0,
+                        scratch,
+                        0,
+                        batch,
+                    )
+                })?
+        } {
+            return Ok(ms);
+        }
+
+        flight.record_start()?;
+        let mut target = DispatchTarget::Flight(flight);
+        // SAFETY: Validated buffers stay live through `flight.synchronize()`.
+        unsafe {
+            self.encode_fft_target(&mut target, dev_samples, 0, dev_spec, 0, scratch, 0, batch)?;
+        }
+        flight.record_end()?;
+        flight.synchronize()?;
+        Ok(flight.elapsed_ms().ok())
+    }
+
+    /// Capture the full batched inverse torus transform (GPU tone scatter + 1D/2D IRFFT) over
+    /// persistent VRAM buffers into a replayable [`HipCapturedPlan`] (`HipGraphExec` with fallback).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if buffers are too small or capture fails.
+    pub fn capture_ifft_graph(
+        &self,
+        dev_spec: &HipBuffer,
+        dev_samples: &HipBuffer,
+        scratch: &HipBuffer,
+        batch: usize,
+    ) -> Result<HipCapturedPlan, HipFftError> {
+        self.validate_device_io(dev_spec, dev_samples, scratch, batch, "capture_ifft_graph")?;
+        HipCapturedPlan::capture(self.context(), |target| {
+            // SAFETY: Caller guarantees `self` and buffers outlive all launches.
+            unsafe {
+                self.encode_ifft_target(target, dev_spec, 0, dev_samples, 0, scratch, 0, batch)
+            }
+        })
+    }
+
+    /// Capture the full batched forward torus transform (1D/2D RFFT + GPU tone gather & scaling)
+    /// over persistent VRAM buffers into a replayable [`HipCapturedPlan`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if buffers are too small or capture fails.
+    pub fn capture_fft_graph(
+        &self,
+        dev_samples: &HipBuffer,
+        dev_spec: &HipBuffer,
+        scratch: &HipBuffer,
+        batch: usize,
+    ) -> Result<HipCapturedPlan, HipFftError> {
+        self.validate_device_io(dev_spec, dev_samples, scratch, batch, "capture_fft_graph")?;
+        HipCapturedPlan::capture(self.context(), |target| {
+            // SAFETY: Caller guarantees `self` and buffers outlive all launches.
+            unsafe {
+                self.encode_fft_target(target, dev_samples, 0, dev_spec, 0, scratch, 0, batch)
+            }
+        })
     }
 
     /// Synthesize a batch of `batch` real torus waveforms (`batch * num_tones -> batch * num_samples`)
-    /// in a single GPU flight using `ws`.
+    /// in a single GPU flight using `ws` (GPU tone scatter, zero host half-spectrum buffer).
     ///
     /// # Errors
     ///
@@ -376,16 +810,41 @@ impl<S: HipScalar> HipTorusPlan<S> {
         if batch == 0 {
             return Ok(());
         }
-        let mut half = vec![Complex::new(S::ZERO, S::ZERO); batch * self.spec_buf_len];
-        self.scatter_tones(spec_batch, &mut half, batch);
-        match &self.backend {
-            TorusBackend::OneTone(p) => p.inverse_batch_with(&half, out_samples, ws),
-            TorusBackend::TwoTone(p) => p.inverse_batch_with(&half, out_samples, ws),
+
+        let prec = self.gpu_precision();
+        let in_bytes = spec_batch
+            .len()
+            .checked_mul(prec.complex_bytes())
+            .ok_or(FftError::SizeOverflow)?;
+        let out_bytes = out_samples
+            .len()
+            .checked_mul(prec.real_bytes())
+            .ok_or(FftError::SizeOverflow)?;
+        let (_, _, scratch_bytes) = self.checked_scratch_layout(batch)?;
+
+        let (flight, pin_in, pin_out, dev_spec, dev_samples, scratch) =
+            ws.acquire_io(in_bytes, out_bytes, in_bytes, out_bytes, scratch_bytes)?;
+        let scratch = scratch.expect("torus scratch");
+        S::pack_complex_pinned(prec, spec_batch, pin_in);
+
+        flight.record_start()?;
+        // SAFETY: Pooled buffers remain alive until `flight.synchronize()`.
+        unsafe {
+            flight.upload_async(pin_in, dev_spec, in_bytes)?;
+            let mut target = DispatchTarget::Flight(flight);
+            self.encode_ifft_target(&mut target, dev_spec, 0, dev_samples, 0, scratch, 0, batch)?;
+            flight.download_async(dev_samples, pin_out, out_bytes)?;
         }
+        flight.record_end()?;
+        flight.synchronize()?;
+        let elapsed = flight.elapsed_ms().ok();
+        S::unpack_real_pinned(prec, pin_out, out_samples);
+        ws.set_last_gpu_ms(elapsed);
+        Ok(())
     }
 
     /// Analyze a batch of `batch` real torus waveforms (`batch * num_samples -> batch * num_tones`)
-    /// in a single GPU flight using `ws`.
+    /// in a single GPU flight using `ws` (GPU tone gather, zero host half-spectrum buffer).
     ///
     /// # Errors
     ///
@@ -417,12 +876,36 @@ impl<S: HipScalar> HipTorusPlan<S> {
         if batch == 0 {
             return Ok(());
         }
-        let mut half = vec![Complex::new(S::ZERO, S::ZERO); batch * self.spec_buf_len];
-        match &self.backend {
-            TorusBackend::OneTone(p) => p.forward_batch_with(samples_batch, &mut half, ws)?,
-            TorusBackend::TwoTone(p) => p.forward_batch_with(samples_batch, &mut half, ws)?,
+
+        let prec = self.gpu_precision();
+        let in_bytes = samples_batch
+            .len()
+            .checked_mul(prec.real_bytes())
+            .ok_or(FftError::SizeOverflow)?;
+        let out_bytes = spec_out
+            .len()
+            .checked_mul(prec.complex_bytes())
+            .ok_or(FftError::SizeOverflow)?;
+        let (_, _, scratch_bytes) = self.checked_scratch_layout(batch)?;
+
+        let (flight, pin_in, pin_out, dev_samples, dev_spec, scratch) =
+            ws.acquire_io(in_bytes, out_bytes, in_bytes, out_bytes, scratch_bytes)?;
+        let scratch = scratch.expect("torus scratch");
+        S::pack_real_pinned(prec, samples_batch, pin_in);
+
+        flight.record_start()?;
+        // SAFETY: Pooled buffers remain alive until `flight.synchronize()`.
+        unsafe {
+            flight.upload_async(pin_in, dev_samples, in_bytes)?;
+            let mut target = DispatchTarget::Flight(flight);
+            self.encode_fft_target(&mut target, dev_samples, 0, dev_spec, 0, scratch, 0, batch)?;
+            flight.download_async(dev_spec, pin_out, out_bytes)?;
         }
-        self.gather_tones(&half, spec_out, batch);
+        flight.record_end()?;
+        flight.synchronize()?;
+        let elapsed = flight.elapsed_ms().ok();
+        S::unpack_complex_pinned(prec, pin_out, spec_out);
+        ws.set_last_gpu_ms(elapsed);
         Ok(())
     }
 
@@ -497,8 +980,6 @@ enum TorusNdBackend<S: HipScalar> {
     D1(HipRfftPlan<S>),
     D2(HipRfftPlan2D<S>),
     D3(HipRfftPlan3D<S>),
-    /// Arbitrary `D >= 4`: last axis via `HipRfftPlan`, remaining `D-1` axes via batched `HipFftPlan`
-    /// and GPU 2D transposes in a single `HipFlight`.
     General {
         last_rfft: HipRfftPlan<S>,
         outer_plans: Vec<HipFftPlan<S>>,
@@ -506,18 +987,19 @@ enum TorusNdBackend<S: HipScalar> {
 }
 
 /// Arbitrary-dimension (`D >= 1` tones) AMD HIP GPU real quasi-periodic torus Fourier transform
-/// plan matching [`furrier_spectral::RealTorusPlanNd`].
+/// plan matching [`furrier_spectral::RealTorusPlanNd`], with GPU tone scatter/gather,
+/// VRAM-resident execution, and `HipGraph` capture.
 pub struct HipTorusPlanNd<S: HipScalar> {
     num_dims: usize,
     tones_flat: Vec<i32>,
     freqs_hz: Vec<f64>,
     omegas: Vec<f64>,
-    mappings: Vec<ToneMapping>,
+    dev_tone_map: HipBuffer,
     grid_shape: Vec<usize>,
     s_total: usize,
-    inv_s_total: S,
     spec_buf_len: usize,
     backend: TorusNdBackend<S>,
+    graph_cache: PlanGraphCache,
 }
 
 impl<S: HipScalar> fmt::Debug for HipTorusPlanNd<S> {
@@ -733,6 +1215,7 @@ impl<S: HipScalar> HipTorusPlanNd<S> {
                 ));
             }
         }
+        let dev_tone_map = upload_tone_map(ctx, &mappings)?;
 
         let backend = match num_dims {
             1 => TorusNdBackend::D1(HipRfftPlan::<S>::with_context_and_precision(
@@ -777,12 +1260,12 @@ impl<S: HipScalar> HipTorusPlanNd<S> {
             tones_flat,
             freqs_hz,
             omegas,
-            mappings,
+            dev_tone_map,
             grid_shape,
             s_total,
-            inv_s_total: S::from_f64(1.0 / (s_total as f64)),
             spec_buf_len,
             backend,
+            graph_cache: PlanGraphCache::new(),
         })
     }
 
@@ -847,158 +1330,576 @@ impl<S: HipScalar> HipTorusPlanNd<S> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn execute_general_nd(
-        &self,
-        last_rfft: &HipRfftPlan<S>,
-        outer_plans: &[HipFftPlan<S>],
-        batch: usize,
-        real_buf: Option<&[S]>,
-        real_out: Option<&mut [S]>,
-        spec_in: Option<&[Complex<S>]>,
-        spec_out: Option<&mut [Complex<S>]>,
-        ws: &mut HipWorkspace,
-    ) -> Result<(), HipFftError> {
-        let prec = last_rfft.gpu_precision();
-        let kernels = last_rfft.kernels();
-        let sc = last_rfft.spectrum_len();
-        let outer_prod: usize = self.grid_shape[..self.num_dims - 1].iter().product();
-        let total_real = batch
-            .checked_mul(self.s_total)
-            .ok_or(FftError::SizeOverflow)?;
-        let total_spec = batch
+    #[inline]
+    fn gpu_precision(&self) -> GpuPrecision {
+        match &self.backend {
+            TorusNdBackend::D1(p) => p.gpu_precision(),
+            TorusNdBackend::D2(p) => p.gpu_precision(),
+            TorusNdBackend::D3(p) => p.gpu_precision(),
+            TorusNdBackend::General { last_rfft, .. } => last_rfft.gpu_precision(),
+        }
+    }
+
+    #[inline]
+    fn kernels(&self) -> &'static PrecisionKernels {
+        match &self.backend {
+            TorusNdBackend::D1(p) => p.kernels(),
+            TorusNdBackend::D2(p) => p.kernels(),
+            TorusNdBackend::D3(p) => p.kernels(),
+            TorusNdBackend::General { last_rfft, .. } => last_rfft.kernels(),
+        }
+    }
+
+    fn checked_scratch_layout(&self, batch: usize) -> Result<(usize, usize, usize), HipFftError> {
+        if batch == 0 {
+            return Ok((0, 0, 0));
+        }
+        let cbytes = self.gpu_precision().complex_bytes();
+        let half_raw = batch
             .checked_mul(self.spec_buf_len)
+            .and_then(|v| v.checked_mul(cbytes))
             .ok_or(FftError::SizeOverflow)?;
-        let real_bytes = total_real
-            .checked_mul(prec.real_bytes())
-            .ok_or(FftError::SizeOverflow)?;
-        let spec_bytes = total_spec
-            .checked_mul(prec.complex_bytes())
-            .ok_or(FftError::SizeOverflow)?;
-        let spec_span =
-            checked_align_up(spec_bytes, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
-
-        let mut max_inner = last_rfft.checked_scratch_bytes(batch * outer_prod)?;
-        for (d, plan) in outer_plans.iter().enumerate() {
-            let b_axis = total_spec / self.grid_shape[d];
-            max_inner = max_inner.max(plan.checked_scratch_bytes(b_axis)?);
-        }
-        let scratch_bytes = spec_span
-            .checked_mul(2)
-            .and_then(|v| v.checked_add(max_inner))
-            .ok_or(FftError::SizeOverflow)?;
-
-        let forward = real_buf.is_some();
-        let (in_bytes, out_bytes) = if forward {
-            (real_bytes, spec_bytes)
-        } else {
-            (spec_bytes, real_bytes)
-        };
-        let (flight, pin_in, pin_out, dev_a, dev_b, scratch) = ws.acquire_io(
-            in_bytes,
-            out_bytes,
-            real_bytes.max(spec_bytes),
-            real_bytes.max(spec_bytes),
-            scratch_bytes,
-        )?;
-        let scratch = scratch.expect("N-D torus transform requires scratch");
-        let inner_off = spec_span * 2;
-
-        if let Some(src) = real_buf {
-            S::pack_real_pinned(prec, src, pin_in);
-        } else if let Some(src) = spec_in {
-            S::pack_complex_pinned(prec, src, pin_in);
-        }
-
-        flight.record_start()?;
-        // SAFETY: All pooled buffers and disjoint scratch slices stay alive until `flight.synchronize()`.
-        unsafe {
-            flight.upload_async(pin_in, dev_a, in_bytes)?;
-            if forward {
-                // 1. Last axis RFFT: dev_a -> dev_b
-                last_rfft.encode_forward(
-                    flight,
-                    dev_a,
-                    0,
-                    dev_b,
-                    0,
-                    Some(scratch),
-                    inner_off,
-                    batch * outer_prod,
-                )?;
-                // 2. Transform each outer axis d = (D-2) down to 0 via batched (s_d, tail) transpose.
-                let mut tail = sc;
-                let mut lead = outer_prod;
-                for d in (0..self.num_dims - 1).rev() {
-                    let sd = self.grid_shape[d];
-                    lead /= sd;
-                    let b_lead = batch * lead;
-                    let b_fft = b_lead * tail;
-                    // (sd, tail) -> (tail, sd): dev_b -> scratch[0]
-                    encode_transpose(flight, kernels, dev_b, 0, scratch, 0, sd, tail, b_lead)?;
-                    outer_plans[d].encode_passes(
-                        flight,
-                        scratch,
-                        0,
-                        Some(scratch),
-                        inner_off,
-                        b_fft,
-                        false,
-                        1.0,
-                    )?;
-                    // (tail, sd) -> (sd, tail): scratch[0] -> dev_b
-                    encode_transpose(flight, kernels, scratch, 0, dev_b, 0, tail, sd, b_lead)?;
-                    tail *= sd;
+        let half_span =
+            checked_align_up(half_raw, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
+        let inner = match &self.backend {
+            TorusNdBackend::D1(p) => p.checked_scratch_bytes(batch)?,
+            TorusNdBackend::D2(p) => p.checked_scratch_bytes(batch, true)?,
+            TorusNdBackend::D3(p) => p.checked_scratch_bytes(batch, true)?,
+            TorusNdBackend::General {
+                last_rfft,
+                outer_plans,
+            } => {
+                let outer_prod: usize = self.grid_shape[..self.num_dims - 1].iter().product();
+                let total_spec = batch
+                    .checked_mul(self.spec_buf_len)
+                    .ok_or(FftError::SizeOverflow)?;
+                let mut max_inner = last_rfft.checked_scratch_bytes(batch * outer_prod)?;
+                for (d, plan) in outer_plans.iter().enumerate() {
+                    let b_axis = total_spec / self.grid_shape[d];
+                    max_inner = max_inner.max(plan.checked_scratch_bytes(b_axis)?);
                 }
-                flight.download_async(dev_b, pin_out, out_bytes)?;
-            } else {
-                // Inverse: transform outer axes 0..(D-2) in-place on dev_a -> scratch -> dev_a,
-                // then last axis unnormalized IRFFT dev_a -> dev_b.
-                let mut tail = sc;
-                let mut lead = outer_prod;
-                for d in (0..self.num_dims - 1).rev() {
-                    let sd = self.grid_shape[d];
-                    lead /= sd;
-                    let b_lead = batch * lead;
-                    let b_fft = b_lead * tail;
-                    encode_transpose(flight, kernels, dev_a, 0, scratch, 0, sd, tail, b_lead)?;
-                    outer_plans[d].encode_passes(
-                        flight,
-                        scratch,
-                        0,
-                        Some(scratch),
-                        inner_off,
-                        b_fft,
-                        true,
-                        1.0,
-                    )?;
-                    encode_transpose(flight, kernels, scratch, 0, dev_a, 0, tail, sd, b_lead)?;
-                    tail *= sd;
-                }
-                last_rfft.encode_inverse_scaled(
-                    flight,
-                    dev_a,
-                    0,
-                    dev_b,
-                    0,
-                    Some(scratch),
-                    inner_off,
-                    batch * outer_prod,
-                    1.0,
-                )?;
-                flight.download_async(dev_b, pin_out, out_bytes)?;
+                half_span
+                    .checked_add(max_inner)
+                    .ok_or(FftError::SizeOverflow)?
             }
+        };
+        let total = half_span.checked_add(inner).ok_or(FftError::SizeOverflow)?;
+        Ok((half_span, inner, total))
+    }
+
+    /// Required VRAM scratch buffer size in bytes for VRAM-resident batched N-D torus transforms.
+    #[must_use]
+    pub fn scratch_bytes(&self, batch: usize) -> usize {
+        self.checked_scratch_layout(batch)
+            .map_or(usize::MAX, |(_, _, total)| total)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn encode_ifft_target(
+        &self,
+        target: &mut DispatchTarget<'_>,
+        dev_spec: &HipBuffer,
+        spec_offset: usize,
+        dev_samples: &HipBuffer,
+        samples_offset: usize,
+        scratch: &HipBuffer,
+        scratch_offset: usize,
+        batch: usize,
+    ) -> Result<(), HipFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let (half_span, inner_bytes, _) = self.checked_scratch_layout(batch)?;
+        let inner_off = scratch_offset
+            .checked_add(half_span)
+            .ok_or(FftError::SizeOverflow)?;
+        let kernels = self.kernels();
+        let prec = self.gpu_precision();
+        let half_bytes = batch
+            .checked_mul(self.spec_buf_len)
+            .and_then(|v| v.checked_mul(prec.complex_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+        let total_tones = batch
+            .checked_mul(self.num_tones())
+            .ok_or(FftError::SizeOverflow)?;
+        let map_params = TorusMapParams {
+            num_tones: to_u32(self.num_tones())?,
+            spec_buf_len: to_u32(self.spec_buf_len)?,
+            batch: to_u32(batch)?,
+            _pad: 0,
+            scale_hi: 1.0,
+            scale_lo: 0.0,
+            scale_f64: 1.0,
+        };
+
+        // SAFETY: `scratch[scratch_offset..inner_off]` holds the half-spectrum; `inner_off..` holds inner scratch.
+        unsafe {
+            encode_zero_bytes(target, kernels, scratch, scratch_offset, half_bytes)?;
+            target.launch_1d(
+                &kernels.torus_scatter_tones,
+                &[
+                    (dev_spec, spec_offset),
+                    (&self.dev_tone_map, 0),
+                    (scratch, scratch_offset),
+                ],
+                &map_params,
+                total_tones,
+            )?;
+            match &self.backend {
+                TorusNdBackend::D1(p) => {
+                    let inner_scr = (inner_bytes > 0).then_some(scratch);
+                    p.encode_inverse_scaled_target(
+                        target,
+                        scratch,
+                        scratch_offset,
+                        dev_samples,
+                        samples_offset,
+                        inner_scr,
+                        inner_off,
+                        batch,
+                        1.0,
+                    )?;
+                }
+                TorusNdBackend::D2(p) => {
+                    p.encode_inverse_scaled_target(
+                        target,
+                        scratch,
+                        scratch_offset,
+                        dev_samples,
+                        samples_offset,
+                        scratch,
+                        inner_off,
+                        batch,
+                        1.0,
+                    )?;
+                }
+                TorusNdBackend::D3(p) => {
+                    p.encode_inverse_scaled_target(
+                        target,
+                        scratch,
+                        scratch_offset,
+                        dev_samples,
+                        samples_offset,
+                        scratch,
+                        inner_off,
+                        batch,
+                        1.0,
+                    )?;
+                }
+                TorusNdBackend::General {
+                    last_rfft,
+                    outer_plans,
+                } => {
+                    let sc = last_rfft.spectrum_len();
+                    let outer_prod: usize = self.grid_shape[..self.num_dims - 1].iter().product();
+                    let trans_off = inner_off;
+                    let fft_inner_off = trans_off
+                        .checked_add(half_span)
+                        .ok_or(FftError::SizeOverflow)?;
+                    let mut tail = sc;
+                    let mut lead = outer_prod;
+                    for d in (0..self.num_dims - 1).rev() {
+                        let sd = self.grid_shape[d];
+                        lead /= sd;
+                        let b_lead = batch * lead;
+                        let b_fft = b_lead * tail;
+                        encode_transpose_target(
+                            target,
+                            kernels,
+                            scratch,
+                            scratch_offset,
+                            scratch,
+                            trans_off,
+                            sd,
+                            tail,
+                            b_lead,
+                        )?;
+                        outer_plans[d].encode_passes_target(
+                            target,
+                            scratch,
+                            trans_off,
+                            Some(scratch),
+                            fft_inner_off,
+                            b_fft,
+                            true,
+                            1.0,
+                        )?;
+                        encode_transpose_target(
+                            target,
+                            kernels,
+                            scratch,
+                            trans_off,
+                            scratch,
+                            scratch_offset,
+                            tail,
+                            sd,
+                            b_lead,
+                        )?;
+                        tail *= sd;
+                    }
+                    last_rfft.encode_inverse_scaled_target(
+                        target,
+                        scratch,
+                        scratch_offset,
+                        dev_samples,
+                        samples_offset,
+                        Some(scratch),
+                        fft_inner_off,
+                        batch * outer_prod,
+                        1.0,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn encode_fft_target(
+        &self,
+        target: &mut DispatchTarget<'_>,
+        dev_samples: &HipBuffer,
+        samples_offset: usize,
+        dev_spec: &HipBuffer,
+        spec_offset: usize,
+        scratch: &HipBuffer,
+        scratch_offset: usize,
+        batch: usize,
+    ) -> Result<(), HipFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let (half_span, inner_bytes, _) = self.checked_scratch_layout(batch)?;
+        let inner_off = scratch_offset
+            .checked_add(half_span)
+            .ok_or(FftError::SizeOverflow)?;
+        let kernels = self.kernels();
+        let total_tones = batch
+            .checked_mul(self.num_tones())
+            .ok_or(FftError::SizeOverflow)?;
+        let inv_s = 1.0 / (self.s_total as f64);
+        let (scale_hi, scale_lo, scale_f64) = S::scale_components(inv_s);
+        let map_params = TorusMapParams {
+            num_tones: to_u32(self.num_tones())?,
+            spec_buf_len: to_u32(self.spec_buf_len)?,
+            batch: to_u32(batch)?,
+            _pad: 0,
+            scale_hi,
+            scale_lo,
+            scale_f64,
+        };
+
+        // SAFETY: `scratch[scratch_offset..inner_off]` holds the half-spectrum; `inner_off..` holds inner scratch.
+        unsafe {
+            match &self.backend {
+                TorusNdBackend::D1(p) => {
+                    let inner_scr = (inner_bytes > 0).then_some(scratch);
+                    p.encode_forward_target(
+                        target,
+                        dev_samples,
+                        samples_offset,
+                        scratch,
+                        scratch_offset,
+                        inner_scr,
+                        inner_off,
+                        batch,
+                    )?;
+                }
+                TorusNdBackend::D2(p) => {
+                    p.encode_forward_target(
+                        target,
+                        dev_samples,
+                        samples_offset,
+                        scratch,
+                        scratch_offset,
+                        scratch,
+                        inner_off,
+                        batch,
+                    )?;
+                }
+                TorusNdBackend::D3(p) => {
+                    p.encode_forward_target(
+                        target,
+                        dev_samples,
+                        samples_offset,
+                        scratch,
+                        scratch_offset,
+                        scratch,
+                        inner_off,
+                        batch,
+                    )?;
+                }
+                TorusNdBackend::General {
+                    last_rfft,
+                    outer_plans,
+                } => {
+                    let sc = last_rfft.spectrum_len();
+                    let outer_prod: usize = self.grid_shape[..self.num_dims - 1].iter().product();
+                    let trans_off = inner_off;
+                    let fft_inner_off = trans_off
+                        .checked_add(half_span)
+                        .ok_or(FftError::SizeOverflow)?;
+                    last_rfft.encode_forward_target(
+                        target,
+                        dev_samples,
+                        samples_offset,
+                        scratch,
+                        scratch_offset,
+                        Some(scratch),
+                        fft_inner_off,
+                        batch * outer_prod,
+                    )?;
+                    let mut tail = sc;
+                    let mut lead = outer_prod;
+                    for d in (0..self.num_dims - 1).rev() {
+                        let sd = self.grid_shape[d];
+                        lead /= sd;
+                        let b_lead = batch * lead;
+                        let b_fft = b_lead * tail;
+                        encode_transpose_target(
+                            target,
+                            kernels,
+                            scratch,
+                            scratch_offset,
+                            scratch,
+                            trans_off,
+                            sd,
+                            tail,
+                            b_lead,
+                        )?;
+                        outer_plans[d].encode_passes_target(
+                            target,
+                            scratch,
+                            trans_off,
+                            Some(scratch),
+                            fft_inner_off,
+                            b_fft,
+                            false,
+                            1.0,
+                        )?;
+                        encode_transpose_target(
+                            target,
+                            kernels,
+                            scratch,
+                            trans_off,
+                            scratch,
+                            scratch_offset,
+                            tail,
+                            sd,
+                            b_lead,
+                        )?;
+                        tail *= sd;
+                    }
+                }
+            }
+            target.launch_1d(
+                &kernels.torus_gather_tones,
+                &[
+                    (scratch, scratch_offset),
+                    (&self.dev_tone_map, 0),
+                    (dev_spec, spec_offset),
+                ],
+                &map_params,
+                total_tones,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_device_io(
+        &self,
+        dev_spec: &HipBuffer,
+        dev_samples: &HipBuffer,
+        scratch: &HipBuffer,
+        batch: usize,
+        op: &str,
+    ) -> Result<(), HipFftError> {
+        let prec = self.gpu_precision();
+        let need_spec = batch
+            .checked_mul(self.num_tones())
+            .and_then(|v| v.checked_mul(prec.complex_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+        let need_samp = batch
+            .checked_mul(self.s_total)
+            .and_then(|v| v.checked_mul(prec.real_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+        let (_, _, need_scr) = self.checked_scratch_layout(batch)?;
+        if dev_spec.logical_bytes() < need_spec
+            || dev_samples.logical_bytes() < need_samp
+            || scratch.logical_bytes() < need_scr
+        {
+            return Err(HipError::InvalidArgument {
+                message: format!("HipTorusPlanNd::{op} buffer capacity too small"),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Execute batched inverse N-D torus transform directly on VRAM-resident buffers (zero PCIe DMA),
+    /// auto-caching the multi-pass DAG in a `HipGraphExec` when supported.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if buffers are too small or execution fails.
+    pub fn ifft_real_batch_device(
+        &self,
+        dev_spec: &HipBuffer,
+        dev_samples: &mut HipBuffer,
+        scratch: &mut HipBuffer,
+        batch: usize,
+        flight: &HipFlight,
+    ) -> Result<Option<f32>, HipFftError> {
+        if batch == 0 {
+            return Ok(Some(0.0));
+        }
+        self.validate_device_io(
+            dev_spec,
+            dev_samples,
+            scratch,
+            batch,
+            "ifft_real_batch_device",
+        )?;
+        let key = GraphCacheKey {
+            op_tag: 1,
+            batch,
+            addr0: dev_spec.device_addr(),
+            addr1: dev_samples.device_addr(),
+            addr2: scratch.device_addr(),
+            flags: 0,
+        };
+        // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
+        if let Some(ms) = unsafe {
+            self.graph_cache
+                .launch_or_capture_sync(self.context(), flight, key, |cap_flight| {
+                    let mut target = DispatchTarget::Flight(cap_flight);
+                    self.encode_ifft_target(
+                        &mut target,
+                        dev_spec,
+                        0,
+                        dev_samples,
+                        0,
+                        scratch,
+                        0,
+                        batch,
+                    )
+                })?
+        } {
+            return Ok(ms);
+        }
+        flight.record_start()?;
+        let mut target = DispatchTarget::Flight(flight);
+        // SAFETY: Validated buffers stay live through `flight.synchronize()`.
+        unsafe {
+            self.encode_ifft_target(&mut target, dev_spec, 0, dev_samples, 0, scratch, 0, batch)?;
         }
         flight.record_end()?;
         flight.synchronize()?;
-        let elapsed = flight.elapsed_ms().ok();
-        if let Some(dst) = spec_out {
-            S::unpack_complex_pinned(prec, pin_out, dst);
-        } else if let Some(dst) = real_out {
-            S::unpack_real_pinned(prec, pin_out, dst);
+        Ok(flight.elapsed_ms().ok())
+    }
+
+    /// Execute batched forward N-D torus transform directly on VRAM-resident buffers (zero PCIe DMA),
+    /// auto-caching the multi-pass DAG in a `HipGraphExec` when supported.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if buffers are too small or execution fails.
+    pub fn fft_real_batch_device(
+        &self,
+        dev_samples: &HipBuffer,
+        dev_spec: &mut HipBuffer,
+        scratch: &mut HipBuffer,
+        batch: usize,
+        flight: &HipFlight,
+    ) -> Result<Option<f32>, HipFftError> {
+        if batch == 0 {
+            return Ok(Some(0.0));
         }
-        ws.set_last_gpu_ms(elapsed);
-        Ok(())
+        self.validate_device_io(
+            dev_spec,
+            dev_samples,
+            scratch,
+            batch,
+            "fft_real_batch_device",
+        )?;
+        let key = GraphCacheKey {
+            op_tag: 2,
+            batch,
+            addr0: dev_samples.device_addr(),
+            addr1: dev_spec.device_addr(),
+            addr2: scratch.device_addr(),
+            flags: 0,
+        };
+        // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
+        if let Some(ms) = unsafe {
+            self.graph_cache
+                .launch_or_capture_sync(self.context(), flight, key, |cap_flight| {
+                    let mut target = DispatchTarget::Flight(cap_flight);
+                    self.encode_fft_target(
+                        &mut target,
+                        dev_samples,
+                        0,
+                        dev_spec,
+                        0,
+                        scratch,
+                        0,
+                        batch,
+                    )
+                })?
+        } {
+            return Ok(ms);
+        }
+        flight.record_start()?;
+        let mut target = DispatchTarget::Flight(flight);
+        // SAFETY: Validated buffers stay live through `flight.synchronize()`.
+        unsafe {
+            self.encode_fft_target(&mut target, dev_samples, 0, dev_spec, 0, scratch, 0, batch)?;
+        }
+        flight.record_end()?;
+        flight.synchronize()?;
+        Ok(flight.elapsed_ms().ok())
+    }
+
+    /// Capture the full batched N-D inverse torus transform into a replayable [`HipCapturedPlan`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if buffers are too small or capture fails.
+    pub fn capture_ifft_graph(
+        &self,
+        dev_spec: &HipBuffer,
+        dev_samples: &HipBuffer,
+        scratch: &HipBuffer,
+        batch: usize,
+    ) -> Result<HipCapturedPlan, HipFftError> {
+        self.validate_device_io(dev_spec, dev_samples, scratch, batch, "capture_ifft_graph")?;
+        HipCapturedPlan::capture(self.context(), |target| {
+            // SAFETY: Caller guarantees `self` and buffers outlive all launches.
+            unsafe {
+                self.encode_ifft_target(target, dev_spec, 0, dev_samples, 0, scratch, 0, batch)
+            }
+        })
+    }
+
+    /// Capture the full batched N-D forward torus transform into a replayable [`HipCapturedPlan`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if buffers are too small or capture fails.
+    pub fn capture_fft_graph(
+        &self,
+        dev_samples: &HipBuffer,
+        dev_spec: &HipBuffer,
+        scratch: &HipBuffer,
+        batch: usize,
+    ) -> Result<HipCapturedPlan, HipFftError> {
+        self.validate_device_io(dev_spec, dev_samples, scratch, batch, "capture_fft_graph")?;
+        HipCapturedPlan::capture(self.context(), |target| {
+            // SAFETY: Caller guarantees `self` and buffers outlive all launches.
+            unsafe {
+                self.encode_fft_target(target, dev_samples, 0, dev_spec, 0, scratch, 0, batch)
+            }
+        })
     }
 
     /// Synthesize a batch of N-D real torus waveforms using `ws`.
@@ -1034,40 +1935,37 @@ impl<S: HipScalar> HipTorusPlanNd<S> {
         if batch == 0 {
             return Ok(());
         }
-        let mut half = vec![Complex::new(S::ZERO, S::ZERO); batch * self.spec_buf_len];
-        for b in 0..batch {
-            let spec = &spec_batch[b * k..(b + 1) * k];
-            let h = &mut half[b * self.spec_buf_len..(b + 1) * self.spec_buf_len];
-            h[0] = Complex::new(spec[0].re, S::ZERO);
-            for (&v, &map) in spec[1..].iter().zip(self.mappings[1..].iter()) {
-                match map {
-                    ToneMapping::Direct(idx) => h[idx] = v,
-                    ToneMapping::Conjugated(conj_idx) => h[conj_idx] = Complex::new(v.re, -v.im),
-                    ToneMapping::DcCol { pos_idx, conj_idx } => {
-                        h[pos_idx] = v;
-                        h[conj_idx] = Complex::new(v.re, -v.im);
-                    }
-                }
-            }
+
+        let prec = self.gpu_precision();
+        let in_bytes = spec_batch
+            .len()
+            .checked_mul(prec.complex_bytes())
+            .ok_or(FftError::SizeOverflow)?;
+        let out_bytes = out_samples
+            .len()
+            .checked_mul(prec.real_bytes())
+            .ok_or(FftError::SizeOverflow)?;
+        let (_, _, scratch_bytes) = self.checked_scratch_layout(batch)?;
+
+        let (flight, pin_in, pin_out, dev_spec, dev_samples, scratch) =
+            ws.acquire_io(in_bytes, out_bytes, in_bytes, out_bytes, scratch_bytes)?;
+        let scratch = scratch.expect("N-D torus scratch");
+        S::pack_complex_pinned(prec, spec_batch, pin_in);
+
+        flight.record_start()?;
+        // SAFETY: Pooled buffers remain alive until `flight.synchronize()`.
+        unsafe {
+            flight.upload_async(pin_in, dev_spec, in_bytes)?;
+            let mut target = DispatchTarget::Flight(flight);
+            self.encode_ifft_target(&mut target, dev_spec, 0, dev_samples, 0, scratch, 0, batch)?;
+            flight.download_async(dev_samples, pin_out, out_bytes)?;
         }
-        match &self.backend {
-            TorusNdBackend::D1(p) => p.inverse_batch_with(&half, out_samples, ws),
-            TorusNdBackend::D2(p) => p.inverse_batch_with(&half, out_samples, ws),
-            TorusNdBackend::D3(p) => p.inverse_batch_with(&half, out_samples, ws),
-            TorusNdBackend::General {
-                last_rfft,
-                outer_plans,
-            } => self.execute_general_nd(
-                last_rfft,
-                outer_plans,
-                batch,
-                None,
-                Some(out_samples),
-                Some(&half),
-                None,
-                ws,
-            ),
-        }
+        flight.record_end()?;
+        flight.synchronize()?;
+        let elapsed = flight.elapsed_ms().ok();
+        S::unpack_real_pinned(prec, pin_out, out_samples);
+        ws.set_last_gpu_ms(elapsed);
+        Ok(())
     }
 
     /// Analyze a batch of N-D real torus waveforms into canonical Fourier coefficients using `ws`.
@@ -1101,43 +1999,36 @@ impl<S: HipScalar> HipTorusPlanNd<S> {
         if batch == 0 {
             return Ok(());
         }
-        let mut half = vec![Complex::new(S::ZERO, S::ZERO); batch * self.spec_buf_len];
-        match &self.backend {
-            TorusNdBackend::D1(p) => p.forward_batch_with(samples_batch, &mut half, ws)?,
-            TorusNdBackend::D2(p) => p.forward_batch_with(samples_batch, &mut half, ws)?,
-            TorusNdBackend::D3(p) => p.forward_batch_with(samples_batch, &mut half, ws)?,
-            TorusNdBackend::General {
-                last_rfft,
-                outer_plans,
-            } => self.execute_general_nd(
-                last_rfft,
-                outer_plans,
-                batch,
-                Some(samples_batch),
-                None,
-                None,
-                Some(&mut half),
-                ws,
-            )?,
+
+        let prec = self.gpu_precision();
+        let in_bytes = samples_batch
+            .len()
+            .checked_mul(prec.real_bytes())
+            .ok_or(FftError::SizeOverflow)?;
+        let out_bytes = spec_out
+            .len()
+            .checked_mul(prec.complex_bytes())
+            .ok_or(FftError::SizeOverflow)?;
+        let (_, _, scratch_bytes) = self.checked_scratch_layout(batch)?;
+
+        let (flight, pin_in, pin_out, dev_samples, dev_spec, scratch) =
+            ws.acquire_io(in_bytes, out_bytes, in_bytes, out_bytes, scratch_bytes)?;
+        let scratch = scratch.expect("N-D torus scratch");
+        S::pack_real_pinned(prec, samples_batch, pin_in);
+
+        flight.record_start()?;
+        // SAFETY: Pooled buffers remain alive until `flight.synchronize()`.
+        unsafe {
+            flight.upload_async(pin_in, dev_samples, in_bytes)?;
+            let mut target = DispatchTarget::Flight(flight);
+            self.encode_fft_target(&mut target, dev_samples, 0, dev_spec, 0, scratch, 0, batch)?;
+            flight.download_async(dev_spec, pin_out, out_bytes)?;
         }
-        let scale = self.inv_s_total;
-        for b in 0..batch {
-            let h = &half[b * self.spec_buf_len..(b + 1) * self.spec_buf_len];
-            let dst_slice = &mut spec_out[b * k..(b + 1) * k];
-            dst_slice[0] = Complex::new(h[0].re * scale, S::ZERO);
-            for (dst, &map) in dst_slice[1..].iter_mut().zip(self.mappings[1..].iter()) {
-                match map {
-                    ToneMapping::Direct(idx) | ToneMapping::DcCol { pos_idx: idx, .. } => {
-                        let z = h[idx];
-                        *dst = Complex::new(z.re * scale, z.im * scale);
-                    }
-                    ToneMapping::Conjugated(conj_idx) => {
-                        let z = h[conj_idx];
-                        *dst = Complex::new(z.re * scale, -(z.im * scale));
-                    }
-                }
-            }
-        }
+        flight.record_end()?;
+        flight.synchronize()?;
+        let elapsed = flight.elapsed_ms().ok();
+        S::unpack_complex_pinned(prec, pin_out, spec_out);
+        ws.set_last_gpu_ms(elapsed);
         Ok(())
     }
 
