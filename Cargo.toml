@@ -11,22 +11,6 @@ license = "AGPL-3.0-or-later"
 repository = "https://github.com/witchcraft-eda/furrier"
 categories = ["algorithms", "mathematics", "science"]
 
-[workspace.dependencies]
-broomstick-core = { path = "../broomstick/crates/broomstick-core", version = "0.2.0", default-features = false, features = ["alloc"] }
-broomstick-complex = { path = "../broomstick/crates/broomstick-complex", version = "0.2.0" }
-broomstick-sum = { path = "../broomstick/crates/broomstick-sum", version = "0.2.0", default-features = false }
-broomstick-views = { path = "../broomstick/crates/broomstick-views", version = "0.2.0" }
-cauldrun-scheduler = { path = "../cauldrun/crates/cauldrun-scheduler", version = "0.1.0" }
-cauldrun-metal = { path = "../cauldrun/crates/cauldrun-metal", version = "0.1.0" }
-furrier-core = { path = "crates/furrier-core", version = "0.1.0", default-features = false }
-furrier-spectral = { path = "crates/furrier-spectral", version = "0.1.0", default-features = false }
-furrier-parallel = { path = "crates/furrier-parallel", version = "0.1.0", default-features = false }
-furrier-metal = { path = "crates/furrier-metal", version = "0.1.0", default-features = false }
-dyn-stack = { version = "0.13.2", default-features = false, features = ["alloc"] }
-serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
-serde_json = "1"
-thiserror = { version = "2", default-features = false }
-
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
@@ -35,6 +19,24 @@ missing_errors_doc = "deny"
 items_after_statements = "warn"
 manual_midpoint = "warn"
 needless_bool = "warn"
+
+[workspace.dependencies]
+broomstick-core = { path = "../broomstick/crates/broomstick-core", version = "0.2.0", default-features = false, features = ["alloc"] }
+broomstick-complex = { path = "../broomstick/crates/broomstick-complex", version = "0.2.0" }
+broomstick-sum = { path = "../broomstick/crates/broomstick-sum", version = "0.2.0", default-features = false }
+broomstick-views = { path = "../broomstick/crates/broomstick-views", version = "0.2.0" }
+cauldrun-scheduler = { path = "../cauldrun/crates/cauldrun-scheduler", version = "0.1.0" }
+cauldrun-metal = { path = "../cauldrun/crates/cauldrun-metal", version = "0.1.0" }
+cauldrun-hip = { path = "../cauldrun/crates/cauldrun-hip", version = "0.1.0" }
+furrier-core = { path = "crates/furrier-core", version = "0.1.0", default-features = false }
+furrier-spectral = { path = "crates/furrier-spectral", version = "0.1.0", default-features = false }
+furrier-parallel = { path = "crates/furrier-parallel", version = "0.1.0", default-features = false }
+furrier-metal = { path = "crates/furrier-metal", version = "0.1.0", default-features = false }
+furrier-hip = { path = "crates/furrier-hip", version = "0.1.0" }
+dyn-stack = { version = "0.13.2", default-features = false, features = ["alloc"] }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+serde_json = "1"
+thiserror = { version = "2", default-features = false }
 
 [package]
 repository.workspace = true
@@ -46,8 +48,8 @@ license.workspace = true
 categories.workspace = true
 readme = "README.md"
 exclude = ["benchmarks/", ".github/", "scripts/"]
-keywords = ["fft", "dft", "dsp", "spectral", "metal"]
-description = "Fast Fourier transforms, spectral analysis, and Apple Metal GPU DFTs"
+keywords = ["fft", "dft", "dsp", "spectral", "hip"]
+description = "Fast Fourier transforms, spectral analysis, and Apple Metal / AMD HIP GPU DFTs"
 
 [lints]
 workspace = true
@@ -62,14 +64,16 @@ simd = ["furrier-core/simd"]
 spectral = ["dep:furrier-spectral", "furrier-parallel?/spectral"]
 parallel = ["std", "dep:furrier-parallel"]
 metal = ["std", "dep:furrier-metal"]
+hip = ["std", "spectral", "dep:furrier-hip"]
 serde = ["furrier-core/serde", "furrier-spectral?/serde"]
-full = ["std", "simd", "spectral", "parallel", "metal"]
+full = ["std", "simd", "spectral", "parallel", "metal", "hip"]
 
 [dependencies]
 furrier-core.workspace = true
 furrier-spectral = { workspace = true, optional = true }
 furrier-parallel = { workspace = true, optional = true }
 furrier-metal = { workspace = true, optional = true }
+furrier-hip = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

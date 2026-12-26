@@ -1,3 +1,5 @@
+//! Integration tests for the top-level `furrier` facade crate and prelude.
+
 use furrier::prelude::*;
 
 #[test]
