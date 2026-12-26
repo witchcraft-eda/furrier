@@ -168,6 +168,11 @@ impl<'b> PassRecorder<'b> {
     }
 
     #[inline]
+    pub fn has_transients(&self) -> bool {
+        !self.transients.is_empty()
+    }
+
+    #[inline]
     pub fn clear(&mut self) {
         self.passes.clear();
         self.transients.clear();
@@ -228,6 +233,14 @@ impl<'b> PassRecorder<'b> {
     }
 
     pub fn transient_memory_plan(&self) -> TransientMemoryPlan {
+        if self.transients.is_empty() {
+            return TransientMemoryPlan {
+                peak_bytes: 0,
+                unaliased_bytes: 0,
+                allocations: Vec::new(),
+            };
+        }
+
         let mut live_items: Vec<(u32, usize, usize, usize, usize)> = self
             .transients
             .iter()
@@ -361,6 +374,32 @@ impl<'b> PassRecorder<'b> {
     }
 }
 
+const INLINE_SPEC_CAP: usize = 16;
+const INLINE_BUF_CAP: usize = 64;
+
+#[inline]
+fn param_bytes<'p>(pass: &'p RecordedPass<'_>) -> MetalBytesBinding<'p> {
+    match &pass.param {
+        ParamBox::TgRadix2(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+        ParamBox::TgRadix2Ds(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+        ParamBox::TgHighRadix(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+        ParamBox::TgMixed(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+        ParamBox::Stockham(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+        ParamBox::FourStepTwiddle(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+        ParamBox::ScaleCopy(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+        ParamBox::Bluestein(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+        ParamBox::Rfft(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+        ParamBox::Transpose(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+        ParamBox::Dct(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+        ParamBox::CmulBroadcast(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+        ParamBox::StftFrame(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+        ParamBox::WelchAccum(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+        ParamBox::Torus(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+        ParamBox::Nufft(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+        ParamBox::Apft(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+    }
+}
+
 struct PreparedPassMeta<'a> {
     pipeline: &'static MetalPipeline,
     buf_start: usize,
@@ -392,8 +431,43 @@ impl<'a> PreparedPasses<'a> {
         self.passes.is_empty()
     }
 
-    fn build_specs(&self) -> Vec<MetalDispatchSpec<'_>> {
-        self.passes
+    #[inline]
+    fn with_specs<'s, R>(&'s self, f: impl FnOnce(&[MetalDispatchSpec<'s>]) -> R) -> R {
+        const {
+            assert!(!std::mem::needs_drop::<MetalDispatchSpec<'_>>());
+        }
+
+        let count = self.passes.len();
+        if count <= INLINE_SPEC_CAP {
+            let mut stack_specs =
+                [const { MaybeUninit::<MetalDispatchSpec<'_>>::uninit() }; INLINE_SPEC_CAP];
+
+            for (i, (pass, bytes)) in self.passes.iter().zip(self.bytes_list.iter()).enumerate() {
+                stack_specs[i].write(MetalDispatchSpec {
+                    pipeline: pass.pipeline,
+                    buffers: &self.resolved_buffers[pass.buf_start..pass.buf_end],
+                    bytes,
+                    threadgroup_mem: pass.tg_mem,
+                    dispatch_by_threadgroups: pass.dispatch_by_tg,
+                    grid: pass.grid,
+                    threadgroup: pass.threadgroup,
+                    memory_barrier: false,
+                });
+            }
+
+            // SAFETY: `0..count` were initialized above, `MaybeUninit<T>` has identical layout to
+            // `T`, and `MetalDispatchSpec` has no `Drop` glue.
+            let specs = unsafe {
+                std::slice::from_raw_parts(
+                    stack_specs.as_ptr().cast::<MetalDispatchSpec<'s>>(),
+                    count,
+                )
+            };
+            return f(specs);
+        }
+
+        let specs: Vec<MetalDispatchSpec<'s>> = self
+            .passes
             .iter()
             .zip(self.bytes_list.iter())
             .map(|(pass, bytes)| MetalDispatchSpec {
@@ -406,7 +480,9 @@ impl<'a> PreparedPasses<'a> {
                 threadgroup: pass.threadgroup,
                 memory_barrier: false,
             })
-            .collect()
+            .collect();
+
+        f(&specs)
     }
 
     /// Submit all prepared passes asynchronously, returning a [`MetalFlight`] tied to `&self`.
@@ -416,12 +492,11 @@ impl<'a> PreparedPasses<'a> {
     /// Caller must ensure no CPU thread concurrently reads or writes any buffer bound into these
     /// passes while the returned [`MetalFlight`] is active.
     pub unsafe fn submit_async(&self) -> Result<MetalFlight<'_>, MetalFftError> {
-        let specs = self.build_specs();
-
-        // SAFETY: Upheld by caller; all buffer bindings and inline bytes borrow `self`.
-        let flight = unsafe { self.ctx.dispatch_batch_async(&specs)? };
-
-        Ok(flight)
+        self.with_specs(|specs| {
+            // SAFETY: Upheld by caller; all buffer bindings and inline bytes borrow `self`.
+            let flight = unsafe { self.ctx.dispatch_batch_async(specs)? };
+            Ok(flight)
+        })
     }
 
     /// Execute all prepared passes synchronously in a single `MTLCommandBuffer`.
@@ -434,12 +509,11 @@ impl<'a> PreparedPasses<'a> {
             return Ok(());
         }
 
-        let specs = self.build_specs();
-
-        // SAFETY: Upheld by caller.
-        unsafe { self.ctx.execute_batch(&specs)? };
-
-        Ok(())
+        self.with_specs(|specs| {
+            // SAFETY: Upheld by caller.
+            unsafe { self.ctx.execute_batch(specs)? };
+            Ok(())
+        })
     }
 
     /// Execute all prepared passes synchronously and return hardware GPU + wall-clock timing.
@@ -452,12 +526,11 @@ impl<'a> PreparedPasses<'a> {
             return Ok(MetalDispatchReceipt::default());
         }
 
-        let specs = self.build_specs();
-
-        // SAFETY: Upheld by caller.
-        let receipt = unsafe { self.ctx.execute_batch_timed(&specs)? };
-
-        Ok(receipt)
+        self.with_specs(|specs| {
+            // SAFETY: Upheld by caller.
+            let receipt = unsafe { self.ctx.execute_batch_timed(specs)? };
+            Ok(receipt)
+        })
     }
 }
 
@@ -472,6 +545,20 @@ impl<'b> PassRecorder<'b> {
     where
         'b: 'a,
     {
+        self.prepare_with_arena_and_plan(ctx, arena, None)
+    }
+
+    /// Resolve all recorded passes using a precomputed [`TransientMemoryPlan`] when available,
+    /// avoiding redundant liveness-interval planning.
+    pub fn prepare_with_arena_and_plan<'a>(
+        &'a self,
+        ctx: &'static MetalContext,
+        arena: Option<&'a SharedMetalBuffer>,
+        precomputed_plan: Option<&TransientMemoryPlan>,
+    ) -> Result<PreparedPasses<'a>, MetalFftError>
+    where
+        'b: 'a,
+    {
         if self.passes.is_empty() {
             return Ok(PreparedPasses {
                 ctx,
@@ -481,36 +568,49 @@ impl<'b> PassRecorder<'b> {
             });
         }
 
-        let plan = self.transient_memory_plan();
-        let mut offsets = vec![0usize; self.transients.len()];
+        let mut offsets: Vec<usize> = Vec::new();
 
-        if plan.peak_bytes > 0 {
-            let Some(arena_buf) = arena else {
-                return Err(MetalError::InvalidArgument {
-                    message: "MetalFftGraph uses transient buffers; prepare or execute via *_with_workspace or *_with_arena".into(),
+        if self.has_transients() {
+            let owned_plan;
+            let plan = match precomputed_plan {
+                Some(p) => p,
+                None => {
+                    owned_plan = self.transient_memory_plan();
+                    &owned_plan
                 }
-                .into());
             };
 
-            if arena_buf.logical_bytes() < plan.peak_bytes {
-                return Err(MetalError::InvalidArgument {
-                    message: format!(
-                        "transient arena too small: need {} bytes, got {}",
-                        plan.peak_bytes,
-                        arena_buf.logical_bytes()
-                    ),
-                }
-                .into());
-            }
+            offsets.resize(self.transients.len(), 0);
 
-            for alloc in &plan.allocations {
-                offsets[alloc.buffer.id as usize] = alloc.offset;
+            if plan.peak_bytes > 0 {
+                let Some(arena_buf) = arena else {
+                    return Err(MetalError::InvalidArgument {
+                        message: "MetalFftGraph uses transient buffers; prepare or execute via *_with_workspace or *_with_arena".into(),
+                    }
+                    .into());
+                };
+
+                if arena_buf.logical_bytes() < plan.peak_bytes {
+                    return Err(MetalError::InvalidArgument {
+                        message: format!(
+                            "transient arena too small: need {} bytes, got {}",
+                            plan.peak_bytes,
+                            arena_buf.logical_bytes()
+                        ),
+                    }
+                    .into());
+                }
+
+                for alloc in &plan.allocations {
+                    offsets[alloc.buffer.id as usize] = alloc.offset;
+                }
             }
         }
 
-        let mut resolved_buffers: Vec<MetalBufferBinding<'a>> =
-            Vec::with_capacity(self.passes.len() * 4);
+        let total_bufs: usize = self.passes.iter().map(|p| p.buffers.as_slice().len()).sum();
+        let mut resolved_buffers: Vec<MetalBufferBinding<'a>> = Vec::with_capacity(total_bufs);
         let mut passes: Vec<PreparedPassMeta<'a>> = Vec::with_capacity(self.passes.len());
+        let mut bytes_list: Vec<[MetalBytesBinding<'a>; 1]> = Vec::with_capacity(self.passes.len());
 
         for pass in &self.passes {
             let buf_start = resolved_buffers.len();
@@ -541,36 +641,8 @@ impl<'b> PassRecorder<'b> {
                 grid: pass.grid,
                 threadgroup: pass.threadgroup,
             });
+            bytes_list.push([param_bytes(pass)]);
         }
-
-        let bytes_list: Vec<[MetalBytesBinding<'a>; 1]> = self
-            .passes
-            .iter()
-            .map(|pass| {
-                let b = match &pass.param {
-                    ParamBox::TgRadix2(p) => MetalBytesBinding::from_pod(pass.param_index, p),
-                    ParamBox::TgRadix2Ds(p) => MetalBytesBinding::from_pod(pass.param_index, p),
-                    ParamBox::TgHighRadix(p) => MetalBytesBinding::from_pod(pass.param_index, p),
-                    ParamBox::TgMixed(p) => MetalBytesBinding::from_pod(pass.param_index, p),
-                    ParamBox::Stockham(p) => MetalBytesBinding::from_pod(pass.param_index, p),
-                    ParamBox::FourStepTwiddle(p) => {
-                        MetalBytesBinding::from_pod(pass.param_index, p)
-                    }
-                    ParamBox::ScaleCopy(p) => MetalBytesBinding::from_pod(pass.param_index, p),
-                    ParamBox::Bluestein(p) => MetalBytesBinding::from_pod(pass.param_index, p),
-                    ParamBox::Rfft(p) => MetalBytesBinding::from_pod(pass.param_index, p),
-                    ParamBox::Transpose(p) => MetalBytesBinding::from_pod(pass.param_index, p),
-                    ParamBox::Dct(p) => MetalBytesBinding::from_pod(pass.param_index, p),
-                    ParamBox::CmulBroadcast(p) => MetalBytesBinding::from_pod(pass.param_index, p),
-                    ParamBox::StftFrame(p) => MetalBytesBinding::from_pod(pass.param_index, p),
-                    ParamBox::WelchAccum(p) => MetalBytesBinding::from_pod(pass.param_index, p),
-                    ParamBox::Torus(p) => MetalBytesBinding::from_pod(pass.param_index, p),
-                    ParamBox::Nufft(p) => MetalBytesBinding::from_pod(pass.param_index, p),
-                    ParamBox::Apft(p) => MetalBytesBinding::from_pod(pass.param_index, p),
-                };
-                [b]
-            })
-            .collect();
 
         Ok(PreparedPasses {
             ctx,
@@ -578,6 +650,79 @@ impl<'b> PassRecorder<'b> {
             bytes_list,
             passes,
         })
+    }
+
+    /// Zero-allocation stack-inline dispatch path for transient-free graphs with `<= 16` passes
+    /// and `<= 64` total buffer bindings.
+    fn try_with_inline_specs<R>(&self, f: impl FnOnce(&[MetalDispatchSpec<'_>]) -> R) -> Option<R> {
+        const {
+            assert!(!std::mem::needs_drop::<MetalBufferBinding<'_>>());
+            assert!(!std::mem::needs_drop::<MetalBytesBinding<'_>>());
+            assert!(!std::mem::needs_drop::<MetalDispatchSpec<'_>>());
+        }
+
+        let pass_count = self.passes.len();
+        if self.has_transients() || pass_count > INLINE_SPEC_CAP {
+            return None;
+        }
+
+        let total_bufs: usize = self.passes.iter().map(|p| p.buffers.as_slice().len()).sum();
+        if total_bufs > INLINE_BUF_CAP {
+            return None;
+        }
+
+        let mut bufs = [const { MaybeUninit::<MetalBufferBinding<'_>>::uninit() }; INLINE_BUF_CAP];
+        let mut ranges = [(0usize, 0usize); INLINE_SPEC_CAP];
+        let mut bytes_arr =
+            [const { MaybeUninit::<[MetalBytesBinding<'_>; 1]>::uninit() }; INLINE_SPEC_CAP];
+        let mut buf_len = 0usize;
+
+        for (i, pass) in self.passes.iter().enumerate() {
+            let start = buf_len;
+
+            for &b in pass.buffers.as_slice() {
+                let GraphBuffer::External(buf) = b.buffer else {
+                    return None;
+                };
+                bufs[buf_len].write(MetalBufferBinding::with_offset(b.index, buf, b.offset));
+                buf_len += 1;
+            }
+
+            ranges[i] = (start, buf_len);
+            bytes_arr[i].write([param_bytes(pass)]);
+        }
+
+        // SAFETY: `0..buf_len` and `0..pass_count` are fully initialized and have no `Drop` glue.
+        let resolved_bufs: &[MetalBufferBinding<'_>] = unsafe {
+            std::slice::from_raw_parts(bufs.as_ptr().cast::<MetalBufferBinding<'_>>(), buf_len)
+        };
+        let resolved_bytes: &[[MetalBytesBinding<'_>; 1]] = unsafe {
+            std::slice::from_raw_parts(
+                bytes_arr.as_ptr().cast::<[MetalBytesBinding<'_>; 1]>(),
+                pass_count,
+            )
+        };
+
+        let mut specs = [const { MaybeUninit::<MetalDispatchSpec<'_>>::uninit() }; INLINE_SPEC_CAP];
+        for (i, (pass, bytes)) in self.passes.iter().zip(resolved_bytes.iter()).enumerate() {
+            let (start, end) = ranges[i];
+            specs[i].write(MetalDispatchSpec {
+                pipeline: pass.pipeline,
+                buffers: &resolved_bufs[start..end],
+                bytes,
+                threadgroup_mem: &pass.tg_mem[..pass.tg_mem_len],
+                dispatch_by_threadgroups: pass.dispatch_by_tg,
+                grid: pass.grid,
+                threadgroup: pass.threadgroup,
+                memory_barrier: false,
+            });
+        }
+
+        // SAFETY: `0..pass_count` are fully initialized and `MetalDispatchSpec` has no `Drop` glue.
+        let spec_slice: &[MetalDispatchSpec<'_>] = unsafe {
+            std::slice::from_raw_parts(specs.as_ptr().cast::<MetalDispatchSpec<'_>>(), pass_count)
+        };
+        Some(f(spec_slice))
     }
 
     /// Execute all recorded passes in one Metal command buffer (for zero-transient recorders).
@@ -612,7 +757,37 @@ impl<'b> PassRecorder<'b> {
     where
         'b: 'a,
     {
-        let prepared = self.prepare_with_arena(ctx, arena)?;
+        // SAFETY: Upheld by caller.
+        unsafe { self.execute_with_arena_and_plan(ctx, arena, None) }
+    }
+
+    /// Execute all recorded passes using a precomputed [`TransientMemoryPlan`] when available.
+    ///
+    /// # Safety
+    ///
+    /// Same invariants as [`Self::execute_with_arena`].
+    pub unsafe fn execute_with_arena_and_plan<'a>(
+        &'a self,
+        ctx: &'static MetalContext,
+        arena: Option<&'a SharedMetalBuffer>,
+        precomputed_plan: Option<&TransientMemoryPlan>,
+    ) -> Result<(), MetalFftError>
+    where
+        'b: 'a,
+    {
+        if self.passes.is_empty() {
+            return Ok(());
+        }
+
+        if let Some(res) = self.try_with_inline_specs(|specs| {
+            // SAFETY: Upheld by caller.
+            unsafe { ctx.execute_batch(specs) }
+        }) {
+            res?;
+            return Ok(());
+        }
+
+        let prepared = self.prepare_with_arena_and_plan(ctx, arena, precomputed_plan)?;
 
         // SAFETY: Upheld by caller.
         unsafe { prepared.execute() }
@@ -632,7 +807,37 @@ impl<'b> PassRecorder<'b> {
     where
         'b: 'a,
     {
-        let prepared = self.prepare_with_arena(ctx, arena)?;
+        // SAFETY: Upheld by caller.
+        unsafe { self.execute_with_arena_timed_and_plan(ctx, arena, None) }
+    }
+
+    /// Execute all recorded passes with timing telemetry using a precomputed
+    /// [`TransientMemoryPlan`] when available.
+    ///
+    /// # Safety
+    ///
+    /// Same invariants as [`Self::execute_with_arena_timed`].
+    pub unsafe fn execute_with_arena_timed_and_plan<'a>(
+        &'a self,
+        ctx: &'static MetalContext,
+        arena: Option<&'a SharedMetalBuffer>,
+        precomputed_plan: Option<&TransientMemoryPlan>,
+    ) -> Result<MetalDispatchReceipt, MetalFftError>
+    where
+        'b: 'a,
+    {
+        if self.passes.is_empty() {
+            return Ok(MetalDispatchReceipt::default());
+        }
+
+        if let Some(res) = self.try_with_inline_specs(|specs| {
+            // SAFETY: Upheld by caller.
+            unsafe { ctx.execute_batch_timed(specs) }
+        }) {
+            return Ok(res?);
+        }
+
+        let prepared = self.prepare_with_arena_and_plan(ctx, arena, precomputed_plan)?;
 
         // SAFETY: Upheld by caller.
         unsafe { prepared.execute_timed() }

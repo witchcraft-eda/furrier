@@ -177,12 +177,13 @@ impl<R: std::io::Read> SampleChunkSource<f64> for LeF64ReaderSource<R> {
             });
         }
 
-        for (i, dst) in buf[..count].iter_mut().enumerate() {
-            let off = i * 8;
-            let bytes: [u8; 8] = self.byte_buf[off..off + 8]
-                .try_into()
-                .expect("8-byte f64 chunk");
-            *dst = f64::from_le_bytes(bytes);
+        for (chunk, dst) in self.byte_buf[..count * 8]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(buf[..count].iter_mut())
+        {
+            *dst = f64::from_le_bytes(*chunk);
         }
 
         Ok(count)
@@ -249,12 +250,13 @@ impl<R: std::io::Read> SampleChunkSource<f32> for LeF32ReaderSource<R> {
             });
         }
 
-        for (i, dst) in buf[..count].iter_mut().enumerate() {
-            let off = i * 4;
-            let bytes: [u8; 4] = self.byte_buf[off..off + 4]
-                .try_into()
-                .expect("4-byte f32 chunk");
-            *dst = f32::from_le_bytes(bytes);
+        for (chunk, dst) in self.byte_buf[..count * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(buf[..count].iter_mut())
+        {
+            *dst = f32::from_le_bytes(*chunk);
         }
 
         Ok(count)
@@ -450,6 +452,17 @@ impl<F: Float> OutOfCoreSpectralReader<F> {
             let mut pos = 0usize;
 
             while pos < n_read {
+                if filled == 0 && pos + bs <= n_read {
+                    conv.process_block_with(
+                        &self.chunk_buf[pos..pos + bs],
+                        &mut out_block,
+                        &mut self.workspace,
+                    )?;
+                    on_block(&out_block)?;
+                    pos += bs;
+                    continue;
+                }
+
                 let take = (bs - filled).min(n_read - pos);
                 in_block[filled..filled + take].copy_from_slice(&self.chunk_buf[pos..pos + take]);
                 filled += take;

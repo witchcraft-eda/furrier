@@ -10,12 +10,12 @@ use furrier_spectral::{
     ColoredNoiseGenerator, ColoredNoiseOptions, ConvolveMode, CqtOptions, CqtPlan,
     CyclostationaryOptions, CyclostationaryPlan, DecisionFeedbackEqualizer, Detrend, DfeConfig,
     EqualizerModulation, FftConvolver, FilterBand, FrfOptions, FrfPlan, GmpConfig, GmpModel,
-    LmsFilter, NlmsFilter, NupolsConfig, NupolsConvolver, PartitionedConvolver,
+    LeF64ReaderSource, LmsFilter, NlmsFilter, NupolsConfig, NupolsConvolver, PartitionedConvolver,
     PolyphaseChannelizer, PolyphaseResampler, PolyphaseSynthesizer, RealTorusPlan, RealTorusPlanNd,
-    RlsFilter, ScalarKalmanFilter, SosFilter, SpectralError, SpectrumScaling, SpectrumSides,
-    StftOptions, StftPlan, StreamingConvolver, StreamingIstft, StreamingStft, StreamingWelch,
-    TorusConfig, TorusConfigNd, TorusTruncation, VolterraConfig, VolterraModel, WelchOptions,
-    WelchPlan, Window,
+    RlsFilter, SampleChunkSource, ScalarKalmanFilter, SosFilter, SpectralError, SpectrumScaling,
+    SpectrumSides, StftOptions, StftPlan, StreamingConvolver, StreamingIstft, StreamingStft,
+    StreamingWelch, TorusConfig, TorusConfigNd, TorusTruncation, VolterraConfig, VolterraModel,
+    WelchOptions, WelchPlan, Window,
 };
 
 struct CountingAllocator;
@@ -584,4 +584,40 @@ fn spectral_hot_paths_perform_zero_warm_heap_allocations() {
                 .unwrap();
         }
     });
+
+    // 17. Out-of-core LeF64ReaderSource + StreamingWelch & StreamingStft chunk loop zero-alloc
+    let raw_bytes: Vec<u8> = sig_a.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let mut le_src = LeF64ReaderSource::new(std::io::Cursor::new(raw_bytes.as_slice()), 256);
+    let mut chunk_buf = vec![0.0_f64; 256];
+    let mut ooc_welch =
+        StreamingWelch::<f64>::new(WelchOptions::new(128).with_overlap(64)).unwrap();
+    let mut ooc_stft = StreamingStft::<f64>::new(StftOptions::new(128, 64)).unwrap();
+
+    // Warm workspace and pending buffers
+    ooc_welch
+        .push_with_workspace(&sig_a[..128], &mut ws)
+        .unwrap();
+    ooc_stft
+        .push_with_workspace(&sig_a[..128], &mut ws, |_| {})
+        .unwrap();
+    ooc_welch.reset();
+    ooc_stft.reset();
+
+    assert_zero_allocs(
+        "Out-of-core LeF64ReaderSource + StreamingWelch + StreamingStft",
+        || loop {
+            let n_read = le_src.next_chunk(&mut chunk_buf).unwrap();
+            if n_read == 0 {
+                break;
+            }
+
+            ooc_welch
+                .push_with_workspace(&chunk_buf[..n_read], &mut ws)
+                .unwrap();
+            ooc_stft
+                .push_with_workspace(&chunk_buf[..n_read], &mut ws, |_| {})
+                .unwrap();
+        },
+    );
+    assert_eq!(ooc_welch.segments(), 15);
 }

@@ -518,6 +518,50 @@ impl<'a, F: Float> SegmentPlan<'a, F> {
     }
 }
 
+#[inline]
+fn neumaier_sum_4way<F: Float>(segment: &[F]) -> f64 {
+    let mut s = [0.0_f64; 4];
+    let mut c = [0.0_f64; 4];
+
+    let (chunks, rem) = segment.as_chunks::<4>();
+
+    for ch in chunks {
+        for lane in 0..4 {
+            let x = ch[lane].to_f64();
+            let prev = s[lane];
+            let t = prev + x;
+            c[lane] += if prev.abs() >= x.abs() {
+                (prev - t) + x
+            } else {
+                (x - t) + prev
+            };
+            s[lane] = t;
+        }
+    }
+
+    let mut total = Accumulator::<f64, Neumaier>::new();
+    for lane in 0..4 {
+        total.add(s[lane]);
+        total.add(c[lane]);
+    }
+
+    for &x in rem {
+        total.add(x.to_f64());
+    }
+
+    total.total()
+}
+
+/// Branchless non-negative Neumaier accumulation (`sum >= 0`, `p >= 0`).
+#[inline]
+pub(crate) fn neumaier_add_nonneg(sum: &mut f64, comp: &mut f64, p: f64) {
+    let s = *sum;
+    let t = s + p;
+    let c = if s >= p { (s - t) + p } else { (p - t) + s };
+    *sum = t;
+    *comp += c;
+}
+
 /// Compute OLS `(mean, slope, center_index)` for detrending a real segment.
 #[inline]
 pub(crate) fn segment_detrend_params<F: Float>(segment: &[F], detrend: Detrend) -> (f64, f64, f64) {
@@ -525,22 +569,10 @@ pub(crate) fn segment_detrend_params<F: Float>(segment: &[F], detrend: Detrend) 
 
     match detrend {
         Detrend::None => (0.0, 0.0, 0.0),
-        Detrend::Constant => {
-            let mut acc = Accumulator::<f64, Neumaier>::new();
-            for &x in segment {
-                acc.add(x.to_f64());
-            }
-
-            (acc.total() / (n as f64), 0.0, 0.0)
-        }
+        Detrend::Constant => (neumaier_sum_4way(segment) / (n as f64), 0.0, 0.0),
         Detrend::Linear => {
-            let mut mean_acc = Accumulator::<f64, Neumaier>::new();
-            for &x in segment {
-                mean_acc.add(x.to_f64());
-            }
-
             let nf = n as f64;
-            let mean = mean_acc.total() / nf;
+            let mean = neumaier_sum_4way(segment) / nf;
             if n <= 1 {
                 return (mean, 0.0, 0.0);
             }
@@ -616,6 +648,53 @@ fn complex_detrend_params<F: Float>(
     }
 }
 
+/// Detrend, apply `win`, and optionally zero-pad `segment` into pre-allocated `windowed`
+/// (length `rfft.len()`), then compute its Hermitian half-spectrum into `out_half`.
+#[inline]
+pub(crate) fn transform_real_segment_into<F: Float>(
+    segment: &[F],
+    win: &WindowCoefficients<F>,
+    detrend: Detrend,
+    rfft: &RfftPlan<F>,
+    windowed: &mut [F],
+    rest: &mut MemStack,
+    out_half: &mut [Complex<F>],
+) -> Result<(), SpectralError> {
+    let n_seg = segment.len();
+    let nfft = rfft.len();
+    let w = &win.as_slice()[..n_seg];
+    let seg = &segment[..n_seg];
+    let dst = &mut windowed[..n_seg];
+
+    match detrend {
+        Detrend::None => {
+            for (d, (&x, &wi)) in dst.iter_mut().zip(seg.iter().zip(w.iter())) {
+                *d = x * wi;
+            }
+        }
+        Detrend::Constant => {
+            let (mean, _, _) = segment_detrend_params(seg, Detrend::Constant);
+            for (d, (&x, &wi)) in dst.iter_mut().zip(seg.iter().zip(w.iter())) {
+                *d = F::from_f64(x.to_f64() - mean) * wi;
+            }
+        }
+        Detrend::Linear => {
+            let (mean, slope, center) = segment_detrend_params(seg, Detrend::Linear);
+            for (i, (d, (&x, &wi))) in dst.iter_mut().zip(seg.iter().zip(w.iter())).enumerate() {
+                let trend = mean + slope * ((i as f64) - center);
+                *d = F::from_f64(x.to_f64() - trend) * wi;
+            }
+        }
+    }
+
+    if nfft > n_seg {
+        windowed[n_seg..nfft].fill(F::ZERO);
+    }
+
+    rfft.forward_with_stack(&windowed[..nfft], out_half, rest)?;
+    Ok(())
+}
+
 /// Transform one detrended, windowed, and optionally zero-padded real segment into its
 /// Hermitian half-spectrum `out_half` (length `nfft / 2 + 1`).
 ///
@@ -633,19 +712,124 @@ pub fn transform_real_segment<F: Float>(
 ) -> Result<(), SpectralError> {
     let n_seg = segment.len();
     let nfft = rfft.len();
-    let (mean, slope, center) = segment_detrend_params(segment, detrend);
-    let w = win.as_slice();
+    let w = &win.as_slice()[..n_seg];
+    let seg = &segment[..n_seg];
 
-    let (windowed, rest) = stack.make_with(nfft, |i| {
-        if i < n_seg {
-            let trend = mean + slope * ((i as f64) - center);
-            F::from_f64(segment[i].to_f64() - trend) * w[i]
-        } else {
-            F::ZERO
+    if nfft == n_seg {
+        match detrend {
+            Detrend::None => {
+                let (windowed, rest) = stack.make_with(n_seg, |i| seg[i] * w[i]);
+                rfft.forward_with_stack(&windowed, out_half, rest)?;
+            }
+            Detrend::Constant => {
+                let (mean, _, _) = segment_detrend_params(seg, Detrend::Constant);
+                let (windowed, rest) =
+                    stack.make_with(n_seg, |i| F::from_f64(seg[i].to_f64() - mean) * w[i]);
+                rfft.forward_with_stack(&windowed, out_half, rest)?;
+            }
+            Detrend::Linear => {
+                let (mean, slope, center) = segment_detrend_params(seg, Detrend::Linear);
+                let (windowed, rest) = stack.make_with(n_seg, |i| {
+                    let trend = mean + slope * ((i as f64) - center);
+                    F::from_f64(seg[i].to_f64() - trend) * w[i]
+                });
+                rfft.forward_with_stack(&windowed, out_half, rest)?;
+            }
         }
-    });
 
-    rfft.forward_with_stack(&windowed, out_half, rest)?;
+        return Ok(());
+    }
+
+    let (mut windowed, rest) = stack.make_with(nfft, |_| F::ZERO);
+    transform_real_segment_into(segment, win, detrend, rfft, &mut windowed, rest, out_half)
+}
+
+/// Fused segment FFT + branchless SoA non-negative Neumaier power accumulation directly into
+/// `(accum_sum, accum_comp)`, reusing caller-owned `windowed` and `half_spec` scratch with
+/// zero per-segment zero-initialization overhead.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn accumulate_segment_power_soa<F: Float>(
+    segment: &[F],
+    win: &WindowCoefficients<F>,
+    detrend: Detrend,
+    plan: SegmentPlan<'_, F>,
+    windowed: &mut [F],
+    half_spec: &mut [Complex<F>],
+    fft_stack: &mut MemStack,
+    accum_sum: &mut [f64],
+    accum_comp: &mut [f64],
+) -> Result<(), SpectralError> {
+    let nfft = plan.nfft();
+    let spec_len = plan.rfft.spectrum_len();
+
+    transform_real_segment_into(
+        segment,
+        win,
+        detrend,
+        plan.rfft,
+        windowed,
+        fft_stack,
+        &mut half_spec[..spec_len],
+    )?;
+
+    match plan.sides {
+        SpectrumSides::OneSided => {
+            let even = nfft.is_multiple_of(2);
+            let interior_end = if even && spec_len > 1 {
+                spec_len - 1
+            } else {
+                spec_len
+            };
+
+            // DC bin (`k = 0`): unscaled.
+            let z0 = half_spec[0];
+            let p0 = z0.re.to_f64() * z0.re.to_f64() + z0.im.to_f64() * z0.im.to_f64();
+            neumaier_add_nonneg(&mut accum_sum[0], &mut accum_comp[0], p0);
+
+            // Interior bins (`1..interior_end`): constant factor 2.0 (branchless auto-vectorized).
+            for ((sum, comp), &z) in accum_sum[1..interior_end]
+                .iter_mut()
+                .zip(accum_comp[1..interior_end].iter_mut())
+                .zip(half_spec[1..interior_end].iter())
+            {
+                let re = z.re.to_f64();
+                let im = z.im.to_f64();
+                let p = 2.0 * (re * re + im * im);
+                neumaier_add_nonneg(sum, comp, p);
+            }
+
+            // Nyquist bin (when `nfft` is even): unscaled.
+            if interior_end < spec_len {
+                let zn = half_spec[interior_end];
+                let pn = zn.re.to_f64() * zn.re.to_f64() + zn.im.to_f64() * zn.im.to_f64();
+                neumaier_add_nonneg(
+                    &mut accum_sum[interior_end],
+                    &mut accum_comp[interior_end],
+                    pn,
+                );
+            }
+        }
+        SpectrumSides::TwoSided => {
+            for ((sum, comp), &z) in accum_sum[..spec_len]
+                .iter_mut()
+                .zip(accum_comp[..spec_len].iter_mut())
+                .zip(half_spec[..spec_len].iter())
+            {
+                let re = z.re.to_f64();
+                let im = z.im.to_f64();
+                let p = re * re + im * im;
+                neumaier_add_nonneg(sum, comp, p);
+            }
+
+            let mirror_end = nfft.div_ceil(2);
+            for k in 1..mirror_end {
+                let dst = nfft - k;
+                accum_sum[dst] = accum_sum[k];
+                accum_comp[dst] = accum_comp[k];
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -690,24 +874,35 @@ pub fn compute_segment_power<F: Float>(
     match plan.sides {
         SpectrumSides::OneSided => {
             let even = nfft.is_multiple_of(2);
+            let interior_end = if even && spec_len > 1 {
+                spec_len - 1
+            } else {
+                spec_len
+            };
 
-            for (k, &z) in half_spec.iter().enumerate() {
+            let z0 = half_spec[0];
+            out_power[0] = z0.re.to_f64() * z0.re.to_f64() + z0.im.to_f64() * z0.im.to_f64();
+
+            for (dst, &z) in out_power[1..interior_end]
+                .iter_mut()
+                .zip(half_spec[1..interior_end].iter())
+            {
                 let re = z.re.to_f64();
                 let im = z.im.to_f64();
-                let mag2 = re * re + im * im;
-                let factor = if k == 0 || (even && k == spec_len - 1) {
-                    1.0
-                } else {
-                    2.0
-                };
-                out_power[k] = factor * mag2;
+                *dst = 2.0 * (re * re + im * im);
+            }
+
+            if interior_end < spec_len {
+                let zn = half_spec[interior_end];
+                out_power[interior_end] =
+                    zn.re.to_f64() * zn.re.to_f64() + zn.im.to_f64() * zn.im.to_f64();
             }
         }
         SpectrumSides::TwoSided => {
-            for (k, &z) in half_spec.iter().enumerate() {
+            for (dst, &z) in out_power[..spec_len].iter_mut().zip(half_spec.iter()) {
                 let re = z.re.to_f64();
                 let im = z.im.to_f64();
-                out_power[k] = re * re + im * im;
+                *dst = re * re + im * im;
             }
 
             let mirror_end = nfft.div_ceil(2);
@@ -848,7 +1043,7 @@ impl<F: Float> WelchPlan<F> {
         let bins = seg_plan.bins();
 
         StackReq::new::<f64>(bins)
-            .and(StackReq::new::<Accumulator<f64, Neumaier>>(bins))
+            .and(StackReq::new::<f64>(bins))
             .and(segment_power_scratch_req(seg_plan))
     }
 
@@ -899,23 +1094,25 @@ impl<F: Float> WelchPlan<F> {
 
         check_stack(stack, self.welch_scratch_req())?;
 
-        let (mut seg_buf, rest) = stack.make_with(bins, |_| 0.0_f64);
-        let (mut accum, rest) = rest.make_with(bins, |_| Accumulator::<f64, Neumaier>::new());
+        let spec_len = self.rfft.spectrum_len();
+        let (mut accum_sum, rest) = stack.make_with(bins, |_| 0.0_f64);
+        let (mut accum_comp, rest) = rest.make_with(bins, |_| 0.0_f64);
+        let (mut half_spec, rest) = rest.make_with(spec_len, |_| Complex::new(F::ZERO, F::ZERO));
+        let (mut windowed, rest) = rest.make_with(self.nfft, |_| F::ZERO);
 
         for s in 0..n_segments {
             let start = s * self.step;
-            compute_segment_power(
+            accumulate_segment_power_soa(
                 &samples[start..start + n_seg],
                 &self.window,
                 self.opts.detrend,
                 seg_plan,
+                &mut windowed,
+                &mut half_spec,
                 rest,
-                &mut seg_buf,
+                &mut accum_sum,
+                &mut accum_comp,
             )?;
-
-            for (acc, &p) in accum.iter_mut().zip(seg_buf.iter()) {
-                acc.add(p);
-            }
         }
 
         let fs = sample_rate_hz.to_f64();
@@ -925,8 +1122,11 @@ impl<F: Float> WelchPlan<F> {
         };
         let inv_scale = 1.0 / (norm * (n_segments as f64));
 
-        for (dst, acc) in out_values.iter_mut().zip(accum.iter()) {
-            *dst = F::from_f64(acc.total() * inv_scale);
+        for (dst, (&sum, &comp)) in out_values
+            .iter_mut()
+            .zip(accum_sum.iter().zip(accum_comp.iter()))
+        {
+            *dst = F::from_f64((sum + comp) * inv_scale);
         }
 
         Ok(n_segments)

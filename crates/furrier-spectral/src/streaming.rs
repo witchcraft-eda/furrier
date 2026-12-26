@@ -10,13 +10,12 @@ use alloc::vec::Vec;
 
 use broomstick_complex::Complex;
 use broomstick_core::Float;
-use broomstick_sum::{Accumulator, Neumaier};
 use dyn_stack::{MemStack, StackReq};
 use furrier_core::{FftWorkspace, RfftPlan, next_fast_len};
 
 use crate::psd::{
-    PsdReport, SpectrumScaling, WelchOptions, WelchPlan, build_psd_freqs, compute_segment_power,
-    segment_power_scratch_req,
+    PsdReport, SpectrumScaling, WelchOptions, WelchPlan, accumulate_segment_power_soa,
+    build_psd_freqs, segment_power_scratch_req,
 };
 use crate::stft::{StftOptions, StftPlan};
 use crate::{SpectralError, check_stack};
@@ -47,8 +46,10 @@ pub struct StreamingWelch<F: Float> {
     plan: WelchPlan<F>,
     pending: Vec<F>,
     seg_scratch: Vec<F>,
-    seg_power: Vec<f64>,
-    accum: Vec<Accumulator<f64, Neumaier>>,
+    windowed: Vec<F>,
+    half_spec: Vec<Complex<F>>,
+    accum_sum: Vec<f64>,
+    accum_comp: Vec<f64>,
     segments: usize,
 }
 
@@ -68,13 +69,17 @@ impl<F: Float> StreamingWelch<F> {
     pub fn from_plan(plan: WelchPlan<F>) -> Self {
         let bins = plan.bins();
         let n_seg = plan.options().segment_len;
+        let nfft = plan.nfft();
+        let spec_len = plan.rfft_spectrum_len();
 
         Self {
             plan,
             pending: Vec::with_capacity(n_seg),
             seg_scratch: vec![F::ZERO; n_seg],
-            seg_power: vec![0.0_f64; bins],
-            accum: vec![Accumulator::new(); bins],
+            windowed: vec![F::ZERO; nfft],
+            half_spec: vec![Complex::new(F::ZERO, F::ZERO); spec_len],
+            accum_sum: vec![0.0_f64; bins],
+            accum_comp: vec![0.0_f64; bins],
             segments: 0,
         }
     }
@@ -103,30 +108,28 @@ impl<F: Float> StreamingWelch<F> {
     /// Clear all accumulated segments and buffered samples while keeping allocated storage.
     pub fn reset(&mut self) {
         self.pending.clear();
-        for acc in &mut self.accum {
-            *acc = Accumulator::new();
-        }
+        self.accum_sum.fill(0.0);
+        self.accum_comp.fill(0.0);
         self.segments = 0;
     }
 
     fn process_segment(&mut self, seg: &[F], ws: &mut FftWorkspace) -> Result<(), SpectralError> {
         let opts = self.plan.options();
         let seg_plan = self.plan.segment_plan();
-        let req = segment_power_scratch_req(seg_plan);
+        let req = seg_plan.rfft.forward_scratch_req();
         let stack = ws.stack_for(req);
 
-        compute_segment_power(
+        accumulate_segment_power_soa(
             seg,
             self.plan.window(),
             opts.detrend,
             seg_plan,
+            &mut self.windowed,
+            &mut self.half_spec,
             stack,
-            &mut self.seg_power,
+            &mut self.accum_sum,
+            &mut self.accum_comp,
         )?;
-
-        for (acc, &p) in self.accum.iter_mut().zip(self.seg_power.iter()) {
-            acc.add(p);
-        }
 
         self.segments += 1;
         Ok(())
@@ -150,40 +153,47 @@ impl<F: Float> StreamingWelch<F> {
         let opts = self.plan.options();
         let n_seg = opts.segment_len;
         let step = n_seg - opts.overlap;
+        let p0 = self.pending.len();
+        let total_avail = p0 + samples.len();
+
+        if total_avail < n_seg {
+            self.pending.extend_from_slice(samples);
+            return Ok(0);
+        }
 
         let mut processed = 0usize;
-        let mut pos = 0usize;
+        let mut s = 0usize;
 
-        // Drain any carry-over buffer first until `pending` is empty or `samples` is exhausted.
-        if !self.pending.is_empty() {
-            while pos < samples.len() {
-                let need = n_seg.saturating_sub(self.pending.len());
-                let take = need.min(samples.len() - pos);
-                self.pending.extend_from_slice(&samples[pos..pos + take]);
-                pos += take;
+        // Process only the boundary segments straddling `self.pending` and `samples`, then drop
+        // `pending` immediately so all interior segments run zero-copy directly over `samples`.
+        if p0 > 0 {
+            while s < p0 && s + n_seg <= total_avail {
+                let from_pending = p0 - s;
+                let from_samples = n_seg - from_pending;
 
-                if self.pending.len() < n_seg {
-                    return Ok(processed);
-                }
-
-                // Process segment from `pending`, then shift by `step`.
                 let mut seg = core::mem::take(&mut self.seg_scratch);
-                seg.copy_from_slice(&self.pending[..n_seg]);
+                seg[..from_pending].copy_from_slice(&self.pending[s..p0]);
+                seg[from_pending..n_seg].copy_from_slice(&samples[..from_samples]);
+
                 let res = self.process_segment(&seg, workspace);
                 self.seg_scratch = seg;
                 res?;
+
                 processed += 1;
-
-                self.pending.drain(..step);
-
-                // If overlap == 0, `pending` is now empty and we can process directly from `samples`.
-                if self.pending.is_empty() {
-                    break;
-                }
+                s += step;
             }
+
+            if s < p0 {
+                self.pending.drain(..s);
+                self.pending.extend_from_slice(samples);
+                return Ok(processed);
+            }
+
+            self.pending.clear();
         }
 
         // Fast zero-copy path directly across the incoming slice.
+        let mut pos = s - p0;
         while pos + n_seg <= samples.len() {
             self.process_segment(&samples[pos..pos + n_seg], workspace)?;
             processed += 1;
@@ -250,9 +260,10 @@ impl<F: Float> StreamingWelch<F> {
 
         let inv_scale = 1.0 / (denom * (self.segments as f64));
         let values: Vec<F> = self
-            .accum
+            .accum_sum
             .iter()
-            .map(|a| F::from_f64(a.total() * inv_scale))
+            .zip(self.accum_comp.iter())
+            .map(|(&sum, &comp)| F::from_f64((sum + comp) * inv_scale))
             .collect();
 
         let freqs = build_psd_freqs(nfft, sample_rate_hz, opts.sides);
@@ -421,8 +432,89 @@ impl<F: Float> StreamingStft<F> {
         }
 
         self.total_samples += samples.len();
-        self.pending.extend_from_slice(samples);
-        self.emit_ready_frames(workspace, &mut on_frame)
+
+        let opts = self.plan.options();
+        let win_len = opts.window_len;
+        let hop = opts.hop_len;
+        let p0 = self.pending.len();
+        let total_avail = p0 + samples.len();
+
+        if total_avail < win_len {
+            self.pending.extend_from_slice(samples);
+            return Ok(0);
+        }
+
+        let w = self.plan.window().as_slice();
+        let mut emitted = 0usize;
+        let mut s = 0usize;
+
+        // Emit frames straddling `self.pending` and `samples` without copying the full chunk.
+        if p0 > 0 {
+            while s < p0 && s + win_len <= total_avail {
+                let from_pending = p0 - s;
+                let from_samples = win_len - from_pending;
+
+                for (dst, (&x, &wi)) in self.frame_buf[..from_pending]
+                    .iter_mut()
+                    .zip(self.pending[s..p0].iter().zip(w[..from_pending].iter()))
+                {
+                    *dst = x * wi;
+                }
+
+                for (dst, (&x, &wi)) in self.frame_buf[from_pending..win_len].iter_mut().zip(
+                    samples[..from_samples]
+                        .iter()
+                        .zip(w[from_pending..win_len].iter()),
+                ) {
+                    *dst = x * wi;
+                }
+
+                self.frame_buf[win_len..].fill(F::ZERO);
+                self.plan
+                    .rfft()
+                    .forward_with(&self.frame_buf, &mut self.spec_buf, workspace)?;
+                on_frame(&self.spec_buf);
+
+                self.frames_emitted += 1;
+                emitted += 1;
+                s += hop;
+            }
+
+            if s < p0 {
+                self.pending.drain(..s);
+                self.pending.extend_from_slice(samples);
+                return Ok(emitted);
+            }
+
+            self.pending.clear();
+        }
+
+        // Fast zero-copy path directly across `samples`.
+        let mut pos = s - p0;
+        while pos + win_len <= samples.len() {
+            for (dst, (&x, &wi)) in self.frame_buf[..win_len]
+                .iter_mut()
+                .zip(samples[pos..pos + win_len].iter().zip(w.iter()))
+            {
+                *dst = x * wi;
+            }
+
+            self.frame_buf[win_len..].fill(F::ZERO);
+            self.plan
+                .rfft()
+                .forward_with(&self.frame_buf, &mut self.spec_buf, workspace)?;
+            on_frame(&self.spec_buf);
+
+            self.frames_emitted += 1;
+            emitted += 1;
+            pos += hop;
+        }
+
+        if pos < samples.len() {
+            self.pending.extend_from_slice(&samples[pos..]);
+        }
+
+        Ok(emitted)
     }
 
     /// Ingest `samples` and invoke `on_frame` for each newly completed STFT frame.

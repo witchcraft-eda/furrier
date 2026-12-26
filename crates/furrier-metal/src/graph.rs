@@ -453,14 +453,21 @@ impl<'b> MetalFftGraph<'b> {
     where
         'b: 'a,
     {
-        let peak = self.peak_transient_bytes();
-        let arena = if peak > 0 {
-            Some(&*workspace.ensure_scratch(peak)?)
+        if !self.rec.has_transients() {
+            let inner = self.rec.prepare_with_arena(self.ctx, None)?;
+            return Ok(PreparedMetalGraph { inner });
+        }
+
+        let plan = self.rec.transient_memory_plan();
+        let arena = if plan.peak_bytes() > 0 {
+            Some(&*workspace.ensure_scratch(plan.peak_bytes())?)
         } else {
             None
         };
 
-        let inner = self.rec.prepare_with_arena(self.ctx, arena)?;
+        let inner = self
+            .rec
+            .prepare_with_arena_and_plan(self.ctx, arena, Some(&plan))?;
         Ok(PreparedMetalGraph { inner })
     }
 
@@ -514,15 +521,23 @@ impl<'b> MetalFftGraph<'b> {
         &self,
         workspace: &mut MetalWorkspace,
     ) -> Result<MetalDispatchReceipt, MetalFftError> {
-        let peak = self.peak_transient_bytes();
-        let arena = if peak > 0 {
-            Some(&*workspace.ensure_scratch(peak)?)
+        if !self.rec.has_transients() {
+            // SAFETY: Upheld by caller.
+            return unsafe { self.rec.execute_with_arena_timed(self.ctx, None) };
+        }
+
+        let plan = self.rec.transient_memory_plan();
+        let arena = if plan.peak_bytes() > 0 {
+            Some(&*workspace.ensure_scratch(plan.peak_bytes())?)
         } else {
             None
         };
 
         // SAFETY: Upheld by caller.
-        unsafe { self.rec.execute_with_arena_timed(self.ctx, arena) }
+        unsafe {
+            self.rec
+                .execute_with_arena_timed_and_plan(self.ctx, arena, Some(&plan))
+        }
     }
 
     /// Submit all recorded compute passes using caller-provided `arena` for transient backing and
@@ -607,16 +622,24 @@ impl<'b> MetalFftGraph<'b> {
         &self,
         workspace: &mut MetalWorkspace,
     ) -> Result<(), MetalFftError> {
-        let peak = self.peak_transient_bytes();
-        let arena = if peak > 0 {
-            Some(&*workspace.ensure_scratch(peak)?)
+        if !self.rec.has_transients() {
+            // SAFETY: Upheld by caller.
+            return unsafe { self.rec.execute_with_arena(self.ctx, None) };
+        }
+
+        let plan = self.rec.transient_memory_plan();
+        let arena = if plan.peak_bytes() > 0 {
+            Some(&*workspace.ensure_scratch(plan.peak_bytes())?)
         } else {
             None
         };
 
         // SAFETY: `arena` is exclusively borrowed via `workspace` for the duration of this call,
         // and caller upholds exclusive access to all external `SharedMetalBuffer` bindings.
-        unsafe { self.rec.execute_with_arena(self.ctx, arena) }
+        unsafe {
+            self.rec
+                .execute_with_arena_and_plan(self.ctx, arena, Some(&plan))
+        }
     }
 
     /// Submit all recorded compute passes using `workspace` for transient arena backing, wait for

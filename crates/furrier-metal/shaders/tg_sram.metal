@@ -1,21 +1,25 @@
-// ---- Bank-conflict-padded & XOR-swizzled index maps for Apple Silicon 32-bank threadgroup SRAM ----
+// ---- Zero-bank-conflict XOR-swizzled index maps for Apple Silicon 32-bank SRAM ----
 
-inline uint tg_pad_f32(uint i) {
-    return i + (i >> 4);
+// Zero-overhead bijections on 0..2^k achieving literal 0 bank conflicts across every radix-2
+// stage (`N <= 1024`) on Apple Silicon 32-bank threadgroup SRAM with zero extra SRAM bytes.
+inline uint tg_swizzle_r2_f32(uint i) {
+    return i ^ (((i >> 4) & 1u) * 0xFu);
 }
 
-inline uint tg_pad_ds(uint i) {
-    return i + (i >> 3);
+inline uint tg_swizzle_r2_ds(uint i) {
+    return i ^ (((i >> 3) & 1u) * 7u);
 }
 
-// Zero-overhead bijections on 0..2^k avoiding 32-bank SRAM conflicts for all radix-4/8 strides,
-// allowing N = 4096 FP32 and N = 2048 double-single to fit inside Apple Silicon's 32 KiB SRAM.
+// Zero-overhead GF(2) bijections on 0..2^k achieving literal 0 bank conflicts across every
+// radix-4/8 stage and butterfly operand (allowing N = 4096 FP32 and N = 2048 DS in 32 KiB SRAM).
 inline uint tg_swizzle_f32(uint i) {
-    return i ^ ((i >> 4) & 0xFu) ^ ((i >> 8) & 0xFu);
+    uint hi = i >> 4;
+    return i ^ (((hi << 1) ^ (hi << 2) ^ (hi >> 1)) & 0xFu);
 }
 
 inline uint tg_swizzle_ds(uint i) {
-    return i ^ ((i >> 3) & 7u) ^ ((i >> 6) & 7u) ^ ((i >> 9) & 7u);
+    uint hi = i >> 3;
+    return i ^ ((hi ^ (hi << 1) ^ (hi >> 3)) & 7u);
 }
 
 // Register-blocked radix-4 / radix-8 DIT SRAM engine (FP32) on bit-reversed XOR-swizzled `sdata`.
@@ -354,8 +358,8 @@ kernel void fft_tg_radix2_f32(
 
     uint idx0 = tid;
     uint idx1 = tid + half_n;
-    sdata[tg_pad_f32(metal::reverse_bits(idx0) >> shift)] = data[base + idx0];
-    sdata[tg_pad_f32(metal::reverse_bits(idx1) >> shift)] = data[base + idx1];
+    sdata[tg_swizzle_r2_f32(metal::reverse_bits(idx0) >> shift)] = data[base + idx0];
+    sdata[tg_swizzle_r2_f32(metal::reverse_bits(idx1) >> shift)] = data[base + idx1];
 
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -372,8 +376,8 @@ kernel void fft_tg_radix2_f32(
             w.y = -w.y;
         }
 
-        uint p0 = tg_pad_f32(i0);
-        uint p1 = tg_pad_f32(i1);
+        uint p0 = tg_swizzle_r2_f32(i0);
+        uint p1 = tg_swizzle_r2_f32(i1);
         float2 u = sdata[p0];
         float2 v = c_mul(sdata[p1], w);
 
@@ -384,8 +388,8 @@ kernel void fft_tg_radix2_f32(
     }
 
     float s = p.scale;
-    data[base + idx0] = sdata[tg_pad_f32(idx0)] * s;
-    data[base + idx1] = sdata[tg_pad_f32(idx1)] * s;
+    data[base + idx0] = sdata[tg_swizzle_r2_f32(idx0)] * s;
+    data[base + idx1] = sdata[tg_swizzle_r2_f32(idx1)] * s;
 }
 
 // Single-pass bank-conflict-padded threadgroup-SRAM radix-2 double-single FFT (power-of-two N <= 1024).
@@ -404,8 +408,8 @@ kernel void fft_tg_radix2_ds(
 
     uint idx0 = tid;
     uint idx1 = tid + half_n;
-    sdata[tg_pad_ds(metal::reverse_bits(idx0) >> shift)] = data[base + idx0];
-    sdata[tg_pad_ds(metal::reverse_bits(idx1) >> shift)] = data[base + idx1];
+    sdata[tg_swizzle_r2_ds(metal::reverse_bits(idx0) >> shift)] = data[base + idx0];
+    sdata[tg_swizzle_r2_ds(metal::reverse_bits(idx1) >> shift)] = data[base + idx1];
 
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -422,8 +426,8 @@ kernel void fft_tg_radix2_ds(
             w = cds_conj(w);
         }
 
-        uint p0 = tg_pad_ds(i0);
-        uint p1 = tg_pad_ds(i1);
+        uint p0 = tg_swizzle_r2_ds(i0);
+        uint p1 = tg_swizzle_r2_ds(i1);
         float4 u = sdata[p0];
         float4 v = cds_mul(sdata[p1], w);
 
@@ -434,11 +438,12 @@ kernel void fft_tg_radix2_ds(
     }
 
     float2 s = float2(p.scale_hi, p.scale_lo);
-    data[base + idx0] = cds_scale(sdata[tg_pad_ds(idx0)], s);
-    data[base + idx1] = cds_scale(sdata[tg_pad_ds(idx1)], s);
+    data[base + idx0] = cds_scale(sdata[tg_swizzle_r2_ds(idx0)], s);
+    data[base + idx1] = cds_scale(sdata[tg_swizzle_r2_ds(idx1)], s);
 }
 
 // Single-pass mixed-radix 7-smooth threadgroup-SRAM FP32 FFT (N <= 1024, up to 8 stages, zero global scratch).
+// Keeps ping-pong buffer compact (`2 * N * 8 <= 16 KiB`) to sustain 2 resident threadgroups/core on Apple Silicon.
 kernel void fft_tg_mixed_f32(
     device float2* data [[buffer(0)]],
     device const float2* twiddles [[buffer(1)]],
@@ -625,6 +630,7 @@ kernel void fft_tg_mixed_f32(
 }
 
 // Single-pass mixed-radix 7-smooth threadgroup-SRAM double-single FFT (N <= 512, up to 8 stages).
+// Keeps ping-pong buffer compact (`2 * N * 16 <= 16 KiB`) to sustain 2 resident threadgroups/core on Apple Silicon.
 kernel void fft_tg_mixed_ds(
     device float4* data [[buffer(0)]],
     device const float4* twiddles [[buffer(1)]],

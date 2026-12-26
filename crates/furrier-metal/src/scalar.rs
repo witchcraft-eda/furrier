@@ -85,7 +85,10 @@ mod sealed {
             s[0] == 1.0 && s[1] == 0.0
         }
 
-        fn tg_radix2_sram_bytes(n: usize) -> usize;
+        #[inline]
+        fn tg_radix2_sram_bytes(n: usize) -> usize {
+            align_up_16(n * Self::COMPLEX_BYTES)
+        }
 
         #[inline]
         fn tg_high_radix_sram_bytes(n: usize) -> usize {
@@ -124,11 +127,6 @@ mod sealed {
         #[inline]
         fn scale_from_f64(s: f64) -> [f32; 2] {
             [s as f32, 0.0]
-        }
-
-        #[inline]
-        fn tg_radix2_sram_bytes(n: usize) -> usize {
-            align_up_16((n + (n >> 4)) * Self::COMPLEX_BYTES)
         }
 
         fn alloc_complex_table(
@@ -195,11 +193,6 @@ mod sealed {
         #[inline]
         fn scale_from_f64(s: f64) -> [f32; 2] {
             f64_to_ds(s)
-        }
-
-        #[inline]
-        fn tg_radix2_sram_bytes(n: usize) -> usize {
-            align_up_16((n + (n >> 3)) * Self::COMPLEX_BYTES)
         }
 
         fn alloc_complex_table(

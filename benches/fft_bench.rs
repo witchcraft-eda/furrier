@@ -5,6 +5,42 @@ use std::time::Instant;
 
 use furrier::prelude::*;
 
+struct RepeatingSliceSource<'a> {
+    tile: &'a [f64],
+    rem: usize,
+}
+
+impl SampleChunkSource<f64> for RepeatingSliceSource<'_> {
+    fn next_chunk(&mut self, buf: &mut [f64]) -> Result<usize, furrier::spectral::SpectralError> {
+        if self.rem == 0 {
+            return Ok(0);
+        }
+
+        let take = self.rem.min(buf.len()).min(self.tile.len());
+        buf[..take].copy_from_slice(&self.tile[..take]);
+        self.rem -= take;
+        Ok(take)
+    }
+}
+
+struct RepeatingBytes<'a> {
+    tile: &'a [u8],
+    rem: usize,
+}
+
+impl std::io::Read for RepeatingBytes<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.rem == 0 {
+            return Ok(0);
+        }
+
+        let take = self.rem.min(out.len()).min(self.tile.len());
+        out[..take].copy_from_slice(&self.tile[..take]);
+        self.rem -= take;
+        Ok(take)
+    }
+}
+
 fn main() {
     let sizes = [256usize, 1024, 4096, 16384];
 
@@ -78,6 +114,126 @@ fn main() {
         println!(
             "Metal FP32 batch={batch}x{n}: {us_gpu:7.2} us ({:.2} us/FFT)",
             us_gpu / (batch as f64)
+        );
+
+        // MetalFftGraph multi-pass overhead (16-pass prepared replay vs fresh prepare+execute)
+        let mut graph = MetalFftGraph::new().unwrap();
+        for i in 0..8 {
+            let dir = if i % 2 == 0 {
+                Direction::Forward
+            } else {
+                Direction::Inverse
+            };
+            let norm = if i % 2 == 0 {
+                Normalization::Unnormalized
+            } else {
+                Normalization::Normalized
+            };
+            gpu.encode_shared(&shared, GraphScratch::Auto, batch, dir, norm, &mut graph)
+                .unwrap();
+        }
+        let mut ws = MetalWorkspace::new().unwrap();
+        let prep = graph.prepare_with_workspace(&mut ws).unwrap();
+        // SAFETY: exclusive GPU access to `shared`.
+        unsafe { prep.execute().unwrap() };
+        let g_iters = 20usize;
+        let t_prep = Instant::now();
+        let mut gpu_sum_us = 0.0;
+        for _ in 0..g_iters {
+            // SAFETY: exclusive GPU access to `shared`.
+            let rec = unsafe { prep.execute_timed().unwrap() };
+            gpu_sum_us += (rec.gpu_end_s - rec.gpu_start_s) * 1e6;
+        }
+        let wall_us = t_prep.elapsed().as_secs_f64() * 1e6 / (g_iters as f64);
+        let avg_gpu_us = gpu_sum_us / (g_iters as f64);
+
+        let mut submit_sum_us = 0.0;
+        for _ in 0..g_iters {
+            let t_sub = Instant::now();
+            // SAFETY: exclusive GPU access to `shared`.
+            let flight = unsafe { prep.submit_async().unwrap() };
+            submit_sum_us += t_sub.elapsed().as_secs_f64() * 1e6;
+            flight.wait().unwrap();
+        }
+        let cpu_submit_us = submit_sum_us / (g_iters as f64);
+
+        println!(
+            "MetalFftGraph 8-pass ({batch}x{n}) prepared: wall={wall_us:7.2} us | gpu={avg_gpu_us:7.2} us | cpu_submit={cpu_submit_us:6.2} us"
+        );
+
+        // Mixed-radix 7-smooth SRAM FFT (`N=960` & `N=1000`, FP32)
+        for &mn in &[480usize, 960, 1000] {
+            let mplan = MetalFftPlan::<f32>::new(mn).unwrap();
+            let mut mbuf = ctx.alloc_shared::<[f32; 2]>(batch * mn).unwrap();
+            let msb = mplan.scratch_bytes(batch);
+            let mut mscr = (msb > 0).then(|| ctx.alloc_shared_bytes(msb).unwrap());
+            mplan
+                .process_shared(
+                    &mut mbuf,
+                    mscr.as_mut(),
+                    batch,
+                    Direction::Forward,
+                    Normalization::Unnormalized,
+                )
+                .unwrap();
+            let t_m = Instant::now();
+            for _ in 0..iters {
+                mplan
+                    .process_shared(
+                        &mut mbuf,
+                        mscr.as_mut(),
+                        batch,
+                        Direction::Forward,
+                        Normalization::Unnormalized,
+                    )
+                    .unwrap();
+            }
+            let us_m = t_m.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+            println!("Metal FP32 mixed SRAM batch={batch}x{mn}: {us_m:7.2} us");
+        }
+    }
+
+    // OutOfCoreSpectralReader streaming throughput (16M f64 samples = 128 MB)
+    {
+        let total_samps = 16_000_000usize;
+        let data: Vec<f64> = (0..65_536)
+            .map(|i| (i as f64 * 0.013).sin() + 0.25 * (i as f64 * 0.071).cos())
+            .collect();
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let mut reader = OutOfCoreSpectralReader::<f64>::new(65_536).unwrap();
+        let opts = WelchOptions::new(1024).with_overlap(512);
+        let mut src = RepeatingSliceSource {
+            tile: &data,
+            rem: total_samps,
+        };
+        let t_w = Instant::now();
+        let psd = reader.welch(&mut src, 1e6, opts).unwrap();
+        let sec_w = t_w.elapsed().as_secs_f64();
+        let ms_s = (total_samps as f64) / sec_w / 1e6;
+        let mb_s = (total_samps as f64 * 8.0) / sec_w / 1e6;
+        black_box(psd.values[1]);
+        println!(
+            "OutOfCoreSpectralReader Welch (16M f64, seg=1024): {:.3} s | {ms_s:6.1} Ms/s | {mb_s:7.1} MB/s",
+            sec_w
+        );
+
+        let mut le_src = LeF64ReaderSource::new(
+            RepeatingBytes {
+                tile: &bytes,
+                rem: total_samps * 8,
+            },
+            65_536,
+        );
+        let t_le = Instant::now();
+        let psd_le = reader.welch(&mut le_src, 1e6, opts).unwrap();
+        let sec_le = t_le.elapsed().as_secs_f64();
+        let ms_s_le = (total_samps as f64) / sec_le / 1e6;
+        let mb_s_le = (total_samps as f64 * 8.0) / sec_le / 1e6;
+        black_box(psd_le.values[1]);
+        println!(
+            "OutOfCoreSpectralReader LeF64+Welch (16M f64, 128 MB): {:.3} s | {ms_s_le:6.1} Ms/s | {mb_s_le:7.1} MB/s",
+            sec_le
         );
     }
 

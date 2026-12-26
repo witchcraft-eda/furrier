@@ -60,34 +60,31 @@ cargo run --example metal_gpu --features metal
 
 ## Apple Silicon Benchmarks
 
-Measured on Apple Silicon (`aarch64-apple-darwin`, `--release`) via [`benchmarks/`](benchmarks/README.md) against FFTW3 (`MEASURE`), Apple Accelerate `vDSP` (native split-complex), and `pocketfft` (`mflops = 5 N log2(N) / us` for C2C; `2.5 N log2(N) / us` for R2C):
+Measured on Apple M6 (`aarch64-apple-darwin`, `--release`) via [`benchmarks/`](benchmarks/README.md) against FFTW3 (`MEASURE`), Apple Accelerate `vDSP` (native split-complex), and `pocketfft` (`mflops = 5 N log2(N) / us` for C2C; `2.5 N log2(N) / us` for R2C):
 
 | Workload | `furrier` | FFTW3 (`MEASURE`) | `pocketfft` | `vDSP` (split) | `furrier` / FFTW3 |
 |:---------|----------:|------------------:|------------:|---------------:|------------------:|
-| 1D C2C `f64` `N = 64` (AoS / SoA split) | `0.07 µs` / `0.05 µs` (`36.8 Gf`) | `0.08 µs` (`22.8 Gf`) | `0.27 µs` (`7.0 Gf`) | `0.06 µs` (`29.7 Gf`) | **1.21× / 1.62×** |
-| 1D C2C `f64` `N = 256` (AoS / SoA split) | `0.41 µs` / `0.31 µs` (`32.7 Gf`) | `0.42 µs` (`24.4 Gf`) | `0.81 µs` (`12.6 Gf`) | `0.35 µs` (`29.6 Gf`) | **1.02× / 1.34×** |
-| 1D C2C `f64` `N = 1024` (AoS / SoA split) | `1.87 µs` / `1.71 µs` (`29.9 Gf`) | `2.32 µs` (`22.1 Gf`) | `3.68 µs` (`13.9 Gf`) | `1.50 µs` (`34.0 Gf`) | **1.24× / 1.35×** |
-| 1D C2C `f64` `N = 4096` (AoS / SoA split) | `8.29 µs` (`29.6 Gf`) / `8.63 µs` | `11.33 µs` (`21.7 Gf`) | `12.77 µs` (`19.3 Gf`) | `9.32 µs` (`26.4 Gf`) | **1.37× / 1.31×** |
-| 1D C2C `f64` `N = 16384` (AoS / SoA split) | `61.97 µs` / `60.44 µs` (`19.0 Gf`) | `76.02 µs` (`15.1 Gf`) | `94.34 µs` (`12.2 Gf`) | `61.86 µs` (`18.5 Gf`) | **1.23× / 1.26×** |
-| 1D C2C `f64` `N = 65536` | `261.2 µs` (`20.1 Gf`) | `393.8 µs` (`13.3 Gf`) | `357.1 µs` (`14.7 Gf`) | `296.6 µs` (`17.7 Gf`) | **1.51×** |
-| 1D C2C `f64` `smooth:1000` (AoS / SoA) | `1.70 µs` / `1.41 µs` (`35.4 Gf`) | `2.13 µs` (`23.4 Gf`) | `2.40 µs` (`20.7 Gf`) | — | **1.25× / 1.51×** |
-| 1D C2C `f64` `prime:127` | `0.53 µs` (`8.3 Gf`) | `1.07 µs` (`4.2 Gf`) | `1.36 µs` (`3.3 Gf`) | — | **2.00×** |
-| 1D C2C `f32` `N = 64` (AoS / SoA split) | `0.03 µs` / `0.03 µs` (`69.8 Gf`) | `0.07 µs` (`28.4 Gf`) | `0.23 µs` (`8.3 Gf`) | `0.03 µs` (`74.5 Gf`) | **1.99× / 2.46×** |
-| 1D C2C `f32` `N = 4096` (AoS / SoA split) | `3.39 µs` / `3.20 µs` (`76.7 Gf`) | `9.62 µs` (`25.5 Gf`) | `12.71 µs` (`19.3 Gf`) | `2.04 µs` (`120.4 Gf`) | **2.84× / 3.01×** |
-| 1D C2C `f32` `N = 16384` (AoS / SoA split) | `23.13 µs` / `22.37 µs` (`51.3 Gf`) | `45.36 µs` (`25.3 Gf`) | `66.03 µs` (`17.4 Gf`) | `8.46 µs` (`135.6 Gf`) | **1.96× / 2.03×** |
-| 1D R2C `f64` `N = 256` / `N = 65536` | `0.16 µs` (`32.2 Gf`) / `112.1 µs` (`23.4 Gf`) | `0.18 µs` / `119.2 µs` | `0.41 µs` / `177.2 µs` | `0.17 µs` / `157.0 µs` | **1.12× / 1.06×** |
-| 2D C2C `f64` `256×256` (1T / par) | `203.1 µs` / `58.0 µs` (`90.4 Gf`) | `262.2 µs` (`20.0 Gf`) | `345.7 µs` (`15.2 Gf`) | `2277 µs` (`2.3 Gf`) | **1.29× / 4.52×** |
-| 2D C2C `f64` `512×512` (1T / par) | `1083 µs` / `220.3 µs` (`107.1 Gf`) | `1221 µs` (`19.3 Gf`) | `1433 µs` (`16.5 Gf`) | `10503 µs` (`2.2 Gf`) | **1.13× / 5.54×** |
-| 1D NUFFT `f64` (`M = 10k, N = 1024`, `1e-6` / `1e-12`) | `202.2 µs` (`49.5 Mpts/s`) / `278.3 µs` (`35.9 Mpts/s`) | — | — | — | — |
-| Batch `256×4096` (`par f64` / `Metal f32` / `Metal DS`) | `532.8 µs` (`118.1 Gf`) / `212.3 µs` (`296.3 Gf`) / `1149 µs` (`54.8 Gf`) | `2784 µs` (`22.6 Gf`, 1T) | `641.6 µs` (`98.1 Gf`, MT) | — | **5.22× (CPU par)** |
-| Metal RFFT FP32 `256×4096` (fused SRAM, shared) | `135.8 µs` (`231.6 Gf`) | — | — | — | — |
-| Metal 2D `512×512` / 3D `64³` FP32 (shared) | `159.3 µs` (`148.2 Gf`) / `239.6 µs` (`98.5 Gf`) | — | — | — | — |
-| Metal `MetalFftGraph` 2-op `256×1024` FP32 (fused vs sep) | `130.3 µs` (`201.3 Gf`) vs `247.3 µs` (`106.0 Gf`) | — | — | — | **1.90× (graph fusion)** |
-| Metal `FP16` SRAM FFT `256×8192` / fused RFFT `256×16384` (shared) | `577.9 µs` (`235.9 Gf`) / `721.2 µs` (`203.6 Gf`) | — | — | — | — |
-| Metal `MetalApftPlan` 3-tone diamond `64 × 22t/86s` (FP32 / DS) | `121.9 µs` / `184.3 µs` (shared) | — | — | — | — |
-| Metal HB Torus DS (`64 × 30×24` 2-tone / `64 × 24×14×14` 3-tone) | `298.9 µs` / `3.12 ms` (fused IFFT+FFT) | — | — | — | — |
-| Zero-alloc `FrfPlan` (`H1`/`H2`/`Hv`, `65k` / `seg 512`) & `CqtPlan` (`32k`, 96 bins / 4 oct) | `1.00 ms` (`65.3 Ms/s`) / `4.60 ms` (`55.6 kfr/s`) | — | — | — | — |
-| `OutOfCoreSpectralReader` streaming Welch (`100M` samples, `< 16 MB` RAM) | `0.68 s` (`147 Ms/s`) | — | — | — | — |
+| 1D C2C `f64` `N = 64` (AoS / SoA split) | `0.08 µs` / `0.05 µs` (`38.0 Gf`) | `0.09 µs` (`20.3 Gf`) | `0.22 µs` (`8.6 Gf`) | `0.06 µs` (`32.2 Gf`) | **1.16× / 1.88×** |
+| 1D C2C `f64` `N = 256` (AoS / SoA split) | `0.34 µs` / `0.28 µs` (`36.8 Gf`) | `0.44 µs` (`23.2 Gf`) | `0.67 µs` (`15.3 Gf`) | `0.28 µs` (`36.8 Gf`) | **1.31× / 1.58×** |
+| 1D C2C `f64` `N = 1024` (AoS / SoA split) | `1.50 µs` / `1.40 µs` (`36.6 Gf`) | `2.27 µs` (`22.6 Gf`) | `2.41 µs` (`21.2 Gf`) | `1.40 µs` (`36.5 Gf`) | **1.51× / 1.62×** |
+| 1D C2C `f64` `N = 4096` (AoS / SoA split) | `7.19 µs` (`34.2 Gf`) / `8.22 µs` | `10.56 µs` (`23.3 Gf`) | `11.62 µs` (`21.1 Gf`) | `7.33 µs` (`33.5 Gf`) | **1.47× / 1.28×** |
+| 1D C2C `f64` `N = 16384` (AoS / SoA split) | `49.57 µs` (`23.1 Gf`) / `50.30 µs` | `49.99 µs` (`22.9 Gf`) | `86.36 µs` (`13.3 Gf`) | `59.72 µs` (`19.2 Gf`) | **1.01× / 0.99×** |
+| 1D C2C `f64` `smooth:1000` (AoS / SoA) | `1.77 µs` / `1.50 µs` (`33.2 Gf`) | `2.75 µs` (`18.1 Gf`) | `2.53 µs` (`19.7 Gf`) | — | **1.56× / 1.83×** |
+| 1D C2C `f64` `prime:509` | `3.81 µs` (`6.0 Gf`) | `4.99 µs` (`4.6 Gf`) | `5.43 µs` (`4.2 Gf`) | — | **1.31×** |
+| 1D C2C `f32` `N = 256` (AoS / SoA split) | `0.17 µs` / `0.15 µs` (`68.2 Gf`) | `0.42 µs` (`24.6 Gf`) | `0.64 µs` (`15.9 Gf`) | `0.07 µs` (`151.7 Gf`) | **2.47× / 2.78×** |
+| 1D C2C `f32` `N = 1024` (AoS / SoA split) | `0.77 µs` / `0.70 µs` (`72.8 Gf`) | `2.00 µs` (`25.6 Gf`) | `3.15 µs` (`16.2 Gf`) | `0.49 µs` (`103.5 Gf`) | **2.61× / 2.84×** |
+| 1D C2C `f32` `N = 4096` (AoS / SoA split) | `4.98 µs` / `3.73 µs` (`65.8 Gf`) | `9.91 µs` (`24.8 Gf`) | `10.64 µs` (`23.1 Gf`) | `1.24 µs` (`198.2 Gf`) | **1.99× / 2.66×** |
+| 1D R2C `f64` `N = 256` / `N = 4096` | `0.16 µs` (`31.8 Gf`) / `4.31 µs` (`28.5 Gf`) | `0.18 µs` / `4.76 µs` | `0.44 µs` / `7.15 µs` | `0.18 µs` / `4.09 µs` | **1.10× / 1.10×** |
+| 2D C2C `f64` `256×256` (1T / par) | `201.5 µs` / `56.8 µs` (`92.3 Gf`) | `248.0 µs` (`21.1 Gf`) | `309.9 µs` (`16.9 Gf`) | `1933 µs` (`2.7 Gf`) | **1.23× / 4.37×** |
+| Batch `256×1024` (`par f64` / `Metal f32` / `Metal DS`) | `120.1 µs` (`109.1 Gf`) / `194.0 µs` (`67.5 Gf`) / `386.8 µs` (`33.9 Gf`) | `543.3 µs` (`24.1 Gf`, 1T) | `210.0 µs` (`62.4 Gf`, MT) | — | **4.52× (CPU par)** |
+| Metal RFFT FP32 `256×1024` (0-conflict SRAM, shared) | `146.0 µs` (`44.9 Gf`) | — | — | — | — |
+| Metal 2D `256×256` / 3D `64³` FP32 (shared) | `175.9 µs` (`29.8 Gf`) / `272.0 µs` (`86.7 Gf`) | — | — | — | — |
+| Metal `MetalFftGraph` 2-op `256×1024` FP32 (fused vs sep) | `172.6 µs` (`151.9 Gf`) vs `364.6 µs` (`71.9 Gf`) | — | — | — | **2.11× (graph fusion)** |
+| Metal `FP16` 0-conflict SRAM FFT `256×8192` / fused RFFT `256×16384` (shared) | `592.0 µs` (`230.3 Gf`) / `350.9 µs` (`418.3 Gf`) | — | — | — | — |
+| Metal `MetalApftPlan` 3-tone diamond `64 × 22t/86s` (FP32 / DS) | `102.2 µs` / `108.7 µs` (shared) | — | — | — | — |
+| Metal HB Torus DS (`64 × 30×24` 2-tone / `64 × 24×14×14` 3-tone) | `311.2 µs` / `2.52 ms` (fused IFFT+FFT) | — | — | — | — |
+| Zero-alloc `FrfPlan` (`H1`/`H2`/`Hv`, `65k` / `seg 512`) & `CqtPlan` (`32k`, 96 bins / 4 oct) | `770.5 µs` (`85.1 Ms/s`) / `4.45 ms` (`57.6 kfr/s`) | — | — | — | — |
+| `OutOfCoreSpectralReader` streaming Welch (`16M` `f64`, `< 16 MB` RAM) | `0.066 s` (`243.8 Ms/s`, `1.95 GB/s`; `LeF64+Welch`: `230.2 Ms/s`) | — | — | — | — |
 
 > *Note:* x86-64 Zen 5 `AVX-512F` vs. `FFTW3` and AMD Radeon RX 9070 XT `furrier-hip` vs. `rocFFT` benchmark sweeps are measured on the dedicated Windows/WSL2 Zen 5 + RDNA 4 host.
 
