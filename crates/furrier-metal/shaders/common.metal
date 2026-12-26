@@ -222,3 +222,10 @@ struct NufftParams {
     uint _pad2;
     uint _pad3;
 };
+
+struct ApftParams {
+    uint num_tones;
+    uint num_real;
+    uint num_samples;
+    uint batch;
+};

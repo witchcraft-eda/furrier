@@ -175,13 +175,15 @@ pub mod prelude {
 
     #[cfg(feature = "metal")]
     pub use crate::metal::{
-        GraphBuffer, GraphScratch, MetalContext, MetalConvolver, MetalDctPlan, MetalDctPlan2D,
+        ComplexF16, GraphBuffer, GraphScratch, METAL_FP16_MAX_FFT_LEN, METAL_FP16_MAX_RFFT_LEN,
+        MetalApftPlan, MetalContext, MetalConvolver, MetalDctPlan, MetalDctPlan2D,
         MetalDispatchReceipt, MetalDstPlan, MetalDstPlan2D, MetalFftGraph, MetalFftPlan,
-        MetalFftPlan2D, MetalFftPlan3D, MetalFlight, MetalNufftPlan1D, MetalNufftPlan2D,
-        MetalNufftPlan3D, MetalRfftPlan, MetalRfftPlan2D, MetalRfftPlan3D, MetalScalar,
-        MetalStftPlan, MetalTorusPlan, MetalTorusPlanNd, MetalTorusTruncation, MetalWelchPlan,
-        MetalWorkspace, PreparedMetalGraph, TransientAllocation, TransientBuffer,
-        TransientMemoryPlan, metal_nufft1d3, metal_nufft1d3_with_options, metal_nufft2d3,
+        MetalFftPlan2D, MetalFftPlan3D, MetalFftPlanF16, MetalFlight, MetalNufftPlan1D,
+        MetalNufftPlan2D, MetalNufftPlan3D, MetalRfftPlan, MetalRfftPlan2D, MetalRfftPlan3D,
+        MetalRfftPlanF16, MetalScalar, MetalStftPlan, MetalTorusPlan, MetalTorusPlanNd,
+        MetalTorusTruncation, MetalWelchPlan, MetalWorkspace, PreparedMetalGraph,
+        TransientAllocation, TransientBuffer, TransientMemoryPlan, f16_bits_to_f32,
+        f32_to_f16_bits, metal_nufft1d3, metal_nufft1d3_with_options, metal_nufft2d3,
         metal_nufft2d3_with_options, metal_nufft3d3, metal_nufft3d3_with_options,
     };
 }

@@ -304,5 +304,62 @@ fn root_metal_prelude_matches_cpu_core() {
             let im = furrier::metal::ds_to_f64([slot[2], slot[3]]);
             assert!((re - want.re).abs() < 1e-9 && (im - want.im).abs() < 1e-9);
         }
+
+        // Verify CPU diamond-truncated ApftPlan -> GPU MetalApftPlan<f64> (DS) batched parity.
+        let apft_cpu = ApftPlan::new(ApftConfig::new(
+            vec![1.0e9, 1.137e9, 1.1493e9],
+            vec![3, 2, 2],
+            ApftTruncation::Diamond,
+        ))
+        .unwrap();
+        let apft_gpu = MetalApftPlan::<f64>::new(
+            ctx,
+            apft_cpu.num_tones(),
+            apft_cpu.num_samples(),
+            apft_cpu.inverse_matrix(),
+            apft_cpu.forward_matrix(),
+        )
+        .unwrap();
+
+        let batch = 6usize;
+        let mut apft_specs = vec![Complex64::ZERO; batch * apft_cpu.num_tones()];
+        for b in 0..batch {
+            apft_specs[b * apft_cpu.num_tones()] = Complex64::new(0.25 * ((b + 1) as f64), 0.0);
+            for m in 1..apft_cpu.num_tones() {
+                apft_specs[b * apft_cpu.num_tones() + m] = Complex64::new(
+                    ((b * 13 + m) as f64 * 0.21).sin(),
+                    ((b * 7 + m) as f64 * 0.37).cos(),
+                );
+            }
+        }
+
+        let mut cpu_ws = FftWorkspace::new();
+        let mut cpu_samp = vec![0.0_f64; batch * apft_cpu.num_samples()];
+        apft_cpu
+            .freq_to_time_batch_with(&apft_specs, &mut cpu_samp, &mut cpu_ws)
+            .unwrap();
+
+        let mut gpu_ws = MetalWorkspace::with_context(ctx);
+        let mut gpu_samp = vec![0.0_f64; batch * apft_cpu.num_samples()];
+        let mut gpu_back = vec![Complex64::ZERO; batch * apft_cpu.num_tones()];
+        apft_gpu
+            .freq_to_time_batch(&apft_specs, &mut gpu_samp, batch, &mut gpu_ws)
+            .unwrap();
+        apft_gpu
+            .time_to_freq_batch(&gpu_samp, &mut gpu_back, batch, &mut gpu_ws)
+            .unwrap();
+
+        for (&g, &c) in gpu_samp.iter().zip(cpu_samp.iter()) {
+            assert!(
+                (g - c).abs() < 1e-10,
+                "MetalApftPlan DS sample mismatch: {g} vs {c}"
+            );
+        }
+        for (&g, &w) in gpu_back.iter().zip(apft_specs.iter()) {
+            assert!(
+                (g - w).norm() < 1e-10,
+                "MetalApftPlan DS round-trip mismatch"
+            );
+        }
     }
 }

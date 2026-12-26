@@ -22,7 +22,7 @@ use crate::graph::{
     TransientMemoryPlan,
 };
 use crate::msl::{
-    BluesteinParams, CmulBroadcastParams, DctParams, FourStepTwiddleParams,
+    ApftParams, BluesteinParams, CmulBroadcastParams, DctParams, FourStepTwiddleParams,
     MAX_TG_HIGH_RADIX_STAGES, MAX_TG_MIXED_STAGES, MetalFftKernels, NufftParams, RfftParams,
     ScaleCopyParams, StftFrameParams, StockhamParams, TgHighRadixParams, TgMixedParams,
     TgRadix2DsParams, TgRadix2Params, TorusParams, TransposeParams, WelchAccumParams,
@@ -60,6 +60,7 @@ pub(crate) enum ParamBox {
     WelchAccum(WelchAccumParams),
     Torus(TorusParams),
     Nufft(NufftParams),
+    Apft(ApftParams),
 }
 
 /// Buffer binding recorded in a [`PassRecorder`] (resolved against an aliased arena on execute).
@@ -565,6 +566,7 @@ impl<'b> PassRecorder<'b> {
                     ParamBox::WelchAccum(p) => MetalBytesBinding::from_pod(pass.param_index, p),
                     ParamBox::Torus(p) => MetalBytesBinding::from_pod(pass.param_index, p),
                     ParamBox::Nufft(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+                    ParamBox::Apft(p) => MetalBytesBinding::from_pod(pass.param_index, p),
                 };
                 [b]
             })

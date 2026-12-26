@@ -778,6 +778,24 @@ pub(crate) trait MetalKernelsExt: MetalScalar {
             &k.nufft_interp_3d_f32
         }
     }
+
+    #[inline]
+    fn pipe_apft_freq_to_time(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.apft_freq_to_time_ds
+        } else {
+            &k.apft_freq_to_time_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_apft_time_to_freq(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.apft_time_to_freq_ds
+        } else {
+            &k.apft_time_to_freq_f32
+        }
+    }
 }
 
 impl<S: MetalScalar> MetalKernelsExt for S {}

@@ -2,8 +2,10 @@
 #![deny(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod apft;
 mod conv;
 mod dct;
+mod fp16;
 mod graph;
 mod msl;
 mod nufft;
@@ -21,8 +23,13 @@ pub use cauldrun_metal::{
     SharedMetalBuffer, ds_to_f64, f64_to_ds, metal_disabled_by_env,
 };
 
+pub use apft::MetalApftPlan;
 pub use conv::MetalConvolver;
 pub use dct::{MetalDctPlan, MetalDctPlan2D, MetalDstPlan, MetalDstPlan2D};
+pub use fp16::{
+    ComplexF16, METAL_FP16_MAX_FFT_LEN, METAL_FP16_MAX_RFFT_LEN, MetalFftPlanF16, MetalRfftPlanF16,
+    f16_bits_to_f32, f32_to_f16_bits,
+};
 pub use graph::{
     GraphBuffer, GraphScratch, MetalFftGraph, PreparedMetalGraph, TransientAllocation,
     TransientBuffer, TransientMemoryPlan,

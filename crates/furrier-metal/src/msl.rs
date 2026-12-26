@@ -17,6 +17,7 @@ const SHADER_DCT_CONV: &str = include_str!("../shaders/dct_conv.metal");
 const SHADER_SPECTRAL: &str = include_str!("../shaders/spectral.metal");
 const SHADER_TORUS: &str = include_str!("../shaders/torus.metal");
 const SHADER_NUFFT: &str = include_str!("../shaders/nufft.metal");
+const SHADER_FP16_APFT: &str = include_str!("../shaders/fp16_and_apft.metal");
 
 /// Parameters for single-pass threadgroup-SRAM radix-2 FP32 FFT (`N <= 1024`).
 #[repr(C)]
@@ -288,6 +289,18 @@ pub(crate) struct NufftParams {
 // SAFETY: `#[repr(C)]` struct of `u32` and `f32` fields with no padding bytes.
 unsafe impl MetalPod for NufftParams {}
 
+/// Parameters for GPU batched Almost-Periodic Fourier Transform (`MetalApftPlan`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ApftParams {
+    pub num_tones: u32,
+    pub num_real: u32,
+    pub num_samples: u32,
+    pub batch: u32,
+}
+// SAFETY: `#[repr(C)]` struct of four `u32` fields with no padding bytes.
+unsafe impl MetalPod for ApftParams {}
+
 /// `OnceLock`-cached compiled Metal compute pipelines for `furrier-metal`.
 pub(crate) struct MetalFftKernels {
     pub fft_tg_radix2_f32: Arc<MetalPipeline>,
@@ -401,6 +414,13 @@ pub(crate) struct MetalFftKernels {
     pub nufft_deconv_extract_3d_ds: Arc<MetalPipeline>,
     pub nufft_deconv_pad_3d_ds: Arc<MetalPipeline>,
     pub nufft_interp_3d_ds: Arc<MetalPipeline>,
+    pub fft_tg_high_radix_f16: Arc<MetalPipeline>,
+    pub rfft_tg_even_f16: Arc<MetalPipeline>,
+    pub irfft_tg_even_f16: Arc<MetalPipeline>,
+    pub apft_freq_to_time_f32: Arc<MetalPipeline>,
+    pub apft_time_to_freq_f32: Arc<MetalPipeline>,
+    pub apft_freq_to_time_ds: Arc<MetalPipeline>,
+    pub apft_time_to_freq_ds: Arc<MetalPipeline>,
 }
 
 impl MetalFftKernels {
@@ -430,7 +450,8 @@ impl MetalFftKernels {
             + SHADER_DCT_CONV.len()
             + SHADER_SPECTRAL.len()
             + SHADER_TORUS.len()
-            + SHADER_NUFFT.len();
+            + SHADER_NUFFT.len()
+            + SHADER_FP16_APFT.len();
 
         let mut src = String::with_capacity(total_len);
         src.push_str("#include <metal_stdlib>\n");
@@ -446,6 +467,7 @@ impl MetalFftKernels {
         src.push_str(SHADER_SPECTRAL);
         src.push_str(SHADER_TORUS);
         src.push_str(SHADER_NUFFT);
+        src.push_str(SHADER_FP16_APFT);
 
         let names = [
             "fft_tg_radix2_f32",
@@ -558,6 +580,13 @@ impl MetalFftKernels {
             "nufft_deconv_extract_3d_ds",
             "nufft_deconv_pad_3d_ds",
             "nufft_interp_3d_ds",
+            "fft_tg_high_radix_f16",
+            "rfft_tg_even_f16",
+            "irfft_tg_even_f16",
+            "apft_freq_to_time_f32",
+            "apft_time_to_freq_f32",
+            "apft_freq_to_time_ds",
+            "apft_time_to_freq_ds",
         ];
 
         // Compile with `fast_math = false` so Knuth/Dekker double-single transforms stay exact.
@@ -678,6 +707,13 @@ impl MetalFftKernels {
             nufft_deconv_extract_3d_ds: iter.next().unwrap(),
             nufft_deconv_pad_3d_ds: iter.next().unwrap(),
             nufft_interp_3d_ds: iter.next().unwrap(),
+            fft_tg_high_radix_f16: iter.next().unwrap(),
+            rfft_tg_even_f16: iter.next().unwrap(),
+            irfft_tg_even_f16: iter.next().unwrap(),
+            apft_freq_to_time_f32: iter.next().unwrap(),
+            apft_time_to_freq_f32: iter.next().unwrap(),
+            apft_freq_to_time_ds: iter.next().unwrap(),
+            apft_time_to_freq_ds: iter.next().unwrap(),
         })
     }
 }
