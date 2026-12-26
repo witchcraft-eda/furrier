@@ -12,13 +12,13 @@ repository = "https://github.com/witchcraft-eda/furrier"
 categories = ["algorithms", "mathematics", "science"]
 
 [workspace.dependencies]
-broomstick-core = { version = "0.4.0", default-features = false, features = ["alloc"] }
-broomstick-complex = "0.4.0"
-broomstick-interval = { version = "0.4.0", default-features = false, features = ["alloc"] }
-broomstick-sum = { version = "0.4.0", default-features = false }
-broomstick-views = "0.4.0"
-cauldrun-scheduler = "0.2.0"
-cauldrun-metal = "0.2.0"
+broomstick-core = { path = "../broomstick/crates/broomstick-core", version = "0.5.0", default-features = false, features = ["alloc"] }
+broomstick-complex = { path = "../broomstick/crates/broomstick-complex", version = "0.5.0" }
+broomstick-interval = { path = "../broomstick/crates/broomstick-interval", version = "0.5.0", default-features = false, features = ["alloc"] }
+broomstick-sum = { path = "../broomstick/crates/broomstick-sum", version = "0.5.0", default-features = false }
+broomstick-views = { path = "../broomstick/crates/broomstick-views", version = "0.5.0" }
+cauldrun-scheduler = { path = "../cauldrun/crates/cauldrun-scheduler", version = "0.3.0" }
+cauldrun-metal = { path = "../cauldrun/crates/cauldrun-metal", version = "0.3.0" }
 cauldrun-hip = { path = "../cauldrun/crates/cauldrun-hip", version = "0.3.0" }
 cauldrun-cluster = { path = "../cauldrun/crates/cauldrun-cluster", version = "0.3.0" }
 furrier-core = { path = "crates/furrier-core", version = "0.3.0", default-features = false }
