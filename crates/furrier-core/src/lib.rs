@@ -11,6 +11,7 @@ mod czt;
 mod dct;
 #[cfg(feature = "double-double")]
 mod dd_fft;
+mod fixed_fft;
 #[cfg(feature = "interval")]
 mod interval_fft;
 mod kernels;
@@ -41,6 +42,11 @@ pub use dct::{
 };
 #[cfg(feature = "double-double")]
 pub use dd_fft::{ComplexDd, DoubleDoubleFftPlan};
+pub use fixed_fft::{
+    FIXED_FFT_LENS, MAX_FIXED_FFT_LEN, fft_fixed_inplace, fft_fixed_slice_inplace,
+    ifft_fixed_normalized_inplace, irfft_fixed_normalized, irfft_fixed_normalized_slice,
+    is_supported_fixed_fft_len, rfft_fixed, rfft_fixed_slice,
+};
 #[cfg(feature = "interval")]
 pub use interval_fft::{IntervalComplex, IntervalFftPlan, IntervalScalar};
 pub use nufft::{

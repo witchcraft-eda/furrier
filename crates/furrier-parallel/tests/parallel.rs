@@ -1020,3 +1020,46 @@ fn parallel_convolve_fft_2d_matches_serial_across_modes() {
         Err(ParallelFftError::Cancelled(Cancelled))
     );
 }
+
+#[cfg(feature = "spectral")]
+#[test]
+fn parallel_out_of_core_welch_matches_monolithic_within_1e_13() {
+    use furrier_parallel::par_out_of_core_welch;
+    use furrier_spectral::{SliceChunkSource, WelchOptions, WelchPlan, Window};
+
+    let sched = WorkScheduler::global();
+    let fs = 8_192.0_f64;
+    let n = 40_000usize;
+    let sig: Vec<f64> = (0..n)
+        .map(|i| {
+            let t = (i as f64) / fs;
+            (std::f64::consts::TAU * 320.0 * t).sin()
+                + 0.4 * (std::f64::consts::TAU * 1280.0 * t).cos()
+        })
+        .collect();
+
+    let w_opts = WelchOptions::new(512)
+        .with_overlap(256)
+        .with_window(Window::Hann);
+    let plan = WelchPlan::<f64>::new(w_opts).unwrap();
+    let ref_psd = plan.welch(&sig, fs).unwrap();
+
+    let mut src = SliceChunkSource::new(&sig);
+    let par_psd = par_out_of_core_welch(
+        sched,
+        &plan,
+        &mut src,
+        fs,
+        4096,
+        DispatchOptions::interactive(),
+    )
+    .unwrap();
+
+    assert_eq!(par_psd.segments, ref_psd.segments);
+    for (&a, &b) in par_psd.values.iter().zip(ref_psd.values.iter()) {
+        assert!(
+            (a - b).abs() / b.abs().max(1e-30) < 1e-13,
+            "par_out_of_core_welch mismatch: {a} vs {b}"
+        );
+    }
+}

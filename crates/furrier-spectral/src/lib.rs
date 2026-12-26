@@ -16,6 +16,7 @@ pub mod hankel;
 pub mod lomb;
 pub mod metrics;
 pub mod multitaper;
+pub mod out_of_core;
 pub mod phase;
 pub mod psd;
 pub mod rf_metrics;
@@ -62,6 +63,12 @@ pub use metrics::{
     refine_peak_parabolic, ssb_phase_noise_from_psd, two_tone_ip3,
 };
 pub use multitaper::{DpssResult, MultitaperOptions, dpss, multitaper_psd};
+pub use out_of_core::{
+    GeneratorChunkSource, OutOfCoreSpectralReader, OutOfCoreStftSummary, SampleChunkSource,
+    SliceChunkSource,
+};
+#[cfg(feature = "std")]
+pub use out_of_core::{LeF32ReaderSource, LeF64ReaderSource};
 pub use phase::{
     group_delay, group_delay_deg_hz, group_delay_from_response, group_delay_hz, unwrap_phase,
     unwrap_phase_deg, unwrap_phase_deg_in_place, unwrap_phase_in_place,

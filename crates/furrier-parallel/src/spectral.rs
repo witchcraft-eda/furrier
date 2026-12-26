@@ -12,8 +12,8 @@ use furrier_spectral::__internal::{
 };
 use furrier_spectral::{
     CoherenceReport, ConvolveMode, CsdReport, PsdReport, RealTorusPlan, RealTorusPlanNd,
-    SpectralError, SpectrumScaling, SpectrumSides, StftPlan, StftReport, TransferFunctionReport,
-    WelchPlan,
+    SampleChunkSource, SpectralError, SpectrumScaling, SpectrumSides, StftPlan, StftReport,
+    TransferFunctionReport, WelchPlan,
 };
 
 use crate::grid2d::{
@@ -139,6 +139,192 @@ pub fn par_welch<F: Float>(
         df: F::from_f64(df),
         enbw_hz: F::from_f64(win.enbw() * df_win),
         segments: n_segments,
+        nfft,
+        scaling: welch_opts.scaling,
+        sides: welch_opts.sides,
+    })
+}
+
+/// Multi-threaded, bounded-RAM out-of-core Welch PSD estimation over an arbitrary-length
+/// [`SampleChunkSource`].
+///
+/// Streams fixed macro-chunks of at most `macro_chunk_len` samples (carrying exact overlap across
+/// macro-chunk boundaries so zero Welch segments are dropped or duplicated) and evaluates each
+/// macro-chunk's segments in parallel across [`WorkScheduler`] lanes with compensated `Neumaier`
+/// accumulation. Matches offline [`WelchPlan::welch`] within `< 1e-13` while keeping working RAM
+/// strictly `O(macro_chunk_len + nfft)`.
+///
+/// # Errors
+///
+/// Returns [`ParallelFftError::Spectral`] if `sample_rate_hz` is non-positive/non-finite,
+/// `macro_chunk_len < plan.options().segment_len`, source reading fails, or fewer than 1 full
+/// segment is present; or [`ParallelFftError::Cancelled`] if cancelled via `dispatch_opts`.
+pub fn par_out_of_core_welch<F: Float, S: SampleChunkSource<F>>(
+    scheduler: &WorkScheduler,
+    plan: &WelchPlan<F>,
+    source: &mut S,
+    sample_rate_hz: F,
+    macro_chunk_len: usize,
+    dispatch_opts: DispatchOptions,
+) -> Result<PsdReport<F>, ParallelFftError> {
+    check_cancelled(&dispatch_opts)?;
+
+    if !sample_rate_hz.is_finite() || sample_rate_hz <= F::ZERO {
+        return Err(SpectralError::InvalidParameter {
+            message: "sample_rate_hz must be positive and finite".into(),
+        }
+        .into());
+    }
+
+    let welch_opts = plan.options();
+    let seg_len = welch_opts.segment_len;
+    let overlap = welch_opts.overlap;
+    let step = seg_len - overlap;
+
+    if macro_chunk_len < seg_len {
+        return Err(SpectralError::InvalidParameter {
+            message: "macro_chunk_len must be at least plan.options().segment_len".into(),
+        }
+        .into());
+    }
+
+    let nfft = plan.nfft();
+    let seg_plan = plan.segment_plan();
+    let bins = seg_plan.bins();
+    let win = plan.window();
+
+    let seg_req = segment_power_scratch_req(seg_plan);
+    let total_req = StackReq::new::<f64>(bins).and(seg_req);
+
+    let mut global_accum: Vec<Accumulator<f64, Neumaier>> =
+        (0..bins).map(|_| Accumulator::new()).collect();
+    let mut total_segments = 0usize;
+
+    // Buffer holds `[carry_over_samples | newly_read_samples]` with hard cap `macro_chunk_len`.
+    let mut buf = vec![F::ZERO; macro_chunk_len];
+    let mut valid = 0usize;
+
+    loop {
+        check_cancelled(&dispatch_opts)?;
+
+        // Fill the remaining capacity of `buf[valid..macro_chunk_len]` until full or EOF.
+        let mut eof = false;
+        while valid < macro_chunk_len {
+            let n_read = source.next_chunk(&mut buf[valid..macro_chunk_len])?;
+            if n_read == 0 {
+                eof = true;
+                break;
+            }
+            valid += n_read;
+        }
+
+        if valid >= seg_len {
+            let n_seg = (valid - overlap) / step;
+            let active_slice = &buf[..valid];
+
+            if n_seg <= 1 {
+                let mut mem = MemBuffer::new(total_req);
+                let stack = MemStack::new(&mut mem);
+                let (mut power_buf, rest) = stack.make_with(bins, |_| 0.0_f64);
+
+                compute_segment_power(
+                    &active_slice[..seg_len],
+                    win,
+                    welch_opts.detrend,
+                    seg_plan,
+                    rest,
+                    &mut power_buf,
+                )?;
+
+                for (acc, &p) in global_accum.iter_mut().zip(power_buf.iter()) {
+                    acc.add(p);
+                }
+            } else {
+                let n_acc = scheduler.total_lanes().max(1).min(n_seg);
+                let lane_accum: Vec<Mutex<Vec<Accumulator<f64, Neumaier>>>> = (0..n_acc)
+                    .map(|_| Mutex::new((0..bins).map(|_| Accumulator::new()).collect()))
+                    .collect();
+
+                scheduler.par_for_each_with_options(
+                    n_seg,
+                    dispatch_opts.clone().with_scratch(total_req),
+                    |s, ctx| {
+                        let start = s * step;
+                        let (mut power_buf, rest) = ctx.stack.make_with(bins, |_| 0.0_f64);
+
+                        compute_segment_power(
+                            &active_slice[start..start + seg_len],
+                            win,
+                            welch_opts.detrend,
+                            seg_plan,
+                            rest,
+                            &mut power_buf,
+                        )
+                        .expect("validated out-of-core Welch segment parameters");
+
+                        let lane = ctx.lane_id % lane_accum.len();
+                        let mut guard = lane_accum[lane]
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+                        for (acc, &p) in guard.iter_mut().zip(power_buf.iter()) {
+                            acc.add(p);
+                        }
+                    },
+                )?;
+
+                for lane_mutex in lane_accum {
+                    let lane_vec = lane_mutex
+                        .into_inner()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for (dst, src) in global_accum.iter_mut().zip(lane_vec) {
+                        dst.merge(src);
+                    }
+                }
+            }
+
+            total_segments += n_seg;
+
+            // Shift unconsumed trailing samples (starting at `n_seg * step`) to the front of `buf`.
+            let consumed = n_seg * step;
+            let carry = valid - consumed;
+            buf.copy_within(consumed..valid, 0);
+            valid = carry;
+        }
+
+        if eof {
+            break;
+        }
+    }
+
+    if total_segments == 0 {
+        return Err(SpectralError::InvalidParameter {
+            message: "stream contained fewer samples than segment_len".into(),
+        }
+        .into());
+    }
+
+    let fs = sample_rate_hz.to_f64();
+    let norm = match welch_opts.scaling {
+        SpectrumScaling::Density => fs * win.power_sum(),
+        SpectrumScaling::Power => win.sum() * win.sum(),
+    };
+    let inv_scale = 1.0 / (norm * (total_segments as f64));
+
+    let values: Vec<F> = global_accum
+        .into_iter()
+        .map(|acc| F::from_f64(acc.total() * inv_scale))
+        .collect();
+    let freqs = build_psd_freqs(nfft, sample_rate_hz, welch_opts.sides);
+    let df = fs / (nfft as f64);
+    let df_win = fs / (seg_len as f64);
+
+    Ok(PsdReport {
+        freqs,
+        values,
+        df: F::from_f64(df),
+        enbw_hz: F::from_f64(win.enbw() * df_win),
+        segments: total_segments,
         nfft,
         scaling: welch_opts.scaling,
         sides: welch_opts.sides,
