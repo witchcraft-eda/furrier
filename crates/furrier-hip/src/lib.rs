@@ -1,0 +1,60 @@
+#![doc = include_str!("../README.md")]
+#![deny(missing_docs)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+//! AMD HIP/ROCm GPU FFT and spectral DSP plans atop Layer-0 [`cauldrun_hip`] (zero `gemmstone*`
+//! dependencies and zero build-time `hipcc` / ROCm C++ SDK dependencies).
+
+mod apft;
+mod convolve;
+mod hip_src;
+mod kernels;
+mod nufft;
+mod plan1d;
+mod plan2d;
+mod plan3d;
+mod rfft;
+mod scalar;
+mod stft;
+mod torus;
+mod welch;
+mod workspace;
+
+pub use cauldrun_hip::{
+    HIP_BUFFER_ALIGN, HipBuffer, HipContext, HipDeviceInfo, HipError, HipEvent, HipFlight,
+    HipFp64Preference, PinnedHostBuffer, c64_to_dsc, ds_to_f64, dsc_to_c64, f64_to_ds,
+    hip_disabled_by_env,
+};
+
+pub use apft::HipApftPlan;
+pub use convolve::HipConvolver;
+pub use nufft::{HipNufftPlan1D, HipNufftPlan2D, HipNufftPlan3D};
+pub use plan1d::HipFftPlan;
+pub use plan2d::{HipFftPlan2D, HipRfftPlan2D};
+pub use plan3d::{HipFftPlan3D, HipRfftPlan3D};
+pub use rfft::HipRfftPlan;
+pub use scalar::{HipFftPrecision, HipScalar};
+pub use stft::HipStftPlan;
+pub use torus::{HipTorusPlan, HipTorusPlanNd};
+pub use welch::HipWelchPlan;
+pub use workspace::HipWorkspace;
+
+/// Errors produced by `furrier-hip` GPU FFT and spectral DSP plans.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum HipFftError {
+    /// Underlying HIP runtime, hiprtc compilation, allocation, or dispatch error.
+    #[error(transparent)]
+    Hip(#[from] HipError),
+
+    /// Core FFT plan or shape error.
+    #[error(transparent)]
+    Fft(#[from] furrier_core::FftError),
+
+    /// Spectral analysis option or shape error.
+    #[error(transparent)]
+    Spectral(#[from] furrier_spectral::SpectralError),
+
+    /// Requested transform dimensions exceed 32-bit GPU kernel indexing limits.
+    #[error("HIP FFT dimensions exceed u32 GPU index range")]
+    ExceedsGpuLimit,
+}

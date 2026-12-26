@@ -55,6 +55,13 @@ pub mod metal {
     pub use furrier_metal::*;
 }
 
+/// AMD HIP/ROCm GPU wave32/64 KiB-LDS FFT, RFFT, 2D/3D, convolution, STFT, Welch, torus, and NUFFT plans.
+#[cfg(feature = "hip")]
+pub mod hip {
+    #[doc(inline)]
+    pub use furrier_hip::*;
+}
+
 #[cfg(feature = "std")]
 pub use furrier_core::Planner;
 #[cfg(feature = "double-double")]
@@ -197,5 +204,13 @@ pub mod prelude {
         TransientAllocation, TransientBuffer, TransientMemoryPlan, f16_bits_to_f32,
         f32_to_f16_bits, metal_nufft1d3, metal_nufft1d3_with_options, metal_nufft2d3,
         metal_nufft2d3_with_options, metal_nufft3d3, metal_nufft3d3_with_options,
+    };
+
+    #[cfg(feature = "hip")]
+    pub use crate::hip::{
+        HipApftPlan, HipContext, HipConvolver, HipFftError, HipFftPlan, HipFftPlan2D, HipFftPlan3D,
+        HipFftPrecision, HipNufftPlan1D, HipNufftPlan2D, HipNufftPlan3D, HipRfftPlan,
+        HipRfftPlan2D, HipRfftPlan3D, HipScalar, HipStftPlan, HipTorusPlan, HipTorusPlanNd,
+        HipWelchPlan, HipWorkspace,
     };
 }

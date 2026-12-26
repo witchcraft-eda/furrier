@@ -1,0 +1,25 @@
+[package]
+repository.workspace = true
+name = "furrier-hip"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+categories.workspace = true
+readme = "README.md"
+keywords = ["fft", "hip", "amd", "gpu", "dsp"]
+description = "AMD HIP/ROCm GPU wave32/64-LDS FFT, RFFT, 2D/3D, convolution, STFT, Welch, torus, and NUFFT plans"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[dependencies]
+broomstick-core = { workspace = true, features = ["std"] }
+broomstick-complex.workspace = true
+cauldrun-hip.workspace = true
+furrier-core = { workspace = true, features = ["std"] }
+furrier-spectral = { workspace = true, features = ["std"] }
+thiserror = { workspace = true, features = ["std"] }

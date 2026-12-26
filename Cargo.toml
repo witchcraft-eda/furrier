@@ -19,10 +19,12 @@ broomstick-sum = { version = "0.3.0", default-features = false }
 broomstick-views = "0.3.0"
 cauldrun-scheduler = "0.2.0"
 cauldrun-metal = "0.2.0"
+cauldrun-hip = { path = "../cauldrun/crates/cauldrun-hip", version = "0.2.0" }
 furrier-core = { path = "crates/furrier-core", version = "0.3.0", default-features = false }
 furrier-spectral = { path = "crates/furrier-spectral", version = "0.3.0", default-features = false }
 furrier-parallel = { path = "crates/furrier-parallel", version = "0.3.0", default-features = false }
 furrier-metal = { path = "crates/furrier-metal", version = "0.3.0", default-features = false }
+furrier-hip = { path = "crates/furrier-hip", version = "0.3.0" }
 dyn-stack = { version = "0.13.2", default-features = false, features = ["alloc"] }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = "1"
@@ -48,7 +50,7 @@ categories.workspace = true
 readme = "README.md"
 exclude = ["benchmarks/", ".github/", "scripts/", "tools/"]
 keywords = ["fft", "dft", "dsp", "spectral", "metal"]
-description = "Fast Fourier transforms, spectral analysis, and Apple Metal GPU DFTs"
+description = "Fast Fourier transforms, spectral analysis, and Apple Metal / AMD HIP GPU DFTs"
 
 [lints]
 workspace = true
@@ -63,16 +65,18 @@ simd = ["furrier-core/simd"]
 spectral = ["dep:furrier-spectral", "furrier-parallel?/spectral"]
 parallel = ["std", "dep:furrier-parallel"]
 metal = ["std", "dep:furrier-metal"]
+hip = ["std", "spectral", "dep:furrier-hip"]
 interval = ["furrier-core/interval"]
 double-double = ["furrier-core/double-double"]
 serde = ["furrier-core/serde", "furrier-spectral?/serde"]
-full = ["std", "simd", "spectral", "parallel", "metal"]
+full = ["std", "simd", "spectral", "parallel", "metal", "hip"]
 
 [dependencies]
 furrier-core.workspace = true
 furrier-spectral = { workspace = true, optional = true }
 furrier-parallel = { workspace = true, optional = true }
 furrier-metal = { workspace = true, optional = true }
+furrier-hip = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

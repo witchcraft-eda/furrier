@@ -1,6 +1,7 @@
 //! Split-complex (SoA) 1D FFT kernels operating natively on separate `(re, im)` slices.
 //!
-//! Backed by [`super::simd::SimdVec`] across `aarch64` NEON, `x86_64` AVX2+FMA, and `wasm32`
+//! Backed by [`super::simd::SimdVec`] across `aarch64` NEON, `x86_64` AVX-512F / AVX2+FMA, and
+//! `wasm32`
 //! `simd128`, with a portable fallback when `feature = "simd"` is disabled.
 
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -3822,11 +3823,49 @@ mod simd_split {
     define_split_backend!(backend_f32, NeonF32x4, f32);
 
     #[cfg(target_arch = "x86_64")]
-    use super::super::simd::{Avx2F32x8, Avx2F64x4};
+    use super::super::simd::{Avx2F32x8, Avx2F64x4, Avx512F32x16, Avx512F64x8, avx512f_available};
     #[cfg(target_arch = "x86_64")]
     define_split_backend!(backend_f64, Avx2F64x4, f64, #[target_feature(enable = "avx2,fma")]);
     #[cfg(target_arch = "x86_64")]
     define_split_backend!(backend_f32, Avx2F32x8, f32, #[target_feature(enable = "avx2,fma")]);
+    #[cfg(target_arch = "x86_64")]
+    define_split_backend!(backend_avx512_f64, Avx512F64x8, f64, #[target_feature(enable = "avx512f")]);
+    #[cfg(target_arch = "x86_64")]
+    define_split_backend!(backend_avx512_f32, Avx512F32x16, f32, #[target_feature(enable = "avx512f")]);
+
+    macro_rules! call_split_f64 {
+        ($fn_name:ident ( $($arg:expr),* $(,)? )) => {{
+            #[cfg(target_arch = "x86_64")]
+            {
+                if avx512f_available() {
+                    backend_avx512_f64::$fn_name($($arg),*)
+                } else {
+                    backend_f64::$fn_name($($arg),*)
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                backend_f64::$fn_name($($arg),*)
+            }
+        }};
+    }
+
+    macro_rules! call_split_f32 {
+        ($fn_name:ident ( $($arg:expr),* $(,)? )) => {{
+            #[cfg(target_arch = "x86_64")]
+            {
+                if avx512f_available() {
+                    backend_avx512_f32::$fn_name($($arg),*)
+                } else {
+                    backend_f32::$fn_name($($arg),*)
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                backend_f32::$fn_name($($arg),*)
+            }
+        }};
+    }
 
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     use super::super::simd::{WasmF32x4, WasmF64x2};
@@ -3877,7 +3916,7 @@ mod simd_split {
                             twiddles.len(),
                         );
 
-                        backend_f64::$backend_fn(sr, si, dr, di, m, q, tw, inverse);
+                        call_split_f64!($backend_fn(sr, si, dr, di, m, q, tw, inverse));
                     }
                     return true;
                 }
@@ -3906,7 +3945,7 @@ mod simd_split {
                             twiddles.len(),
                         );
 
-                        backend_f32::$backend_fn(sr, si, dr, di, m, q, tw, inverse);
+                        call_split_f32!($backend_fn(sr, si, dr, di, m, q, tw, inverse));
                     }
                     return true;
                 }
@@ -3959,7 +3998,7 @@ mod simd_split {
                     dst_im.len(),
                 );
 
-                backend_f64::dif_interleave_split(sr, si, dr, di, radix, m, stride);
+                call_split_f64!(dif_interleave_split(sr, si, dr, di, radix, m, stride));
             }
             return true;
         }
@@ -3984,7 +4023,7 @@ mod simd_split {
                     dst_im.len(),
                 );
 
-                backend_f32::dif_interleave_split(sr, si, dr, di, radix, m, stride);
+                call_split_f32!(dif_interleave_split(sr, si, dr, di, radix, m, stride));
             }
             return true;
         }
@@ -4013,7 +4052,7 @@ mod simd_split {
                     twiddles.len(),
                 );
 
-                backend_f64::cmul_split_by_complex_dir(r, i, tw, inverse);
+                call_split_f64!(cmul_split_by_complex_dir(r, i, tw, inverse));
             }
             return true;
         }
@@ -4028,7 +4067,7 @@ mod simd_split {
                     twiddles.len(),
                 );
 
-                backend_f32::cmul_split_by_complex_dir(r, i, tw, inverse);
+                call_split_f32!(cmul_split_by_complex_dir(r, i, tw, inverse));
             }
             return true;
         }
@@ -4047,7 +4086,7 @@ mod simd_split {
             unsafe {
                 let r = core::slice::from_raw_parts_mut(re.as_mut_ptr().cast::<f64>(), re.len());
                 let i = core::slice::from_raw_parts_mut(im.as_mut_ptr().cast::<f64>(), im.len());
-                backend_f64::scale_slice(r, i, scale.to_f64());
+                call_split_f64!(scale_slice(r, i, scale.to_f64()));
             }
             return true;
         }
@@ -4057,7 +4096,7 @@ mod simd_split {
             unsafe {
                 let r = core::slice::from_raw_parts_mut(re.as_mut_ptr().cast::<f32>(), re.len());
                 let i = core::slice::from_raw_parts_mut(im.as_mut_ptr().cast::<f32>(), im.len());
-                backend_f32::scale_slice(r, i, scale.to_f64() as f32);
+                call_split_f32!(scale_slice(r, i, scale.to_f64() as f32));
             }
             return true;
         }
@@ -4084,7 +4123,7 @@ mod simd_split {
                     dst.as_mut_ptr().cast::<MaybeUninit<Complex<f64>>>(),
                     dst.len(),
                 );
-                backend_f64::pack_split_to_complex(r, i, d);
+                call_split_f64!(pack_split_to_complex(r, i, d));
             }
             return true;
         }
@@ -4098,7 +4137,7 @@ mod simd_split {
                     dst.as_mut_ptr().cast::<MaybeUninit<Complex<f32>>>(),
                     dst.len(),
                 );
-                backend_f32::pack_split_to_complex(r, i, d);
+                call_split_f32!(pack_split_to_complex(r, i, d));
             }
             return true;
         }
@@ -4122,7 +4161,7 @@ mod simd_split {
                 let s = core::slice::from_raw_parts(src.as_ptr().cast::<Complex<f64>>(), src.len());
                 let r = core::slice::from_raw_parts_mut(re.as_mut_ptr().cast::<f64>(), re.len());
                 let i = core::slice::from_raw_parts_mut(im.as_mut_ptr().cast::<f64>(), im.len());
-                backend_f64::unpack_complex_to_split(s, r, i);
+                call_split_f64!(unpack_complex_to_split(s, r, i));
             }
             return true;
         }
@@ -4133,7 +4172,7 @@ mod simd_split {
                 let s = core::slice::from_raw_parts(src.as_ptr().cast::<Complex<f32>>(), src.len());
                 let r = core::slice::from_raw_parts_mut(re.as_mut_ptr().cast::<f32>(), re.len());
                 let i = core::slice::from_raw_parts_mut(im.as_mut_ptr().cast::<f32>(), im.len());
-                backend_f32::unpack_complex_to_split(s, r, i);
+                call_split_f32!(unpack_complex_to_split(s, r, i));
             }
             return true;
         }
