@@ -1,6 +1,7 @@
 //! Butterfly stage dispatch (portable baseline + unified NEON / AVX2 / WASM SIMD kernels).
 
 pub(crate) mod codelets;
+pub(crate) mod generated;
 pub(crate) mod portable;
 pub(crate) mod split;
 

@@ -3,6 +3,8 @@
 /benchmarks/target/
 /benchmarks/Cargo.lock
 /scripts/wasm-simd-parity/Cargo.lock
+/tools/codelet-gen/Cargo.lock
+/tools/codelet-gen/target/
 **/*.rs.bk
 .DS_Store
 __pycache__/

@@ -19,6 +19,7 @@ mod planner;
 mod rfft;
 mod shift;
 mod twiddle;
+mod wisdom;
 mod workspace;
 
 pub use broomstick_complex::{Complex, Complex32, Complex64};
@@ -51,6 +52,7 @@ pub use shift::{
     fftshift, fftshift_2d, fftshift_2d_view, fftshift_3d, ifftshift, ifftshift_2d,
     ifftshift_2d_view, ifftshift_3d,
 };
+pub use wisdom::{FftWisdom, PlanEffort, PlanStrategy, WisdomEntry, WisdomPrecision};
 pub use workspace::FftWorkspace;
 
 #[doc(hidden)]

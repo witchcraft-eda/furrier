@@ -61,14 +61,14 @@ pub use furrier_core::Planner;
 pub use furrier_core::{
     Complex, Complex32, Complex64, CztPlan, DctNorm, DctPlan, DctPlan2D, DctPlanNd, DctType,
     Direction, DstPlan, DstPlan2D, DstPlanNd, DstType, FftError, FftPlan, FftPlan2D, FftPlan3D,
-    FftPlanNd, FftWorkspace, Float, MemBuffer, MemStack, Normalization, NufftOptions, NufftPlan1D,
-    NufftPlan2D, NufftPlan3D, RfftPlan, RfftPlan2D, RfftPlan3D, RfftPlanNd, StackReq, czt, dct,
-    dst, fft, fftfreq, fftfreq_hz, fftshift, fftshift_2d, fftshift_2d_view, fftshift_3d, ifft,
-    ifft_normalized, ifftshift, ifftshift_2d, ifftshift_2d_view, ifftshift_3d, irfft,
-    irfft_normalized, next_fast_len, nufft_mode_indices, nufft1d1, nufft1d2, nufft1d3,
-    nufft1d3_with_options, nufft2d1, nufft2d2, nufft2d3, nufft2d3_with_options, nufft3d1, nufft3d2,
-    nufft3d3, nufft3d3_with_options, rfft, rfftfreq, rfftfreq_hz, zoom_fft, zoom_fft_freqs,
-    zoom_fft_real,
+    FftPlanNd, FftWisdom, FftWorkspace, Float, MemBuffer, MemStack, Normalization, NufftOptions,
+    NufftPlan1D, NufftPlan2D, NufftPlan3D, PlanEffort, PlanStrategy, RfftPlan, RfftPlan2D,
+    RfftPlan3D, RfftPlanNd, StackReq, WisdomEntry, WisdomPrecision, czt, dct, dst, fft, fftfreq,
+    fftfreq_hz, fftshift, fftshift_2d, fftshift_2d_view, fftshift_3d, ifft, ifft_normalized,
+    ifftshift, ifftshift_2d, ifftshift_2d_view, ifftshift_3d, irfft, irfft_normalized,
+    next_fast_len, nufft_mode_indices, nufft1d1, nufft1d2, nufft1d3, nufft1d3_with_options,
+    nufft2d1, nufft2d2, nufft2d3, nufft2d3_with_options, nufft3d1, nufft3d2, nufft3d3,
+    nufft3d3_with_options, rfft, rfftfreq, rfftfreq_hz, zoom_fft, zoom_fft_freqs, zoom_fft_real,
 };
 
 /// Convenient glob re-exports for enabled `furrier` features.
@@ -79,14 +79,15 @@ pub mod prelude {
     pub use crate::core::{
         Complex, Complex32, Complex64, CztPlan, DctNorm, DctPlan, DctPlan2D, DctPlanNd, DctType,
         Direction, DstPlan, DstPlan2D, DstPlanNd, DstType, FftError, FftPlan, FftPlan2D, FftPlan3D,
-        FftPlanNd, FftWorkspace, Float, MemBuffer, MemStack, Normalization, NufftOptions,
-        NufftPlan1D, NufftPlan2D, NufftPlan3D, RfftPlan, RfftPlan2D, RfftPlan3D, RfftPlanNd,
-        StackReq, czt, dct, dst, fft, fftfreq, fftfreq_hz, fftshift, fftshift_2d, fftshift_2d_view,
-        fftshift_3d, ifft, ifft_normalized, ifftshift, ifftshift_2d, ifftshift_2d_view,
-        ifftshift_3d, irfft, irfft_normalized, next_fast_len, nufft_mode_indices, nufft1d1,
-        nufft1d2, nufft1d3, nufft1d3_with_options, nufft2d1, nufft2d2, nufft2d3,
-        nufft2d3_with_options, nufft3d1, nufft3d2, nufft3d3, nufft3d3_with_options, rfft, rfftfreq,
-        rfftfreq_hz, zoom_fft, zoom_fft_freqs, zoom_fft_real,
+        FftPlanNd, FftWisdom, FftWorkspace, Float, MemBuffer, MemStack, Normalization,
+        NufftOptions, NufftPlan1D, NufftPlan2D, NufftPlan3D, PlanEffort, PlanStrategy, RfftPlan,
+        RfftPlan2D, RfftPlan3D, RfftPlanNd, StackReq, WisdomEntry, WisdomPrecision, czt, dct, dst,
+        fft, fftfreq, fftfreq_hz, fftshift, fftshift_2d, fftshift_2d_view, fftshift_3d, ifft,
+        ifft_normalized, ifftshift, ifftshift_2d, ifftshift_2d_view, ifftshift_3d, irfft,
+        irfft_normalized, next_fast_len, nufft_mode_indices, nufft1d1, nufft1d2, nufft1d3,
+        nufft1d3_with_options, nufft2d1, nufft2d2, nufft2d3, nufft2d3_with_options, nufft3d1,
+        nufft3d2, nufft3d3, nufft3d3_with_options, rfft, rfftfreq, rfftfreq_hz, zoom_fft,
+        zoom_fft_freqs, zoom_fft_real,
     };
 
     #[cfg(feature = "spectral")]

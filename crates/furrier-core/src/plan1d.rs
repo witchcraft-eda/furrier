@@ -18,6 +18,9 @@ use crate::plan2d::{
 };
 use crate::planner::next_fast_len;
 use crate::twiddle::{bluestein_chirp, twiddle};
+use crate::wisdom::{FftWisdom, PlanStrategy};
+#[cfg(feature = "std")]
+use crate::wisdom::{PlanEffort, WisdomEntry, WisdomPrecision};
 use crate::{Direction, FftError, FftWorkspace};
 
 /// Minimum 7-smooth 1D FFT length that switches from cache-blocked DIF-split to full
@@ -144,6 +147,7 @@ enum PlanKind<F: Float> {
     Fixed32 { twiddles: Box<[Complex<F>; 24]> },
     Fixed64 { twiddles: Box<[Complex<F>; 56]> },
     Fixed128 { twiddles: Box<[Complex<F>; 112]> },
+    GeneratedCodelet,
     VerticalFourStep(VerticalFourStepData<F>),
     Stockham(Vec<StockhamStage<F>>),
     DifSplit(DifSplitData<F>),
@@ -724,6 +728,13 @@ impl<F: Float> FftPlan<F> {
             return Ok(Self { len, kind });
         }
 
+        if kernels::generated::supports_generated_codelet(len) {
+            return Ok(Self {
+                len,
+                kind: PlanKind::GeneratedCodelet,
+            });
+        }
+
         if let Some((n1, n2)) = vertical_four_step_factors::<F>(len) {
             return Ok(Self {
                 len,
@@ -820,6 +831,464 @@ impl<F: Float> FftPlan<F> {
         })
     }
 
+    /// Construct a 1D FFT plan for length `len` using a pre-recorded [`FftWisdom`] table.
+    ///
+    /// If `wisdom` contains a valid strategy for `(F, len)`, that strategy is instantiated
+    /// directly with zero benchmarking overhead; otherwise falls back to [`Self::new`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] when `len == 0`, or [`FftError::SizeOverflow`] if
+    /// internal dimensions overflow `usize`.
+    pub fn with_wisdom(len: usize, wisdom: &FftWisdom) -> Result<Self, FftError> {
+        if len == 0 {
+            return Err(FftError::ZeroLength);
+        }
+
+        if let Some(entry) = wisdom.get::<F>(len)
+            && let Ok(plan) = Self::from_strategy(len, &entry.strategy)
+        {
+            return Ok(plan);
+        }
+
+        Self::new(len)
+    }
+
+    /// Construct a 1D FFT plan for length `len` at the requested [`PlanEffort`], consulting
+    /// and updating `wisdom`.
+    ///
+    /// - If `wisdom` already holds a valid entry for `(F, len)`, it is reused immediately
+    ///   without re-benchmarking.
+    /// - Under [`PlanEffort::Estimate`], selects the built-in heuristic strategy and records it.
+    /// - Under [`PlanEffort::Measure`] or [`PlanEffort::Patient`], empirically benchmarks all
+    ///   candidate decompositions on the host CPU, records the fastest strategy and AoS/SoA
+    ///   preference into `wisdom`, and returns the winning plan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] when `len == 0`, or [`FftError::SizeOverflow`] if
+    /// internal dimensions overflow `usize`.
+    #[cfg(feature = "std")]
+    pub fn new_with_effort(
+        len: usize,
+        effort: PlanEffort,
+        wisdom: &mut FftWisdom,
+    ) -> Result<Self, FftError> {
+        if len == 0 {
+            return Err(FftError::ZeroLength);
+        }
+
+        if let Some(entry) = wisdom.get::<F>(len)
+            && let Ok(plan) = Self::from_strategy(len, &entry.strategy)
+        {
+            return Ok(plan);
+        }
+
+        if effort == PlanEffort::Estimate {
+            let plan = Self::new(len)?;
+            wisdom.insert(WisdomEntry {
+                len,
+                precision: WisdomPrecision::of::<F>(),
+                strategy: plan.current_strategy(),
+                prefer_split: false,
+                measured_ns: 0,
+            });
+            return Ok(plan);
+        }
+
+        let candidates = Self::candidate_strategies(len, effort);
+        let target_ns: u128 = match effort {
+            PlanEffort::Estimate => 0,
+            PlanEffort::Measure => 120_000,
+            PlanEffort::Patient => 300_000,
+        };
+
+        let mut best_plan: Option<Self> = None;
+        let mut best_strategy: Option<PlanStrategy> = None;
+        let mut best_ns = u64::MAX;
+
+        for strategy in candidates {
+            let Ok(cand) = Self::from_strategy(len, &strategy) else {
+                continue;
+            };
+
+            let ns = benchmark_plan_aos(&cand, target_ns);
+            if ns < best_ns || best_plan.is_none() {
+                best_ns = ns;
+                best_plan = Some(cand);
+                best_strategy = Some(strategy);
+            }
+        }
+
+        let winner = match best_plan {
+            Some(p) => p,
+            None => Self::new(len)?,
+        };
+        let strategy = best_strategy.unwrap_or_else(|| winner.current_strategy());
+        let split_ns = benchmark_plan_soa(&winner, target_ns);
+        let prefer_split = split_ns < best_ns;
+        let measured_ns = best_ns.min(split_ns);
+
+        wisdom.insert(WisdomEntry {
+            len,
+            precision: WisdomPrecision::of::<F>(),
+            strategy,
+            prefer_split,
+            measured_ns,
+        });
+
+        Ok(winner)
+    }
+
+    /// Return the [`PlanStrategy`] descriptor corresponding to this plan's active backend.
+    #[must_use]
+    pub fn strategy(&self) -> PlanStrategy {
+        self.current_strategy()
+    }
+
+    fn current_strategy(&self) -> PlanStrategy {
+        match &self.kind {
+            PlanKind::Trivial
+            | PlanKind::Fixed2
+            | PlanKind::Fixed3
+            | PlanKind::Fixed4
+            | PlanKind::Fixed5
+            | PlanKind::Fixed7
+            | PlanKind::Fixed8
+            | PlanKind::Fixed16
+            | PlanKind::Fixed32 { .. }
+            | PlanKind::Fixed64 { .. }
+            | PlanKind::Fixed128 { .. } => PlanStrategy::FixedCodelet,
+            PlanKind::GeneratedCodelet => PlanStrategy::GeneratedCodelet,
+            PlanKind::VerticalFourStep(v) => PlanStrategy::VerticalFourStep { n1: v.n1, n2: v.n2 },
+            PlanKind::Stockham(stages) => PlanStrategy::Stockham {
+                radices: stages.iter().map(|s| s.radix.factor() as u8).collect(),
+            },
+            PlanKind::DifSplit(d) => PlanStrategy::DifSplit { radix: d.radix },
+            PlanKind::FourStep(fs) => PlanStrategy::FourStep {
+                n1: fs.n1,
+                n2: fs.n2,
+            },
+            PlanKind::Rader(_) => PlanStrategy::Rader,
+            PlanKind::Bluestein(_) => PlanStrategy::Bluestein,
+        }
+    }
+
+    fn from_strategy(len: usize, strategy: &PlanStrategy) -> Result<Self, FftError> {
+        if len == 0 {
+            return Err(FftError::ZeroLength);
+        }
+
+        match strategy {
+            PlanStrategy::FixedCodelet => {
+                let fixed_kind = match len {
+                    1 => PlanKind::Trivial,
+                    2 => PlanKind::Fixed2,
+                    3 => PlanKind::Fixed3,
+                    4 => PlanKind::Fixed4,
+                    5 => PlanKind::Fixed5,
+                    7 => PlanKind::Fixed7,
+                    8 => PlanKind::Fixed8,
+                    16 => PlanKind::Fixed16,
+                    32 => PlanKind::Fixed32 {
+                        twiddles: build_fixed_32_twiddles(),
+                    },
+                    64 => PlanKind::Fixed64 {
+                        twiddles: build_fixed_64_twiddles(),
+                    },
+                    128 => PlanKind::Fixed128 {
+                        twiddles: build_fixed_128_twiddles(),
+                    },
+                    _ => {
+                        return Err(FftError::InvalidParameter {
+                            message: alloc::format!("no fixed codelet for length {len}"),
+                        });
+                    }
+                };
+                Ok(Self {
+                    len,
+                    kind: fixed_kind,
+                })
+            }
+
+            PlanStrategy::GeneratedCodelet => {
+                if kernels::generated::supports_generated_codelet(len) {
+                    Ok(Self {
+                        len,
+                        kind: PlanKind::GeneratedCodelet,
+                    })
+                } else {
+                    Err(FftError::InvalidParameter {
+                        message: alloc::format!("no generated codelet for length {len}"),
+                    })
+                }
+            }
+
+            PlanStrategy::VerticalFourStep { n1, n2 } => {
+                let valid = vertical_four_step_factors::<F>(len) == Some((*n1, *n2));
+                if !valid {
+                    return Err(FftError::InvalidParameter {
+                        message: alloc::format!(
+                            "invalid vertical four-step factors ({n1}, {n2}) for length {len}"
+                        ),
+                    });
+                }
+
+                Ok(Self {
+                    len,
+                    kind: PlanKind::VerticalFourStep(build_vertical_four_step(*n1, *n2)),
+                })
+            }
+
+            PlanStrategy::Stockham { radices } => {
+                if radices.is_empty() {
+                    return Err(FftError::InvalidParameter {
+                        message: "Stockham radix list must be non-empty".into(),
+                    });
+                }
+
+                let mut parsed = Vec::with_capacity(radices.len());
+                let mut prod = 1usize;
+
+                for &r in radices {
+                    let rad = match r {
+                        2 => Radix::R2,
+                        3 => Radix::R3,
+                        4 => Radix::R4,
+                        5 => Radix::R5,
+                        7 => Radix::R7,
+                        8 => Radix::R8,
+                        16 => Radix::R16,
+                        _ => {
+                            return Err(FftError::InvalidParameter {
+                                message: alloc::format!("unsupported Stockham radix {r}"),
+                            });
+                        }
+                    };
+                    prod = prod
+                        .checked_mul(rad.factor())
+                        .ok_or(FftError::SizeOverflow)?;
+                    parsed.push(rad);
+                }
+
+                if prod != len {
+                    return Err(FftError::InvalidParameter {
+                        message: alloc::format!(
+                            "Stockham radix product {prod} does not match length {len}"
+                        ),
+                    });
+                }
+
+                Ok(Self {
+                    len,
+                    kind: PlanKind::Stockham(build_stockham_stages(len, &parsed)),
+                })
+            }
+
+            PlanStrategy::DifSplit { radix } => {
+                if (*radix != 4 && *radix != 8) || !len.is_multiple_of(*radix) || len / *radix < 16
+                {
+                    return Err(FftError::InvalidParameter {
+                        message: alloc::format!("invalid DIF split radix {radix} for length {len}"),
+                    });
+                }
+
+                let m = len / *radix;
+                let sub = Box::new(Self::new(m)?);
+                let mut twiddles = Vec::with_capacity((*radix - 1) * m);
+
+                for p in 1..*radix {
+                    for j in 0..m {
+                        twiddles.push(twiddle(p * j, len, false));
+                    }
+                }
+
+                Ok(Self {
+                    len,
+                    kind: PlanKind::DifSplit(DifSplitData {
+                        radix: *radix,
+                        m,
+                        sub,
+                        twiddles,
+                    }),
+                })
+            }
+
+            PlanStrategy::FourStep { n1, n2 } => {
+                if *n1 < 2 || *n2 < 2 || n1.checked_mul(*n2) != Some(len) {
+                    return Err(FftError::InvalidParameter {
+                        message: alloc::format!(
+                            "invalid 4-step factors ({n1}, {n2}) for length {len}"
+                        ),
+                    });
+                }
+
+                Ok(Self {
+                    len,
+                    kind: PlanKind::FourStep(build_four_step(*n1, *n2)?),
+                })
+            }
+
+            PlanStrategy::Rader => {
+                if len < 3 || !is_prime(len) || factor_7_smooth(len - 1).is_none() {
+                    return Err(FftError::InvalidParameter {
+                        message: alloc::format!("Rader algorithm not applicable to length {len}"),
+                    });
+                }
+
+                Ok(Self {
+                    len,
+                    kind: PlanKind::Rader(build_rader(len)?),
+                })
+            }
+
+            PlanStrategy::Bluestein => Self::build_bluestein_plan(len),
+        }
+    }
+
+    fn build_bluestein_plan(len: usize) -> Result<Self, FftError> {
+        let min_conv = len
+            .checked_mul(2)
+            .and_then(|v| v.checked_sub(1))
+            .ok_or(FftError::SizeOverflow)?;
+        let fft_len = next_fast_len(min_conv);
+        if fft_len < min_conv || fft_len == usize::MAX {
+            return Err(FftError::SizeOverflow);
+        }
+
+        let inner = Self::new(fft_len)?;
+        let chirp_f64: Vec<Complex<f64>> =
+            (0..len).map(|n| bluestein_chirp::<f64>(n, len)).collect();
+        let chirp: Vec<Complex<F>> = chirp_f64
+            .iter()
+            .map(|z| Complex::new(F::from_f64(z.re), F::from_f64(z.im)))
+            .collect();
+
+        let inner_f64 = FftPlan::<f64>::new(fft_len)?;
+        let mut kernel_f64 = vec![Complex::new(0.0_f64, 0.0_f64); fft_len];
+        kernel_f64[0] = Complex::new(1.0, 0.0);
+
+        for m in 1..len {
+            let c = chirp_f64[m].conj();
+            kernel_f64[m] = c;
+            kernel_f64[fft_len - m] = c;
+        }
+
+        inner_f64.forward_in_place(&mut kernel_f64)?;
+        let inv_m = 1.0 / (fft_len as f64);
+        let kernel: Vec<Complex<F>> = kernel_f64
+            .into_iter()
+            .map(|slot| Complex::new(F::from_f64(slot.re * inv_m), F::from_f64(slot.im * inv_m)))
+            .collect();
+
+        Ok(Self {
+            len,
+            kind: PlanKind::Bluestein(BluesteinData {
+                fft_len,
+                chirp,
+                kernel_fft_scaled: kernel,
+                inner: Box::new(inner),
+            }),
+        })
+    }
+
+    #[cfg(feature = "std")]
+    fn candidate_strategies(len: usize, effort: PlanEffort) -> Vec<PlanStrategy> {
+        let mut out = Vec::new();
+        let push_unique = |list: &mut Vec<PlanStrategy>, strat: PlanStrategy| {
+            if !list.contains(&strat) {
+                list.push(strat);
+            }
+        };
+
+        if matches!(len, 1 | 2 | 3 | 4 | 5 | 7 | 8 | 16 | 32 | 64 | 128) {
+            push_unique(&mut out, PlanStrategy::FixedCodelet);
+        }
+
+        if kernels::generated::supports_generated_codelet(len) {
+            push_unique(&mut out, PlanStrategy::GeneratedCodelet);
+        }
+
+        if let Some((n1, n2)) = vertical_four_step_factors::<F>(len) {
+            push_unique(&mut out, PlanStrategy::VerticalFourStep { n1, n2 });
+        }
+
+        if let Some(default_rad) = factor_7_smooth(len) {
+            let default_u8: Vec<u8> = default_rad.iter().map(|r| r.factor() as u8).collect();
+            push_unique(
+                &mut out,
+                PlanStrategy::Stockham {
+                    radices: default_u8,
+                },
+            );
+
+            // Alternative radix-4-biased and radix-16-biased Stockham orderings for powers of 2
+            if let Some(alt_r4) = factor_7_smooth_r4(len) {
+                push_unique(&mut out, PlanStrategy::Stockham { radices: alt_r4 });
+            }
+
+            if effort == PlanEffort::Patient
+                && let Some(alt_r16) = factor_7_smooth_r16(len)
+            {
+                push_unique(&mut out, PlanStrategy::Stockham { radices: alt_r16 });
+            }
+
+            if len >= 2048 {
+                if len.is_multiple_of(4) && len / 4 >= 16 {
+                    push_unique(&mut out, PlanStrategy::DifSplit { radix: 4 });
+                }
+                if len.is_multiple_of(8) && len / 8 >= 16 {
+                    push_unique(&mut out, PlanStrategy::DifSplit { radix: 8 });
+                }
+            }
+
+            if len >= 1024
+                && let Some((n1, n2)) = split_four_step_smooth(len)
+            {
+                push_unique(&mut out, PlanStrategy::FourStep { n1, n2 });
+
+                if effort == PlanEffort::Patient {
+                    if n1 != n2 {
+                        push_unique(&mut out, PlanStrategy::FourStep { n1: n2, n2: n1 });
+                    }
+                    if n1.is_multiple_of(2) && n1 / 2 >= 16 {
+                        push_unique(
+                            &mut out,
+                            PlanStrategy::FourStep {
+                                n1: n1 / 2,
+                                n2: n2 * 2,
+                            },
+                        );
+                    }
+                    if n2.is_multiple_of(2) && n2 / 2 >= 16 {
+                        push_unique(
+                            &mut out,
+                            PlanStrategy::FourStep {
+                                n1: n1 * 2,
+                                n2: n2 / 2,
+                            },
+                        );
+                    }
+                }
+            }
+        } else if let Some((n1, n2)) = split_composite(len) {
+            push_unique(&mut out, PlanStrategy::FourStep { n1, n2 });
+
+            if effort == PlanEffort::Patient && n1 != n2 {
+                push_unique(&mut out, PlanStrategy::FourStep { n1: n2, n2: n1 });
+            }
+        } else {
+            if (11..=257).contains(&len) && is_prime(len) && factor_7_smooth(len - 1).is_some() {
+                push_unique(&mut out, PlanStrategy::Rader);
+            }
+            if len >= 2 {
+                push_unique(&mut out, PlanStrategy::Bluestein);
+            }
+        }
+
+        out
+    }
+
     /// Transform length `N`.
     #[must_use]
     #[inline]
@@ -881,7 +1350,8 @@ impl<F: Float> FftPlan<F> {
             | PlanKind::Fixed5
             | PlanKind::Fixed7
             | PlanKind::Fixed8
-            | PlanKind::Fixed16 => own,
+            | PlanKind::Fixed16
+            | PlanKind::GeneratedCodelet => own,
             PlanKind::Fixed32 { .. } => own + 24 * elem,
             PlanKind::Fixed64 { .. } => own + 56 * elem,
             PlanKind::Fixed128 { .. } => own + 112 * elem,
@@ -926,7 +1396,8 @@ impl<F: Float> FftPlan<F> {
             | PlanKind::Fixed16
             | PlanKind::Fixed32 { .. }
             | PlanKind::Fixed64 { .. }
-            | PlanKind::Fixed128 { .. } => StackReq::EMPTY,
+            | PlanKind::Fixed128 { .. }
+            | PlanKind::GeneratedCodelet => StackReq::EMPTY,
             PlanKind::VerticalFourStep(v) => {
                 let s_stride = vertical_s_stride::<F>(v.n2);
                 let elems = v.n1 * s_stride;
@@ -1017,6 +1488,7 @@ impl<F: Float> FftPlan<F> {
             PlanKind::Fixed128 { twiddles } => {
                 kernels::codelets::fft_128(buffer, twiddles, inverse)
             }
+            PlanKind::GeneratedCodelet => kernels::generated::exec_generated_aos(buffer, inverse),
             PlanKind::VerticalFourStep(v) => {
                 run_vertical_four_step_aos_in_place(v, buffer, inverse, scale, stack);
                 return;
@@ -1676,7 +2148,8 @@ impl<F: Float> FftPlan<F> {
             | PlanKind::Fixed16
             | PlanKind::Fixed32 { .. }
             | PlanKind::Fixed64 { .. }
-            | PlanKind::Fixed128 { .. } => StackReq::EMPTY,
+            | PlanKind::Fixed128 { .. }
+            | PlanKind::GeneratedCodelet => StackReq::EMPTY,
             PlanKind::VerticalFourStep(v) => {
                 let s_stride = vertical_s_stride::<F>(v.n2);
                 let elems = v.n1 * s_stride;
@@ -1734,6 +2207,7 @@ impl<F: Float> FftPlan<F> {
             PlanKind::Fixed32 { twiddles } => kernels::split::fft_32(re, im, twiddles, inverse),
             PlanKind::Fixed64 { twiddles } => kernels::split::fft_64(re, im, twiddles, inverse),
             PlanKind::Fixed128 { twiddles } => kernels::split::fft_128(re, im, twiddles, inverse),
+            PlanKind::GeneratedCodelet => kernels::generated::exec_generated_soa(re, im, inverse),
             PlanKind::VerticalFourStep(v) => {
                 run_vertical_four_step_split_in_place(v, re, im, inverse, scale, stack);
                 return;
@@ -2948,4 +3422,182 @@ fn run_stockham_out_of_place<F: Float>(
 
         debug_assert!(in_output);
     }
+}
+
+#[cfg(feature = "std")]
+fn factor_7_smooth_r4(mut n: usize) -> Option<Vec<u8>> {
+    let mut radices = Vec::new();
+
+    while n.is_multiple_of(7) {
+        radices.push(7);
+        n /= 7;
+    }
+    while n.is_multiple_of(5) {
+        radices.push(5);
+        n /= 5;
+    }
+    while n.is_multiple_of(3) {
+        radices.push(3);
+        n /= 3;
+    }
+
+    let mut pow2 = 0usize;
+    while n.is_multiple_of(2) {
+        pow2 += 1;
+        n /= 2;
+    }
+
+    if n != 1 || radices.is_empty() && pow2 == 0 {
+        return None;
+    }
+
+    while pow2 >= 2 {
+        radices.push(4);
+        pow2 -= 2;
+    }
+    if pow2 == 1 {
+        radices.push(2);
+    }
+
+    Some(radices)
+}
+
+#[cfg(feature = "std")]
+fn factor_7_smooth_r16(mut n: usize) -> Option<Vec<u8>> {
+    let mut radices = Vec::new();
+
+    while n.is_multiple_of(7) {
+        radices.push(7);
+        n /= 7;
+    }
+    while n.is_multiple_of(5) {
+        radices.push(5);
+        n /= 5;
+    }
+    while n.is_multiple_of(3) {
+        radices.push(3);
+        n /= 3;
+    }
+
+    let mut pow2 = 0usize;
+    while n.is_multiple_of(2) {
+        pow2 += 1;
+        n /= 2;
+    }
+
+    if n != 1 || radices.is_empty() && pow2 == 0 {
+        return None;
+    }
+
+    while pow2 >= 4 {
+        radices.push(16);
+        pow2 -= 4;
+    }
+
+    match pow2 {
+        0 => {}
+        1 => radices.push(2),
+        2 => radices.push(4),
+        3 => radices.push(8),
+        _ => unreachable!(),
+    }
+
+    Some(radices)
+}
+
+#[cfg(feature = "std")]
+fn benchmark_plan_aos<F: Float>(plan: &FftPlan<F>, target_ns: u128) -> u64 {
+    use core::hint::black_box;
+    use std::time::Instant;
+
+    let n = plan.len();
+    let mut buf: Vec<Complex<F>> = (0..n)
+        .map(|i| {
+            let x = ((i as f64) * 0.137).sin();
+            let y = ((i as f64) * 0.293).cos();
+            Complex::new(F::from_f64(x), F::from_f64(y))
+        })
+        .collect();
+    let mut mem = MemBuffer::new(plan.scratch_req());
+
+    // Warmup
+    let _ = plan.forward_with_stack(&mut buf, MemStack::new(&mut mem));
+
+    let mut iters = 1usize;
+    loop {
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = plan.forward_with_stack(black_box(&mut buf), MemStack::new(&mut mem));
+        }
+        let elapsed = t0.elapsed().as_nanos();
+        if elapsed >= target_ns || iters >= 4096 {
+            break;
+        }
+        iters *= 2;
+    }
+
+    let mut samples = [0u64; 5];
+    for slot in &mut samples {
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = plan.forward_with_stack(black_box(&mut buf), MemStack::new(&mut mem));
+        }
+        let ns = t0.elapsed().as_nanos() / (iters as u128);
+        *slot = ns.min(u64::MAX as u128).max(1) as u64;
+    }
+
+    samples.sort_unstable();
+    samples[2]
+}
+
+#[cfg(feature = "std")]
+fn benchmark_plan_soa<F: Float>(plan: &FftPlan<F>, target_ns: u128) -> u64 {
+    use core::hint::black_box;
+    use std::time::Instant;
+
+    let n = plan.len();
+    let mut re: Vec<F> = (0..n)
+        .map(|i| F::from_f64(((i as f64) * 0.137).sin()))
+        .collect();
+    let mut im: Vec<F> = (0..n)
+        .map(|i| F::from_f64(((i as f64) * 0.293).cos()))
+        .collect();
+    let mut mem = MemBuffer::new(plan.split_scratch_req());
+
+    // Warmup
+    let _ = plan.forward_split_with_stack(&mut re, &mut im, MemStack::new(&mut mem));
+
+    let mut iters = 1usize;
+    loop {
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = plan.forward_split_with_stack(
+                black_box(&mut re),
+                black_box(&mut im),
+                MemStack::new(&mut mem),
+            );
+        }
+        let elapsed = t0.elapsed().as_nanos();
+        if elapsed >= target_ns || iters >= 4096 {
+            break;
+        }
+        iters *= 2;
+    }
+
+    let mut samples = [0u64; 5];
+    for slot in &mut samples {
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = plan.forward_split_with_stack(
+                black_box(&mut re),
+                black_box(&mut im),
+                MemStack::new(&mut mem),
+            );
+        }
+        let ns = t0.elapsed().as_nanos() / (iters as u128);
+        *slot = ns.min(u64::MAX as u128).max(1) as u64;
+    }
+
+    samples.sort_unstable();
+    samples[2]
 }

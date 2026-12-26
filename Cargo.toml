@@ -45,7 +45,7 @@ rust-version.workspace = true
 license.workspace = true
 categories.workspace = true
 readme = "README.md"
-exclude = ["benchmarks/", ".github/", "scripts/"]
+exclude = ["benchmarks/", ".github/", "scripts/", "tools/"]
 keywords = ["fft", "dft", "dsp", "spectral", "metal"]
 description = "Fast Fourier transforms, spectral analysis, and Apple Metal GPU DFTs"
 

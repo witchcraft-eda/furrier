@@ -17,7 +17,8 @@ use broomstick_core::Float;
 use crate::{CztPlan, DctNorm, DctPlan, DctType, DstPlan, DstType, FftError, FftPlan, RfftPlan};
 #[cfg(feature = "std")]
 use crate::{
-    DctPlan2D, DctPlanNd, DstPlan2D, DstPlanNd, FftPlan2D, FftPlan3D, RfftPlan2D, RfftPlan3D,
+    DctPlan2D, DctPlanNd, DstPlan2D, DstPlanNd, FftPlan2D, FftPlan3D, FftWisdom, PlanEffort,
+    RfftPlan2D, RfftPlan3D,
 };
 
 #[cfg(feature = "std")]
@@ -360,6 +361,8 @@ pub struct Planner<F: Float> {
     dst_2d: LruPlanCache<(usize, usize, DstType, DctNorm), DstPlan2D<F>>,
     dct_nd: LruPlanCache<DctNdCacheKey, DctPlanNd<F>>,
     dst_nd: LruPlanCache<DstNdCacheKey, DstPlanNd<F>>,
+    wisdom: RwLock<FftWisdom>,
+    default_effort: PlanEffort,
 }
 
 #[cfg(feature = "std")]
@@ -402,18 +405,79 @@ impl<F: Float> Planner<F> {
             dst_2d: LruPlanCache::new(max_entries, max_bytes),
             dct_nd: LruPlanCache::new(max_entries, max_bytes),
             dst_nd: LruPlanCache::new(max_entries, max_bytes),
+            wisdom: RwLock::new(FftWisdom::new()),
+            default_effort: PlanEffort::Estimate,
         }
     }
 
-    /// Retrieve or build a cached 1D complex FFT plan.
+    /// Create a unified planner pre-seeded with a host-calibrated [`FftWisdom`] table.
+    #[must_use]
+    pub fn with_wisdom(wisdom: FftWisdom) -> Self {
+        let planner = Self::new();
+        *planner.wisdom.write().unwrap_or_else(|e| e.into_inner()) = wisdom;
+        planner
+    }
+
+    /// Create a unified planner using `effort` whenever uncached 1D plans are built.
+    #[must_use]
+    pub fn with_effort(effort: PlanEffort) -> Self {
+        let mut planner = Self::new();
+        planner.default_effort = effort;
+        planner
+    }
+
+    /// Merge entries from `wisdom` into this planner's internal wisdom table.
+    pub fn import_wisdom(&self, wisdom: &FftWisdom) {
+        self.wisdom
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .merge(wisdom);
+    }
+
+    /// Clone a snapshot of this planner's accumulated [`FftWisdom`] table for serialization.
+    #[must_use]
+    pub fn export_wisdom(&self) -> FftWisdom {
+        self.wisdom
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Retrieve or build a cached 1D complex FFT plan using the planner's wisdom and default effort.
     ///
     /// # Errors
     ///
     /// Returns [`FftError::ZeroLength`] if `len == 0`, or [`FftError::SizeOverflow`] if
     /// internal transform sizes overflow `usize`.
     pub fn plan_fft_1d(&self, len: usize) -> Result<Arc<FftPlan<F>>, FftError> {
-        self.fft_1d
-            .get_or_try_insert(len, || FftPlan::new(len), FftPlan::estimated_bytes)
+        self.plan_fft_1d_with_effort(len, self.default_effort)
+    }
+
+    /// Retrieve or build a cached 1D complex FFT plan at an explicit [`PlanEffort`],
+    /// consulting and updating this planner's [`FftWisdom`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::ZeroLength`] if `len == 0`, or [`FftError::SizeOverflow`] if
+    /// internal transform sizes overflow `usize`.
+    pub fn plan_fft_1d_with_effort(
+        &self,
+        len: usize,
+        effort: PlanEffort,
+    ) -> Result<Arc<FftPlan<F>>, FftError> {
+        self.fft_1d.get_or_try_insert(
+            len,
+            || {
+                if effort == PlanEffort::Estimate {
+                    let guard = self.wisdom.read().unwrap_or_else(|e| e.into_inner());
+                    FftPlan::with_wisdom(len, &guard)
+                } else {
+                    let mut guard = self.wisdom.write().unwrap_or_else(|e| e.into_inner());
+                    FftPlan::new_with_effort(len, effort, &mut guard)
+                }
+            },
+            FftPlan::estimated_bytes,
+        )
     }
 
     /// Retrieve or build a cached 2D complex FFT plan (sharing cached 1D row/column plans).
