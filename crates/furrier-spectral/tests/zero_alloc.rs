@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use furrier_core::{Complex64, FftError, FftWorkspace, MemBuffer, MemStack, StackReq};
 use furrier_spectral::{
-    ApftConfig, ApftPlan, ApftTruncation, ConvolveMode, Detrend, FftConvolver, FilterBand,
-    PartitionedConvolver, PolyphaseResampler, RealTorusPlan, RealTorusPlanNd, SosFilter,
-    SpectralError, SpectrumScaling, SpectrumSides, StftOptions, StftPlan, StreamingIstft,
-    StreamingStft, StreamingWelch, TorusConfig, TorusConfigNd, TorusTruncation, WelchOptions,
-    WelchPlan, Window,
+    ApftConfig, ApftPlan, ApftTruncation, ColoredNoiseFilter, ColoredNoiseGenerator,
+    ColoredNoiseOptions, ConvolveMode, Detrend, FftConvolver, FilterBand, PartitionedConvolver,
+    PolyphaseResampler, RealTorusPlan, RealTorusPlanNd, SosFilter, SpectralError, SpectrumScaling,
+    SpectrumSides, StftOptions, StftPlan, StreamingIstft, StreamingStft, StreamingWelch,
+    TorusConfig, TorusConfigNd, TorusTruncation, WelchOptions, WelchPlan, Window,
 };
 
 struct CountingAllocator;
@@ -361,5 +361,16 @@ fn spectral_hot_paths_perform_zero_warm_heap_allocations() {
             apft.differentiate_into(&apft_spec, &mut apft_dspec)
                 .unwrap();
         }
+    });
+
+    // 9. ColoredNoiseFilter & ColoredNoiseGenerator zero-allocation hot path
+    let cn_opts = ColoredNoiseOptions::new(1.0, 1.0, 1.0e5, 1.0e6);
+    let mut cn_filter = ColoredNoiseFilter::<f64>::new(&cn_opts).unwrap();
+    let mut cn_gen = ColoredNoiseGenerator::<f64>::new(&cn_opts, 1.0, 0xC010_0001).unwrap();
+    let mut cn_buf = vec![0.0_f64; 1024];
+
+    assert_zero_allocs("ColoredNoiseFilter & ColoredNoiseGenerator", || {
+        cn_gen.fill(&mut cn_buf);
+        cn_filter.process_in_place(&mut cn_buf);
     });
 }

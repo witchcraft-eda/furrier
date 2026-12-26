@@ -9,6 +9,7 @@ use alloc::string::String;
 
 pub mod apft;
 pub mod cepstrum;
+pub mod colored_noise;
 pub mod conv;
 pub mod filter;
 pub mod hankel;
@@ -17,7 +18,10 @@ pub mod metrics;
 pub mod multitaper;
 pub mod phase;
 pub mod psd;
+pub mod rf_metrics;
+pub mod serdes;
 pub mod sht;
+pub mod snp_causal;
 pub mod stft;
 pub mod streaming;
 pub mod subspace;
@@ -32,6 +36,10 @@ pub use apft::{
 pub use cepstrum::{
     complex_cepstrum, fractional_delay, minimum_phase_from_magnitude, real_cepstrum, resample_fft,
     resample_fft_complex,
+};
+pub use colored_noise::{
+    ColoredNoiseFilter, ColoredNoiseGenerator, ColoredNoiseOptions, NoiseTableShaper,
+    eval_log_log_table, synthesize_noise_table_fir,
 };
 pub use conv::{
     ConvolveMode, FftConvolver, autocorrelate_fft, autocorrelate_fft_complex, convolve_fft,
@@ -63,6 +71,16 @@ pub use psd::{
     TransferFunctionReport, WelchOptions, WelchPlan, coherence, csd, log_band_slope_db_per_decade,
     periodogram, periodogram_complex, tfestimate, welch, welch_complex,
 };
+pub use rf_metrics::{
+    AcprOptions, AcprReport, AmAmPmOptions, AmAmPmPoint, AmAmPmReport, CcdfPoint,
+    ChannelFilterMask, EvmOptions, EvmReport, PaprReport, acpr, acpr_real, am_am_am_pm, evm,
+    papr_ccdf, papr_ccdf_real,
+};
+pub use serdes::{
+    BathtubPoint, EyeMask, EyeMaskMargin, JitterDecomposition, SerdesEyeAccumulator,
+    SerdesEyeOptions, SerdesEyeReport, analyze_serdes_eye, ber_from_q_factor, erfc_exact,
+    fit_dual_dirac_q_scale, q_factor_from_ber,
+};
 
 #[doc(hidden)]
 pub mod __internal {
@@ -73,6 +91,10 @@ pub mod __internal {
 }
 
 pub use sht::{ShtGrid, ShtPlan, spherical_harmonic};
+pub use snp_causal::{
+    CausalImpulseOptions, CausalImpulseReport, MinimumExcessPhaseReport, extract_causal_impulse,
+    separate_minimum_and_excess_phase,
+};
 pub use stft::{StftOptions, StftPlan, StftReport};
 pub use streaming::{PartitionedConvolver, StreamingIstft, StreamingStft, StreamingWelch};
 pub use subspace::{
