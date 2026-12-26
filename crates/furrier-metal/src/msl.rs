@@ -16,6 +16,7 @@ const SHADER_TRANSPOSE: &str = include_str!("../shaders/transpose.metal");
 const SHADER_DCT_CONV: &str = include_str!("../shaders/dct_conv.metal");
 const SHADER_SPECTRAL: &str = include_str!("../shaders/spectral.metal");
 const SHADER_TORUS: &str = include_str!("../shaders/torus.metal");
+const SHADER_NUFFT: &str = include_str!("../shaders/nufft.metal");
 
 /// Parameters for single-pass threadgroup-SRAM radix-2 FP32 FFT (`N <= 1024`).
 #[repr(C)]
@@ -254,6 +255,39 @@ pub(crate) struct TorusParams {
 // SAFETY: `#[repr(C)]` struct of `u32` and `f32` fields with no padding bytes.
 unsafe impl MetalPod for TorusParams {}
 
+/// Parameters for race-free bin-sorted 1D/2D/3D GPU NUFFT spreading, deconvolution, and
+/// interpolation kernels (FP32 or ~48-bit double-single).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NufftParams {
+    pub n0: u32,
+    pub n1: u32,
+    pub n2: u32,
+    pub nf0: u32,
+    pub nf1: u32,
+    pub nf2: u32,
+    pub nb0: u32,
+    pub nb1: u32,
+    pub nb2: u32,
+    pub bin_size0: u32,
+    pub bin_size1: u32,
+    pub bin_size2: u32,
+    pub num_points: u32,
+    pub kernel_width: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub beta_hi: f32,
+    pub beta_lo: f32,
+    pub half_w_hi: f32,
+    pub half_w_lo: f32,
+    pub inv_half_w_hi: f32,
+    pub inv_half_w_lo: f32,
+    pub _pad2: u32,
+    pub _pad3: u32,
+}
+// SAFETY: `#[repr(C)]` struct of `u32` and `f32` fields with no padding bytes.
+unsafe impl MetalPod for NufftParams {}
+
 /// `OnceLock`-cached compiled Metal compute pipelines for `furrier-metal`.
 pub(crate) struct MetalFftKernels {
     pub fft_tg_radix2_f32: Arc<MetalPipeline>,
@@ -299,6 +333,18 @@ pub(crate) struct MetalFftKernels {
     pub zero_complex_f32: Arc<MetalPipeline>,
     pub torus_scatter_f32: Arc<MetalPipeline>,
     pub torus_gather_f32: Arc<MetalPipeline>,
+    pub nufft_spread_1d_f32: Arc<MetalPipeline>,
+    pub nufft_deconv_extract_1d_f32: Arc<MetalPipeline>,
+    pub nufft_deconv_pad_1d_f32: Arc<MetalPipeline>,
+    pub nufft_interp_1d_f32: Arc<MetalPipeline>,
+    pub nufft_spread_2d_f32: Arc<MetalPipeline>,
+    pub nufft_deconv_extract_2d_f32: Arc<MetalPipeline>,
+    pub nufft_deconv_pad_2d_f32: Arc<MetalPipeline>,
+    pub nufft_interp_2d_f32: Arc<MetalPipeline>,
+    pub nufft_spread_3d_f32: Arc<MetalPipeline>,
+    pub nufft_deconv_extract_3d_f32: Arc<MetalPipeline>,
+    pub nufft_deconv_pad_3d_f32: Arc<MetalPipeline>,
+    pub nufft_interp_3d_f32: Arc<MetalPipeline>,
 
     pub fft_tg_radix2_ds: Arc<MetalPipeline>,
     pub fft_tg_high_radix_ds: Arc<MetalPipeline>,
@@ -343,6 +389,18 @@ pub(crate) struct MetalFftKernels {
     pub zero_complex_ds: Arc<MetalPipeline>,
     pub torus_scatter_ds: Arc<MetalPipeline>,
     pub torus_gather_ds: Arc<MetalPipeline>,
+    pub nufft_spread_1d_ds: Arc<MetalPipeline>,
+    pub nufft_deconv_extract_1d_ds: Arc<MetalPipeline>,
+    pub nufft_deconv_pad_1d_ds: Arc<MetalPipeline>,
+    pub nufft_interp_1d_ds: Arc<MetalPipeline>,
+    pub nufft_spread_2d_ds: Arc<MetalPipeline>,
+    pub nufft_deconv_extract_2d_ds: Arc<MetalPipeline>,
+    pub nufft_deconv_pad_2d_ds: Arc<MetalPipeline>,
+    pub nufft_interp_2d_ds: Arc<MetalPipeline>,
+    pub nufft_spread_3d_ds: Arc<MetalPipeline>,
+    pub nufft_deconv_extract_3d_ds: Arc<MetalPipeline>,
+    pub nufft_deconv_pad_3d_ds: Arc<MetalPipeline>,
+    pub nufft_interp_3d_ds: Arc<MetalPipeline>,
 }
 
 impl MetalFftKernels {
@@ -371,7 +429,8 @@ impl MetalFftKernels {
             + SHADER_TRANSPOSE.len()
             + SHADER_DCT_CONV.len()
             + SHADER_SPECTRAL.len()
-            + SHADER_TORUS.len();
+            + SHADER_TORUS.len()
+            + SHADER_NUFFT.len();
 
         let mut src = String::with_capacity(total_len);
         src.push_str("#include <metal_stdlib>\n");
@@ -386,6 +445,7 @@ impl MetalFftKernels {
         src.push_str(SHADER_DCT_CONV);
         src.push_str(SHADER_SPECTRAL);
         src.push_str(SHADER_TORUS);
+        src.push_str(SHADER_NUFFT);
 
         let names = [
             "fft_tg_radix2_f32",
@@ -431,6 +491,18 @@ impl MetalFftKernels {
             "zero_complex_f32",
             "torus_scatter_f32",
             "torus_gather_f32",
+            "nufft_spread_1d_f32",
+            "nufft_deconv_extract_1d_f32",
+            "nufft_deconv_pad_1d_f32",
+            "nufft_interp_1d_f32",
+            "nufft_spread_2d_f32",
+            "nufft_deconv_extract_2d_f32",
+            "nufft_deconv_pad_2d_f32",
+            "nufft_interp_2d_f32",
+            "nufft_spread_3d_f32",
+            "nufft_deconv_extract_3d_f32",
+            "nufft_deconv_pad_3d_f32",
+            "nufft_interp_3d_f32",
             "fft_tg_radix2_ds",
             "fft_tg_high_radix_ds",
             "fft_tg_mixed_ds",
@@ -474,6 +546,18 @@ impl MetalFftKernels {
             "zero_complex_ds",
             "torus_scatter_ds",
             "torus_gather_ds",
+            "nufft_spread_1d_ds",
+            "nufft_deconv_extract_1d_ds",
+            "nufft_deconv_pad_1d_ds",
+            "nufft_interp_1d_ds",
+            "nufft_spread_2d_ds",
+            "nufft_deconv_extract_2d_ds",
+            "nufft_deconv_pad_2d_ds",
+            "nufft_interp_2d_ds",
+            "nufft_spread_3d_ds",
+            "nufft_deconv_extract_3d_ds",
+            "nufft_deconv_pad_3d_ds",
+            "nufft_interp_3d_ds",
         ];
 
         // Compile with `fast_math = false` so Knuth/Dekker double-single transforms stay exact.
@@ -526,6 +610,18 @@ impl MetalFftKernels {
             zero_complex_f32: iter.next().unwrap(),
             torus_scatter_f32: iter.next().unwrap(),
             torus_gather_f32: iter.next().unwrap(),
+            nufft_spread_1d_f32: iter.next().unwrap(),
+            nufft_deconv_extract_1d_f32: iter.next().unwrap(),
+            nufft_deconv_pad_1d_f32: iter.next().unwrap(),
+            nufft_interp_1d_f32: iter.next().unwrap(),
+            nufft_spread_2d_f32: iter.next().unwrap(),
+            nufft_deconv_extract_2d_f32: iter.next().unwrap(),
+            nufft_deconv_pad_2d_f32: iter.next().unwrap(),
+            nufft_interp_2d_f32: iter.next().unwrap(),
+            nufft_spread_3d_f32: iter.next().unwrap(),
+            nufft_deconv_extract_3d_f32: iter.next().unwrap(),
+            nufft_deconv_pad_3d_f32: iter.next().unwrap(),
+            nufft_interp_3d_f32: iter.next().unwrap(),
 
             fft_tg_radix2_ds: iter.next().unwrap(),
             fft_tg_high_radix_ds: iter.next().unwrap(),
@@ -570,6 +666,18 @@ impl MetalFftKernels {
             zero_complex_ds: iter.next().unwrap(),
             torus_scatter_ds: iter.next().unwrap(),
             torus_gather_ds: iter.next().unwrap(),
+            nufft_spread_1d_ds: iter.next().unwrap(),
+            nufft_deconv_extract_1d_ds: iter.next().unwrap(),
+            nufft_deconv_pad_1d_ds: iter.next().unwrap(),
+            nufft_interp_1d_ds: iter.next().unwrap(),
+            nufft_spread_2d_ds: iter.next().unwrap(),
+            nufft_deconv_extract_2d_ds: iter.next().unwrap(),
+            nufft_deconv_pad_2d_ds: iter.next().unwrap(),
+            nufft_interp_2d_ds: iter.next().unwrap(),
+            nufft_spread_3d_ds: iter.next().unwrap(),
+            nufft_deconv_extract_3d_ds: iter.next().unwrap(),
+            nufft_deconv_pad_3d_ds: iter.next().unwrap(),
+            nufft_interp_3d_ds: iter.next().unwrap(),
         })
     }
 }

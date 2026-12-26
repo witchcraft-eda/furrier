@@ -6,6 +6,7 @@ mod conv;
 mod dct;
 mod graph;
 mod msl;
+mod nufft;
 mod plan1d;
 mod plan2d;
 mod plan3d;
@@ -16,15 +17,20 @@ mod torus;
 mod workspace;
 
 pub use cauldrun_metal::{
-    METAL_PAGE_ALIGN, MetalContext, MetalError, SharedMetalBuffer, ds_to_f64, f64_to_ds,
-    metal_disabled_by_env,
+    METAL_PAGE_ALIGN, MetalContext, MetalDispatchReceipt, MetalError, MetalFlight,
+    SharedMetalBuffer, ds_to_f64, f64_to_ds, metal_disabled_by_env,
 };
 
 pub use conv::MetalConvolver;
 pub use dct::{MetalDctPlan, MetalDctPlan2D, MetalDstPlan, MetalDstPlan2D};
 pub use graph::{
-    GraphBuffer, GraphScratch, MetalFftGraph, TransientAllocation, TransientBuffer,
-    TransientMemoryPlan,
+    GraphBuffer, GraphScratch, MetalFftGraph, PreparedMetalGraph, TransientAllocation,
+    TransientBuffer, TransientMemoryPlan,
+};
+pub use nufft::{
+    MetalNufftPlan1D, MetalNufftPlan2D, MetalNufftPlan3D, metal_nufft1d3,
+    metal_nufft1d3_with_options, metal_nufft2d3, metal_nufft2d3_with_options, metal_nufft3d3,
+    metal_nufft3d3_with_options,
 };
 pub use plan1d::MetalFftPlan;
 pub use plan2d::{MetalFftPlan2D, MetalRfftPlan2D};

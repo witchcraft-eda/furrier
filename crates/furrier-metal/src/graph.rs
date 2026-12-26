@@ -7,10 +7,12 @@
 
 use std::fmt;
 
-use cauldrun_metal::{MetalContext, MetalError, SharedMetalBuffer};
+use cauldrun_metal::{
+    MetalContext, MetalDispatchReceipt, MetalError, MetalFlight, SharedMetalBuffer,
+};
 
 use crate::MetalFftError;
-use crate::plan1d::PassRecorder;
+use crate::plan1d::{PassRecorder, PreparedPasses};
 use crate::workspace::MetalWorkspace;
 
 /// Opaque handle to a graph-managed transient GPU buffer allocated via
@@ -216,6 +218,85 @@ impl TransientMemoryPlan {
     }
 }
 
+/// A resolved [`MetalFftGraph`] ready for synchronous execution or non-blocking asynchronous
+/// [`MetalFlight`] submission.
+///
+/// Created by [`MetalFftGraph::prepare`], [`MetalFftGraph::prepare_with_arena`], or
+/// [`MetalFftGraph::prepare_with_workspace`]. Because the prepared graph holds immutable borrows
+/// to all bound [`SharedMetalBuffer`]s and any transient arena, calling [`Self::submit_async`]
+/// returns a [`MetalFlight`] that keeps every GPU buffer borrowed until GPU completion.
+pub struct PreparedMetalGraph<'a> {
+    inner: PreparedPasses<'a>,
+}
+
+impl fmt::Debug for PreparedMetalGraph<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedMetalGraph")
+            .field("pass_count", &self.inner.len())
+            .finish()
+    }
+}
+
+impl PreparedMetalGraph<'_> {
+    /// Number of Metal compute passes prepared for dispatch.
+    #[must_use]
+    #[inline]
+    pub fn pass_count(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Returns `true` if no compute passes were recorded.
+    #[must_use]
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    /// Submit all prepared compute passes asynchronously in a single `MTLCommandBuffer`, returning
+    /// an RAII [`MetalFlight`] handle for zero-stall CPU↔GPU overlap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if Metal command-buffer submission or encoding fails.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no CPU thread concurrently reads from or writes to any bound
+    /// [`SharedMetalBuffer`] or transient arena until the returned [`MetalFlight`] completes.
+    pub unsafe fn submit_async(&self) -> Result<MetalFlight<'_>, MetalFftError> {
+        // SAFETY: Upheld by caller; `PreparedMetalGraph` holds all bound buffer references.
+        unsafe { self.inner.submit_async() }
+    }
+
+    /// Submit all prepared compute passes synchronously and wait for GPU completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if Metal command-buffer execution fails.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no CPU thread concurrently accesses any bound buffer during execution.
+    pub unsafe fn execute(&self) -> Result<(), MetalFftError> {
+        // SAFETY: Upheld by caller.
+        unsafe { self.inner.execute() }
+    }
+
+    /// Submit all prepared compute passes synchronously and return hardware GPU + wall-clock timing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if Metal command-buffer execution fails.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no CPU thread concurrently accesses any bound buffer during execution.
+    pub unsafe fn execute_timed(&self) -> Result<MetalDispatchReceipt, MetalFftError> {
+        // SAFETY: Upheld by caller.
+        unsafe { self.inner.execute_timed() }
+    }
+}
+
 /// Composable async command-graph encoder that records compute passes from any number of
 /// `furrier-metal` plans and submits them in a single `MTLCommandBuffer`.
 ///
@@ -341,6 +422,128 @@ impl<'b> MetalFftGraph<'b> {
     /// Discard all recorded compute passes and transient declarations, retaining pass storage.
     pub fn clear(&mut self) {
         self.rec.clear();
+    }
+
+    /// Prepare all recorded compute passes for synchronous or asynchronous [`MetalFlight`]
+    /// submission without a transient arena (`peak_transient_bytes() == 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if the graph uses live transient buffers (use
+    /// [`Self::prepare_with_workspace`] or [`Self::prepare_with_arena`] instead).
+    pub fn prepare<'a>(&'a self) -> Result<PreparedMetalGraph<'a>, MetalFftError>
+    where
+        'b: 'a,
+    {
+        let inner = self.rec.prepare_with_arena(self.ctx, None)?;
+        Ok(PreparedMetalGraph { inner })
+    }
+
+    /// Prepare all recorded compute passes for synchronous or asynchronous [`MetalFlight`]
+    /// submission, backing live transient buffers with a pooled arena inside `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if arena allocation fails, or [`MetalFftError::Fft`] if
+    /// a transient buffer offset overflows `usize`.
+    pub fn prepare_with_workspace<'a>(
+        &'a self,
+        workspace: &'a mut MetalWorkspace,
+    ) -> Result<PreparedMetalGraph<'a>, MetalFftError>
+    where
+        'b: 'a,
+    {
+        let peak = self.peak_transient_bytes();
+        let arena = if peak > 0 {
+            Some(&*workspace.ensure_scratch(peak)?)
+        } else {
+            None
+        };
+
+        let inner = self.rec.prepare_with_arena(self.ctx, arena)?;
+        Ok(PreparedMetalGraph { inner })
+    }
+
+    /// Prepare all recorded compute passes for synchronous or asynchronous [`MetalFlight`]
+    /// submission, backing live transient buffers with caller-provided `arena`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if `arena` is smaller than [`Self::peak_transient_bytes`],
+    /// or [`MetalFftError::Fft`] if a transient buffer offset overflows `usize`.
+    pub fn prepare_with_arena<'a>(
+        &'a self,
+        arena: &'a SharedMetalBuffer,
+    ) -> Result<PreparedMetalGraph<'a>, MetalFftError>
+    where
+        'b: 'a,
+    {
+        let inner = self.rec.prepare_with_arena(self.ctx, Some(arena))?;
+        Ok(PreparedMetalGraph { inner })
+    }
+
+    /// Submit all recorded compute passes in a single `MTLCommandBuffer` and wait for completion,
+    /// returning hardware GPU and host wall-clock timing telemetry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if the graph uses live transient buffers or if Metal
+    /// command-buffer submission or execution fails.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no CPU thread concurrently accesses any bound buffer during execution.
+    pub unsafe fn execute_timed(&self) -> Result<MetalDispatchReceipt, MetalFftError> {
+        // SAFETY: Upheld by caller.
+        unsafe { self.rec.execute_with_arena_timed(self.ctx, None) }
+    }
+
+    /// Submit all recorded compute passes using `workspace` for transient arena backing and return
+    /// hardware GPU and host wall-clock timing telemetry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if transient arena allocation or Metal command-buffer
+    /// execution fails, or [`MetalFftError::Fft`] if a transient buffer offset overflows `usize`.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no CPU thread concurrently accesses any external bound buffer during
+    /// GPU execution.
+    pub unsafe fn execute_with_workspace_timed(
+        &self,
+        workspace: &mut MetalWorkspace,
+    ) -> Result<MetalDispatchReceipt, MetalFftError> {
+        let peak = self.peak_transient_bytes();
+        let arena = if peak > 0 {
+            Some(&*workspace.ensure_scratch(peak)?)
+        } else {
+            None
+        };
+
+        // SAFETY: Upheld by caller.
+        unsafe { self.rec.execute_with_arena_timed(self.ctx, arena) }
+    }
+
+    /// Submit all recorded compute passes using caller-provided `arena` for transient backing and
+    /// return hardware GPU and host wall-clock timing telemetry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if `arena` is smaller than [`Self::peak_transient_bytes`]
+    /// or Metal command-buffer execution fails, or [`MetalFftError::Fft`] if a transient buffer
+    /// offset overflows `usize`.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `arena` does not alias any external bound buffer and no CPU thread
+    /// concurrently accesses `arena` or any external buffer during GPU execution.
+    pub unsafe fn execute_with_arena_timed(
+        &self,
+        arena: &SharedMetalBuffer,
+    ) -> Result<MetalDispatchReceipt, MetalFftError> {
+        // SAFETY: Upheld by caller.
+        unsafe { self.rec.execute_with_arena_timed(self.ctx, Some(arena)) }
     }
 
     /// Submit all recorded compute passes in a single `MTLCommandBuffer` and wait for completion.
@@ -522,3 +725,188 @@ impl<'b> MetalFftGraph<'b> {
         &mut self.rec
     }
 }
+
+/// Internal double-buffered 4-step pipelined `MetalFlight` streaming driver over two disjoint
+/// Unified-Memory buffer slots (`$slot0` and `$slot1`).
+///
+/// Overlaps CPU staging (`upload` + `download`) of one slot with live asynchronous GPU execution
+/// (`MetalFlight`) of the other slot with zero unsafe lifetime casts and drop-safe error handling.
+macro_rules! double_buffer_metal_stream {
+    (
+        ctx = $ctx:expr,
+        count = $count:expr,
+        slot0 = $slot0:ident,
+        slot1 = $slot1:ident,
+        upload = |$up_slot:ident, $up_idx:ident| $upload_body:block,
+        encode = |$enc_slot:ident, $enc_idx:ident, $enc_graph:ident| $encode_body:block,
+        download = |$dl_slot:ident, $dl_idx:ident| $download_body:block $(,)?
+    ) => {{
+        let __total: usize = $count;
+        let mut __base: usize = 0;
+
+        while __base < __total {
+            let __i0 = __base;
+
+            {
+                let $up_slot = &mut $slot0;
+                let $up_idx = __i0;
+                $upload_body
+            }
+
+            let mut __g0 = crate::graph::MetalFftGraph::with_context($ctx);
+            {
+                let $enc_slot = &$slot0;
+                let $enc_idx = __i0;
+                let $enc_graph = &mut __g0;
+                $encode_body
+            }
+            let __p0 = __g0.prepare()?;
+            // SAFETY: `$slot0` is exclusively owned by this stream and remains borrowed by `__f0`.
+            let __f0 = unsafe { __p0.submit_async()? };
+
+            if __base + 1 >= __total {
+                __f0.wait()?;
+                drop(__p0);
+                drop(__g0);
+
+                {
+                    let $dl_slot = &mut $slot0;
+                    let $dl_idx = __i0;
+                    $download_body
+                }
+
+                break;
+            }
+
+            // Overlap CPU upload of chunk `i1` into `$slot1` with GPU execution of `__f0`.
+            let __i1 = __base + 1;
+            {
+                let $up_slot = &mut $slot1;
+                let $up_idx = __i1;
+                $upload_body
+            }
+
+            let mut __g1 = crate::graph::MetalFftGraph::with_context($ctx);
+            {
+                let $enc_slot = &$slot1;
+                let $enc_idx = __i1;
+                let $enc_graph = &mut __g1;
+                $encode_body
+            }
+            let __p1 = __g1.prepare()?;
+            // SAFETY: `$slot1` is disjoint from `$slot0` and remains borrowed by `__f1`.
+            let __f1 = unsafe { __p1.submit_async()? };
+
+            // Wait for chunk `i0`, then overlap CPU download of `i0` with GPU execution of `__f1`.
+            __f0.wait()?;
+            drop(__p0);
+            drop(__g0);
+
+            {
+                let $dl_slot = &mut $slot0;
+                let $dl_idx = __i0;
+                $download_body
+            }
+
+            if __base + 2 >= __total {
+                __f1.wait()?;
+                drop(__p1);
+                drop(__g1);
+
+                {
+                    let $dl_slot = &mut $slot1;
+                    let $dl_idx = __i1;
+                    $download_body
+                }
+
+                break;
+            }
+
+            // Reuse `$slot0` for chunk `i2` while `__f1` executes on GPU.
+            let __i2 = __base + 2;
+            {
+                let $up_slot = &mut $slot0;
+                let $up_idx = __i2;
+                $upload_body
+            }
+
+            let mut __g2 = crate::graph::MetalFftGraph::with_context($ctx);
+            {
+                let $enc_slot = &$slot0;
+                let $enc_idx = __i2;
+                let $enc_graph = &mut __g2;
+                $encode_body
+            }
+            let __p2 = __g2.prepare()?;
+            // SAFETY: `$slot0` is free after `__f0.wait()` and remains borrowed by `__f2`.
+            let __f2 = unsafe { __p2.submit_async()? };
+
+            __f1.wait()?;
+            drop(__p1);
+            drop(__g1);
+
+            {
+                let $dl_slot = &mut $slot1;
+                let $dl_idx = __i1;
+                $download_body
+            }
+
+            if __base + 3 >= __total {
+                __f2.wait()?;
+                drop(__p2);
+                drop(__g2);
+
+                {
+                    let $dl_slot = &mut $slot0;
+                    let $dl_idx = __i2;
+                    $download_body
+                }
+
+                break;
+            }
+
+            // Reuse `$slot1` for chunk `i3` while `__f2` executes on GPU.
+            let __i3 = __base + 3;
+            {
+                let $up_slot = &mut $slot1;
+                let $up_idx = __i3;
+                $upload_body
+            }
+
+            let mut __g3 = crate::graph::MetalFftGraph::with_context($ctx);
+            {
+                let $enc_slot = &$slot1;
+                let $enc_idx = __i3;
+                let $enc_graph = &mut __g3;
+                $encode_body
+            }
+            let __p3 = __g3.prepare()?;
+            // SAFETY: `$slot1` is free after `__f1.wait()` and remains borrowed by `__f3`.
+            let __f3 = unsafe { __p3.submit_async()? };
+
+            __f2.wait()?;
+            drop(__p2);
+            drop(__g2);
+
+            {
+                let $dl_slot = &mut $slot0;
+                let $dl_idx = __i2;
+                $download_body
+            }
+
+            __f3.wait()?;
+            drop(__p3);
+            drop(__g3);
+
+            {
+                let $dl_slot = &mut $slot1;
+                let $dl_idx = __i3;
+                $download_body
+            }
+
+            __base += 4;
+        }
+    }};
+}
+
+pub(crate) use double_buffer_metal_stream;

@@ -16,7 +16,7 @@ use cauldrun_metal::{MetalContext, MetalError, SharedMetalBuffer};
 use furrier_core::{FftError, next_fast_len};
 
 use crate::MetalFftError;
-use crate::graph::{GraphBuffer, GraphScratch, MetalFftGraph};
+use crate::graph::{GraphBuffer, GraphScratch, MetalFftGraph, double_buffer_metal_stream};
 use crate::msl::{MetalFftKernels, TorusParams};
 use crate::plan1d::{
     ParamBox, PassBufferBinding, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up, to_u32,
@@ -187,6 +187,18 @@ impl<S: MetalScalar> TorusRfftBackend<S> {
             ),
         }
     }
+}
+
+struct TorusIfftSlot {
+    spec_buf: SharedMetalBuffer,
+    real_buf: SharedMetalBuffer,
+    scratch_buf: SharedMetalBuffer,
+}
+
+struct TorusFftSlot {
+    real_buf: SharedMetalBuffer,
+    spec_buf: SharedMetalBuffer,
+    scratch_buf: SharedMetalBuffer,
 }
 
 struct TorusCore<S: MetalScalar> {
@@ -578,6 +590,168 @@ impl<S: MetalScalar> TorusCore<S> {
         S::upload_real(samples, real_buf);
         self.fft_real_shared(real_buf, spec_buf, scratch, batch)?;
         S::download_complex(spec_buf, spec_out);
+
+        Ok(())
+    }
+
+    fn ifft_real_stream_into(
+        &self,
+        specs: &[&[Complex<S>]],
+        outputs: &mut [&mut [S]],
+    ) -> Result<(), MetalFftError> {
+        if specs.len() != outputs.len() {
+            return Err(FftError::LengthMismatch {
+                expected: specs.len(),
+                actual: outputs.len(),
+            }
+            .into());
+        }
+
+        if specs.is_empty() {
+            return Ok(());
+        }
+
+        for (&spec, out) in specs.iter().zip(outputs.iter()) {
+            if spec.len() != self.num_tones {
+                return Err(FftError::LengthMismatch {
+                    expected: self.num_tones,
+                    actual: spec.len(),
+                }
+                .into());
+            }
+
+            if out.len() != self.s_total {
+                return Err(FftError::LengthMismatch {
+                    expected: self.s_total,
+                    actual: out.len(),
+                }
+                .into());
+            }
+        }
+
+        let spec_bytes = self
+            .num_tones
+            .checked_mul(S::COMPLEX_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let real_bytes = self
+            .s_total
+            .checked_mul(S::REAL_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let scratch_bytes = self.checked_scratch_bytes(1)?;
+
+        let mut slot0 = TorusIfftSlot {
+            spec_buf: self.ctx.alloc_shared_bytes(spec_bytes.max(1))?,
+            real_buf: self.ctx.alloc_shared_bytes(real_bytes.max(1))?,
+            scratch_buf: self.ctx.alloc_shared_bytes(scratch_bytes.max(1))?,
+        };
+        let mut slot1 = TorusIfftSlot {
+            spec_buf: self.ctx.alloc_shared_bytes(spec_bytes.max(1))?,
+            real_buf: self.ctx.alloc_shared_bytes(real_bytes.max(1))?,
+            scratch_buf: self.ctx.alloc_shared_bytes(scratch_bytes.max(1))?,
+        };
+
+        double_buffer_metal_stream! {
+            ctx = self.ctx,
+            count = specs.len(),
+            slot0 = slot0,
+            slot1 = slot1,
+            upload = |slot, idx| {
+                S::upload_complex(specs[idx], &mut slot.spec_buf);
+            },
+            encode = |slot, _idx, graph| {
+                self.encode_ifft_shared(
+                    GraphBuffer::External(&slot.spec_buf),
+                    GraphBuffer::External(&slot.real_buf),
+                    GraphScratch::Buffer(GraphBuffer::External(&slot.scratch_buf)),
+                    1,
+                    graph,
+                )?;
+            },
+            download = |slot, idx| {
+                S::download_real(&slot.real_buf, outputs[idx]);
+            },
+        };
+
+        Ok(())
+    }
+
+    fn fft_real_stream_into(
+        &self,
+        samples: &[&[S]],
+        outputs: &mut [&mut [Complex<S>]],
+    ) -> Result<(), MetalFftError> {
+        if samples.len() != outputs.len() {
+            return Err(FftError::LengthMismatch {
+                expected: samples.len(),
+                actual: outputs.len(),
+            }
+            .into());
+        }
+
+        if samples.is_empty() {
+            return Ok(());
+        }
+
+        for (&samp, out) in samples.iter().zip(outputs.iter()) {
+            if samp.len() != self.s_total {
+                return Err(FftError::LengthMismatch {
+                    expected: self.s_total,
+                    actual: samp.len(),
+                }
+                .into());
+            }
+
+            if out.len() != self.num_tones {
+                return Err(FftError::LengthMismatch {
+                    expected: self.num_tones,
+                    actual: out.len(),
+                }
+                .into());
+            }
+        }
+
+        let real_bytes = self
+            .s_total
+            .checked_mul(S::REAL_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let spec_bytes = self
+            .num_tones
+            .checked_mul(S::COMPLEX_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let scratch_bytes = self.checked_scratch_bytes(1)?;
+
+        let mut slot0 = TorusFftSlot {
+            real_buf: self.ctx.alloc_shared_bytes(real_bytes.max(1))?,
+            spec_buf: self.ctx.alloc_shared_bytes(spec_bytes.max(1))?,
+            scratch_buf: self.ctx.alloc_shared_bytes(scratch_bytes.max(1))?,
+        };
+        let mut slot1 = TorusFftSlot {
+            real_buf: self.ctx.alloc_shared_bytes(real_bytes.max(1))?,
+            spec_buf: self.ctx.alloc_shared_bytes(spec_bytes.max(1))?,
+            scratch_buf: self.ctx.alloc_shared_bytes(scratch_bytes.max(1))?,
+        };
+
+        double_buffer_metal_stream! {
+            ctx = self.ctx,
+            count = samples.len(),
+            slot0 = slot0,
+            slot1 = slot1,
+            upload = |slot, idx| {
+                S::upload_real(samples[idx], &mut slot.real_buf);
+            },
+            encode = |slot, _idx, graph| {
+                self.encode_fft_shared(
+                    GraphBuffer::External(&slot.real_buf),
+                    GraphBuffer::External(&slot.spec_buf),
+                    GraphScratch::Buffer(GraphBuffer::External(&slot.scratch_buf)),
+                    1,
+                    graph,
+                )?;
+            },
+            download = |slot, idx| {
+                S::download_complex(&slot.spec_buf, outputs[idx]);
+            },
+        };
 
         Ok(())
     }
@@ -1121,6 +1295,62 @@ impl<S: MetalScalar> MetalTorusPlan<S> {
         let mut out = vec![Complex::new(S::ZERO, S::ZERO); self.num_tones()];
         self.fft_real_batch(samples, &mut out)?;
         Ok(out)
+    }
+
+    /// Stream multiple real torus syntheses into caller-owned slices with double-buffered
+    /// asynchronous [`cauldrun_metal::MetalFlight`] CPU↔GPU overlap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if slice counts or lengths mismatch, or
+    /// [`MetalFftError::Metal`] if GPU allocation or asynchronous execution fails.
+    pub fn ifft_real_stream_into(
+        &self,
+        specs: &[&[Complex<S>]],
+        outputs: &mut [&mut [S]],
+    ) -> Result<(), MetalFftError> {
+        self.core.ifft_real_stream_into(specs, outputs)
+    }
+
+    /// Stream multiple real torus syntheses with double-buffered asynchronous
+    /// [`cauldrun_metal::MetalFlight`] CPU↔GPU overlap.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::ifft_real_stream_into`].
+    pub fn ifft_real_stream(&self, specs: &[&[Complex<S>]]) -> Result<Vec<Vec<S>>, MetalFftError> {
+        let mut outs = vec![vec![S::ZERO; self.num_samples()]; specs.len()];
+        let mut slices: Vec<&mut [S]> = outs.iter_mut().map(Vec::as_mut_slice).collect();
+        self.ifft_real_stream_into(specs, &mut slices)?;
+        Ok(outs)
+    }
+
+    /// Stream multiple real torus analyses into caller-owned slices with double-buffered
+    /// asynchronous [`cauldrun_metal::MetalFlight`] CPU↔GPU overlap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if slice counts or lengths mismatch, or
+    /// [`MetalFftError::Metal`] if GPU allocation or asynchronous execution fails.
+    pub fn fft_real_stream_into(
+        &self,
+        samples: &[&[S]],
+        outputs: &mut [&mut [Complex<S>]],
+    ) -> Result<(), MetalFftError> {
+        self.core.fft_real_stream_into(samples, outputs)
+    }
+
+    /// Stream multiple real torus analyses with double-buffered asynchronous
+    /// [`cauldrun_metal::MetalFlight`] CPU↔GPU overlap.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::fft_real_stream_into`].
+    pub fn fft_real_stream(&self, samples: &[&[S]]) -> Result<Vec<Vec<Complex<S>>>, MetalFftError> {
+        let mut outs = vec![vec![Complex::new(S::ZERO, S::ZERO); self.num_tones()]; samples.len()];
+        let mut slices: Vec<&mut [Complex<S>]> = outs.iter_mut().map(Vec::as_mut_slice).collect();
+        self.fft_real_stream_into(samples, &mut slices)?;
+        Ok(outs)
     }
 }
 
@@ -1681,5 +1911,61 @@ impl<S: MetalScalar> MetalTorusPlanNd<S> {
         let mut out = vec![Complex::new(S::ZERO, S::ZERO); self.num_tones()];
         self.fft_real_batch(samples, &mut out)?;
         Ok(out)
+    }
+
+    /// Stream multiple real N-D torus syntheses into caller-owned slices with double-buffered
+    /// asynchronous [`cauldrun_metal::MetalFlight`] CPU↔GPU overlap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if slice counts or lengths mismatch, or
+    /// [`MetalFftError::Metal`] if GPU allocation or asynchronous execution fails.
+    pub fn ifft_real_stream_into(
+        &self,
+        specs: &[&[Complex<S>]],
+        outputs: &mut [&mut [S]],
+    ) -> Result<(), MetalFftError> {
+        self.core.ifft_real_stream_into(specs, outputs)
+    }
+
+    /// Stream multiple real N-D torus syntheses with double-buffered asynchronous
+    /// [`cauldrun_metal::MetalFlight`] CPU↔GPU overlap.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::ifft_real_stream_into`].
+    pub fn ifft_real_stream(&self, specs: &[&[Complex<S>]]) -> Result<Vec<Vec<S>>, MetalFftError> {
+        let mut outs = vec![vec![S::ZERO; self.num_samples()]; specs.len()];
+        let mut slices: Vec<&mut [S]> = outs.iter_mut().map(Vec::as_mut_slice).collect();
+        self.ifft_real_stream_into(specs, &mut slices)?;
+        Ok(outs)
+    }
+
+    /// Stream multiple real N-D torus analyses into caller-owned slices with double-buffered
+    /// asynchronous [`cauldrun_metal::MetalFlight`] CPU↔GPU overlap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if slice counts or lengths mismatch, or
+    /// [`MetalFftError::Metal`] if GPU allocation or asynchronous execution fails.
+    pub fn fft_real_stream_into(
+        &self,
+        samples: &[&[S]],
+        outputs: &mut [&mut [Complex<S>]],
+    ) -> Result<(), MetalFftError> {
+        self.core.fft_real_stream_into(samples, outputs)
+    }
+
+    /// Stream multiple real N-D torus analyses with double-buffered asynchronous
+    /// [`cauldrun_metal::MetalFlight`] CPU↔GPU overlap.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::fft_real_stream_into`].
+    pub fn fft_real_stream(&self, samples: &[&[S]]) -> Result<Vec<Vec<Complex<S>>>, MetalFftError> {
+        let mut outs = vec![vec![Complex::new(S::ZERO, S::ZERO); self.num_tones()]; samples.len()];
+        let mut slices: Vec<&mut [Complex<S>]> = outs.iter_mut().map(Vec::as_mut_slice).collect();
+        self.fft_real_stream_into(samples, &mut slices)?;
+        Ok(outs)
     }
 }

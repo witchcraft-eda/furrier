@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use broomstick_complex::{Complex, Complex64};
 use broomstick_core::Float;
 use cauldrun_metal::{
-    MetalBufferBinding, MetalBytesBinding, MetalContext, MetalDispatchSpec, MetalError,
-    MetalPipeline, MtlSize, SharedMetalBuffer,
+    MetalBufferBinding, MetalBytesBinding, MetalContext, MetalDispatchReceipt, MetalDispatchSpec,
+    MetalError, MetalFlight, MetalPipeline, MtlSize, SharedMetalBuffer,
 };
 use furrier_core::{Direction, FftError, Normalization, next_fast_len};
 
@@ -23,9 +23,9 @@ use crate::graph::{
 };
 use crate::msl::{
     BluesteinParams, CmulBroadcastParams, DctParams, FourStepTwiddleParams,
-    MAX_TG_HIGH_RADIX_STAGES, MAX_TG_MIXED_STAGES, MetalFftKernels, RfftParams, ScaleCopyParams,
-    StftFrameParams, StockhamParams, TgHighRadixParams, TgMixedParams, TgRadix2DsParams,
-    TgRadix2Params, TorusParams, TransposeParams, WelchAccumParams,
+    MAX_TG_HIGH_RADIX_STAGES, MAX_TG_MIXED_STAGES, MetalFftKernels, NufftParams, RfftParams,
+    ScaleCopyParams, StftFrameParams, StockhamParams, TgHighRadixParams, TgMixedParams,
+    TgRadix2DsParams, TgRadix2Params, TorusParams, TransposeParams, WelchAccumParams,
 };
 use crate::scalar::{MetalKernelsExt, MetalScalar};
 use crate::workspace::MetalWorkspace;
@@ -59,6 +59,7 @@ pub(crate) enum ParamBox {
     StftFrame(StftFrameParams),
     WelchAccum(WelchAccumParams),
     Torus(TorusParams),
+    Nufft(NufftParams),
 }
 
 /// Buffer binding recorded in a [`PassRecorder`] (resolved against an aliased arena on execute).
@@ -89,18 +90,18 @@ impl<'b> PassBufferBinding<'b> {
     }
 }
 
-/// Inline stack-stored buffer bindings (up to 4 per dispatch) eliminating per-pass `Vec` allocations.
+/// Inline stack-stored buffer bindings (up to 8 per dispatch) eliminating per-pass `Vec` allocations.
 pub(crate) struct InlineBindings<'b> {
-    items: [MaybeUninit<PassBufferBinding<'b>>; 4],
+    items: [MaybeUninit<PassBufferBinding<'b>>; 8],
     len: usize,
 }
 
 impl<'b> InlineBindings<'b> {
     #[inline]
     pub fn from_slice(slice: &[PassBufferBinding<'b>]) -> Self {
-        assert!(slice.len() <= 4);
+        assert!(slice.len() <= 8);
 
-        let mut items = [const { MaybeUninit::uninit() }; 4];
+        let mut items = [const { MaybeUninit::uninit() }; 8];
         for (dst, &src) in items.iter_mut().zip(slice.iter()) {
             dst.write(src);
         }
@@ -357,41 +358,126 @@ impl<'b> PassRecorder<'b> {
             threadgroup,
         });
     }
+}
 
-    /// Execute all recorded passes in one Metal command buffer (for zero-transient recorders).
-    ///
-    /// # Safety
-    ///
-    /// Caller must ensure every recorded pass binds valid in-bounds buffers and that
-    /// no live CPU slices alias GPU-written buffers during execution.
-    pub unsafe fn execute(&self, ctx: &MetalContext) -> Result<(), MetalError> {
-        // SAFETY: Upheld by caller.
-        match unsafe { self.execute_with_arena(ctx, None) } {
-            Ok(()) => Ok(()),
-            Err(MetalFftError::Metal(e)) => Err(e),
-            Err(other) => Err(MetalError::InvalidArgument {
-                message: other.to_string(),
-            }),
-        }
+struct PreparedPassMeta<'a> {
+    pipeline: &'static MetalPipeline,
+    buf_start: usize,
+    buf_end: usize,
+    tg_mem: &'a [(usize, usize)],
+    dispatch_by_tg: bool,
+    grid: MtlSize,
+    threadgroup: MtlSize,
+}
+
+/// Resolved pass descriptors borrowing both external buffers and any transient arena for `'a`,
+/// ready for synchronous execution or asynchronous [`MetalFlight`] submission with zero unsafe
+/// lifetime casts.
+pub(crate) struct PreparedPasses<'a> {
+    ctx: &'static MetalContext,
+    resolved_buffers: Vec<MetalBufferBinding<'a>>,
+    bytes_list: Vec<[MetalBytesBinding<'a>; 1]>,
+    passes: Vec<PreparedPassMeta<'a>>,
+}
+
+impl<'a> PreparedPasses<'a> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.passes.len()
     }
 
-    /// Execute all recorded passes in one Metal command buffer, resolving any live transient
-    /// buffer bindings against `arena`.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.passes.is_empty()
+    }
+
+    fn build_specs(&self) -> Vec<MetalDispatchSpec<'_>> {
+        self.passes
+            .iter()
+            .zip(self.bytes_list.iter())
+            .map(|(pass, bytes)| MetalDispatchSpec {
+                pipeline: pass.pipeline,
+                buffers: &self.resolved_buffers[pass.buf_start..pass.buf_end],
+                bytes,
+                threadgroup_mem: pass.tg_mem,
+                dispatch_by_threadgroups: pass.dispatch_by_tg,
+                grid: pass.grid,
+                threadgroup: pass.threadgroup,
+                memory_barrier: false,
+            })
+            .collect()
+    }
+
+    /// Submit all prepared passes asynchronously, returning a [`MetalFlight`] tied to `&self`.
     ///
     /// # Safety
     ///
-    /// Caller must ensure `arena` does not alias any external [`SharedMetalBuffer`] bound into
-    /// this recorder, and no live CPU slices alias GPU-written buffers during execution.
-    pub unsafe fn execute_with_arena<'a>(
+    /// Caller must ensure no CPU thread concurrently reads or writes any buffer bound into these
+    /// passes while the returned [`MetalFlight`] is active.
+    pub unsafe fn submit_async(&self) -> Result<MetalFlight<'_>, MetalFftError> {
+        let specs = self.build_specs();
+
+        // SAFETY: Upheld by caller; all buffer bindings and inline bytes borrow `self`.
+        let flight = unsafe { self.ctx.dispatch_batch_async(&specs)? };
+
+        Ok(flight)
+    }
+
+    /// Execute all prepared passes synchronously in a single `MTLCommandBuffer`.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no CPU thread concurrently accesses any bound buffer during execution.
+    pub unsafe fn execute(&self) -> Result<(), MetalFftError> {
+        if self.passes.is_empty() {
+            return Ok(());
+        }
+
+        let specs = self.build_specs();
+
+        // SAFETY: Upheld by caller.
+        unsafe { self.ctx.execute_batch(&specs)? };
+
+        Ok(())
+    }
+
+    /// Execute all prepared passes synchronously and return hardware GPU + wall-clock timing.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no CPU thread concurrently accesses any bound buffer during execution.
+    pub unsafe fn execute_timed(&self) -> Result<MetalDispatchReceipt, MetalFftError> {
+        if self.passes.is_empty() {
+            return Ok(MetalDispatchReceipt::default());
+        }
+
+        let specs = self.build_specs();
+
+        // SAFETY: Upheld by caller.
+        let receipt = unsafe { self.ctx.execute_batch_timed(&specs)? };
+
+        Ok(receipt)
+    }
+}
+
+impl<'b> PassRecorder<'b> {
+    /// Resolve all recorded passes and transient buffer offsets against `arena`, returning a
+    /// reusable [`PreparedPasses`] ready for synchronous or asynchronous [`MetalFlight`] dispatch.
+    pub fn prepare_with_arena<'a>(
         &'a self,
-        ctx: &MetalContext,
+        ctx: &'static MetalContext,
         arena: Option<&'a SharedMetalBuffer>,
-    ) -> Result<(), MetalFftError>
+    ) -> Result<PreparedPasses<'a>, MetalFftError>
     where
         'b: 'a,
     {
         if self.passes.is_empty() {
-            return Ok(());
+            return Ok(PreparedPasses {
+                ctx,
+                resolved_buffers: Vec::new(),
+                bytes_list: Vec::new(),
+                passes: Vec::new(),
+            });
         }
 
         let plan = self.transient_memory_plan();
@@ -400,7 +486,7 @@ impl<'b> PassRecorder<'b> {
         if plan.peak_bytes > 0 {
             let Some(arena_buf) = arena else {
                 return Err(MetalError::InvalidArgument {
-                    message: "MetalFftGraph uses transient buffers; execute via execute_with_workspace or execute_with_arena".into(),
+                    message: "MetalFftGraph uses transient buffers; prepare or execute via *_with_workspace or *_with_arena".into(),
                 }
                 .into());
             };
@@ -423,10 +509,10 @@ impl<'b> PassRecorder<'b> {
 
         let mut resolved_buffers: Vec<MetalBufferBinding<'a>> =
             Vec::with_capacity(self.passes.len() * 4);
-        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(self.passes.len());
+        let mut passes: Vec<PreparedPassMeta<'a>> = Vec::with_capacity(self.passes.len());
 
         for pass in &self.passes {
-            let start = resolved_buffers.len();
+            let buf_start = resolved_buffers.len();
 
             for &b in pass.buffers.as_slice() {
                 match b.buffer {
@@ -445,10 +531,18 @@ impl<'b> PassRecorder<'b> {
                 }
             }
 
-            ranges.push((start, resolved_buffers.len()));
+            passes.push(PreparedPassMeta {
+                pipeline: pass.pipeline,
+                buf_start,
+                buf_end: resolved_buffers.len(),
+                tg_mem: &pass.tg_mem[..pass.tg_mem_len],
+                dispatch_by_tg: pass.dispatch_by_tg,
+                grid: pass.grid,
+                threadgroup: pass.threadgroup,
+            });
         }
 
-        let bytes_list: Vec<[MetalBytesBinding<'_>; 1]> = self
+        let bytes_list: Vec<[MetalBytesBinding<'a>; 1]> = self
             .passes
             .iter()
             .map(|pass| {
@@ -470,32 +564,76 @@ impl<'b> PassRecorder<'b> {
                     ParamBox::StftFrame(p) => MetalBytesBinding::from_pod(pass.param_index, p),
                     ParamBox::WelchAccum(p) => MetalBytesBinding::from_pod(pass.param_index, p),
                     ParamBox::Torus(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+                    ParamBox::Nufft(p) => MetalBytesBinding::from_pod(pass.param_index, p),
                 };
                 [b]
             })
             .collect();
 
-        let specs: Vec<MetalDispatchSpec<'_>> = self
-            .passes
-            .iter()
-            .zip(ranges.iter())
-            .zip(bytes_list.iter())
-            .map(|((pass, &(start, end)), bytes)| MetalDispatchSpec {
-                pipeline: pass.pipeline,
-                buffers: &resolved_buffers[start..end],
-                bytes,
-                threadgroup_mem: &pass.tg_mem[..pass.tg_mem_len],
-                dispatch_by_threadgroups: pass.dispatch_by_tg,
-                grid: pass.grid,
-                threadgroup: pass.threadgroup,
-                memory_barrier: false,
-            })
-            .collect();
+        Ok(PreparedPasses {
+            ctx,
+            resolved_buffers,
+            bytes_list,
+            passes,
+        })
+    }
+
+    /// Execute all recorded passes in one Metal command buffer (for zero-transient recorders).
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure every recorded pass binds valid in-bounds buffers and that
+    /// no live CPU slices alias GPU-written buffers during execution.
+    pub unsafe fn execute(&self, ctx: &'static MetalContext) -> Result<(), MetalError> {
+        // SAFETY: Upheld by caller.
+        match unsafe { self.execute_with_arena(ctx, None) } {
+            Ok(()) => Ok(()),
+            Err(MetalFftError::Metal(e)) => Err(e),
+            Err(other) => Err(MetalError::InvalidArgument {
+                message: other.to_string(),
+            }),
+        }
+    }
+
+    /// Execute all recorded passes in one Metal command buffer, resolving any live transient
+    /// buffer bindings against `arena`.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `arena` does not alias any external [`SharedMetalBuffer`] bound into
+    /// this recorder, and no live CPU slices alias GPU-written buffers during execution.
+    pub unsafe fn execute_with_arena<'a>(
+        &'a self,
+        ctx: &'static MetalContext,
+        arena: Option<&'a SharedMetalBuffer>,
+    ) -> Result<(), MetalFftError>
+    where
+        'b: 'a,
+    {
+        let prepared = self.prepare_with_arena(ctx, arena)?;
 
         // SAFETY: Upheld by caller.
-        unsafe { ctx.execute_batch(&specs)? };
+        unsafe { prepared.execute() }
+    }
 
-        Ok(())
+    /// Execute all recorded passes in one Metal command buffer and return timing telemetry.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `arena` does not alias any external [`SharedMetalBuffer`] bound into
+    /// this recorder, and no live CPU slices alias GPU-written buffers during execution.
+    pub unsafe fn execute_with_arena_timed<'a>(
+        &'a self,
+        ctx: &'static MetalContext,
+        arena: Option<&'a SharedMetalBuffer>,
+    ) -> Result<MetalDispatchReceipt, MetalFftError>
+    where
+        'b: 'a,
+    {
+        let prepared = self.prepare_with_arena(ctx, arena)?;
+
+        // SAFETY: Upheld by caller.
+        unsafe { prepared.execute_timed() }
     }
 }
 
@@ -1908,8 +2046,10 @@ mod tests {
             PassBufferBinding::new(1, t2),
             PassBufferBinding::new(2, t2),
             PassBufferBinding::new(3, t2),
+            PassBufferBinding::new(4, t2),
+            PassBufferBinding::new(5, t2),
         ]);
-        assert_eq!(p3.as_slice().len(), 4);
+        assert_eq!(p3.as_slice().len(), 6);
         rec.record_liveness(3, p3.as_slice());
 
         let plan = rec.transient_memory_plan();

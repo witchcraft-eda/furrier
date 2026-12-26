@@ -12,7 +12,7 @@ use cauldrun_metal::{MetalContext, MetalError, MtlSize, SharedMetalBuffer};
 use furrier_core::FftError;
 
 use crate::MetalFftError;
-use crate::graph::{GraphBuffer, GraphScratch, MetalFftGraph};
+use crate::graph::{GraphBuffer, GraphScratch, MetalFftGraph, double_buffer_metal_stream};
 use crate::msl::{MetalFftKernels, StftFrameParams, WelchAccumParams};
 use crate::plan1d::{
     ParamBox, PassBufferBinding, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up, to_u32,
@@ -20,6 +20,13 @@ use crate::plan1d::{
 use crate::rfft::MetalRfftPlan;
 use crate::scalar::{MetalKernelsExt, MetalScalar};
 use crate::workspace::MetalWorkspace;
+
+/// Private double-buffered GPU staging slot for [`MetalStftPlan`] streaming.
+struct StftSlot {
+    in_buf: SharedMetalBuffer,
+    out_buf: SharedMetalBuffer,
+    scratch_buf: SharedMetalBuffer,
+}
 
 /// Apple Silicon Metal GPU batched Short-Time Fourier Transform plan (`STFT`).
 ///
@@ -514,6 +521,146 @@ impl<S: MetalScalar> MetalStftPlan<S> {
         let mut ws = MetalWorkspace::with_context(self.ctx);
         self.stft_with(signal, &mut out, &mut ws)?;
         Ok(out)
+    }
+
+    /// Execute a stream of STFT chunks into caller-owned output slices using double-buffered
+    /// asynchronous [`cauldrun_metal::MetalFlight`] overlap between CPU staging and GPU compute.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if `signals.len() != outputs.len()`, any chunk is empty or
+    /// too short to produce a frame, any output slice length does not match
+    /// `frame_count(chunk.len()) * freq_bins()`, or sizes overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if chunk dimensions exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if GPU allocation or asynchronous execution fails.
+    pub fn stft_stream_into(
+        &self,
+        signals: &[&[S]],
+        outputs: &mut [&mut [Complex<S>]],
+    ) -> Result<(), MetalFftError> {
+        if signals.len() != outputs.len() {
+            return Err(FftError::LengthMismatch {
+                expected: signals.len(),
+                actual: outputs.len(),
+            }
+            .into());
+        }
+
+        if signals.is_empty() {
+            return Ok(());
+        }
+
+        let mut max_in_bytes = 1usize;
+        let mut max_out_bytes = 1usize;
+        let mut max_scratch_bytes = 1usize;
+
+        for (&sig, out) in signals.iter().zip(outputs.iter()) {
+            if sig.is_empty() {
+                return Err(FftError::ZeroLength.into());
+            }
+
+            let num_frames = self.frame_count(sig.len());
+            if num_frames == 0 {
+                return Err(FftError::InvalidParameter {
+                    message: "STFT signal_len is too short to produce any frame".into(),
+                }
+                .into());
+            }
+
+            let expected_out = num_frames
+                .checked_mul(self.freq_bins())
+                .ok_or(FftError::SizeOverflow)?;
+            if out.len() != expected_out {
+                return Err(FftError::LengthMismatch {
+                    expected: expected_out,
+                    actual: out.len(),
+                }
+                .into());
+            }
+
+            max_in_bytes = max_in_bytes.max(
+                sig.len()
+                    .checked_mul(S::REAL_BYTES)
+                    .ok_or(FftError::SizeOverflow)?,
+            );
+            max_out_bytes = max_out_bytes.max(
+                expected_out
+                    .checked_mul(S::COMPLEX_BYTES)
+                    .ok_or(FftError::SizeOverflow)?,
+            );
+            max_scratch_bytes = max_scratch_bytes.max(self.checked_scratch_bytes(sig.len(), 1)?);
+        }
+
+        let mut slot0 = StftSlot {
+            in_buf: self.ctx.alloc_shared_bytes(max_in_bytes)?,
+            out_buf: self.ctx.alloc_shared_bytes(max_out_bytes)?,
+            scratch_buf: self.ctx.alloc_shared_bytes(max_scratch_bytes)?,
+        };
+        let mut slot1 = StftSlot {
+            in_buf: self.ctx.alloc_shared_bytes(max_in_bytes)?,
+            out_buf: self.ctx.alloc_shared_bytes(max_out_bytes)?,
+            scratch_buf: self.ctx.alloc_shared_bytes(max_scratch_bytes)?,
+        };
+
+        double_buffer_metal_stream! {
+            ctx = self.ctx,
+            count = signals.len(),
+            slot0 = slot0,
+            slot1 = slot1,
+            upload = |slot, idx| {
+                S::upload_real(signals[idx], &mut slot.in_buf);
+            },
+            encode = |slot, idx, graph| {
+                self.encode_stft_shared(
+                    &slot.in_buf,
+                    &slot.out_buf,
+                    &slot.scratch_buf,
+                    signals[idx].len(),
+                    1,
+                    graph,
+                )?;
+            },
+            download = |slot, idx| {
+                S::download_complex(&slot.out_buf, outputs[idx]);
+            },
+        };
+
+        Ok(())
+    }
+
+    /// Execute a stream of STFT chunks using double-buffered asynchronous
+    /// [`cauldrun_metal::MetalFlight`] overlap, returning one flattened `[frames * freq_bins]`
+    /// spectrum per input chunk.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::stft_stream_into`].
+    pub fn stft_stream(&self, signals: &[&[S]]) -> Result<Vec<Vec<Complex<S>>>, MetalFftError> {
+        let mut outs: Vec<Vec<Complex<S>>> = Vec::with_capacity(signals.len());
+
+        for &sig in signals {
+            if sig.is_empty() {
+                return Err(FftError::ZeroLength.into());
+            }
+
+            let num_frames = self.frame_count(sig.len());
+            if num_frames == 0 {
+                return Err(FftError::InvalidParameter {
+                    message: "STFT signal_len is too short to produce any frame".into(),
+                }
+                .into());
+            }
+
+            let expected = num_frames
+                .checked_mul(self.freq_bins())
+                .ok_or(FftError::SizeOverflow)?;
+            outs.push(vec![Complex::new(S::ZERO, S::ZERO); expected]);
+        }
+
+        let mut slices: Vec<&mut [Complex<S>]> = outs.iter_mut().map(Vec::as_mut_slice).collect();
+        self.stft_stream_into(signals, &mut slices)?;
+
+        Ok(outs)
     }
 }
 

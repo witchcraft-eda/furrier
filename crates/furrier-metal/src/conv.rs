@@ -10,7 +10,7 @@ use cauldrun_metal::{MetalContext, MetalError, SharedMetalBuffer};
 use furrier_core::{FftError, next_fast_len};
 
 use crate::MetalFftError;
-use crate::graph::{GraphBuffer, GraphScratch, MetalFftGraph};
+use crate::graph::{GraphBuffer, GraphScratch, MetalFftGraph, double_buffer_metal_stream};
 use crate::msl::{CmulBroadcastParams, MetalFftKernels};
 use crate::plan1d::{
     ParamBox, PassBufferBinding, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up, to_u32,
@@ -18,6 +18,13 @@ use crate::plan1d::{
 use crate::rfft::MetalRfftPlan;
 use crate::scalar::{MetalKernelsExt, MetalScalar};
 use crate::workspace::MetalWorkspace;
+
+/// Private double-buffered GPU staging slot for [`MetalConvolver`] streaming.
+struct ConvSlot<S: MetalScalar> {
+    io_buf: SharedMetalBuffer,
+    scratch_buf: SharedMetalBuffer,
+    staging: Vec<S>,
+}
 
 /// Reusable Apple Silicon Metal GPU batched FFT linear convolver and matched-filter correlator.
 ///
@@ -558,5 +565,142 @@ impl<S: MetalScalar> MetalConvolver<S> {
         let mut out = vec![S::ZERO; self.output_len];
         self.correlate_batch(signal, &mut out)?;
         Ok(out)
+    }
+
+    fn stream_into_with_kernel(
+        &self,
+        signals: &[&[S]],
+        outputs: &mut [&mut [S]],
+        spec_buf_kernel: &SharedMetalBuffer,
+    ) -> Result<(), MetalFftError> {
+        if signals.len() != outputs.len() {
+            return Err(FftError::LengthMismatch {
+                expected: signals.len(),
+                actual: outputs.len(),
+            }
+            .into());
+        }
+
+        if signals.is_empty() {
+            return Ok(());
+        }
+
+        for (&sig, out) in signals.iter().zip(outputs.iter()) {
+            if sig.len() != self.signal_len {
+                return Err(FftError::LengthMismatch {
+                    expected: self.signal_len,
+                    actual: sig.len(),
+                }
+                .into());
+            }
+
+            if out.len() != self.output_len {
+                return Err(FftError::LengthMismatch {
+                    expected: self.output_len,
+                    actual: out.len(),
+                }
+                .into());
+            }
+        }
+
+        let io_bytes = self
+            .nfft
+            .checked_mul(S::REAL_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let scratch_bytes = self.checked_shared_scratch_bytes(1)?;
+
+        let mut slot0 = ConvSlot {
+            io_buf: self.ctx.alloc_shared_bytes(io_bytes.max(1))?,
+            scratch_buf: self.ctx.alloc_shared_bytes(scratch_bytes.max(1))?,
+            staging: vec![S::ZERO; self.nfft],
+        };
+        let mut slot1 = ConvSlot {
+            io_buf: self.ctx.alloc_shared_bytes(io_bytes.max(1))?,
+            scratch_buf: self.ctx.alloc_shared_bytes(scratch_bytes.max(1))?,
+            staging: vec![S::ZERO; self.nfft],
+        };
+
+        double_buffer_metal_stream! {
+            ctx = self.ctx,
+            count = signals.len(),
+            slot0 = slot0,
+            slot1 = slot1,
+            upload = |slot, idx| {
+                slot.staging[..self.signal_len].copy_from_slice(signals[idx]);
+                slot.staging[self.signal_len..].fill(S::ZERO);
+                S::upload_real(&slot.staging, &mut slot.io_buf);
+            },
+            encode = |slot, _idx, graph| {
+                self.encode_shared_with_kernel(
+                    GraphBuffer::External(&slot.io_buf),
+                    GraphScratch::Buffer(GraphBuffer::External(&slot.scratch_buf)),
+                    spec_buf_kernel,
+                    1,
+                    graph,
+                )?;
+            },
+            download = |slot, idx| {
+                S::download_real(&slot.io_buf, &mut slot.staging);
+                outputs[idx].copy_from_slice(&slot.staging[..self.output_len]);
+            },
+        };
+
+        Ok(())
+    }
+
+    /// Stream multiple full linear convolutions into caller-owned output slices with double-buffered
+    /// asynchronous [`cauldrun_metal::MetalFlight`] CPU↔GPU overlap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if chunk counts or lengths mismatch, or
+    /// [`MetalFftError::Metal`] if GPU allocation or asynchronous execution fails.
+    pub fn convolve_stream_into(
+        &self,
+        signals: &[&[S]],
+        outputs: &mut [&mut [S]],
+    ) -> Result<(), MetalFftError> {
+        self.stream_into_with_kernel(signals, outputs, &self.kernel_spec)
+    }
+
+    /// Stream multiple full linear convolutions with double-buffered asynchronous
+    /// [`cauldrun_metal::MetalFlight`] CPU↔GPU overlap.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::convolve_stream_into`].
+    pub fn convolve_stream(&self, signals: &[&[S]]) -> Result<Vec<Vec<S>>, MetalFftError> {
+        let mut outs = vec![vec![S::ZERO; self.output_len]; signals.len()];
+        let mut slices: Vec<&mut [S]> = outs.iter_mut().map(Vec::as_mut_slice).collect();
+        self.convolve_stream_into(signals, &mut slices)?;
+        Ok(outs)
+    }
+
+    /// Stream multiple full linear cross-correlations into caller-owned output slices with
+    /// double-buffered asynchronous [`cauldrun_metal::MetalFlight`] CPU↔GPU overlap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] if chunk counts or lengths mismatch, or
+    /// [`MetalFftError::Metal`] if GPU allocation or asynchronous execution fails.
+    pub fn correlate_stream_into(
+        &self,
+        signals: &[&[S]],
+        outputs: &mut [&mut [S]],
+    ) -> Result<(), MetalFftError> {
+        self.stream_into_with_kernel(signals, outputs, &self.corr_spec)
+    }
+
+    /// Stream multiple full linear cross-correlations with double-buffered asynchronous
+    /// [`cauldrun_metal::MetalFlight`] CPU↔GPU overlap.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::correlate_stream_into`].
+    pub fn correlate_stream(&self, signals: &[&[S]]) -> Result<Vec<Vec<S>>, MetalFftError> {
+        let mut outs = vec![vec![S::ZERO; self.output_len]; signals.len()];
+        let mut slices: Vec<&mut [S]> = outs.iter_mut().map(Vec::as_mut_slice).collect();
+        self.correlate_stream_into(signals, &mut slices)?;
+        Ok(outs)
     }
 }

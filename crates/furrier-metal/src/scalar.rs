@@ -670,6 +670,114 @@ pub(crate) trait MetalKernelsExt: MetalScalar {
             &k.torus_gather_f32
         }
     }
+
+    #[inline]
+    fn pipe_nufft_spread_1d(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.nufft_spread_1d_ds
+        } else {
+            &k.nufft_spread_1d_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_nufft_deconv_extract_1d(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.nufft_deconv_extract_1d_ds
+        } else {
+            &k.nufft_deconv_extract_1d_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_nufft_deconv_pad_1d(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.nufft_deconv_pad_1d_ds
+        } else {
+            &k.nufft_deconv_pad_1d_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_nufft_interp_1d(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.nufft_interp_1d_ds
+        } else {
+            &k.nufft_interp_1d_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_nufft_spread_2d(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.nufft_spread_2d_ds
+        } else {
+            &k.nufft_spread_2d_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_nufft_deconv_extract_2d(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.nufft_deconv_extract_2d_ds
+        } else {
+            &k.nufft_deconv_extract_2d_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_nufft_deconv_pad_2d(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.nufft_deconv_pad_2d_ds
+        } else {
+            &k.nufft_deconv_pad_2d_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_nufft_interp_2d(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.nufft_interp_2d_ds
+        } else {
+            &k.nufft_interp_2d_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_nufft_spread_3d(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.nufft_spread_3d_ds
+        } else {
+            &k.nufft_spread_3d_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_nufft_deconv_extract_3d(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.nufft_deconv_extract_3d_ds
+        } else {
+            &k.nufft_deconv_extract_3d_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_nufft_deconv_pad_3d(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.nufft_deconv_pad_3d_ds
+        } else {
+            &k.nufft_deconv_pad_3d_f32
+        }
+    }
+
+    #[inline]
+    fn pipe_nufft_interp_3d(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        if Self::IS_DS {
+            &k.nufft_interp_3d_ds
+        } else {
+            &k.nufft_interp_3d_f32
+        }
+    }
 }
 
 impl<S: MetalScalar> MetalKernelsExt for S {}

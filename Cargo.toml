@@ -16,8 +16,8 @@ broomstick-core = { path = "../broomstick/crates/broomstick-core", version = "0.
 broomstick-complex = { path = "../broomstick/crates/broomstick-complex", version = "0.2.0" }
 broomstick-sum = { path = "../broomstick/crates/broomstick-sum", version = "0.2.0", default-features = false }
 broomstick-views = { path = "../broomstick/crates/broomstick-views", version = "0.2.0" }
-cauldrun-scheduler = { path = "../cauldrun/crates/cauldrun-scheduler", version = "0.1.0" }
-cauldrun-metal = { path = "../cauldrun/crates/cauldrun-metal", version = "0.1.0" }
+cauldrun-scheduler = { path = "../cauldrun/crates/cauldrun-scheduler", version = "0.2.0" }
+cauldrun-metal = { path = "../cauldrun/crates/cauldrun-metal", version = "0.2.0" }
 furrier-core = { path = "crates/furrier-core", version = "0.1.0", default-features = false }
 furrier-spectral = { path = "crates/furrier-spectral", version = "0.1.0", default-features = false }
 furrier-parallel = { path = "crates/furrier-parallel", version = "0.1.0", default-features = false }

@@ -195,3 +195,30 @@ struct TorusParams {
     uint _pad1;
     uint _pad2;
 };
+
+struct NufftParams {
+    uint n0;
+    uint n1;
+    uint n2;
+    uint nf0;
+    uint nf1;
+    uint nf2;
+    uint nb0;
+    uint nb1;
+    uint nb2;
+    uint bin_size0;
+    uint bin_size1;
+    uint bin_size2;
+    uint num_points;
+    uint kernel_width;
+    uint _pad0;
+    uint _pad1;
+    float beta_hi;
+    float beta_lo;
+    float half_w_hi;
+    float half_w_lo;
+    float inv_half_w_hi;
+    float inv_half_w_lo;
+    uint _pad2;
+    uint _pad3;
+};
