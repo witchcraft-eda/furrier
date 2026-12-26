@@ -487,4 +487,51 @@ fn adversarial_fuzz_smoke_spectral_nufft_and_wisdom_never_panic() {
         let _ = demodulate_gfsk(&iq_a, &GfskConfig::ble_1m(4));
         let _ = verify_spectral_mask(&iq_a, 20.0e6, 32, &SpectralMask::wifi_20mhz());
     }
+
+    // 13. NUPOLS, adaptive filters/Kalman, and polyphase channelizers: hostile sizes and NaNs.
+    for iter in 0..40 {
+        let klen = (rng.next_u64() as usize) % 64;
+        let kern: Vec<f64> = (0..klen)
+            .map(|_| {
+                if iter % 3 == 0 {
+                    rng.next_hostile_f64()
+                } else {
+                    rng.next_finite_f64(-1.0, 1.0)
+                }
+            })
+            .collect();
+        let b0 = (rng.next_u64() as usize) % 16;
+        if let Ok(mut nup) = NupolsConvolver::<f64>::new(&kern, NupolsConfig::new(b0)) {
+            let mut ws = furrier::FftWorkspace::new();
+            let inp = vec![0.1_f64; b0];
+            let mut out = vec![0.0_f64; b0];
+            let _ = nup.process_block_with(&inp, &mut out, &mut ws);
+        }
+
+        let _ = LmsFilter::<f64>::new((rng.next_u64() as usize) % 8, rng.next_hostile_f64());
+        let _ = NlmsFilter::<f64>::new(
+            (rng.next_u64() as usize) % 8,
+            rng.next_hostile_f64(),
+            rng.next_hostile_f64(),
+        );
+        let _ = RlsFilter::<f64>::new(
+            (rng.next_u64() as usize) % 8,
+            rng.next_hostile_f64(),
+            rng.next_hostile_f64(),
+        );
+        let _ = BlockKalmanFilter::<f64>::new(
+            2,
+            1,
+            &[1.0, 0.0, 0.0, 1.0],
+            &[1.0, 0.0],
+            &[0.0, 0.0, 0.0, 0.0],
+            &[rng.next_hostile_f64()],
+            &[0.0, 0.0],
+            &[1.0, 0.0, 0.0, 1.0],
+        );
+        let _ = PolyphaseChannelizer::<f64>::new(
+            ChannelizerConfig::new((rng.next_u64() as usize) % 8)
+                .with_stopband_attenuation_db(rng.next_hostile_f64()),
+        );
+    }
 }

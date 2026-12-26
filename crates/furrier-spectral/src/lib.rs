@@ -7,8 +7,10 @@ extern crate alloc;
 
 use alloc::string::String;
 
+pub mod adaptive;
 pub mod apft;
 pub mod cepstrum;
+pub mod channelizer;
 pub mod colored_noise;
 pub mod comms;
 pub mod conv;
@@ -30,6 +32,7 @@ pub mod serdes;
 pub mod sht;
 pub mod snp_causal;
 pub mod stft;
+pub mod stream;
 pub mod streaming;
 pub mod subspace;
 pub mod tone;
@@ -37,12 +40,19 @@ pub mod torus;
 pub mod wavelet;
 pub mod window;
 
+pub use adaptive::{
+    BlockKalmanFilter, DecisionFeedbackEqualizer, DfeAlgorithm, DfeConfig, EqualizerModulation,
+    LmsFilter, NlmsFilter, RlsFilter, ScalarKalmanFilter,
+};
 pub use apft::{
     ApftAliasingReport, ApftConfig, ApftPlan, ApftToneInfo, ApftTruncation, folded_frequency_hz,
 };
 pub use cepstrum::{
     complex_cepstrum, fractional_delay, minimum_phase_from_magnitude, real_cepstrum, resample_fft,
     resample_fft_complex,
+};
+pub use channelizer::{
+    ChannelizerConfig, PolyphaseChannelizer, PolyphaseSynthesizer, design_channelizer_prototype,
 };
 pub use colored_noise::{
     ColoredNoiseFilter, ColoredNoiseGenerator, ColoredNoiseOptions, NoiseTableShaper,
@@ -139,6 +149,7 @@ pub use snp_causal::{
     separate_minimum_and_excess_phase,
 };
 pub use stft::{StftOptions, StftPlan, StftReport};
+pub use stream::{LockFreeRingBuffer, NupolsConfig, NupolsConvolver, StreamingConvolver};
 pub use streaming::{PartitionedConvolver, StreamingIstft, StreamingStft, StreamingWelch};
 pub use subspace::{
     ArModel, ArPsdReport, EspritReport, MusicReport, ar_burg, ar_psd, ar_yule_walker, esprit,

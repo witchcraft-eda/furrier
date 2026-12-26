@@ -6,13 +6,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use furrier_core::{Complex64, FftError, FftWorkspace, MemBuffer, MemStack, StackReq};
 use furrier_spectral::{
-    ApftConfig, ApftPlan, ApftTruncation, ColoredNoiseFilter, ColoredNoiseGenerator,
-    ColoredNoiseOptions, ConvolveMode, CqtOptions, CqtPlan, CyclostationaryOptions,
-    CyclostationaryPlan, Detrend, FftConvolver, FilterBand, FrfOptions, FrfPlan, GmpConfig,
-    GmpModel, PartitionedConvolver, PolyphaseResampler, RealTorusPlan, RealTorusPlanNd, SosFilter,
-    SpectralError, SpectrumScaling, SpectrumSides, StftOptions, StftPlan, StreamingIstft,
-    StreamingStft, StreamingWelch, TorusConfig, TorusConfigNd, TorusTruncation, VolterraConfig,
-    VolterraModel, WelchOptions, WelchPlan, Window,
+    ApftConfig, ApftPlan, ApftTruncation, BlockKalmanFilter, ChannelizerConfig, ColoredNoiseFilter,
+    ColoredNoiseGenerator, ColoredNoiseOptions, ConvolveMode, CqtOptions, CqtPlan,
+    CyclostationaryOptions, CyclostationaryPlan, DecisionFeedbackEqualizer, Detrend, DfeConfig,
+    EqualizerModulation, FftConvolver, FilterBand, FrfOptions, FrfPlan, GmpConfig, GmpModel,
+    LmsFilter, NlmsFilter, NupolsConfig, NupolsConvolver, PartitionedConvolver,
+    PolyphaseChannelizer, PolyphaseResampler, PolyphaseSynthesizer, RealTorusPlan, RealTorusPlanNd,
+    RlsFilter, ScalarKalmanFilter, SosFilter, SpectralError, SpectrumScaling, SpectrumSides,
+    StftOptions, StftPlan, StreamingConvolver, StreamingIstft, StreamingStft, StreamingWelch,
+    TorusConfig, TorusConfigNd, TorusTruncation, VolterraConfig, VolterraModel, WelchOptions,
+    WelchPlan, Window,
 };
 
 struct CountingAllocator;
@@ -492,6 +495,93 @@ fn spectral_hot_paths_perform_zero_warm_heap_allocations() {
         for _ in 0..3 {
             gmp_fit.model.apply_into(&iq_in, &mut gmp_pred).unwrap();
             vol_fit.model.apply_into(&iq_in, &mut vol_pred).unwrap();
+        }
+    });
+
+    // 14. NupolsConvolver & StreamingConvolver zero-allocation per block
+    let long_kernel: Vec<f64> = (0..1024)
+        .map(|i| (-(i as f64) * 0.008).exp() * ((i as f64) * 0.13).cos())
+        .collect();
+    let mut nupols =
+        NupolsConvolver::<f64>::new(&long_kernel, NupolsConfig::new(64).with_max_block_size(256))
+            .unwrap();
+    let mut nupols_mem = MemBuffer::new(nupols.scratch_req());
+    let mut nupols_out = vec![0.0_f64; 64];
+
+    assert_zero_allocs("NupolsConvolver::process_block_with_stack", || {
+        for chunk in sig_a.as_chunks::<64>().0 {
+            nupols
+                .process_block_with_stack(chunk, &mut nupols_out, MemStack::new(&mut nupols_mem))
+                .unwrap();
+        }
+    });
+
+    let mut stream_conv = StreamingConvolver::<f64>::new(
+        &long_kernel,
+        NupolsConfig::new(64).with_max_block_size(256),
+        512,
+    )
+    .unwrap();
+    let mut sc_mem = MemBuffer::new(stream_conv.scratch_req());
+    let mut sc_out = vec![0.0_f64; 64];
+
+    assert_zero_allocs("StreamingConvolver push/pump/pop", || {
+        for chunk in sig_a.as_chunks::<64>().0 {
+            let _ = stream_conv.push_input(chunk);
+            let _ = stream_conv
+                .pump_with_stack(MemStack::new(&mut sc_mem))
+                .unwrap();
+            let _ = stream_conv.pop_output(&mut sc_out);
+        }
+    });
+
+    // 15. Adaptive filters (LMS, NLMS, RLS, FFE+DFE) and Scalar/Block Kalman zero-allocation
+    let mut lms = LmsFilter::<f64>::new(8, 0.01).unwrap();
+    let mut nlms = NlmsFilter::<f64>::new(8, 0.5, 1e-6).unwrap();
+    let mut rls = RlsFilter::<f64>::new(8, 0.99, 0.05).unwrap();
+    let mut dfe =
+        DecisionFeedbackEqualizer::<f64>::new(DfeConfig::rls(5, 4, EqualizerModulation::Nrz))
+            .unwrap();
+    let mut skalman = ScalarKalmanFilter::<f64>::new(1.0, 1.0, 1e-3, 1e-2, 0.0, 1.0).unwrap();
+    let mut bkalman = BlockKalmanFilter::<f64>::new(
+        2,
+        1,
+        &[1.0, 0.1, 0.0, 1.0],
+        &[1.0, 0.0],
+        &[1e-4, 0.0, 0.0, 1e-4],
+        &[1e-2],
+        &[0.0, 0.0],
+        &[1.0, 0.0, 0.0, 1.0],
+    )
+    .unwrap();
+
+    assert_zero_allocs("LMS/NLMS/RLS/DFE & Scalar/Block Kalman hot loops", || {
+        for i in 0..128 {
+            let x = sig_a[i];
+            let d = sig_b[i];
+            let _ = lms.step(x, d);
+            let _ = nlms.step(x, d);
+            let _ = rls.step(x, d);
+            let _ = dfe.equalize_symbol(x, true);
+            let _ = skalman.step(x);
+            bkalman.step(&[x]).unwrap();
+        }
+    });
+
+    // 16. PolyphaseChannelizer & PolyphaseSynthesizer zero-allocation per frame
+    let ch_cfg = ChannelizerConfig::new(8).with_taps_per_channel(12);
+    let mut ddc = PolyphaseChannelizer::<f64>::new(ch_cfg).unwrap();
+    let mut duc = PolyphaseSynthesizer::<f64>::new(ch_cfg).unwrap();
+    let mut ch_mem = MemBuffer::new(ddc.scratch_req().or(duc.scratch_req()));
+    let mut sub_frame = vec![Complex64::new(0.0, 0.0); 8];
+    let mut wb_out = vec![Complex64::new(0.0, 0.0); 8];
+
+    assert_zero_allocs("PolyphaseChannelizer & PolyphaseSynthesizer frames", || {
+        for frame in iq_in.as_chunks::<8>().0 {
+            ddc.process_frame_with_stack(frame, &mut sub_frame, MemStack::new(&mut ch_mem))
+                .unwrap();
+            duc.process_frame_with_stack(&sub_frame, &mut wb_out, MemStack::new(&mut ch_mem))
+                .unwrap();
         }
     });
 }
