@@ -987,9 +987,21 @@ impl<F: Float> WelchPlan<F> {
         })
     }
 
+    /// Segment hop step in samples (`segment_len - overlap`).
+    #[inline]
+    pub(crate) fn step(&self) -> usize {
+        self.step
+    }
+
+    /// Hermitian RFFT spectrum length (`nfft / 2 + 1`).
+    #[inline]
+    pub(crate) fn rfft_spectrum_len(&self) -> usize {
+        self.rfft.spectrum_len()
+    }
+
     /// Accumulate one-sided `P_xx`, `P_yy`, `Re(P_xy)`, `Im(P_xy)` on `stack` with zero heap
     /// allocations and pass the accumulated slices to `finish`.
-    fn with_cross_accum_on_stack<R>(
+    pub(crate) fn with_cross_accum_on_stack<R>(
         &self,
         x: &[F],
         y: &[F],

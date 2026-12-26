@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use furrier_core::{Complex64, FftError, FftWorkspace, MemBuffer, MemStack, StackReq};
 use furrier_spectral::{
     ApftConfig, ApftPlan, ApftTruncation, ColoredNoiseFilter, ColoredNoiseGenerator,
-    ColoredNoiseOptions, ConvolveMode, Detrend, FftConvolver, FilterBand, PartitionedConvolver,
-    PolyphaseResampler, RealTorusPlan, RealTorusPlanNd, SosFilter, SpectralError, SpectrumScaling,
-    SpectrumSides, StftOptions, StftPlan, StreamingIstft, StreamingStft, StreamingWelch,
-    TorusConfig, TorusConfigNd, TorusTruncation, WelchOptions, WelchPlan, Window,
+    ColoredNoiseOptions, ConvolveMode, CqtOptions, CqtPlan, Detrend, FftConvolver, FilterBand,
+    FrfOptions, FrfPlan, PartitionedConvolver, PolyphaseResampler, RealTorusPlan, RealTorusPlanNd,
+    SosFilter, SpectralError, SpectrumScaling, SpectrumSides, StftOptions, StftPlan,
+    StreamingIstft, StreamingStft, StreamingWelch, TorusConfig, TorusConfigNd, TorusTruncation,
+    WelchOptions, WelchPlan, Window,
 };
 
 struct CountingAllocator;
@@ -372,5 +373,69 @@ fn spectral_hot_paths_perform_zero_warm_heap_allocations() {
     assert_zero_allocs("ColoredNoiseFilter & ColoredNoiseGenerator", || {
         cn_gen.fill(&mut cn_buf);
         cn_filter.process_in_place(&mut cn_buf);
+    });
+
+    // 10. FrfPlan (H1 / H2 / Hv + coherence) zero-allocation hot path
+    let frf_plan = FrfPlan::<f64>::new(FrfOptions::new(128)).unwrap();
+    let frf_bins = frf_plan.bins();
+    let mut frf_h1 = vec![Complex64::new(0.0, 0.0); frf_bins];
+    let mut frf_h2 = vec![Complex64::new(0.0, 0.0); frf_bins];
+    let mut frf_hv = vec![Complex64::new(0.0, 0.0); frf_bins];
+    let mut frf_coh = vec![0.0_f64; frf_bins];
+
+    let _ = frf_plan
+        .estimate_into_with(
+            &sig_a,
+            &sig_b,
+            fs,
+            &mut frf_h1,
+            &mut frf_h2,
+            &mut frf_hv,
+            &mut frf_coh,
+            &mut ws,
+        )
+        .unwrap();
+
+    assert_zero_allocs("FrfPlan::estimate_into_with", || {
+        for _ in 0..3 {
+            let _ = frf_plan
+                .estimate_into_with(
+                    &sig_a,
+                    &sig_b,
+                    fs,
+                    &mut frf_h1,
+                    &mut frf_h2,
+                    &mut frf_hv,
+                    &mut frf_coh,
+                    &mut ws,
+                )
+                .unwrap();
+        }
+    });
+
+    // 11. CqtPlan sparse-kernel CQT zero-allocation hot path
+    let cqt_plan = CqtPlan::<f64>::new(CqtOptions::new(fs, 128.0, 12, 36, 64)).unwrap();
+    let cqt_frames = cqt_plan.frame_count(sig_a.len());
+    let mut cqt_out = vec![Complex64::new(0.0, 0.0); cqt_frames * cqt_plan.num_bins()];
+    let mut cqt_single = vec![Complex64::new(0.0, 0.0); cqt_plan.num_bins()];
+    let frame_in = vec![0.25_f64; cqt_plan.nfft()];
+
+    let _ = cqt_plan
+        .cqt_into_with(&sig_a, &mut cqt_out, &mut ws)
+        .unwrap();
+    cqt_plan
+        .cqt_frame_into_with(&frame_in, &mut cqt_single, &mut ws)
+        .unwrap();
+
+    assert_zero_allocs("CqtPlan::cqt_into_with & cqt_frame_into_with", || {
+        for _ in 0..3 {
+            let nf = cqt_plan
+                .cqt_into_with(&sig_a, &mut cqt_out, &mut ws)
+                .unwrap();
+            assert_eq!(nf, cqt_frames);
+            cqt_plan
+                .cqt_frame_into_with(&frame_in, &mut cqt_single, &mut ws)
+                .unwrap();
+        }
     });
 }

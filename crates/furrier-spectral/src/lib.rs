@@ -11,13 +11,16 @@ pub mod apft;
 pub mod cepstrum;
 pub mod colored_noise;
 pub mod conv;
+pub mod cqt;
 pub mod filter;
+pub mod frf;
 pub mod hankel;
 pub mod lomb;
 pub mod metrics;
 pub mod multitaper;
 pub mod out_of_core;
 pub mod phase;
+pub mod phase_noise;
 pub mod psd;
 pub mod rf_metrics;
 pub mod serdes;
@@ -47,9 +50,14 @@ pub use conv::{
     convolve_fft_2d, convolve_fft_complex, convolve_overlap_add, correlate_fft,
     correlate_fft_complex, hilbert, hilbert_padded,
 };
+pub use cqt::{CqtOptions, CqtPlan, CqtReport, VcoLockReport, vco_lock_profile};
 pub use filter::{
     FilterBand, IirDesign, PolyphaseResampler, RemezBand, SosFilter, SosSection, remez_fir,
     resample_poly,
+};
+pub use frf::{
+    BodeMarginReport, FrfEstimator, FrfOptions, FrfPlan, FrfReport, GainCrossover, PhaseCrossover,
+    bode_stability_margins, estimate_frf,
 };
 pub use hankel::{FhtPlan, OgataHankelPlan, fht_offset, hankel_ogata};
 pub use lomb::{
@@ -72,6 +80,11 @@ pub use out_of_core::{LeF32ReaderSource, LeF64ReaderSource};
 pub use phase::{
     group_delay, group_delay_deg_hz, group_delay_from_response, group_delay_hz, unwrap_phase,
     unwrap_phase_deg, unwrap_phase_deg_in_place, unwrap_phase_in_place,
+};
+pub use phase_noise::{
+    AllanPoint, CrossingSlope, PhaseNoiseMethod, TransientPhaseNoiseOptions,
+    TransientPhaseNoiseReport, analyze_transient_phase_noise, extract_crossings_cubic,
+    overlapping_allan_deviation,
 };
 pub use psd::{
     CoherenceReport, CsdReport, Detrend, PsdReport, SpectrumScaling, SpectrumSides,
