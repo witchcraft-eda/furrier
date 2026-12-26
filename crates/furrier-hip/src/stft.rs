@@ -498,14 +498,14 @@ impl<S: HipScalar> HipStftPlan<S> {
         } else {
             0
         };
-        let key = GraphCacheKey {
-            op_tag: 1,
-            batch: signal_len,
-            addr0: dev_signal.device_addr(),
-            addr1: dev_spec_out.device_addr(),
-            addr2: scratch.device_addr(),
-            flags: 0,
-        };
+        let key = GraphCacheKey::from_3(
+            1,
+            signal_len,
+            dev_signal.device_addr(),
+            dev_spec_out.device_addr(),
+            scratch.device_addr(),
+            0,
+        );
         // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
         if let Some(ms) = unsafe {
             self.graph_cache
@@ -638,14 +638,14 @@ impl<S: HipScalar> HipStftPlan<S> {
             .into());
         }
 
-        let key = GraphCacheKey {
-            op_tag: 2,
-            batch: num_frames,
-            addr0: dev_spec.device_addr(),
-            addr1: dev_out.device_addr(),
-            addr2: scratch.device_addr(),
-            flags: target_len as u64,
-        };
+        let key = GraphCacheKey::from_3(
+            2,
+            num_frames,
+            dev_spec.device_addr(),
+            dev_out.device_addr(),
+            scratch.device_addr(),
+            target_len as u64,
+        );
         // SAFETY: Borrowed buffers remain live and exclusive through synchronous graph replay.
         if let Some(ms) = unsafe {
             self.graph_cache

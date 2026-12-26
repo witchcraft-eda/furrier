@@ -1894,15 +1894,14 @@ impl<S: HipScalar> HipFftPlan<S> {
         let scratch_ref = scratch.as_deref();
 
         if self.is_multi_pass() {
-            let key = GraphCacheKey {
-                op_tag: 1,
+            let key = GraphCacheKey::from_3(
+                1,
                 batch,
-                addr0: data.device_addr(),
-                addr1: scratch_ref.map_or(0, HipBuffer::device_addr),
-                addr2: 0,
-                flags: (u64::from(inverse) << 1)
-                    | u64::from(matches!(norm, Normalization::Normalized)),
-            };
+                data.device_addr(),
+                scratch_ref.map_or(0, HipBuffer::device_addr),
+                0,
+                (u64::from(inverse) << 1) | u64::from(matches!(norm, Normalization::Normalized)),
+            );
             // SAFETY: `self`, `data`, and `scratch_ref` are actively borrowed and exclusively
             // held through `launch_or_capture_sync`'s internal `synchronize()`.
             if let Some(ms) = unsafe {

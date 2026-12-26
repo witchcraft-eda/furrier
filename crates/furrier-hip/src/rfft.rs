@@ -792,14 +792,14 @@ impl<S: HipScalar> HipRfftPlan<S> {
         )?;
         let scratch_ref = scratch.as_deref();
         if !self.uses_fused_lds() && self.len > 1 {
-            let key = GraphCacheKey {
-                op_tag: 1,
+            let key = GraphCacheKey::from_3(
+                1,
                 batch,
-                addr0: dev_real.device_addr(),
-                addr1: dev_spec.device_addr(),
-                addr2: scratch_ref.map_or(0, HipBuffer::device_addr),
-                flags: 0,
-            };
+                dev_real.device_addr(),
+                dev_spec.device_addr(),
+                scratch_ref.map_or(0, HipBuffer::device_addr),
+                0,
+            );
             // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
             if let Some(ms) = unsafe {
                 self.graph_cache
@@ -860,14 +860,14 @@ impl<S: HipScalar> HipRfftPlan<S> {
         };
         let scratch_ref = scratch.as_deref();
         if !self.uses_fused_lds() && self.len > 1 {
-            let key = GraphCacheKey {
-                op_tag: 2,
+            let key = GraphCacheKey::from_3(
+                2,
                 batch,
-                addr0: dev_spec.device_addr(),
-                addr1: dev_real.device_addr(),
-                addr2: scratch_ref.map_or(0, HipBuffer::device_addr),
-                flags: u64::from(matches!(norm, Normalization::Normalized)),
-            };
+                dev_spec.device_addr(),
+                dev_real.device_addr(),
+                scratch_ref.map_or(0, HipBuffer::device_addr),
+                u64::from(matches!(norm, Normalization::Normalized)),
+            );
             // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
             if let Some(ms) = unsafe {
                 self.graph_cache

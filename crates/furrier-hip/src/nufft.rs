@@ -397,14 +397,19 @@ impl<S: HipScalar> HipNufftPlan1D<S> {
             return Ok(flight.elapsed_ms().ok());
         }
         let inner_scr = (fft_scr > 0).then_some(&*scratch);
-        let key = GraphCacheKey {
-            op_tag: 1,
-            batch: n_pts,
-            addr0: dev_x.device_addr(),
-            addr1: dev_c.device_addr(),
-            addr2: dev_modes_out.device_addr() ^ scratch.device_addr(),
-            flags: scratch.device_addr(),
-        };
+        let key = GraphCacheKey::from_6(
+            1,
+            n_pts,
+            [
+                dev_x.device_addr(),
+                dev_c.device_addr(),
+                dev_modes_out.device_addr(),
+                scratch.device_addr(),
+                0,
+                0,
+            ],
+            0,
+        );
         // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
         if let Some(ms) = unsafe {
             self.graph_cache
@@ -488,14 +493,19 @@ impl<S: HipScalar> HipNufftPlan1D<S> {
             .into());
         }
         let inner_scr = (fft_scr > 0).then_some(&*scratch);
-        let key = GraphCacheKey {
-            op_tag: 2,
-            batch: n_pts,
-            addr0: dev_modes.device_addr(),
-            addr1: dev_x.device_addr(),
-            addr2: dev_out.device_addr() ^ scratch.device_addr(),
-            flags: scratch.device_addr(),
-        };
+        let key = GraphCacheKey::from_6(
+            2,
+            n_pts,
+            [
+                dev_modes.device_addr(),
+                dev_x.device_addr(),
+                dev_out.device_addr(),
+                scratch.device_addr(),
+                0,
+                0,
+            ],
+            0,
+        );
         // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
         if let Some(ms) = unsafe {
             self.graph_cache
@@ -1234,14 +1244,19 @@ impl<S: HipScalar> HipNufftPlan2D<S> {
             flight.synchronize()?;
             return Ok(flight.elapsed_ms().ok());
         }
-        let key = GraphCacheKey {
-            op_tag: 1,
-            batch: n_pts,
-            addr0: dev_x1.device_addr() ^ dev_x2.device_addr().rotate_left(7),
-            addr1: dev_c.device_addr(),
-            addr2: dev_modes_out.device_addr(),
-            flags: scratch.device_addr(),
-        };
+        let key = GraphCacheKey::from_6(
+            1,
+            n_pts,
+            [
+                dev_x1.device_addr(),
+                dev_x2.device_addr(),
+                dev_c.device_addr(),
+                dev_modes_out.device_addr(),
+                scratch.device_addr(),
+                0,
+            ],
+            0,
+        );
         // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
         if let Some(ms) = unsafe {
             self.graph_cache
@@ -1325,14 +1340,19 @@ impl<S: HipScalar> HipNufftPlan2D<S> {
             }
             .into());
         }
-        let key = GraphCacheKey {
-            op_tag: 2,
-            batch: n_pts,
-            addr0: dev_x1.device_addr() ^ dev_x2.device_addr().rotate_left(7),
-            addr1: dev_modes.device_addr(),
-            addr2: dev_out.device_addr(),
-            flags: scratch.device_addr(),
-        };
+        let key = GraphCacheKey::from_6(
+            2,
+            n_pts,
+            [
+                dev_x1.device_addr(),
+                dev_x2.device_addr(),
+                dev_modes.device_addr(),
+                dev_out.device_addr(),
+                scratch.device_addr(),
+                0,
+            ],
+            0,
+        );
         // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
         if let Some(ms) = unsafe {
             self.graph_cache
@@ -1790,9 +1810,21 @@ impl<S: HipScalar> HipNufftPlan3D<S> {
         }
         let prec = S::resolve_precision(ctx, precision);
         let (width, beta) = es_kernel_params(prec);
-        let g1 = next_fast_len((2 * m1).max(width + 2));
-        let g2 = next_fast_len((2 * m2).max(width + 2));
-        let g3 = next_fast_len((2 * m3).max(width + 2));
+        let g1 = next_fast_len(
+            m1.checked_mul(2)
+                .ok_or(FftError::SizeOverflow)?
+                .max(width * 2),
+        );
+        let g2 = next_fast_len(
+            m2.checked_mul(2)
+                .ok_or(FftError::SizeOverflow)?
+                .max(width * 2),
+        );
+        let g3 = next_fast_len(
+            m3.checked_mul(2)
+                .ok_or(FftError::SizeOverflow)?
+                .max(width * 2),
+        );
         let fft3d = HipFftPlan3D::<S>::with_context_and_precision(ctx, g1, g2, g3, precision)?;
         let inv_phi1 = build_inv_phi_table(m1, g1, width, beta);
         let inv_phi2 = build_inv_phi_table(m2, g2, width, beta);
@@ -2120,16 +2152,19 @@ impl<S: HipScalar> HipNufftPlan3D<S> {
             flight.synchronize()?;
             return Ok(flight.elapsed_ms().ok());
         }
-        let key = GraphCacheKey {
-            op_tag: 1,
-            batch: n_pts,
-            addr0: dev_x1.device_addr()
-                ^ dev_x2.device_addr().rotate_left(7)
-                ^ dev_x3.device_addr().rotate_left(13),
-            addr1: dev_c.device_addr(),
-            addr2: dev_modes_out.device_addr(),
-            flags: scratch.device_addr(),
-        };
+        let key = GraphCacheKey::from_6(
+            1,
+            n_pts,
+            [
+                dev_x1.device_addr(),
+                dev_x2.device_addr(),
+                dev_x3.device_addr(),
+                dev_c.device_addr(),
+                dev_modes_out.device_addr(),
+                scratch.device_addr(),
+            ],
+            0,
+        );
         // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
         if let Some(ms) = unsafe {
             self.graph_cache
@@ -2219,16 +2254,19 @@ impl<S: HipScalar> HipNufftPlan3D<S> {
             }
             .into());
         }
-        let key = GraphCacheKey {
-            op_tag: 2,
-            batch: n_pts,
-            addr0: dev_x1.device_addr()
-                ^ dev_x2.device_addr().rotate_left(7)
-                ^ dev_x3.device_addr().rotate_left(13),
-            addr1: dev_modes.device_addr(),
-            addr2: dev_out.device_addr(),
-            flags: scratch.device_addr(),
-        };
+        let key = GraphCacheKey::from_6(
+            2,
+            n_pts,
+            [
+                dev_x1.device_addr(),
+                dev_x2.device_addr(),
+                dev_x3.device_addr(),
+                dev_modes.device_addr(),
+                dev_out.device_addr(),
+                scratch.device_addr(),
+            ],
+            0,
+        );
         // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
         if let Some(ms) = unsafe {
             self.graph_cache

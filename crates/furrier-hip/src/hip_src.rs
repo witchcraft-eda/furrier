@@ -2170,8 +2170,8 @@ extern "C" __global__ void nufft_spread_2d(
     float beta_f = (float)p.beta;
     float u1f = (float)u1;
     float u2f = (float)u2;
-    float w1_arr[16], w2_arr[16];
-    unsigned int idx1_arr[16], idx2_arr[16];
+    float w1_arr[24], w2_arr[24];
+    unsigned int idx1_arr[24], idx2_arr[24];
     for (unsigned int t = 0u; t < p.width; ++t) {
         int g1i = i1_0 + (int)t;
         float z1 = ((float)g1i - u1f) * inv_hw;
@@ -2204,8 +2204,8 @@ extern "C" __global__ void nufft_spread_2d(
 #else
     double* grid_d = reinterpret_cast<double*>(grid_raw);
     double inv_hw = 2.0 / (double)p.width;
-    double w1_arr[16], w2_arr[16];
-    unsigned int idx1_arr[16], idx2_arr[16];
+    double w1_arr[24], w2_arr[24];
+    unsigned int idx1_arr[24], idx2_arr[24];
     for (unsigned int t = 0u; t < p.width; ++t) {
         int g1i = i1_0 + (int)t;
         double z1 = ((double)g1i - u1) * inv_hw;
@@ -2268,8 +2268,8 @@ extern "C" __global__ void nufft_spread_3d(
     float inv_hw = 2.0f / (float)p.width;
     float beta_f = (float)p.beta;
     float u1f = (float)u1, u2f = (float)u2, u3f = (float)u3;
-    float w1_arr[16], w2_arr[16], w3_arr[16];
-    unsigned int idx1_arr[16], idx2_arr[16], idx3_arr[16];
+    float w1_arr[24], w2_arr[24], w3_arr[24];
+    unsigned int idx1_arr[24], idx2_arr[24], idx3_arr[24];
     for (unsigned int t = 0u; t < p.width; ++t) {
         int g1i = i1_0 + (int)t;
         float z1 = ((float)g1i - u1f) * inv_hw;
@@ -2314,8 +2314,8 @@ extern "C" __global__ void nufft_spread_3d(
 #else
     double* grid_d = reinterpret_cast<double*>(grid_raw);
     double inv_hw = 2.0 / (double)p.width;
-    double w1_arr[16], w2_arr[16], w3_arr[16];
-    unsigned int idx1_arr[16], idx2_arr[16], idx3_arr[16];
+    double w1_arr[24], w2_arr[24], w3_arr[24];
+    unsigned int idx1_arr[24], idx2_arr[24], idx3_arr[24];
     for (unsigned int t = 0u; t < p.width; ++t) {
         int g1i = i1_0 + (int)t;
         double z1 = ((double)g1i - u1) * inv_hw;
@@ -2494,8 +2494,8 @@ extern "C" __global__ void nufft_interp_2d(
     float inv_hw = 2.0f / (float)p.width;
     float beta_f = (float)p.beta;
     float u1f = (float)u1, u2f = (float)u2;
-    float w1_arr[16], w2_arr[16];
-    unsigned int idx1_arr[16], idx2_arr[16];
+    float w1_arr[24], w2_arr[24];
+    unsigned int idx1_arr[24], idx2_arr[24];
     for (unsigned int t = 0u; t < p.width; ++t) {
         int g1i = i1_0 + (int)t;
         float z1 = ((float)g1i - u1f) * inv_hw;
@@ -2525,8 +2525,8 @@ extern "C" __global__ void nufft_interp_2d(
     }
 #else
     double inv_hw = 2.0 / (double)p.width;
-    double w1_arr[16], w2_arr[16];
-    int idx1_arr[16], idx2_arr[16];
+    double w1_arr[24], w2_arr[24];
+    int idx1_arr[24], idx2_arr[24];
     for (unsigned int t = 0u; t < p.width; ++t) {
         int g1i = i1_0 + (int)t;
         double z1 = ((double)g1i - u1) * inv_hw;
@@ -2642,8 +2642,8 @@ extern "C" __global__ void nufft_interp_3d(
     float inv_hw = 2.0f / (float)p.width;
     float beta_f = (float)p.beta;
     float u1f = (float)u1, u2f = (float)u2, u3f = (float)u3;
-    float w1_arr[16], w2_arr[16], w3_arr[16];
-    unsigned int idx1_arr[16], idx2_arr[16], idx3_arr[16];
+    float w1_arr[24], w2_arr[24], w3_arr[24];
+    unsigned int idx1_arr[24], idx2_arr[24], idx3_arr[24];
     for (unsigned int t = 0u; t < p.width; ++t) {
         int g1i = i1_0 + (int)t;
         float z1 = ((float)g1i - u1f) * inv_hw;
@@ -2687,8 +2687,8 @@ extern "C" __global__ void nufft_interp_3d(
     }
 #else
     double inv_hw = 2.0 / (double)p.width;
-    double w1_arr[16], w2_arr[16], w3_arr[16];
-    int idx1_arr[16], idx2_arr[16], idx3_arr[16];
+    double w1_arr[24], w2_arr[24], w3_arr[24];
+    int idx1_arr[24], idx2_arr[24], idx3_arr[24];
     for (unsigned int t = 0u; t < p.width; ++t) {
         int g1i = i1_0 + (int)t;
         double z1 = ((double)g1i - u1) * inv_hw;

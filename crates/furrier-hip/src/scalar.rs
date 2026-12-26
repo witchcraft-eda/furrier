@@ -8,6 +8,9 @@ use broomstick_core::Float;
 use cauldrun_hip::{
     HipBuffer, HipContext, HipError, HipFp64Preference, PinnedHostBuffer, c64_to_dsc, f64_to_ds,
 };
+pub use furrier_core::{
+    complex32_to_f16_bits, f16_bits_to_complex32, f16_bits_to_f32, f32_to_f16_bits,
+};
 
 use crate::kernels::GpuPrecision;
 
@@ -24,101 +27,6 @@ pub enum HipFftPrecision {
     DoubleSingle,
     /// Force native IEEE-754 `FP64` arithmetic on GPU (valid for `f64` plans).
     NativeFp64,
-}
-
-/// Convert an IEEE-754 `f32` to packed binary16 (`u16`) using round-to-nearest-even.
-///
-/// Preserves signed zero, subnormals, infinities, and NaN payloads with zero external crate
-/// dependencies.
-#[must_use]
-#[inline]
-pub fn f32_to_f16_bits(x: f32) -> u16 {
-    let bits = x.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32;
-    let mant = bits & 0x007F_FFFF;
-
-    if exp == 0xFF {
-        // Inf or NaN
-        return if mant == 0 {
-            sign | 0x7C00
-        } else {
-            sign | 0x7E00 | ((mant >> 13) as u16)
-        };
-    }
-
-    let unbiased = exp - 127;
-    if unbiased > 15 {
-        // Overflow to signed infinity
-        return sign | 0x7C00;
-    }
-    if unbiased < -24 {
-        // Underflow to signed zero
-        return sign;
-    }
-    if unbiased < -14 {
-        // Subnormal binary16
-        let full_mant = mant | 0x0080_0000;
-        let shift = (-14 - unbiased) as u32 + 13;
-        let half_mant = full_mant >> shift;
-        let rem = full_mant & ((1u32 << shift) - 1);
-        let halfway = 1u32 << (shift - 1);
-        let round_up = u32::from(rem > halfway || (rem == halfway && (half_mant & 1) != 0));
-        return sign | ((half_mant + round_up) as u16);
-    }
-
-    let h_exp = ((unbiased + 15) as u32) << 10;
-    let h_mant = mant >> 13;
-    let rem = mant & 0x1FFF;
-    let round_up = u32::from(rem > 0x1000 || (rem == 0x1000 && (h_mant & 1) != 0));
-    sign | ((h_exp + h_mant + round_up) as u16)
-}
-
-/// Convert packed IEEE-754 binary16 bits (`u16`) back to `f32`.
-#[must_use]
-#[inline]
-pub fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = ((bits & 0x8000) as u32) << 16;
-    let exp = ((bits >> 10) & 0x1F) as u32;
-    let mant = (bits & 0x03FF) as u32;
-
-    let f_bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            // Normalize binary16 subnormal
-            let mut m = mant;
-            let mut e = 127u32 - 14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03FF;
-            sign | (e << 23) | (m << 13)
-        }
-    } else if exp == 0x1F {
-        if mant == 0 {
-            sign | 0x7F80_0000
-        } else {
-            sign | 0x7FC0_0000 | (mant << 13)
-        }
-    } else {
-        sign | ((exp + 112) << 23) | (mant << 13)
-    };
-    f32::from_bits(f_bits)
-}
-
-/// Pack a [`Complex32`] into IEEE-754 binary16 `[re_bits, im_bits]`.
-#[must_use]
-#[inline]
-pub fn complex32_to_f16_bits(z: Complex32) -> [u16; 2] {
-    [f32_to_f16_bits(z.re), f32_to_f16_bits(z.im)]
-}
-
-/// Unpack IEEE-754 binary16 `[re_bits, im_bits]` into [`Complex32`].
-#[inline]
-pub fn f16_bits_to_complex32(bits: [u16; 2]) -> Complex32 {
-    Complex32::new(f16_bits_to_f32(bits[0]), f16_bits_to_f32(bits[1]))
 }
 
 #[inline]

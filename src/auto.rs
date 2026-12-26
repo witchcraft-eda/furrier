@@ -184,7 +184,22 @@ impl fmt::Display for AutoError {
     }
 }
 
-impl std::error::Error for AutoError {}
+impl std::error::Error for AutoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Fft(e) => Some(e),
+            #[cfg(feature = "spectral")]
+            Self::Spectral(e) => Some(e),
+            #[cfg(feature = "parallel")]
+            Self::Parallel(e) => Some(e),
+            #[cfg(feature = "metal")]
+            Self::Metal(e) => Some(e),
+            #[cfg(feature = "hip")]
+            Self::Hip(e) => Some(e),
+            Self::UnsupportedBackend { .. } => None,
+        }
+    }
+}
 
 impl From<FftError> for AutoError {
     fn from(err: FftError) -> Self {
@@ -242,7 +257,9 @@ impl From<HipFftError> for AutoError {
 pub struct SpectralEngine {
     policy: AutoPolicy,
     gpu_min_elements: usize,
+    gpu_min_elements_f64: usize,
     parallel_min_elements: usize,
+    allow_emulated_f64: bool,
     respect_interactive_yield: bool,
     interactive_priority: bool,
 }
@@ -255,13 +272,17 @@ impl Default for SpectralEngine {
 
 impl SpectralEngine {
     /// Construct a default [`SpectralEngine`] using [`AutoPolicy::Automatic`] with empirically
-    /// tuned crossover thresholds (`gpu_min_elements = 16_384`, `parallel_min_elements = 4_096`).
+    /// tuned crossover thresholds (`gpu_min_elements = 16_384`, `gpu_min_elements_f64 = 65_536`,
+    /// `parallel_min_elements = 4_096`, `allow_emulated_f64 = false` so `f64` preserves full
+    /// IEEE-754 53-bit precision unless emulated ~48-bit GPU double-single is explicitly enabled).
     #[must_use]
     pub const fn new() -> Self {
         Self {
             policy: AutoPolicy::Automatic,
             gpu_min_elements: 16_384,
+            gpu_min_elements_f64: 65_536,
             parallel_min_elements: 4_096,
+            allow_emulated_f64: false,
             respect_interactive_yield: true,
             interactive_priority: false,
         }
@@ -277,11 +298,33 @@ impl SpectralEngine {
     }
 
     /// Override the minimum element count (`len * batch`) needed before `Automatic` promotes
-    /// execution to GPU (`Metal` or `HIP`).
+    /// `f32` execution to GPU (`Metal` or `HIP`).
     #[must_use]
     #[inline]
     pub const fn with_gpu_min_elements(mut self, gpu_min_elements: usize) -> Self {
         self.gpu_min_elements = gpu_min_elements;
+        self
+    }
+
+    /// Override the minimum element count (`len * batch`) needed before `Automatic` promotes
+    /// `f64` execution to GPU (applies when native GPU FP64 is available or when
+    /// [`Self::with_allow_emulated_f64`] is enabled).
+    #[must_use]
+    #[inline]
+    pub const fn with_gpu_min_elements_f64(mut self, gpu_min_elements_f64: usize) -> Self {
+        self.gpu_min_elements_f64 = gpu_min_elements_f64;
+        self
+    }
+
+    /// Opt in or out of routing `f64` workloads onto ~48-bit emulated double-single GPU backends
+    /// (Apple Metal / AMD RDNA) under [`AutoPolicy::Automatic`] and [`AutoPolicy::PreferGpu`].
+    ///
+    /// Defaults to `false` so `f64` transforms preserve full IEEE-754 53-bit accuracy unless
+    /// explicitly opted in or forced via [`AutoPolicy::ForceMetal`] / [`AutoPolicy::ForceHip`].
+    #[must_use]
+    #[inline]
+    pub const fn with_allow_emulated_f64(mut self, allow: bool) -> Self {
+        self.allow_emulated_f64 = allow;
         self
     }
 
@@ -319,11 +362,25 @@ impl SpectralEngine {
         self.policy
     }
 
-    /// Configured minimum element count (`len * batch`) for GPU promotion under `Automatic`.
+    /// Configured minimum element count (`len * batch`) for `f32` GPU promotion under `Automatic`.
     #[must_use]
     #[inline]
     pub const fn gpu_min_elements(&self) -> usize {
         self.gpu_min_elements
+    }
+
+    /// Configured minimum element count (`len * batch`) for `f64` GPU promotion under `Automatic`.
+    #[must_use]
+    #[inline]
+    pub const fn gpu_min_elements_f64(&self) -> usize {
+        self.gpu_min_elements_f64
+    }
+
+    /// Whether `Automatic` / `PreferGpu` may route `f64` onto ~48-bit emulated double-single GPUs.
+    #[must_use]
+    #[inline]
+    pub const fn allow_emulated_f64(&self) -> bool {
+        self.allow_emulated_f64
     }
 
     /// Configured minimum element count for multi-core CPU `Parallel` promotion under `Automatic`.
@@ -391,14 +448,22 @@ impl SpectralEngine {
         };
 
         let time_batch = |plan: &AutoFftPlan<f32>, batch: usize| -> Result<u128, AutoError> {
+            const SAMPLES: usize = 7;
             let mut buf = vec![Complex::new(0.25_f32, -0.125_f32); batch * FFT_LEN];
-            // Warm-up run
+
+            // Two warm-up runs to stabilize caches and command pipelines.
             plan.forward_batch(&mut buf)?;
-            let t0 = Instant::now();
-            for _ in 0..3 {
+            plan.forward_batch(&mut buf)?;
+
+            let mut timings = [0_u128; SAMPLES];
+            for slot in &mut timings {
+                let t0 = Instant::now();
                 plan.forward_batch(&mut buf)?;
+                *slot = t0.elapsed().as_nanos();
             }
-            Ok(t0.elapsed().as_nanos())
+
+            timings.sort_unstable();
+            Ok(timings[SAMPLES / 2])
         };
 
         let mut parallel_min = Self::new().parallel_min_elements;
@@ -431,8 +496,14 @@ impl SpectralEngine {
             }
         }
 
+        let max_elems = BATCHES[BATCHES.len() - 1] * FFT_LEN;
+
+        if par_plan.is_some() && !found_par {
+            parallel_min = max_elems;
+        }
+
         if gpu_plan.is_some() && !found_gpu {
-            gpu_min = BATCHES[BATCHES.len() - 1] * FFT_LEN;
+            gpu_min = max_elems;
         }
 
         wisdom.set_gpu_crossover(GpuCrossoverHint {
@@ -518,14 +589,71 @@ impl SpectralEngine {
         }
     }
 
-    /// Choose the best [`AutoBackend`] for a transform touching approximately `work_elements`
-    /// scalar/complex samples.
+    fn hip_has_native_fp64() -> bool {
+        #[cfg(feature = "hip")]
+        {
+            !hip_disabled_by_env()
+                && HipContext::global().is_some_and(|c| {
+                    c.fp64_preference() == crate::hip::HipFp64Preference::NativeFp64
+                })
+        }
+        #[cfg(not(feature = "hip"))]
+        {
+            false
+        }
+    }
+
+    /// Choose the best [`AutoBackend`] for an `f32`-precision workload touching approximately
+    /// `work_elements` samples. For precision-aware selection (protecting `f64` from silent
+    /// ~48-bit Metal double-single emulation unless opted in), use [`Self::select_backend_for`].
     ///
     /// # Errors
     ///
     /// Returns [`AutoError::UnsupportedBackend`] if a `Force*` policy requests a backend that is
     /// not compiled in or has no live GPU device.
     pub fn select_backend(&self, work_elements: usize) -> Result<AutoBackend, AutoError> {
+        self.select_backend_with_opts(work_elements, false, false)
+    }
+
+    /// Choose the best [`AutoBackend`] for scalar type `F` (`f32` or `f64`) touching approximately
+    /// `work_elements` samples.
+    ///
+    /// Under [`AutoPolicy::Automatic`] and [`AutoPolicy::PreferGpu`], `f64` workloads stay on
+    /// native IEEE-754 backends (CPU, Parallel, or native-FP64 HIP) unless
+    /// [`Self::with_allow_emulated_f64`] is `true`. Explicit [`AutoPolicy::ForceMetal`] /
+    /// [`AutoPolicy::ForceHip`] always honor the requested GPU.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError::UnsupportedBackend`] if a `Force*` policy requests an unavailable
+    /// backend.
+    pub fn select_backend_for<F: AutoScalar>(
+        &self,
+        work_elements: usize,
+    ) -> Result<AutoBackend, AutoError> {
+        let is_f64 = core::any::TypeId::of::<F>() == core::any::TypeId::of::<f64>();
+        self.select_backend_with_opts(work_elements, is_f64, false)
+    }
+
+    fn select_backend_excluding_metal<F: AutoScalar>(
+        &self,
+        work_elements: usize,
+    ) -> Result<AutoBackend, AutoError> {
+        let is_f64 = core::any::TypeId::of::<F>() == core::any::TypeId::of::<f64>();
+        self.select_backend_with_opts(work_elements, is_f64, true)
+    }
+
+    fn select_backend_with_opts(
+        &self,
+        work_elements: usize,
+        is_f64: bool,
+        exclude_metal: bool,
+    ) -> Result<AutoBackend, AutoError> {
+        let metal_ok =
+            !exclude_metal && Self::metal_available() && (!is_f64 || self.allow_emulated_f64);
+        let hip_ok = Self::hip_available()
+            && (!is_f64 || self.allow_emulated_f64 || Self::hip_has_native_fp64());
+
         match self.policy {
             AutoPolicy::ForceCpu => Ok(AutoBackend::Cpu),
 
@@ -540,7 +668,7 @@ impl SpectralEngine {
             }
 
             AutoPolicy::ForceMetal => {
-                if Self::metal_available() {
+                if !exclude_metal && Self::metal_available() {
                     Ok(AutoBackend::Metal)
                 } else {
                     Err(AutoError::UnsupportedBackend {
@@ -560,9 +688,9 @@ impl SpectralEngine {
             }
 
             AutoPolicy::PreferGpu => {
-                if Self::metal_available() {
+                if metal_ok {
                     Ok(AutoBackend::Metal)
-                } else if Self::hip_available() {
+                } else if hip_ok {
                     Ok(AutoBackend::Hip)
                 } else if cfg!(feature = "parallel") && work_elements >= self.parallel_min_elements
                 {
@@ -573,11 +701,16 @@ impl SpectralEngine {
             }
 
             AutoPolicy::Automatic => {
-                let allow_gpu = work_elements >= self.gpu_min_elements && !self.gpu_yield_active();
+                let gpu_min = if is_f64 {
+                    self.gpu_min_elements_f64
+                } else {
+                    self.gpu_min_elements
+                };
+                let allow_gpu = work_elements >= gpu_min && !self.gpu_yield_active();
 
-                if allow_gpu && Self::metal_available() {
+                if allow_gpu && metal_ok {
                     Ok(AutoBackend::Metal)
-                } else if allow_gpu && Self::hip_available() {
+                } else if allow_gpu && hip_ok {
                     Ok(AutoBackend::Hip)
                 } else if cfg!(feature = "parallel") && work_elements >= self.parallel_min_elements
                 {
@@ -857,7 +990,7 @@ impl<F: AutoScalar> AutoFftPlan<F> {
         engine: &SpectralEngine,
     ) -> Result<Self, AutoError> {
         let work = len.saturating_mul(batch_hint.max(1));
-        let backend = engine.select_backend(work)?;
+        let backend = engine.select_backend_for::<F>(work)?;
 
         let inner = match backend {
             AutoBackend::Cpu => AutoFftInner::Cpu(FftPlan::<F>::new(len)?),
@@ -1127,7 +1260,7 @@ impl<F: AutoScalar> AutoRfftPlan<F> {
         engine: &SpectralEngine,
     ) -> Result<Self, AutoError> {
         let work = len.saturating_mul(batch_hint.max(1));
-        let backend = engine.select_backend(work)?;
+        let backend = engine.select_backend_for::<F>(work)?;
 
         let inner = match backend {
             AutoBackend::Cpu => AutoRfftInner::Cpu(RfftPlan::<F>::new(len)?),
@@ -1449,7 +1582,7 @@ impl<F: AutoScalar> AutoNufftPlan1D<F> {
         engine: &SpectralEngine,
     ) -> Result<Self, AutoError> {
         let work = num_modes.max(points_hint);
-        let backend = engine.select_backend(work)?;
+        let backend = engine.select_backend_for::<F>(work)?;
 
         let inner = match backend {
             AutoBackend::Cpu => AutoNufftInner::Cpu(NufftPlan1D::<F>::new(num_modes, options)?),
@@ -1737,18 +1870,14 @@ impl<F: AutoScalar> AutoTorusPlan<F> {
         let work = est_samples.saturating_mul(batch_hint.max(1));
 
         // MetalTorusPlanNd supports 1..=3 dimensions; fall back cleanly for D >= 4 unless forced.
-        let mut backend = engine.select_backend(work)?;
+        let mut backend = engine.select_backend_for::<F>(work)?;
         if backend == AutoBackend::Metal && config.freqs_hz.len() > 3 {
             if engine.policy() == AutoPolicy::ForceMetal {
                 return Err(AutoError::UnsupportedBackend {
                     message: "MetalTorusPlanNd supports 1..=3 tones".into(),
                 });
             }
-            backend = if cfg!(feature = "parallel") {
-                AutoBackend::Parallel
-            } else {
-                AutoBackend::Cpu
-            };
+            backend = engine.select_backend_excluding_metal::<F>(work)?;
         }
 
         match backend {
@@ -1862,6 +1991,27 @@ impl<F: AutoScalar> AutoTorusPlan<F> {
         specs: &[Complex<F>],
         samples_out: &mut [F],
     ) -> Result<(), AutoError> {
+        if !specs.len().is_multiple_of(self.num_tones) {
+            return Err(FftError::BatchLengthMismatch {
+                stride: self.num_tones,
+                actual: specs.len(),
+            }
+            .into());
+        }
+
+        let batch = specs.len() / self.num_tones;
+        let expected_out = batch
+            .checked_mul(self.num_samples)
+            .ok_or(FftError::SizeOverflow)?;
+
+        if samples_out.len() != expected_out {
+            return Err(FftError::LengthMismatch {
+                expected: expected_out,
+                actual: samples_out.len(),
+            }
+            .into());
+        }
+
         match &self.inner {
             AutoTorusInner::Cpu(p) => {
                 let mut ws = FftWorkspace::new();
@@ -1909,6 +2059,27 @@ impl<F: AutoScalar> AutoTorusPlan<F> {
         samples: &[F],
         specs_out: &mut [Complex<F>],
     ) -> Result<(), AutoError> {
+        if !samples.len().is_multiple_of(self.num_samples) {
+            return Err(FftError::BatchLengthMismatch {
+                stride: self.num_samples,
+                actual: samples.len(),
+            }
+            .into());
+        }
+
+        let batch = samples.len() / self.num_samples;
+        let expected_out = batch
+            .checked_mul(self.num_tones)
+            .ok_or(FftError::SizeOverflow)?;
+
+        if specs_out.len() != expected_out {
+            return Err(FftError::LengthMismatch {
+                expected: expected_out,
+                actual: specs_out.len(),
+            }
+            .into());
+        }
+
         match &self.inner {
             AutoTorusInner::Cpu(p) => {
                 let mut ws = FftWorkspace::new();
@@ -2091,8 +2262,13 @@ impl AutoApftPlan {
             .saturating_mul(cpu.num_real_coeffs())
             .saturating_mul(batch_hint.max(1));
 
-        let mut backend = engine.select_backend(work)?;
+        let mut backend = engine.select_backend_for::<f64>(work)?;
         if backend == AutoBackend::Parallel {
+            if engine.policy() == AutoPolicy::ForceParallel {
+                return Err(AutoError::UnsupportedBackend {
+                    message: "AutoApftPlan does not yet implement the Parallel backend".into(),
+                });
+            }
             backend = AutoBackend::Cpu;
         }
 
@@ -2396,7 +2572,7 @@ impl<F: AutoScalar> AutoWelchPlan<F> {
         signal_len_hint: usize,
         engine: &SpectralEngine,
     ) -> Result<Self, AutoError> {
-        let mut backend = engine.select_backend(signal_len_hint)?;
+        let mut backend = engine.select_backend_for::<F>(signal_len_hint)?;
 
         // `MetalWelchPlan` supports `Detrend::None` and `Detrend::Constant`; fall back cleanly
         // for `Detrend::Linear` unless the caller explicitly forced Metal.
@@ -2406,11 +2582,7 @@ impl<F: AutoScalar> AutoWelchPlan<F> {
                     message: "MetalWelchPlan supports Detrend::None and Detrend::Constant".into(),
                 });
             }
-            backend = if cfg!(feature = "parallel") {
-                AutoBackend::Parallel
-            } else {
-                AutoBackend::Cpu
-            };
+            backend = engine.select_backend_excluding_metal::<F>(signal_len_hint)?;
         }
 
         let inner = match backend {
@@ -2616,7 +2788,7 @@ impl<F: AutoScalar> AutoFftPlan2D<F> {
     /// Returns [`AutoError`] if either dimension is zero or the selected backend fails to build.
     pub fn new(rows: usize, cols: usize, engine: &SpectralEngine) -> Result<Self, AutoError> {
         let total = rows.checked_mul(cols).ok_or(FftError::SizeOverflow)?;
-        let backend = engine.select_backend(total)?;
+        let backend = engine.select_backend_for::<F>(total)?;
 
         let inner = match backend {
             AutoBackend::Cpu => AutoFft2dInner::Cpu(FftPlan2D::<F>::new(rows, cols)?),
@@ -2823,7 +2995,7 @@ impl<F: AutoScalar> AutoFftPlan3D<F> {
             .checked_mul(d1)
             .and_then(|v| v.checked_mul(d2))
             .ok_or(FftError::SizeOverflow)?;
-        let backend = engine.select_backend(total)?;
+        let backend = engine.select_backend_for::<F>(total)?;
 
         let inner = match backend {
             AutoBackend::Cpu => AutoFft3dInner::Cpu(FftPlan3D::<F>::new(d0, d1, d2)?),
@@ -3029,7 +3201,7 @@ impl<F: AutoScalar> AutoRfftPlan2D<F> {
     /// Returns [`AutoError`] if either dimension is zero or backend initialization fails.
     pub fn new(rows: usize, cols: usize, engine: &SpectralEngine) -> Result<Self, AutoError> {
         let total = rows.checked_mul(cols).ok_or(FftError::SizeOverflow)?;
-        let backend = engine.select_backend(total)?;
+        let backend = engine.select_backend_for::<F>(total)?;
 
         let inner = match backend {
             AutoBackend::Cpu => AutoRfft2dInner::Cpu(RfftPlan2D::<F>::new(rows, cols)?),
@@ -3313,8 +3485,13 @@ impl<F: AutoScalar> AutoConvolver<F> {
         let work = signal_len
             .checked_add(kernel.len())
             .ok_or(FftError::SizeOverflow)?;
-        let mut backend = engine.select_backend(work)?;
+        let mut backend = engine.select_backend_for::<F>(work)?;
         if backend == AutoBackend::Parallel {
+            if engine.policy() == AutoPolicy::ForceParallel {
+                return Err(AutoError::UnsupportedBackend {
+                    message: "AutoConvolver does not yet implement the Parallel backend".into(),
+                });
+            }
             backend = AutoBackend::Cpu;
         }
 

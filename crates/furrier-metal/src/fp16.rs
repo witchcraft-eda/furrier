@@ -12,6 +12,7 @@ use std::fmt;
 use broomstick_complex::Complex32;
 use cauldrun_metal::{MetalContext, MetalError, MetalPod, MtlSize, SharedMetalBuffer};
 use furrier_core::{Direction, FftError, Normalization};
+pub use furrier_core::{f16_bits_to_f32, f32_to_f16_bits};
 
 use crate::MetalFftError;
 use crate::graph::{GraphBuffer, MetalFftGraph, double_buffer_metal_stream};
@@ -26,110 +27,6 @@ pub const METAL_FP16_MAX_FFT_LEN: usize = 8192;
 /// Maximum real power-of-two transform length fitting in 32 KiB Apple Silicon threadgroup SRAM
 /// using fused `half2` RFFT/IRFFT (`half_n = 8192` complex `half2` = `32 KiB`).
 pub const METAL_FP16_MAX_RFFT_LEN: usize = 16_384;
-
-/// Convert a 32-bit IEEE-754 `f32` to IEEE-754 binary16 (`half`) raw `u16` bits using exact
-/// round-to-nearest-even semantics (handling zeros, subnormals, overflow to infinity, and NaNs).
-#[must_use]
-#[inline]
-pub fn f32_to_f16_bits(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32;
-    let frac = bits & 0x007F_FFFF;
-
-    if exp == 255 {
-        // Infinity or NaN (preserve quiet NaN payload).
-        if frac == 0 {
-            return sign | 0x7C00;
-        }
-        let payload = ((frac >> 13) as u16).max(1);
-        return sign | 0x7C00 | payload;
-    }
-
-    let unbiased = exp - 127;
-
-    if unbiased > 15 {
-        // Overflow to signed infinity.
-        return sign | 0x7C00;
-    }
-
-    if unbiased < -14 {
-        // Subnormal or underflow to signed zero.
-        if unbiased < -25 {
-            return sign;
-        }
-
-        let mant = frac | 0x0080_0000;
-        let shift = (-14 - unbiased) as u32 + 13;
-        let half_lsb = 1u32 << (shift - 1);
-        let mask = (1u32 << shift) - 1;
-        let rem = mant & mask;
-        let mut rounded = mant >> shift;
-
-        if rem > half_lsb || (rem == half_lsb && (rounded & 1) != 0) {
-            rounded += 1;
-        }
-
-        return sign | (rounded as u16);
-    }
-
-    // Normal binary16 number with round-to-nearest-even.
-    let mut h_exp = (unbiased + 15) as u32;
-    let mut h_frac = frac >> 13;
-    let rem = frac & 0x1FFF;
-
-    if rem > 0x1000 || (rem == 0x1000 && (h_frac & 1) != 0) {
-        h_frac += 1;
-        if h_frac == 0x0400 {
-            h_frac = 0;
-            h_exp += 1;
-            if h_exp >= 31 {
-                return sign | 0x7C00;
-            }
-        }
-    }
-
-    sign | ((h_exp as u16) << 10) | (h_frac as u16)
-}
-
-/// Convert IEEE-754 binary16 (`half`) raw `u16` bits to exact `f32`.
-#[must_use]
-#[inline]
-pub fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = ((bits & 0x8000) as u32) << 16;
-    let exp = ((bits >> 10) & 0x1F) as u32;
-    let frac = (bits & 0x03FF) as u32;
-
-    if exp == 0 {
-        if frac == 0 {
-            return f32::from_bits(sign);
-        }
-
-        // Subnormal binary16 -> normalize into normal f32.
-        let mut m = frac;
-        let mut e = -14i32;
-        while (m & 0x0400) == 0 {
-            m <<= 1;
-            e -= 1;
-        }
-        m &= 0x03FF;
-        let f_exp = ((e + 127) as u32) << 23;
-        return f32::from_bits(sign | f_exp | (m << 13));
-    }
-
-    if exp == 31 {
-        // Infinity or NaN.
-        let f_frac = if frac == 0 {
-            0
-        } else {
-            (frac << 13) | 0x0040_0000
-        };
-        return f32::from_bits(sign | 0x7F80_0000 | f_frac);
-    }
-
-    let f_exp = (exp + (127 - 15)) << 23;
-    f32::from_bits(sign | f_exp | (frac << 13))
-}
 
 /// Packed IEEE-754 binary16 complex pair (`half2` in Metal, 4 bytes total).
 #[repr(C)]

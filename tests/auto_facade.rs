@@ -30,6 +30,23 @@ fn auto_engine_crossover_selection_and_fft_rfft_nufft_cross_backend_parity() {
     // Small workload routes to CPU.
     assert_eq!(auto_eng.select_backend(128).unwrap(), AutoBackend::Cpu);
 
+    // By default, f64 preserves full IEEE-754 accuracy and does not silently route to ~48-bit
+    // Metal double-single unless opted in via `with_allow_emulated_f64(true)`.
+    let f64_backend = auto_eng.select_backend_for::<f64>(1_000_000).unwrap();
+    assert_ne!(f64_backend, AutoBackend::Metal);
+
+    if SpectralEngine::metal_available() {
+        let opt_in = auto_eng.clone().with_allow_emulated_f64(true);
+        assert_eq!(
+            opt_in.select_backend_for::<f64>(1_000_000).unwrap(),
+            AutoBackend::Metal
+        );
+    }
+
+    // Error::source() preserves wrapped inner errors.
+    let err: AutoError = FftError::ZeroLength.into();
+    assert!(std::error::Error::source(&err).is_some());
+
     // Collect every policy that is live on this host so identical code runs across all of them!
     let mut policies = vec![AutoPolicy::ForceCpu];
     #[cfg(feature = "parallel")]
@@ -184,6 +201,12 @@ fn auto_torus_apft_welch_and_zero_copy_device_buffers() {
         assert!(rel_l2_c64(&back, &spec_t) < 1e-9);
     }
 
+    // CPU AutoTorusPlan must reject truncated/mismatched batch slices rather than silently dropping.
+    let mut bad_wave = vec![0.0_f64; cpu_t.num_samples() + 1];
+    assert!(cpu_t.ifft_real_batch(&spec_t, &mut bad_wave).is_err());
+    let mut bad_spec = vec![Complex64::ZERO; cpu_t.num_tones() + 1];
+    assert!(cpu_t.fft_real_batch(&ref_wave, &mut bad_spec).is_err());
+
     // 2. AutoApftPlan 3-tone diamond APFT parity.
     let cfg_a = ApftConfig::new(
         vec![1.0e9, 1.137e9, 1.1493e9],
@@ -208,6 +231,13 @@ fn auto_torus_apft_welch_and_zero_copy_device_buffers() {
 
     for &pol in &policies {
         let eng = SpectralEngine::with_policy(pol);
+        if pol == AutoPolicy::ForceParallel {
+            assert!(matches!(
+                AutoApftPlan::new(cfg_a.clone(), &eng),
+                Err(AutoError::UnsupportedBackend { .. })
+            ));
+            continue;
+        }
         let plan = AutoApftPlan::new(cfg_a.clone(), &eng).unwrap();
         let wave = plan.freq_to_time(&spec_a).unwrap();
         let back = plan.time_to_freq(&wave).unwrap();
@@ -562,6 +592,13 @@ fn auto_2d_3d_convolver_and_wisdom_gpu_calibration() {
 
             for &pol in &policies {
                 let eng = SpectralEngine::with_policy(pol);
+                if pol == AutoPolicy::ForceParallel {
+                    assert!(matches!(
+                        AutoConvolver::<f64>::new(sig.len(), &ker, &eng),
+                        Err(AutoError::UnsupportedBackend { .. })
+                    ));
+                    continue;
+                }
                 let conv = AutoConvolver::<f64>::new(sig.len(), &ker, &eng).unwrap();
                 let got = conv.convolve(&sig, mode).unwrap();
                 assert_eq!(got.len(), ref_c.len());

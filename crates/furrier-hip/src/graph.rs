@@ -6,9 +6,9 @@
 //! recorded [`HipFlight`] kernel replay when `!ctx.supports_graphs()`.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cauldrun_hip::{
     Dim3, HipBuffer, HipContext, HipError, HipFlight, HipGraphExec, HipKernelArgs, HipPipeline,
@@ -17,9 +17,20 @@ use cauldrun_hip::{
 
 use crate::HipFftError;
 
-/// Serializes HIP stream graph capture calls within `furrier-hip` so concurrent captures never
-/// collide on HIP runtimes with blocking-stream legacy-stream interactions.
-static CAPTURE_LOCK: Mutex<()> = Mutex::new(());
+/// Per-device capture mutexes serializing HIP stream graph capture calls on the same GPU while
+/// allowing independent devices to capture concurrently.
+static CAPTURE_LOCKS: OnceLock<Mutex<BTreeMap<i32, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn capture_lock_for_device(device_id: i32) -> Arc<Mutex<()>> {
+    let map_mutex = CAPTURE_LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut map = map_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(
+        map.entry(device_id)
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
 
 /// A single recorded kernel dispatch used as a lifetime-free fallback when HIP Graphs are
 /// unavailable on the loaded runtime.
@@ -153,7 +164,8 @@ impl HipCapturedPlan {
         F: FnMut(&mut DispatchTarget<'_>) -> Result<(), HipFftError>,
     {
         if ctx.supports_graphs() {
-            let _cap_guard = CAPTURE_LOCK.lock().ok();
+            let dev_lock = capture_lock_for_device(ctx.device_id());
+            let _cap_guard = dev_lock.lock().ok();
             let mut inner_err: Option<HipFftError> = None;
             let graph_res = ctx.capture_graph(|flight| {
                 let mut target = DispatchTarget::Flight(flight);
@@ -334,14 +346,41 @@ pub(crate) struct PlanGraphCache {
     entries: Box<Mutex<VecDeque<(GraphCacheKey, HipGraphExec)>>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GraphCacheKey {
     pub(crate) op_tag: u32,
     pub(crate) batch: usize,
-    pub(crate) addr0: u64,
-    pub(crate) addr1: u64,
-    pub(crate) addr2: u64,
+    pub(crate) addrs: [u64; 6],
     pub(crate) flags: u64,
+}
+
+impl GraphCacheKey {
+    #[inline]
+    pub(crate) const fn from_3(
+        op_tag: u32,
+        batch: usize,
+        addr0: u64,
+        addr1: u64,
+        addr2: u64,
+        flags: u64,
+    ) -> Self {
+        Self {
+            op_tag,
+            batch,
+            addrs: [addr0, addr1, addr2, 0, 0, 0],
+            flags,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn from_6(op_tag: u32, batch: usize, addrs: [u64; 6], flags: u64) -> Self {
+        Self {
+            op_tag,
+            batch,
+            addrs,
+            flags,
+        }
+    }
 }
 
 const MAX_PLAN_GRAPH_ENTRIES: usize = 4;
@@ -391,7 +430,8 @@ impl PlanGraphCache {
         let exec = if let Some(exec) = cached {
             exec
         } else {
-            let _cap_guard = CAPTURE_LOCK.lock().ok();
+            let dev_lock = capture_lock_for_device(ctx.device_id());
+            let _cap_guard = dev_lock.lock().ok();
             let mut inner_err: Option<HipFftError> = None;
             let graph_res = ctx.capture_graph(|cap_flight| match encode(cap_flight) {
                 Ok(()) => Ok(()),

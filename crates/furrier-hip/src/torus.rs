@@ -629,14 +629,14 @@ impl<S: HipScalar> HipTorusPlan<S> {
             batch,
             "ifft_real_batch_device",
         )?;
-        let key = GraphCacheKey {
-            op_tag: 1,
+        let key = GraphCacheKey::from_3(
+            1,
             batch,
-            addr0: dev_spec.device_addr(),
-            addr1: dev_samples.device_addr(),
-            addr2: scratch.device_addr(),
-            flags: 0,
-        };
+            dev_spec.device_addr(),
+            dev_samples.device_addr(),
+            scratch.device_addr(),
+            0,
+        );
         // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
         if let Some(ms) = unsafe {
             self.graph_cache
@@ -693,14 +693,14 @@ impl<S: HipScalar> HipTorusPlan<S> {
             batch,
             "fft_real_batch_device",
         )?;
-        let key = GraphCacheKey {
-            op_tag: 2,
+        let key = GraphCacheKey::from_3(
+            2,
             batch,
-            addr0: dev_samples.device_addr(),
-            addr1: dev_spec.device_addr(),
-            addr2: scratch.device_addr(),
-            flags: 0,
-        };
+            dev_samples.device_addr(),
+            dev_spec.device_addr(),
+            scratch.device_addr(),
+            0,
+        );
         // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
         if let Some(ms) = unsafe {
             self.graph_cache
@@ -1760,14 +1760,14 @@ impl<S: HipScalar> HipTorusPlanNd<S> {
             batch,
             "ifft_real_batch_device",
         )?;
-        let key = GraphCacheKey {
-            op_tag: 1,
+        let key = GraphCacheKey::from_3(
+            1,
             batch,
-            addr0: dev_spec.device_addr(),
-            addr1: dev_samples.device_addr(),
-            addr2: scratch.device_addr(),
-            flags: 0,
-        };
+            dev_spec.device_addr(),
+            dev_samples.device_addr(),
+            scratch.device_addr(),
+            0,
+        );
         // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
         if let Some(ms) = unsafe {
             self.graph_cache
@@ -1822,14 +1822,14 @@ impl<S: HipScalar> HipTorusPlanNd<S> {
             batch,
             "fft_real_batch_device",
         )?;
-        let key = GraphCacheKey {
-            op_tag: 2,
+        let key = GraphCacheKey::from_3(
+            2,
             batch,
-            addr0: dev_samples.device_addr(),
-            addr1: dev_spec.device_addr(),
-            addr2: scratch.device_addr(),
-            flags: 0,
-        };
+            dev_samples.device_addr(),
+            dev_spec.device_addr(),
+            scratch.device_addr(),
+            0,
+        );
         // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
         if let Some(ms) = unsafe {
             self.graph_cache

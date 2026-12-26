@@ -189,7 +189,23 @@ fn distributed_3d_pencil_and_slab_fft_match_auto_fft_3d_sub_1e12() {
         "distributed 3D IRFFT round-trip error: {irfft_err:.3e}"
     );
 
-    // 5. Cooperative pre-cancellation returns error cleanly without hanging.
+    // 5. DistributedRfftPlan3D validates decomposition parameters and preserves Error::source().
+    let bad_rfft =
+        DistributedRfftPlan3D::<f64>::connect(nx, ny, nz, &addrs, DistributedFftConfig::slab(0));
+    let bad_err = bad_rfft.err().expect("slab(0) must be rejected");
+    assert!(std::error::Error::source(&bad_err).is_some());
+    assert!(
+        DistributedRfftPlan3D::<f64>::connect(
+            nx,
+            ny,
+            nz,
+            &addrs,
+            DistributedFftConfig::pencil(0, 2)
+        )
+        .is_err()
+    );
+
+    // 6. Cooperative pre-cancellation returns error cleanly without hanging.
     let cancel = ClusterCancelToken::new();
     cancel.cancel();
     let mut cancel_buf = original;

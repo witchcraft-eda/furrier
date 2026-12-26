@@ -305,8 +305,13 @@ impl FftWisdom {
     }
 
     /// Merge entries from `other` into `self` (overwriting matching keys when `other` has a
-    /// faster measured latency or when `self` has no entry).
+    /// faster measured latency or when `self` has no entry), and inherit `other.gpu_crossover`
+    /// when `self` does not yet have one.
     pub fn merge(&mut self, other: &Self) {
+        if self.gpu_crossover.is_none() && other.gpu_crossover.is_some() {
+            self.gpu_crossover = other.gpu_crossover.clone();
+        }
+
         for (&key, entry) in &other.entries {
             match self.entries.get(&key) {
                 None => {
@@ -491,6 +496,7 @@ fn write_strategy_json(out: &mut String, strategy: &PlanStrategy) {
 }
 
 struct JsonParser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -498,6 +504,7 @@ struct JsonParser<'a> {
 impl<'a> JsonParser<'a> {
     fn new(input: &'a str) -> Self {
         Self {
+            input,
             bytes: input.as_bytes(),
             pos: 0,
         }
@@ -536,34 +543,94 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    fn parse_hex4(&mut self) -> Result<u16, FftError> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err(self.err("unterminated \\uXXXX escape"));
+        }
+
+        let hex = &self.input[self.pos..self.pos + 4];
+        self.pos += 4;
+        u16::from_str_radix(hex, 16).map_err(|_| self.err("invalid \\uXXXX hex escape"))
+    }
+
     fn parse_string(&mut self) -> Result<String, FftError> {
         self.expect_byte(b'"')?;
         let mut out = String::new();
+        let mut chunk_start = self.pos;
 
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
-            self.pos += 1;
 
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    let esc = *self
-                        .bytes
-                        .get(self.pos)
-                        .ok_or_else(|| self.err("unterminated escape"))?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        _ => return Err(self.err("unsupported string escape")),
-                    }
-                }
-                c => out.push(c as char),
+            if b == b'"' {
+                out.push_str(&self.input[chunk_start..self.pos]);
+                self.pos += 1;
+                return Ok(out);
             }
+
+            if b == b'\\' {
+                out.push_str(&self.input[chunk_start..self.pos]);
+                self.pos += 1;
+
+                let esc = *self
+                    .bytes
+                    .get(self.pos)
+                    .ok_or_else(|| self.err("unterminated escape"))?;
+                self.pos += 1;
+
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return Err(self.err("unpaired UTF-16 high surrogate"));
+                            }
+
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err(self.err("invalid UTF-16 low surrogate"));
+                            }
+
+                            let cp = 0x10000
+                                + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                            let ch = char::from_u32(cp)
+                                .ok_or_else(|| self.err("invalid Unicode scalar value"))?;
+                            out.push(ch);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err(self.err("unpaired UTF-16 low surrogate"));
+                        } else {
+                            let ch = char::from_u32(u32::from(code))
+                                .ok_or_else(|| self.err("invalid Unicode scalar value"))?;
+                            out.push(ch);
+                        }
+                    }
+                    _ => return Err(self.err("unsupported string escape")),
+                }
+
+                chunk_start = self.pos;
+                continue;
+            }
+
+            if b < 0x20 {
+                return Err(self.err("unescaped control character in string"));
+            }
+
+            // Advance by a full UTF-8 character so multi-byte sequences stay intact.
+            let ch = self.input[self.pos..]
+                .chars()
+                .next()
+                .ok_or_else(|| self.err("invalid UTF-8"))?;
+            self.pos += ch.len_utf8();
         }
 
         Err(self.err("unterminated string"))
@@ -839,5 +906,41 @@ impl<'a> JsonParser<'a> {
             entries,
             gpu_crossover,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wisdom_json_round_trips_utf8_and_unicode_escapes_and_merges_gpu_crossover() {
+        let mut w = FftWisdom::new();
+        w.arch = "aarch64-μarch-\u{0007}-🚀".into();
+        let hint = GpuCrossoverHint {
+            gpu_backend: "metal".into(),
+            gpu_min_elements: 32_768,
+            parallel_min_elements: 8_192,
+        };
+        w.set_gpu_crossover(hint.clone());
+
+        let json = w.export_json();
+        assert!(json.contains("\\u0007"));
+
+        let restored = FftWisdom::import_json(&json).unwrap();
+        assert_eq!(restored.arch(), "aarch64-μarch-\u{0007}-🚀");
+        assert_eq!(restored.gpu_crossover(), Some(&hint));
+
+        // Verify explicit UTF-16 surrogate pair decoding (`\uD83D\uDE80` == '🚀').
+        let surrogate_json =
+            r#"{"schema_version":1,"arch":"test-\u03BC-\uD83D\uDE80","entries":[]}"#;
+        let parsed = FftWisdom::import_json(surrogate_json).unwrap();
+        assert_eq!(parsed.arch(), "test-μ-🚀");
+
+        // Verify merge inherits gpu_crossover when target has none.
+        let mut dst = FftWisdom::new();
+        assert!(dst.gpu_crossover().is_none());
+        dst.merge(&restored);
+        assert_eq!(dst.gpu_crossover(), Some(&hint));
     }
 }

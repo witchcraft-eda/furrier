@@ -12,6 +12,7 @@ mod dct;
 #[cfg(feature = "double-double")]
 mod dd_fft;
 mod fixed_fft;
+mod fp16;
 #[cfg(feature = "interval")]
 mod interval_fft;
 mod kernels;
@@ -47,6 +48,7 @@ pub use fixed_fft::{
     ifft_fixed_normalized_inplace, irfft_fixed_normalized, irfft_fixed_normalized_slice,
     is_supported_fixed_fft_len, rfft_fixed, rfft_fixed_slice,
 };
+pub use fp16::{complex32_to_f16_bits, f16_bits_to_complex32, f16_bits_to_f32, f32_to_f16_bits};
 #[cfg(feature = "interval")]
 pub use interval_fft::{IntervalComplex, IntervalFftPlan, IntervalScalar};
 pub use nufft::{
@@ -106,6 +108,7 @@ pub enum Normalization {
 }
 
 /// Errors produced during FFT plan construction or execution.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FftError {
     /// Transform length or dimension was zero.

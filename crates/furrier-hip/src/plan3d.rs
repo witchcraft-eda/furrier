@@ -373,14 +373,14 @@ impl<S: HipScalar> HipFftPlan3D<S> {
             (Direction::Inverse, Normalization::Normalized) => 1.0 / (self.len() as f64),
             _ => 1.0,
         };
-        let key = GraphCacheKey {
-            op_tag: 1,
+        let key = GraphCacheKey::from_3(
+            1,
             batch,
-            addr0: data.device_addr(),
-            addr1: scratch.device_addr(),
-            addr2: 0,
-            flags: (u64::from(inverse) << 1) | u64::from(matches!(norm, Normalization::Normalized)),
-        };
+            data.device_addr(),
+            scratch.device_addr(),
+            0,
+            (u64::from(inverse) << 1) | u64::from(matches!(norm, Normalization::Normalized)),
+        );
         // SAFETY: `self`, `data`, and `scratch` remain live and exclusive through synchronous replay.
         if let Some(ms) = unsafe {
             self.graph_cache
@@ -1031,14 +1031,14 @@ impl<S: HipScalar> HipRfftPlan3D<S> {
             return Ok(Some(0.0));
         }
         self.validate_device_io(dev_real, dev_spec, scratch, batch, false, "forward_device")?;
-        let key = GraphCacheKey {
-            op_tag: 1,
+        let key = GraphCacheKey::from_3(
+            1,
             batch,
-            addr0: dev_real.device_addr(),
-            addr1: dev_spec.device_addr(),
-            addr2: scratch.device_addr(),
-            flags: 0,
-        };
+            dev_real.device_addr(),
+            dev_spec.device_addr(),
+            scratch.device_addr(),
+            0,
+        );
         // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
         if let Some(ms) = unsafe {
             self.graph_cache
@@ -1092,14 +1092,14 @@ impl<S: HipScalar> HipRfftPlan3D<S> {
             Normalization::Unnormalized => 1.0,
             Normalization::Normalized => 1.0 / (self.real_len() as f64),
         };
-        let key = GraphCacheKey {
-            op_tag: 2,
+        let key = GraphCacheKey::from_3(
+            2,
             batch,
-            addr0: dev_spec.device_addr(),
-            addr1: dev_real.device_addr(),
-            addr2: scratch.device_addr(),
-            flags: u64::from(matches!(norm, Normalization::Normalized)),
-        };
+            dev_spec.device_addr(),
+            dev_real.device_addr(),
+            scratch.device_addr(),
+            u64::from(matches!(norm, Normalization::Normalized)),
+        );
         // SAFETY: Borrowed buffers stay live and exclusive through synchronous graph replay.
         if let Some(ms) = unsafe {
             self.graph_cache

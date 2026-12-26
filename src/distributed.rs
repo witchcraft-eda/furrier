@@ -116,7 +116,15 @@ impl fmt::Display for DistributedFftError {
     }
 }
 
-impl std::error::Error for DistributedFftError {}
+impl std::error::Error for DistributedFftError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Fft(e) => Some(e),
+            Self::Cluster(e) => Some(e),
+            Self::Protocol { .. } => None,
+        }
+    }
+}
 
 impl From<FftError> for DistributedFftError {
     fn from(err: FftError) -> Self {
@@ -228,6 +236,35 @@ pub struct DistributedStats {
 // Binary Encoding / Decoding Helpers
 // ============================================================================
 
+fn validate_dims_and_decomposition(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    cfg: DistributedFftConfig,
+) -> Result<(), DistributedFftError> {
+    if nx == 0 || ny == 0 || nz == 0 {
+        return Err(FftError::ZeroLength.into());
+    }
+
+    nx.checked_mul(ny)
+        .and_then(|plane| plane.checked_mul(nz))
+        .ok_or(FftError::SizeOverflow)?;
+
+    match cfg.decomposition {
+        DistributedDecomposition::Slab { num_slabs: 0 } => Err(FftError::InvalidParameter {
+            message: "DistributedDecomposition::Slab num_slabs must be >= 1".into(),
+        }
+        .into()),
+        DistributedDecomposition::Pencil { px, py } if px == 0 || py == 0 => {
+            Err(FftError::InvalidParameter {
+                message: "DistributedDecomposition::Pencil px and py must both be >= 1".into(),
+            }
+            .into())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn encode_header(
     kind: u8,
     dir: WireDir,
@@ -236,18 +273,89 @@ fn encode_header(
     dim_b: usize,
     batch: usize,
     payload_bytes: usize,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HEADER_BYTES + payload_bytes);
+) -> Result<Vec<u8>, DistributedFftError> {
+    let dim_a_u32 = u32::try_from(dim_a).map_err(|_| DistributedFftError::Protocol {
+        message: format!("FF3D header dim_a ({dim_a}) exceeds u32 wire limit"),
+    })?;
+    let dim_b_u32 = u32::try_from(dim_b).map_err(|_| DistributedFftError::Protocol {
+        message: format!("FF3D header dim_b ({dim_b}) exceeds u32 wire limit"),
+    })?;
+    let batch_u32 = u32::try_from(batch).map_err(|_| DistributedFftError::Protocol {
+        message: format!("FF3D header batch ({batch}) exceeds u32 wire limit"),
+    })?;
+    let payload_u32 = u32::try_from(payload_bytes).map_err(|_| DistributedFftError::Protocol {
+        message: format!("FF3D header payload_bytes ({payload_bytes}) exceeds u32 wire limit"),
+    })?;
+
+    let total_bytes = HEADER_BYTES
+        .checked_add(payload_bytes)
+        .ok_or(FftError::SizeOverflow)?;
+    let mut out = Vec::with_capacity(total_bytes);
+
     out.extend_from_slice(&MAGIC);
     out.push(kind);
     out.push(dir as u8);
     out.push(u8::from(use_auto));
     out.push(0);
-    out.extend_from_slice(&(dim_a as u32).to_le_bytes());
-    out.extend_from_slice(&(dim_b as u32).to_le_bytes());
-    out.extend_from_slice(&(batch as u32).to_le_bytes());
-    out.extend_from_slice(&(payload_bytes as u32).to_le_bytes());
-    out
+    out.extend_from_slice(&dim_a_u32.to_le_bytes());
+    out.extend_from_slice(&dim_b_u32.to_le_bytes());
+    out.extend_from_slice(&batch_u32.to_le_bytes());
+    out.extend_from_slice(&payload_u32.to_le_bytes());
+    Ok(out)
+}
+
+fn decode_complex_chunk<F: DistributedScalar>(
+    chunk_id: u64,
+    expected_cid: u64,
+    payload: &[u8],
+    expected_elems: usize,
+) -> Result<Vec<Complex<F>>, DistributedFftError> {
+    if chunk_id != expected_cid {
+        return Err(DistributedFftError::Protocol {
+            message: format!("unexpected chunk id: expected {expected_cid}, got {chunk_id}"),
+        });
+    }
+
+    let decoded =
+        F::decode_complex(payload).map_err(|message| DistributedFftError::Protocol { message })?;
+
+    if decoded.len() != expected_elems {
+        return Err(DistributedFftError::Protocol {
+            message: format!(
+                "worker chunk {chunk_id} complex length mismatch: expected {expected_elems}, got {}",
+                decoded.len()
+            ),
+        });
+    }
+
+    Ok(decoded)
+}
+
+fn decode_real_chunk<F: DistributedScalar>(
+    chunk_id: u64,
+    expected_cid: u64,
+    payload: &[u8],
+    expected_elems: usize,
+) -> Result<Vec<F>, DistributedFftError> {
+    if chunk_id != expected_cid {
+        return Err(DistributedFftError::Protocol {
+            message: format!("unexpected chunk id: expected {expected_cid}, got {chunk_id}"),
+        });
+    }
+
+    let decoded =
+        F::decode_real(payload).map_err(|message| DistributedFftError::Protocol { message })?;
+
+    if decoded.len() != expected_elems {
+        return Err(DistributedFftError::Protocol {
+            message: format!(
+                "worker chunk {chunk_id} real length mismatch: expected {expected_elems}, got {}",
+                decoded.len()
+            ),
+        });
+    }
+
+    Ok(decoded)
 }
 
 struct DecodedHeader<'a> {
@@ -822,25 +930,7 @@ impl<F: DistributedScalar> DistributedFftPlan3D<F> {
         worker_addrs: &[SocketAddr],
         cfg: DistributedFftConfig,
     ) -> Result<Self, DistributedFftError> {
-        if nx == 0 || ny == 0 || nz == 0 {
-            return Err(FftError::ZeroLength.into());
-        }
-
-        match cfg.decomposition {
-            DistributedDecomposition::Slab { num_slabs: 0 } => {
-                return Err(FftError::InvalidParameter {
-                    message: "DistributedDecomposition::Slab num_slabs must be >= 1".into(),
-                }
-                .into());
-            }
-            DistributedDecomposition::Pencil { px, py } if px == 0 || py == 0 => {
-                return Err(FftError::InvalidParameter {
-                    message: "DistributedDecomposition::Pencil px and py must both be >= 1".into(),
-                }
-                .into());
-            }
-            _ => {}
-        }
+        validate_dims_and_decomposition(nx, ny, nz, cfg)?;
 
         let client = ClusterClient::connect(worker_addrs)?;
 
@@ -980,7 +1070,7 @@ impl<F: DistributedScalar> DistributedFftPlan3D<F> {
                 ny,
                 batch_z,
                 buf.len() * F::WIRE_COMPLEX_BYTES,
-            );
+            )?;
             F::encode_complex(&buf, &mut payload);
             bytes_transferred += payload.len();
             specs.push(ChunkSpec::new(cid as u64, payload));
@@ -992,10 +1082,24 @@ impl<F: DistributedScalar> DistributedFftPlan3D<F> {
             .submit_job(&ClusterJob::new(self.cfg.job_seed, specs), cancel)?;
         retries += rep1.retries;
 
-        for (res, &(z0, z1)) in rep1.results.iter().zip(z_ranges.iter()) {
+        if rep1.results.len() != z_ranges.len() {
+            return Err(DistributedFftError::Protocol {
+                message: format!(
+                    "slab phase 1 chunk count mismatch: expected {}, got {}",
+                    z_ranges.len(),
+                    rep1.results.len()
+                ),
+            });
+        }
+
+        for (cid, (res, &(z0, z1))) in rep1.results.iter().zip(z_ranges.iter()).enumerate() {
             bytes_transferred += res.payload.len();
-            let decoded = F::decode_complex(&res.payload)
-                .map_err(|message| DistributedFftError::Protocol { message })?;
+            let decoded = decode_complex_chunk::<F>(
+                res.chunk_id,
+                cid as u64,
+                &res.payload,
+                (z1 - z0) * plane,
+            )?;
             let mut offset = 0_usize;
 
             for z in z0..z1 {
@@ -1024,7 +1128,7 @@ impl<F: DistributedScalar> DistributedFftPlan3D<F> {
                 1,
                 batch_xy,
                 slice.len() * F::WIRE_COMPLEX_BYTES,
-            );
+            )?;
             F::encode_complex(slice, &mut payload);
             bytes_transferred += payload.len();
             specs2.push(ChunkSpec::new(cid as u64, payload));
@@ -1037,10 +1141,24 @@ impl<F: DistributedScalar> DistributedFftPlan3D<F> {
         )?;
         retries += rep2.retries;
 
-        for (res, &(xy0, xy1)) in rep2.results.iter().zip(xy_ranges.iter()) {
+        if rep2.results.len() != xy_ranges.len() {
+            return Err(DistributedFftError::Protocol {
+                message: format!(
+                    "slab phase 2 chunk count mismatch: expected {}, got {}",
+                    xy_ranges.len(),
+                    rep2.results.len()
+                ),
+            });
+        }
+
+        for (cid, (res, &(xy0, xy1))) in rep2.results.iter().zip(xy_ranges.iter()).enumerate() {
             bytes_transferred += res.payload.len();
-            let decoded = F::decode_complex(&res.payload)
-                .map_err(|message| DistributedFftError::Protocol { message })?;
+            let decoded = decode_complex_chunk::<F>(
+                res.chunk_id,
+                cid as u64,
+                &res.payload,
+                (xy1 - xy0) * nz,
+            )?;
             data[(xy0 * nz)..(xy1 * nz)].copy_from_slice(&decoded);
         }
 
@@ -1094,7 +1212,7 @@ impl<F: DistributedScalar> DistributedFftPlan3D<F> {
                     1,
                     batch,
                     buf.len() * F::WIRE_COMPLEX_BYTES,
-                );
+                )?;
                 F::encode_complex(&buf, &mut payload);
                 bytes_transferred += payload.len();
                 specs1.push(ChunkSpec::new(p1_boxes.len() as u64, payload));
@@ -1108,10 +1226,25 @@ impl<F: DistributedScalar> DistributedFftPlan3D<F> {
             .submit_job(&ClusterJob::new(self.cfg.job_seed, specs1), cancel)?;
         retries += rep1.retries;
 
-        for (res, &(y0, y1, z0, z1)) in rep1.results.iter().zip(p1_boxes.iter()) {
+        if rep1.results.len() != p1_boxes.len() {
+            return Err(DistributedFftError::Protocol {
+                message: format!(
+                    "pencil phase 1 chunk count mismatch: expected {}, got {}",
+                    p1_boxes.len(),
+                    rep1.results.len()
+                ),
+            });
+        }
+
+        for (cid, (res, &(y0, y1, z0, z1))) in rep1.results.iter().zip(p1_boxes.iter()).enumerate()
+        {
             bytes_transferred += res.payload.len();
-            let decoded = F::decode_complex(&res.payload)
-                .map_err(|message| DistributedFftError::Protocol { message })?;
+            let decoded = decode_complex_chunk::<F>(
+                res.chunk_id,
+                cid as u64,
+                &res.payload,
+                (y1 - y0) * (z1 - z0) * nx,
+            )?;
             let mut offset = 0_usize;
 
             for y in y0..y1 {
@@ -1151,7 +1284,7 @@ impl<F: DistributedScalar> DistributedFftPlan3D<F> {
                     1,
                     batch,
                     buf.len() * F::WIRE_COMPLEX_BYTES,
-                );
+                )?;
                 F::encode_complex(&buf, &mut payload);
                 bytes_transferred += payload.len();
                 specs2.push(ChunkSpec::new(p2_boxes.len() as u64, payload));
@@ -1166,10 +1299,25 @@ impl<F: DistributedScalar> DistributedFftPlan3D<F> {
         )?;
         retries += rep2.retries;
 
-        for (res, &(x0, x1, z0, z1)) in rep2.results.iter().zip(p2_boxes.iter()) {
+        if rep2.results.len() != p2_boxes.len() {
+            return Err(DistributedFftError::Protocol {
+                message: format!(
+                    "pencil phase 2 chunk count mismatch: expected {}, got {}",
+                    p2_boxes.len(),
+                    rep2.results.len()
+                ),
+            });
+        }
+
+        for (cid, (res, &(x0, x1, z0, z1))) in rep2.results.iter().zip(p2_boxes.iter()).enumerate()
+        {
             bytes_transferred += res.payload.len();
-            let decoded = F::decode_complex(&res.payload)
-                .map_err(|message| DistributedFftError::Protocol { message })?;
+            let decoded = decode_complex_chunk::<F>(
+                res.chunk_id,
+                cid as u64,
+                &res.payload,
+                (x1 - x0) * (z1 - z0) * ny,
+            )?;
             let mut offset = 0_usize;
 
             for x in x0..x1 {
@@ -1197,7 +1345,7 @@ impl<F: DistributedScalar> DistributedFftPlan3D<F> {
                 1,
                 batch,
                 slice.len() * F::WIRE_COMPLEX_BYTES,
-            );
+            )?;
             F::encode_complex(slice, &mut payload);
             bytes_transferred += payload.len();
             specs3.push(ChunkSpec::new(cid as u64, payload));
@@ -1210,10 +1358,24 @@ impl<F: DistributedScalar> DistributedFftPlan3D<F> {
         )?;
         retries += rep3.retries;
 
-        for (res, &(xy0, xy1)) in rep3.results.iter().zip(xy_ranges.iter()) {
+        if rep3.results.len() != xy_ranges.len() {
+            return Err(DistributedFftError::Protocol {
+                message: format!(
+                    "pencil phase 3 chunk count mismatch: expected {}, got {}",
+                    xy_ranges.len(),
+                    rep3.results.len()
+                ),
+            });
+        }
+
+        for (cid, (res, &(xy0, xy1))) in rep3.results.iter().zip(xy_ranges.iter()).enumerate() {
             bytes_transferred += res.payload.len();
-            let decoded = F::decode_complex(&res.payload)
-                .map_err(|message| DistributedFftError::Protocol { message })?;
+            let decoded = decode_complex_chunk::<F>(
+                res.chunk_id,
+                cid as u64,
+                &res.payload,
+                (xy1 - xy0) * nz,
+            )?;
             data[(xy0 * nz)..(xy1 * nz)].copy_from_slice(&decoded);
         }
 
@@ -1258,9 +1420,7 @@ impl<F: DistributedScalar> DistributedRfftPlan3D<F> {
         worker_addrs: &[SocketAddr],
         cfg: DistributedFftConfig,
     ) -> Result<Self, DistributedFftError> {
-        if nx == 0 || ny == 0 || nz == 0 {
-            return Err(FftError::ZeroLength.into());
-        }
+        validate_dims_and_decomposition(nx, ny, nz, cfg)?;
 
         let client = ClusterClient::connect(worker_addrs)?;
 
@@ -1334,7 +1494,7 @@ impl<F: DistributedScalar> DistributedRfftPlan3D<F> {
                 1,
                 batch,
                 slice.len() * F::WIRE_REAL_BYTES,
-            );
+            )?;
             F::encode_real(slice, &mut payload);
             bytes_transferred += payload.len();
             specs1.push(ChunkSpec::new(cid as u64, payload));
@@ -1346,10 +1506,24 @@ impl<F: DistributedScalar> DistributedRfftPlan3D<F> {
             .submit_job(&ClusterJob::new(self.cfg.job_seed, specs1), &cancel)?;
         retries += rep1.retries;
 
-        for (res, &(xy0, xy1)) in rep1.results.iter().zip(xy_ranges.iter()) {
+        if rep1.results.len() != xy_ranges.len() {
+            return Err(DistributedFftError::Protocol {
+                message: format!(
+                    "rfft3d phase 1 chunk count mismatch: expected {}, got {}",
+                    xy_ranges.len(),
+                    rep1.results.len()
+                ),
+            });
+        }
+
+        for (cid, (res, &(xy0, xy1))) in rep1.results.iter().zip(xy_ranges.iter()).enumerate() {
             bytes_transferred += res.payload.len();
-            let decoded = F::decode_complex(&res.payload)
-                .map_err(|message| DistributedFftError::Protocol { message })?;
+            let decoded = decode_complex_chunk::<F>(
+                res.chunk_id,
+                cid as u64,
+                &res.payload,
+                (xy1 - xy0) * nz_spec,
+            )?;
             spectrum[(xy0 * nz_spec)..(xy1 * nz_spec)].copy_from_slice(&decoded);
         }
 
@@ -1378,7 +1552,7 @@ impl<F: DistributedScalar> DistributedRfftPlan3D<F> {
                 ny,
                 batch_z,
                 buf.len() * F::WIRE_COMPLEX_BYTES,
-            );
+            )?;
             F::encode_complex(&buf, &mut payload);
             bytes_transferred += payload.len();
             specs2.push(ChunkSpec::new(cid as u64, payload));
@@ -1391,10 +1565,24 @@ impl<F: DistributedScalar> DistributedRfftPlan3D<F> {
         )?;
         retries += rep2.retries;
 
-        for (res, &(z0, z1)) in rep2.results.iter().zip(z_ranges.iter()) {
+        if rep2.results.len() != z_ranges.len() {
+            return Err(DistributedFftError::Protocol {
+                message: format!(
+                    "rfft3d phase 2 chunk count mismatch: expected {}, got {}",
+                    z_ranges.len(),
+                    rep2.results.len()
+                ),
+            });
+        }
+
+        for (cid, (res, &(z0, z1))) in rep2.results.iter().zip(z_ranges.iter()).enumerate() {
             bytes_transferred += res.payload.len();
-            let decoded = F::decode_complex(&res.payload)
-                .map_err(|message| DistributedFftError::Protocol { message })?;
+            let decoded = decode_complex_chunk::<F>(
+                res.chunk_id,
+                cid as u64,
+                &res.payload,
+                (z1 - z0) * plane,
+            )?;
             let mut offset = 0_usize;
 
             for z in z0..z1 {
@@ -1480,7 +1668,7 @@ impl<F: DistributedScalar> DistributedRfftPlan3D<F> {
                 ny,
                 batch_z,
                 buf.len() * F::WIRE_COMPLEX_BYTES,
-            );
+            )?;
             F::encode_complex(&buf, &mut payload);
             bytes_transferred += payload.len();
             specs1.push(ChunkSpec::new(cid as u64, payload));
@@ -1492,10 +1680,24 @@ impl<F: DistributedScalar> DistributedRfftPlan3D<F> {
             .submit_job(&ClusterJob::new(self.cfg.job_seed, specs1), &cancel)?;
         retries += rep1.retries;
 
-        for (res, &(z0, z1)) in rep1.results.iter().zip(z_ranges.iter()) {
+        if rep1.results.len() != z_ranges.len() {
+            return Err(DistributedFftError::Protocol {
+                message: format!(
+                    "irfft3d phase 1 chunk count mismatch: expected {}, got {}",
+                    z_ranges.len(),
+                    rep1.results.len()
+                ),
+            });
+        }
+
+        for (cid, (res, &(z0, z1))) in rep1.results.iter().zip(z_ranges.iter()).enumerate() {
             bytes_transferred += res.payload.len();
-            let decoded = F::decode_complex(&res.payload)
-                .map_err(|message| DistributedFftError::Protocol { message })?;
+            let decoded = decode_complex_chunk::<F>(
+                res.chunk_id,
+                cid as u64,
+                &res.payload,
+                (z1 - z0) * plane,
+            )?;
             let mut offset = 0_usize;
 
             for z in z0..z1 {
@@ -1523,7 +1725,7 @@ impl<F: DistributedScalar> DistributedRfftPlan3D<F> {
                 1,
                 batch,
                 slice.len() * F::WIRE_COMPLEX_BYTES,
-            );
+            )?;
             F::encode_complex(slice, &mut payload);
             bytes_transferred += payload.len();
             specs2.push(ChunkSpec::new(cid as u64, payload));
@@ -1536,10 +1738,20 @@ impl<F: DistributedScalar> DistributedRfftPlan3D<F> {
         )?;
         retries += rep2.retries;
 
-        for (res, &(xy0, xy1)) in rep2.results.iter().zip(xy_ranges.iter()) {
+        if rep2.results.len() != xy_ranges.len() {
+            return Err(DistributedFftError::Protocol {
+                message: format!(
+                    "irfft3d phase 2 chunk count mismatch: expected {}, got {}",
+                    xy_ranges.len(),
+                    rep2.results.len()
+                ),
+            });
+        }
+
+        for (cid, (res, &(xy0, xy1))) in rep2.results.iter().zip(xy_ranges.iter()).enumerate() {
             bytes_transferred += res.payload.len();
-            let decoded = F::decode_real(&res.payload)
-                .map_err(|message| DistributedFftError::Protocol { message })?;
+            let decoded =
+                decode_real_chunk::<F>(res.chunk_id, cid as u64, &res.payload, (xy1 - xy0) * nz)?;
             output[(xy0 * nz)..(xy1 * nz)].copy_from_slice(&decoded);
         }
 
