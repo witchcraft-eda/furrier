@@ -33,7 +33,10 @@ use broomstick_complex::Complex;
 use broomstick_core::{Elementary, Float};
 use dyn_stack::{MemBuffer, MemStack, StackReq};
 
-use crate::kernels::{MAX_ES_WIDTH, eval_es_weights, interp_complex_row, spread_complex_row};
+use crate::kernels::{
+    ES_POLY_STRIDE, MAX_ES_WIDTH, eval_es_poly_weights, eval_es_weights, interp_complex_row,
+    spread_complex_row,
+};
 use crate::plan1d::check_stack;
 use crate::planner::next_fast_len;
 use crate::{Direction, FftError, FftPlan, FftPlan2D, FftPlan3D, FftWorkspace};
@@ -64,6 +67,13 @@ const GL_POINTS: usize = 48;
 
 /// Minimum number of non-uniform points before activating cache-friendly fine-grid bin bucketing.
 const BUCKET_THRESHOLD: usize = 4096;
+
+/// Minimum fine-grid memory footprint (bytes) before activating bin bucketing.
+/// Grids fitting comfortably inside L1d cache skip counting-sort overhead altogether.
+const BUCKET_MIN_GRID_BYTES: usize = 64 * 1024;
+
+/// Maximum polynomial degree attempted for piecewise Horner ES kernel approximation.
+const MAX_ES_POLY_DEG: usize = 18;
 
 /// Fine-grid bin width for 1D cache-friendly point bucketing.
 const BIN_WIDTH_1D: usize = 16;
@@ -356,8 +366,172 @@ fn fold_to_grid_finite(x: f64, grid_len: usize, inv_h: f64) -> f64 {
     if u < nf_f64 { u } else { 0.0 }
 }
 
-/// Evaluate `w` ES weights for coordinate `u ∈ [0, nf)` and return the wrapped start cell `0..nf`.
+/// Precomputed FINUFFT-style piecewise Horner polynomial table for the ES kernel.
+///
+/// For `u ∈ [0, nf)` with `i0 = ceil(u - w/2)`, `s0 = i0 - u`, and local coordinate
+/// `x_loc = 2 * (s0 + w/2) - 1 ∈ [-1, 1]`, tap `m ∈ 0..w` evaluates
+/// `ψ((2m - w + 1 + x_loc) / w)` via a verified degree-`degree` monomial polynomial
+/// stored degree-major (`coeffs[d * ES_POLY_STRIDE + m]`) for 4-way SIMD Horner evaluation
+/// with zero `sqrt` or `exp` calls in the hot loop.
+#[derive(Clone, Debug)]
+struct EsPolyTable<F: Float> {
+    degree: usize,
+    coeffs: Vec<F>,
+}
+
+impl<F: Float> EsPolyTable<F> {
+    fn try_build(w: usize, beta: f64, tol: f64) -> Option<Self> {
+        debug_assert!(w <= MAX_ES_WIDTH);
+
+        let is_f32 = core::mem::size_of::<F>() <= 4;
+        let max_deg = if is_f32 { 10 } else { MAX_ES_POLY_DEG };
+        let min_deg = 4usize.min(max_deg);
+        let target_err = if is_f32 {
+            (0.05 * tol).max(2.0e-7)
+        } else {
+            (0.05 * tol).max(2.0e-15)
+        };
+
+        let half_taps = w.div_ceil(2);
+        let wf = w as f64;
+
+        // Dense verification grid covering [-1, 1] including near-boundary points.
+        let mut test_xs = [0.0_f64; 35];
+        for (q, slot) in test_xs[..33].iter_mut().enumerate() {
+            *slot = -1.0 + 2.0 * (q as f64) / 32.0;
+        }
+        test_xs[33] = -0.999;
+        test_xs[34] = 0.999;
+
+        for deg in min_deg..=max_deg {
+            let n_nodes = deg + 1;
+            let mut nodes = [0.0_f64; MAX_ES_POLY_DEG + 1];
+            for (j, slot) in nodes[..n_nodes].iter_mut().enumerate() {
+                let theta = PI * ((2 * j + 1) as f64) / ((2 * n_nodes) as f64);
+                *slot = Elementary::cos(theta);
+            }
+
+            let mut coeffs = vec![F::ZERO; (deg + 1) * ES_POLY_STRIDE];
+            let mut max_err = 0.0_f64;
+
+            for m in 0..half_taps {
+                let z_center = (2 * m) as f64 - wf + 1.0;
+
+                // Evaluate ES kernel at Chebyshev nodes on subinterval `m`.
+                let mut vals = [0.0_f64; MAX_ES_POLY_DEG + 1];
+                for j in 0..n_nodes {
+                    let z = (z_center + nodes[j]) / wf;
+                    let omz2 = 1.0 - z * z;
+                    vals[j] = if omz2 > 0.0 {
+                        Elementary::exp(beta * (Elementary::sqrt(omz2) - 1.0))
+                    } else {
+                        Elementary::exp(-beta)
+                    };
+                }
+
+                // Compute Chebyshev expansion coefficients `c_k` (`k = 0..=deg`).
+                let mut cheb = [0.0_f64; MAX_ES_POLY_DEG + 1];
+                let scale = 2.0 / (n_nodes as f64);
+                for (k, ck) in cheb[..n_nodes].iter_mut().enumerate() {
+                    let mut sum = 0.0_f64;
+                    let k_scale = PI * (k as f64) / ((2 * n_nodes) as f64);
+
+                    for (j, &vj) in vals[..n_nodes].iter().enumerate() {
+                        sum += vj * Elementary::cos(k_scale * ((2 * j + 1) as f64));
+                    }
+
+                    *ck = if k == 0 {
+                        0.5 * scale * sum
+                    } else {
+                        scale * sum
+                    };
+                }
+
+                // Convert Chebyshev series `sum c_k T_k(x)` to monomial basis `sum a_d x^d`.
+                let mut mono = [0.0_f64; MAX_ES_POLY_DEG + 1];
+                let mut t_prev = [0.0_f64; MAX_ES_POLY_DEG + 1];
+                let mut t_curr = [0.0_f64; MAX_ES_POLY_DEG + 1];
+                t_prev[0] = 1.0;
+                mono[0] += cheb[0];
+
+                if deg >= 1 {
+                    t_curr[1] = 1.0;
+                    mono[1] += cheb[1];
+                }
+
+                for (k, &ck) in cheb.iter().enumerate().take(deg + 1).skip(2) {
+                    let mut t_next = [0.0_f64; MAX_ES_POLY_DEG + 1];
+                    for d in 1..=k {
+                        t_next[d] += 2.0 * t_curr[d - 1];
+                    }
+                    for d in 0..=(k - 2) {
+                        t_next[d] -= t_prev[d];
+                    }
+                    for d in 0..=k {
+                        mono[d] += ck * t_next[d];
+                    }
+                    t_prev = t_curr;
+                    t_curr = t_next;
+                }
+
+                // Store tap `m` and its exact mirror `w - 1 - m` (`a_d(-x) = (-1)^d a_d(x)`).
+                let mirror = w - 1 - m;
+                for (d, &ad) in mono[..=deg].iter().enumerate() {
+                    let v = F::from_f64(ad);
+                    coeffs[d * ES_POLY_STRIDE + m] = v;
+                    if mirror != m {
+                        coeffs[d * ES_POLY_STRIDE + mirror] = if d & 1 == 1 { -v } else { v };
+                    }
+                }
+
+                // Verify actual F-precision Horner accuracy on the dense test grid.
+                for &tx in &test_xs {
+                    let xf = F::from_f64(tx);
+                    let mut acc = coeffs[deg * ES_POLY_STRIDE + m];
+                    for d in (0..deg).rev() {
+                        acc = xf.mul_add(acc, coeffs[d * ES_POLY_STRIDE + m]);
+                    }
+
+                    let z = (z_center + tx) / wf;
+                    let omz2 = 1.0 - z * z;
+                    let exact = if omz2 > 0.0 {
+                        Elementary::exp(beta * (Elementary::sqrt(omz2) - 1.0))
+                    } else {
+                        0.0
+                    };
+
+                    let err = (acc.to_f64() - exact).abs();
+                    if err > max_err {
+                        max_err = err;
+                    }
+                }
+
+                if max_err > target_err {
+                    break;
+                }
+            }
+
+            if max_err <= target_err {
+                return Some(Self {
+                    degree: deg,
+                    coeffs,
+                });
+            }
+        }
+
+        None
+    }
+
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        self.coeffs.len() * core::mem::size_of::<F>()
+    }
+}
+
+/// Evaluate `w` ES weights for coordinate `u ∈ [0, nf)` using the precomputed Horner polynomial
+/// table when available (falling back to exact SIMD `sqrt + exp`), returning wrapped start cell `0..nf`.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn eval_axis_support<F: Float>(
     u: f64,
     nf: usize,
@@ -365,12 +539,25 @@ fn eval_axis_support<F: Float>(
     half_w: f64,
     inv_half_w: f64,
     beta: f64,
+    poly: Option<&EsPolyTable<F>>,
     weights_buf: &mut [F; MAX_ES_WIDTH],
 ) -> usize {
     let i0 = Float::ceil(u - half_w) as isize;
     let s0 = (i0 as f64) - u;
 
-    eval_es_weights(s0, inv_half_w, beta, w, weights_buf);
+    if let Some(table) = poly {
+        let x_loc = (2.0 * (s0 + half_w) - 1.0).clamp(-1.0, 1.0);
+        eval_es_poly_weights(
+            x_loc,
+            &table.coeffs,
+            table.degree,
+            ES_POLY_STRIDE,
+            w,
+            weights_buf,
+        );
+    } else {
+        eval_es_weights(s0, inv_half_w, beta, w, weights_buf);
+    }
 
     if i0 < 0 {
         (i0 + (nf as isize)) as usize
@@ -453,32 +640,37 @@ fn choose_grid_len(
     half_fast.checked_mul(2).ok_or(FftError::SizeOverflow)
 }
 
-/// Scratch requirement for counting-sort bin bucketing over `num_bins` bins and `num_points` points.
+/// Whether bin bucketing should activate for `(num_points, num_bins, grid_elems)` on `Complex<F>`.
 #[inline]
-fn bucket_scratch_req(num_bins: usize, num_points: usize) -> StackReq {
-    if num_points < BUCKET_THRESHOLD || num_bins <= 1 {
+fn should_bucket<F: Float>(num_points: usize, num_bins: usize, grid_elems: usize) -> bool {
+    num_points >= BUCKET_THRESHOLD
+        && num_bins > 1
+        && grid_elems.saturating_mul(core::mem::size_of::<Complex<F>>()) > BUCKET_MIN_GRID_BYTES
+}
+
+/// Scratch requirement for single-pass counting-sort bin bucketing over `num_bins` bins and `num_points` points.
+#[inline]
+fn bucket_scratch_req<F: Float>(num_bins: usize, num_points: usize, grid_elems: usize) -> StackReq {
+    if !should_bucket::<F>(num_points, num_bins, grid_elems) {
         return StackReq::EMPTY;
     }
 
-    StackReq::new::<usize>(num_bins + 1).and(StackReq::new::<usize>(num_points))
+    StackReq::new::<usize>(num_bins + 1)
+        .and(StackReq::new::<u32>(num_points))
+        .and(StackReq::new::<usize>(num_points))
 }
 
-/// Execute `f(order)` with `order[0..num_points]` sorted by fine-grid bin index via counting sort.
+/// Execute `run(order)` with `order[0..bins.len()]` sorted by precomputed fine-grid bin index
+/// via single-pass counting sort.
 #[inline]
-fn with_bucketed_order<B, R>(
-    num_points: usize,
-    num_bins: usize,
-    stack: &mut MemStack,
-    bin_of: B,
-    run: R,
-) where
-    B: Fn(usize) -> usize,
+fn sort_by_bins<R>(bins: &[u32], num_bins: usize, stack: &mut MemStack, run: R)
+where
     R: FnOnce(&[usize]),
 {
     let (mut offsets, rest) = stack.make_with(num_bins + 1, |_| 0usize);
 
-    for j in 0..num_points {
-        offsets[bin_of(j)] += 1;
+    for &b in bins {
+        offsets[b as usize] += 1;
     }
 
     let mut acc = 0usize;
@@ -489,12 +681,12 @@ fn with_bucketed_order<B, R>(
     }
     offsets[num_bins] = acc;
 
-    let (mut order, _) = rest.make_with(num_points, |_| 0usize);
+    let (mut order, _) = rest.make_with(bins.len(), |_| 0usize);
 
-    for j in 0..num_points {
-        let b = bin_of(j);
-        let pos = offsets[b];
-        offsets[b] = pos + 1;
+    for (j, &b) in bins.iter().enumerate() {
+        let bi = b as usize;
+        let pos = offsets[bi];
+        offsets[bi] = pos + 1;
         order[pos] = j;
     }
 

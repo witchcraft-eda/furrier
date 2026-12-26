@@ -21,7 +21,7 @@ use dyn_stack::{MemBuffer, MemStack, StackReq};
 use crate::kernels;
 use crate::plan1d::check_stack;
 use crate::planner::next_fast_len;
-use crate::{FftError, FftPlan, FftWorkspace};
+use crate::{Direction, FftError, FftPlan, FftWorkspace};
 
 /// Precomputed Chirp-Z Transform / Zoom-FFT plan evaluating `M` z-plane points
 /// from a length-`N` input sequence in `O((N + M) log (N + M))` time.
@@ -386,19 +386,27 @@ impl<F: Float> CztPlan<F> {
 
         check_stack(stack, self.scratch_req())?;
 
-        let (mut work, rest) = stack.make_with(self.fft_len, |_| Complex::new(F::ZERO, F::ZERO));
+        let (work_uninit, rest) = stack.make_uninit::<Complex<F>>(self.fft_len);
+        let zero = Complex::new(F::ZERO, F::ZERO);
 
-        for ((dst, &x), &c) in work[..self.input_len]
+        for ((dst, &x), &c) in work_uninit[..self.input_len]
             .iter_mut()
             .zip(input.iter())
             .zip(self.pre_chirp.iter())
         {
-            *dst = x * c;
+            dst.write(x * c);
         }
 
-        self.inner.forward_with_stack(&mut work, rest)?;
-        kernels::cmul_slice_dir(&mut work, &self.kernel_fft_scaled, false);
-        self.inner.inverse_with_stack(&mut work, rest)?;
+        for dst in &mut work_uninit[self.input_len..] {
+            dst.write(zero);
+        }
+
+        // SAFETY: `0..self.input_len` and `self.input_len..self.fft_len` cover all slots.
+        let work = unsafe { kernels::assume_init_slice_mut(work_uninit) };
+
+        self.inner.process_unchecked(work, Direction::Forward, rest);
+        kernels::cmul_slice_dir(work, &self.kernel_fft_scaled, false);
+        self.inner.process_unchecked(work, Direction::Inverse, rest);
 
         for ((dst, &w), &p) in output
             .iter_mut()
@@ -441,19 +449,27 @@ impl<F: Float> CztPlan<F> {
 
         check_stack(stack, self.scratch_req())?;
 
-        let (mut work, rest) = stack.make_with(self.fft_len, |_| Complex::new(F::ZERO, F::ZERO));
+        let (work_uninit, rest) = stack.make_uninit::<Complex<F>>(self.fft_len);
+        let zero = Complex::new(F::ZERO, F::ZERO);
 
-        for ((dst, &x), &c) in work[..self.input_len]
+        for ((dst, &x), &c) in work_uninit[..self.input_len]
             .iter_mut()
             .zip(input.iter())
             .zip(self.pre_chirp.iter())
         {
-            *dst = Complex::new(x * c.re, x * c.im);
+            dst.write(Complex::new(x * c.re, x * c.im));
         }
 
-        self.inner.forward_with_stack(&mut work, rest)?;
-        kernels::cmul_slice_dir(&mut work, &self.kernel_fft_scaled, false);
-        self.inner.inverse_with_stack(&mut work, rest)?;
+        for dst in &mut work_uninit[self.input_len..] {
+            dst.write(zero);
+        }
+
+        // SAFETY: `0..self.input_len` and `self.input_len..self.fft_len` cover all slots.
+        let work = unsafe { kernels::assume_init_slice_mut(work_uninit) };
+
+        self.inner.process_unchecked(work, Direction::Forward, rest);
+        kernels::cmul_slice_dir(work, &self.kernel_fft_scaled, false);
+        self.inner.process_unchecked(work, Direction::Inverse, rest);
 
         for ((dst, &w), &p) in output
             .iter_mut()

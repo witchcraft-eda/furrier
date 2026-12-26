@@ -5,11 +5,11 @@
 use core::any::TypeId;
 use core::arch::aarch64::{
     float32x4_t, float32x4x2_t, float64x2_t, float64x2x2_t, vaddq_f32, vaddq_f64, vdupq_n_f32,
-    vdupq_n_f64, vextq_f32, vextq_f64, vfmaq_f32, vfmaq_f64, vgetq_lane_f32, vgetq_lane_f64,
-    vld1q_f32, vld1q_f64, vld2q_f32, vld2q_f64, vmulq_f32, vmulq_f64, vnegq_f32, vnegq_f64,
-    vreinterpretq_f32_f64, vreinterpretq_f64_f32, vrev64q_f32, vst1q_f32, vst1q_f64, vst2q_f32,
-    vst2q_f64, vsubq_f32, vsubq_f64, vtrn1q_f32, vtrn1q_f64, vtrn2q_f32, vtrn2q_f64, vuzp1q_f32,
-    vuzp2q_f32, vzip1q_f64, vzip2q_f64,
+    vdupq_n_f64, vextq_f32, vextq_f64, vfmaq_f32, vfmaq_f64, vfmsq_f32, vfmsq_f64, vgetq_lane_f32,
+    vgetq_lane_f64, vld1q_f32, vld1q_f64, vld2q_f32, vld2q_f64, vmulq_f32, vmulq_f64, vnegq_f32,
+    vnegq_f64, vreinterpretq_f32_f64, vreinterpretq_f64_f32, vrev64q_f32, vst1q_f32, vst1q_f64,
+    vst2q_f32, vst2q_f64, vsubq_f32, vsubq_f64, vtrn1q_f32, vtrn1q_f64, vtrn2q_f32, vtrn2q_f64,
+    vuzp1q_f32, vuzp2q_f32, vzip1q_f64, vzip2q_f64,
 };
 use core::mem::MaybeUninit;
 
@@ -28,11 +28,11 @@ unsafe fn cmul_dir_f64x2(
         if inverse {
             (
                 vfmaq_f64(vmulq_f64(ai, bi), ar, br),
-                vfmaq_f64(vnegq_f64(vmulq_f64(ar, bi)), ai, br),
+                vfmsq_f64(vmulq_f64(ai, br), ar, bi),
             )
         } else {
             (
-                vfmaq_f64(vnegq_f64(vmulq_f64(ai, bi)), ar, br),
+                vfmsq_f64(vmulq_f64(ar, br), ai, bi),
                 vfmaq_f64(vmulq_f64(ai, br), ar, bi),
             )
         }
@@ -51,11 +51,11 @@ unsafe fn cmul_dir_f32x4(
         if inverse {
             (
                 vfmaq_f32(vmulq_f32(ai, bi), ar, br),
-                vfmaq_f32(vnegq_f32(vmulq_f32(ar, bi)), ai, br),
+                vfmsq_f32(vmulq_f32(ai, br), ar, bi),
             )
         } else {
             (
-                vfmaq_f32(vnegq_f32(vmulq_f32(ai, bi)), ar, br),
+                vfmsq_f32(vmulq_f32(ar, br), ai, bi),
                 vfmaq_f32(vmulq_f32(ai, br), ar, bi),
             )
         }
@@ -508,7 +508,7 @@ pub(crate) fn try_fft_32<F: Float>(
 }
 
 fn fft_32_f64(buf: &mut [Complex<f64>], twiddles: &[Complex<f64>; 24], inverse: bool) {
-    let mut tmp = [Complex::new(0.0_f64, 0.0); 32];
+    let mut tmp = [MaybeUninit::<Complex<f64>>::uninit(); 32];
     let src_ptr = buf.as_ptr().cast::<f64>();
     let tw_ptr = twiddles.as_ptr().cast::<f64>();
     let tmp_ptr = tmp.as_mut_ptr().cast::<f64>();
@@ -563,7 +563,7 @@ fn fft_32_f64(buf: &mut [Complex<f64>], twiddles: &[Complex<f64>; 24], inverse: 
 }
 
 fn fft_32_f32(buf: &mut [Complex<f32>], twiddles: &[Complex<f32>; 24], inverse: bool) {
-    let mut tmp = [Complex::new(0.0_f32, 0.0); 32];
+    let mut tmp = [MaybeUninit::<Complex<f32>>::uninit(); 32];
     let src_ptr = buf.as_ptr().cast::<f32>();
     let tw_ptr = twiddles.as_ptr().cast::<f32>();
     let tmp_ptr = tmp.as_mut_ptr().cast::<f32>();
@@ -643,7 +643,7 @@ pub(crate) fn try_fft_64<F: Float>(
 }
 
 fn fft_64_f64(buf: &mut [Complex<f64>], twiddles: &[Complex<f64>; 56], inverse: bool) {
-    let mut tmp = [Complex::new(0.0_f64, 0.0); 64];
+    let mut tmp = [MaybeUninit::<Complex<f64>>::uninit(); 64];
     let src_ptr = buf.as_ptr().cast::<f64>();
     let tw_ptr = twiddles.as_ptr().cast::<f64>();
     let tmp_ptr = tmp.as_mut_ptr().cast::<f64>();
@@ -703,7 +703,7 @@ fn fft_64_f64(buf: &mut [Complex<f64>], twiddles: &[Complex<f64>; 56], inverse: 
 }
 
 fn fft_64_f32(buf: &mut [Complex<f32>], twiddles: &[Complex<f32>; 56], inverse: bool) {
-    let mut tmp = [Complex::new(0.0_f32, 0.0); 64];
+    let mut tmp = [MaybeUninit::<Complex<f32>>::uninit(); 64];
     let src_ptr = buf.as_ptr().cast::<f32>();
     let tw_ptr = twiddles.as_ptr().cast::<f32>();
     let tmp_ptr = tmp.as_mut_ptr().cast::<f32>();
@@ -938,7 +938,7 @@ pub(crate) fn try_fft_128<F: Float>(
 }
 
 fn fft_128_f64(buf: &mut [Complex<f64>], twiddles: &[Complex<f64>; 112], inverse: bool) {
-    let mut tmp = [Complex::new(0.0_f64, 0.0); 128];
+    let mut tmp = [MaybeUninit::<Complex<f64>>::uninit(); 128];
     let src_ptr = buf.as_ptr().cast::<f64>();
     let tw_ptr = twiddles.as_ptr().cast::<f64>();
     let tmp_ptr = tmp.as_mut_ptr().cast::<f64>();
@@ -999,7 +999,7 @@ fn fft_128_f64(buf: &mut [Complex<f64>], twiddles: &[Complex<f64>; 112], inverse
 }
 
 fn fft_128_f32(buf: &mut [Complex<f32>], twiddles: &[Complex<f32>; 112], inverse: bool) {
-    let mut tmp = [Complex::new(0.0_f32, 0.0); 128];
+    let mut tmp = [MaybeUninit::<Complex<f32>>::uninit(); 128];
     let src_ptr = buf.as_ptr().cast::<f32>();
     let tw_ptr = twiddles.as_ptr().cast::<f32>();
     let tmp_ptr = tmp.as_mut_ptr().cast::<f32>();
@@ -1055,6 +1055,398 @@ fn fft_128_f32(buf: &mut [Complex<f32>], twiddles: &[Complex<f32>; 112], inverse
 
             for (k2, &(or, oi)) in out.iter().enumerate() {
                 vst2q_f32(dst_ptr.add(2 * (8 * k2 + k_off)), float32x4x2_t(or, oi));
+            }
+        }
+    }
+}
+
+/// In-register transposed NEON 16×16 (`N = 256`) AoS four-step `f32` kernel (zero `row_buf` staging).
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn v4s_aos_16x16_f32(
+    input: *const Complex<f32>,
+    output: *mut Complex<f32>,
+    scr_re: &mut [MaybeUninit<f32>],
+    scr_im: &mut [MaybeUninit<f32>],
+    s_stride: usize,
+    tw_inter_re: &[f32],
+    tw_inter_im: &[f32],
+    inverse: bool,
+    scale: Option<f32>,
+) {
+    debug_assert!(s_stride >= 16);
+    debug_assert!(scr_re.len() >= 16 * s_stride && scr_im.len() >= 16 * s_stride);
+    debug_assert!(tw_inter_re.len() >= 256 && tw_inter_im.len() >= 256);
+
+    let in_ptr = input.cast::<f32>();
+    let out_ptr = output.cast::<f32>();
+    let sr_ptr = scr_re.as_mut_ptr().cast::<f32>();
+    let si_ptr = scr_im.as_mut_ptr().cast::<f32>();
+    let tir_ptr = tw_inter_re.as_ptr();
+    let tii_ptr = tw_inter_im.as_ptr();
+
+    // SAFETY: caller upholds 256-element input/output and `16 * s_stride` scratch bounds.
+    unsafe {
+        for quarter in 0..4usize {
+            let col = 4 * quarter;
+            let mut x = [(vdupq_n_f32(0.0), vdupq_n_f32(0.0)); 16];
+
+            for (n1, slot) in x.iter_mut().enumerate() {
+                let v = vld2q_f32(in_ptr.add(2 * (16 * n1 + col)));
+                *slot = (v.0, v.1);
+            }
+
+            let mut y = bfly16_f32x4(x, inverse);
+
+            for (k1, slot) in y.iter_mut().enumerate().skip(1) {
+                let off = 16 * k1 + col;
+                let wr = vld1q_f32(tir_ptr.add(off));
+                let wi = vld1q_f32(tii_ptr.add(off));
+                *slot = cmul_dir_f32x4(slot.0, slot.1, wr, wi, inverse);
+            }
+
+            for blk in 0..4usize {
+                let k0 = 4 * blk;
+                let tr = transpose_4x4_f32(y[k0].0, y[k0 + 1].0, y[k0 + 2].0, y[k0 + 3].0);
+                let ti = transpose_4x4_f32(y[k0].1, y[k0 + 1].1, y[k0 + 2].1, y[k0 + 3].1);
+
+                for r in 0..4usize {
+                    let dst_off = (col + r) * s_stride + k0;
+                    vst1q_f32(sr_ptr.add(dst_off), tr[r]);
+                    vst1q_f32(si_ptr.add(dst_off), ti[r]);
+                }
+            }
+        }
+
+        if let Some(sc) = scale {
+            let sv = vdupq_n_f32(sc);
+
+            for quarter in 0..4usize {
+                let k_off = 4 * quarter;
+                let mut x = [(vdupq_n_f32(0.0), vdupq_n_f32(0.0)); 16];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = n2 * s_stride + k_off;
+                    *slot = (vld1q_f32(sr_ptr.add(off)), vld1q_f32(si_ptr.add(off)));
+                }
+
+                let out = bfly16_f32x4(x, inverse);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    vst2q_f32(
+                        out_ptr.add(2 * (16 * k2 + k_off)),
+                        float32x4x2_t(vmulq_f32(or, sv), vmulq_f32(oi, sv)),
+                    );
+                }
+            }
+        } else {
+            for quarter in 0..4usize {
+                let k_off = 4 * quarter;
+                let mut x = [(vdupq_n_f32(0.0), vdupq_n_f32(0.0)); 16];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = n2 * s_stride + k_off;
+                    *slot = (vld1q_f32(sr_ptr.add(off)), vld1q_f32(si_ptr.add(off)));
+                }
+
+                let out = bfly16_f32x4(x, inverse);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    vst2q_f32(out_ptr.add(2 * (16 * k2 + k_off)), float32x4x2_t(or, oi));
+                }
+            }
+        }
+    }
+}
+
+/// In-register transposed NEON 16×16 (`N = 256`) split-complex SoA four-step `f32` kernel.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn v4s_split_16x16_f32(
+    re: &mut [f32],
+    im: &mut [f32],
+    scr_re: &mut [MaybeUninit<f32>],
+    scr_im: &mut [MaybeUninit<f32>],
+    s_stride: usize,
+    tw_inter_re: &[f32],
+    tw_inter_im: &[f32],
+    inverse: bool,
+    scale: Option<f32>,
+) {
+    debug_assert!(re.len() >= 256 && im.len() >= 256);
+    debug_assert!(s_stride >= 16);
+    debug_assert!(scr_re.len() >= 16 * s_stride && scr_im.len() >= 16 * s_stride);
+    debug_assert!(tw_inter_re.len() >= 256 && tw_inter_im.len() >= 256);
+
+    let rp = re.as_mut_ptr();
+    let ip = im.as_mut_ptr();
+    let sr_ptr = scr_re.as_mut_ptr().cast::<f32>();
+    let si_ptr = scr_im.as_mut_ptr().cast::<f32>();
+    let tir_ptr = tw_inter_re.as_ptr();
+    let tii_ptr = tw_inter_im.as_ptr();
+
+    // SAFETY: bounds checked above.
+    unsafe {
+        for quarter in 0..4usize {
+            let col = 4 * quarter;
+            let mut x = [(vdupq_n_f32(0.0), vdupq_n_f32(0.0)); 16];
+
+            for (n1, slot) in x.iter_mut().enumerate() {
+                let off = 16 * n1 + col;
+                *slot = (vld1q_f32(rp.add(off)), vld1q_f32(ip.add(off)));
+            }
+
+            let mut y = bfly16_f32x4(x, inverse);
+
+            for (k1, slot) in y.iter_mut().enumerate().skip(1) {
+                let off = 16 * k1 + col;
+                let wr = vld1q_f32(tir_ptr.add(off));
+                let wi = vld1q_f32(tii_ptr.add(off));
+                *slot = cmul_dir_f32x4(slot.0, slot.1, wr, wi, inverse);
+            }
+
+            for blk in 0..4usize {
+                let k0 = 4 * blk;
+                let tr = transpose_4x4_f32(y[k0].0, y[k0 + 1].0, y[k0 + 2].0, y[k0 + 3].0);
+                let ti = transpose_4x4_f32(y[k0].1, y[k0 + 1].1, y[k0 + 2].1, y[k0 + 3].1);
+
+                for r in 0..4usize {
+                    let dst_off = (col + r) * s_stride + k0;
+                    vst1q_f32(sr_ptr.add(dst_off), tr[r]);
+                    vst1q_f32(si_ptr.add(dst_off), ti[r]);
+                }
+            }
+        }
+
+        if let Some(sc) = scale {
+            let sv = vdupq_n_f32(sc);
+
+            for quarter in 0..4usize {
+                let k_off = 4 * quarter;
+                let mut x = [(vdupq_n_f32(0.0), vdupq_n_f32(0.0)); 16];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = n2 * s_stride + k_off;
+                    *slot = (vld1q_f32(sr_ptr.add(off)), vld1q_f32(si_ptr.add(off)));
+                }
+
+                let out = bfly16_f32x4(x, inverse);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    let off = 16 * k2 + k_off;
+                    vst1q_f32(rp.add(off), vmulq_f32(or, sv));
+                    vst1q_f32(ip.add(off), vmulq_f32(oi, sv));
+                }
+            }
+        } else {
+            for quarter in 0..4usize {
+                let k_off = 4 * quarter;
+                let mut x = [(vdupq_n_f32(0.0), vdupq_n_f32(0.0)); 16];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = n2 * s_stride + k_off;
+                    *slot = (vld1q_f32(sr_ptr.add(off)), vld1q_f32(si_ptr.add(off)));
+                }
+
+                let out = bfly16_f32x4(x, inverse);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    let off = 16 * k2 + k_off;
+                    vst1q_f32(rp.add(off), or);
+                    vst1q_f32(ip.add(off), oi);
+                }
+            }
+        }
+    }
+}
+
+/// In-register transposed NEON 16×16 (`N = 256`) AoS four-step `f64` kernel (zero `row_buf` staging).
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn v4s_aos_16x16_f64(
+    input: *const Complex<f64>,
+    output: *mut Complex<f64>,
+    scr_re: &mut [MaybeUninit<f64>],
+    scr_im: &mut [MaybeUninit<f64>],
+    s_stride: usize,
+    tw_inter_re: &[f64],
+    tw_inter_im: &[f64],
+    inverse: bool,
+    scale: Option<f64>,
+) {
+    debug_assert!(s_stride >= 16);
+    debug_assert!(scr_re.len() >= 16 * s_stride && scr_im.len() >= 16 * s_stride);
+    debug_assert!(tw_inter_re.len() >= 256 && tw_inter_im.len() >= 256);
+
+    let in_ptr = input.cast::<f64>();
+    let out_ptr = output.cast::<f64>();
+    let sr_ptr = scr_re.as_mut_ptr().cast::<f64>();
+    let si_ptr = scr_im.as_mut_ptr().cast::<f64>();
+    let tir_ptr = tw_inter_re.as_ptr();
+    let tii_ptr = tw_inter_im.as_ptr();
+
+    // SAFETY: caller upholds 256-element input/output and `16 * s_stride` scratch bounds.
+    unsafe {
+        for c_pair in 0..8usize {
+            let col = 2 * c_pair;
+            let mut x = [(vdupq_n_f64(0.0), vdupq_n_f64(0.0)); 16];
+
+            for (n1, slot) in x.iter_mut().enumerate() {
+                let v = vld2q_f64(in_ptr.add(2 * (16 * n1 + col)));
+                *slot = (v.0, v.1);
+            }
+
+            let mut y = bfly16_f64x2(x, inverse);
+
+            for (k1, slot) in y.iter_mut().enumerate().skip(1) {
+                let off = 16 * k1 + col;
+                let wr = vld1q_f64(tir_ptr.add(off));
+                let wi = vld1q_f64(tii_ptr.add(off));
+                *slot = cmul_dir_f64x2(slot.0, slot.1, wr, wi, inverse);
+            }
+
+            for k_pair in 0..8usize {
+                let k0 = 2 * k_pair;
+                let off0 = col * s_stride + k0;
+                let off1 = (col + 1) * s_stride + k0;
+                vst1q_f64(sr_ptr.add(off0), vtrn1q_f64(y[k0].0, y[k0 + 1].0));
+                vst1q_f64(si_ptr.add(off0), vtrn1q_f64(y[k0].1, y[k0 + 1].1));
+                vst1q_f64(sr_ptr.add(off1), vtrn2q_f64(y[k0].0, y[k0 + 1].0));
+                vst1q_f64(si_ptr.add(off1), vtrn2q_f64(y[k0].1, y[k0 + 1].1));
+            }
+        }
+
+        if let Some(sc) = scale {
+            let sv = vdupq_n_f64(sc);
+
+            for k_pair in 0..8usize {
+                let k_off = 2 * k_pair;
+                let mut x = [(vdupq_n_f64(0.0), vdupq_n_f64(0.0)); 16];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = n2 * s_stride + k_off;
+                    *slot = (vld1q_f64(sr_ptr.add(off)), vld1q_f64(si_ptr.add(off)));
+                }
+
+                let out = bfly16_f64x2(x, inverse);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    vst2q_f64(
+                        out_ptr.add(2 * (16 * k2 + k_off)),
+                        float64x2x2_t(vmulq_f64(or, sv), vmulq_f64(oi, sv)),
+                    );
+                }
+            }
+        } else {
+            for k_pair in 0..8usize {
+                let k_off = 2 * k_pair;
+                let mut x = [(vdupq_n_f64(0.0), vdupq_n_f64(0.0)); 16];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = n2 * s_stride + k_off;
+                    *slot = (vld1q_f64(sr_ptr.add(off)), vld1q_f64(si_ptr.add(off)));
+                }
+
+                let out = bfly16_f64x2(x, inverse);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    vst2q_f64(out_ptr.add(2 * (16 * k2 + k_off)), float64x2x2_t(or, oi));
+                }
+            }
+        }
+    }
+}
+
+/// In-register transposed NEON 16×16 (`N = 256`) split-complex SoA four-step `f64` kernel.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn v4s_split_16x16_f64(
+    re: &mut [f64],
+    im: &mut [f64],
+    scr_re: &mut [MaybeUninit<f64>],
+    scr_im: &mut [MaybeUninit<f64>],
+    s_stride: usize,
+    tw_inter_re: &[f64],
+    tw_inter_im: &[f64],
+    inverse: bool,
+    scale: Option<f64>,
+) {
+    debug_assert!(re.len() >= 256 && im.len() >= 256);
+    debug_assert!(s_stride >= 16);
+    debug_assert!(scr_re.len() >= 16 * s_stride && scr_im.len() >= 16 * s_stride);
+    debug_assert!(tw_inter_re.len() >= 256 && tw_inter_im.len() >= 256);
+
+    let rp = re.as_mut_ptr();
+    let ip = im.as_mut_ptr();
+    let sr_ptr = scr_re.as_mut_ptr().cast::<f64>();
+    let si_ptr = scr_im.as_mut_ptr().cast::<f64>();
+    let tir_ptr = tw_inter_re.as_ptr();
+    let tii_ptr = tw_inter_im.as_ptr();
+
+    // SAFETY: bounds checked above.
+    unsafe {
+        for c_pair in 0..8usize {
+            let col = 2 * c_pair;
+            let mut x = [(vdupq_n_f64(0.0), vdupq_n_f64(0.0)); 16];
+
+            for (n1, slot) in x.iter_mut().enumerate() {
+                let off = 16 * n1 + col;
+                *slot = (vld1q_f64(rp.add(off)), vld1q_f64(ip.add(off)));
+            }
+
+            let mut y = bfly16_f64x2(x, inverse);
+
+            for (k1, slot) in y.iter_mut().enumerate().skip(1) {
+                let off = 16 * k1 + col;
+                let wr = vld1q_f64(tir_ptr.add(off));
+                let wi = vld1q_f64(tii_ptr.add(off));
+                *slot = cmul_dir_f64x2(slot.0, slot.1, wr, wi, inverse);
+            }
+
+            for k_pair in 0..8usize {
+                let k0 = 2 * k_pair;
+                let off0 = col * s_stride + k0;
+                let off1 = (col + 1) * s_stride + k0;
+                vst1q_f64(sr_ptr.add(off0), vtrn1q_f64(y[k0].0, y[k0 + 1].0));
+                vst1q_f64(si_ptr.add(off0), vtrn1q_f64(y[k0].1, y[k0 + 1].1));
+                vst1q_f64(sr_ptr.add(off1), vtrn2q_f64(y[k0].0, y[k0 + 1].0));
+                vst1q_f64(si_ptr.add(off1), vtrn2q_f64(y[k0].1, y[k0 + 1].1));
+            }
+        }
+
+        if let Some(sc) = scale {
+            let sv = vdupq_n_f64(sc);
+
+            for k_pair in 0..8usize {
+                let k_off = 2 * k_pair;
+                let mut x = [(vdupq_n_f64(0.0), vdupq_n_f64(0.0)); 16];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = n2 * s_stride + k_off;
+                    *slot = (vld1q_f64(sr_ptr.add(off)), vld1q_f64(si_ptr.add(off)));
+                }
+
+                let out = bfly16_f64x2(x, inverse);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    let off = 16 * k2 + k_off;
+                    vst1q_f64(rp.add(off), vmulq_f64(or, sv));
+                    vst1q_f64(ip.add(off), vmulq_f64(oi, sv));
+                }
+            }
+        } else {
+            for k_pair in 0..8usize {
+                let k_off = 2 * k_pair;
+                let mut x = [(vdupq_n_f64(0.0), vdupq_n_f64(0.0)); 16];
+
+                for (n2, slot) in x.iter_mut().enumerate() {
+                    let off = n2 * s_stride + k_off;
+                    *slot = (vld1q_f64(sr_ptr.add(off)), vld1q_f64(si_ptr.add(off)));
+                }
+
+                let out = bfly16_f64x2(x, inverse);
+
+                for (k2, &(or, oi)) in out.iter().enumerate() {
+                    let off = 16 * k2 + k_off;
+                    vst1q_f64(rp.add(off), or);
+                    vst1q_f64(ip.add(off), oi);
+                }
             }
         }
     }

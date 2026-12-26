@@ -70,6 +70,11 @@ impl SimdVec for WasmF64x2 {
     }
 
     #[inline(always)]
+    unsafe fn fnmadd(self, b: Self, c: Self) -> Self {
+        Self(f64x2_sub(c.0, f64x2_mul(self.0, b.0)))
+    }
+
+    #[inline(always)]
     unsafe fn load_real(ptr: *const f64) -> Self {
         Self(unsafe { v128_load(ptr.cast::<v128>()) })
     }
@@ -399,6 +404,11 @@ impl SimdVec for WasmF32x4 {
     #[inline(always)]
     unsafe fn fmsub(self, b: Self, c: Self) -> Self {
         Self(f32x4_sub(f32x4_mul(self.0, b.0), c.0))
+    }
+
+    #[inline(always)]
+    unsafe fn fnmadd(self, b: Self, c: Self) -> Self {
+        Self(f32x4_sub(c.0, f32x4_mul(self.0, b.0)))
     }
 
     #[inline(always)]

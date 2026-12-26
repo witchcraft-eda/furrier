@@ -122,6 +122,12 @@ impl SimdVec for Avx2F64x4 {
 
     #[inline]
     #[target_feature(enable = "avx2,fma")]
+    unsafe fn fnmadd(self, b: Self, c: Self) -> Self {
+        Self(_mm256_fnmadd_pd(self.0, b.0, c.0))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
     unsafe fn load_real(ptr: *const f64) -> Self {
         Self(unsafe { _mm256_loadu_pd(ptr) })
     }
@@ -489,6 +495,12 @@ impl SimdVec for Avx2F32x8 {
     #[target_feature(enable = "avx2,fma")]
     unsafe fn fmsub(self, b: Self, c: Self) -> Self {
         Self(_mm256_fmsub_ps(self.0, b.0, c.0))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn fnmadd(self, b: Self, c: Self) -> Self {
+        Self(_mm256_fnmadd_ps(self.0, b.0, c.0))
     }
 
     #[inline]

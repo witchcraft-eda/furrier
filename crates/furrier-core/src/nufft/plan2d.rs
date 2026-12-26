@@ -39,9 +39,14 @@ pub struct NufftPlan2D<F: Float> {
     nf0: usize,
     nf1: usize,
     kernel_width: usize,
+    half_w: f64,
+    inv_half_w: f64,
+    inv_h0: f64,
+    inv_h1: f64,
     beta: f64,
     tol: f64,
     oversample: f64,
+    poly: Option<EsPolyTable<F>>,
     deconv0: Vec<F>,
     deconv1: Vec<F>,
     fft: FftPlan2D<F>,
@@ -75,6 +80,7 @@ impl<F: Float> NufftPlan2D<F> {
         let quad = EsFourierQuad::new(beta);
         let deconv0 = build_deconv_1d(n0, nf0, kernel_width, &quad);
         let deconv1 = build_deconv_1d(n1, nf1, kernel_width, &quad);
+        let poly = EsPolyTable::<F>::try_build(kernel_width, beta, axis_tol);
 
         Ok(Self {
             n0,
@@ -82,9 +88,14 @@ impl<F: Float> NufftPlan2D<F> {
             nf0,
             nf1,
             kernel_width,
+            half_w: 0.5 * (kernel_width as f64),
+            inv_half_w: 2.0 / (kernel_width as f64),
+            inv_h0: (nf0 as f64) / TAU,
+            inv_h1: (nf1 as f64) / TAU,
             beta,
             tol: options.tol,
             oversample: options.oversample,
+            poly,
             deconv0,
             deconv1,
             fft,
@@ -164,6 +175,7 @@ impl<F: Float> NufftPlan2D<F> {
     pub fn estimated_bytes(&self) -> usize {
         size_of::<Self>()
             + (self.deconv0.len() + self.deconv1.len()) * size_of::<F>()
+            + self.poly.as_ref().map_or(0, EsPolyTable::heap_bytes)
             + self.fft.estimated_bytes()
     }
 
@@ -173,16 +185,22 @@ impl<F: Float> NufftPlan2D<F> {
         StackReq::new::<Complex<F>>(self.nf0 * self.nf1).and(self.fft.scratch_req())
     }
 
-    /// Scratch memory requirement enabling 2D tile bucketing for `num_points >= 4096`.
+    /// Scratch memory requirement enabling 2D tile bucketing for large grids.
     #[must_use]
     pub fn bucketed_scratch_req(&self, num_points: usize) -> StackReq {
+        let grid_elems = self.nf0 * self.nf1;
         let num_bins = self.nf0.div_ceil(BIN_WIDTH_2D) * self.nf1.div_ceil(BIN_WIDTH_2D);
-        let inner = self
-            .fft
-            .scratch_req()
-            .or(bucket_scratch_req(num_bins, num_points));
+        let b_req = bucket_scratch_req::<F>(num_bins, num_points, grid_elems);
+        let fold_req = if should_bucket::<F>(num_points, num_bins, grid_elems) {
+            StackReq::new::<f64>(num_points)
+                .and(StackReq::new::<f64>(num_points))
+                .and(b_req)
+        } else {
+            StackReq::EMPTY
+        };
+        let inner = self.fft.scratch_req().or(fold_req);
 
-        StackReq::new::<Complex<F>>(self.nf0 * self.nf1).and(inner)
+        StackReq::new::<Complex<F>>(grid_elems).and(inner)
     }
 
     /// Internal fine-grid 2D FFT plan accessor for `furrier-parallel`.
@@ -197,10 +215,8 @@ impl<F: Float> NufftPlan2D<F> {
     #[doc(hidden)]
     #[inline]
     pub fn fold_axis0_start_cell(&self, x: F) -> usize {
-        let inv_h0 = (self.nf0 as f64) / TAU;
-        let half_w = 0.5 * (self.kernel_width as f64);
-        let u0 = fold_to_grid_finite(x.to_f64(), self.nf0, inv_h0);
-        let i0 = Float::ceil(u0 - half_w) as isize;
+        let u0 = fold_to_grid_finite(x.to_f64(), self.nf0, self.inv_h0);
+        let i0 = Float::ceil(u0 - self.half_w) as isize;
 
         if i0 < 0 {
             (i0 + (self.nf0 as isize)) as usize
@@ -224,44 +240,123 @@ impl<F: Float> NufftPlan2D<F> {
         c: Complex<F>,
     ) {
         let w = self.kernel_width;
-        let half_w = 0.5 * (w as f64);
-        let inv_half_w = 2.0 / (w as f64);
-        let inv_h0 = (self.nf0 as f64) / TAU;
-        let inv_h1 = (self.nf1 as f64) / TAU;
+        let poly = self.poly.as_ref();
 
         let mut w0 = [F::ZERO; MAX_ES_WIDTH];
         let mut w1 = [F::ZERO; MAX_ES_WIDTH];
 
-        let u0 = fold_to_grid_finite(x.to_f64(), self.nf0, inv_h0);
-        let u1 = fold_to_grid_finite(y.to_f64(), self.nf1, inv_h1);
+        let u0 = fold_to_grid_finite(x.to_f64(), self.nf0, self.inv_h0);
+        let u1 = fold_to_grid_finite(y.to_f64(), self.nf1, self.inv_h1);
 
-        let mut r = eval_axis_support(u0, self.nf0, w, half_w, inv_half_w, self.beta, &mut w0);
-        let start1 = eval_axis_support(u1, self.nf1, w, half_w, inv_half_w, self.beta, &mut w1);
+        let mut r = eval_axis_support(
+            u0,
+            self.nf0,
+            w,
+            self.half_w,
+            self.inv_half_w,
+            self.beta,
+            poly,
+            &mut w0,
+        );
+        let start1 = eval_axis_support(
+            u1,
+            self.nf1,
+            w,
+            self.half_w,
+            self.inv_half_w,
+            self.beta,
+            poly,
+            &mut w1,
+        );
+
+        let contiguous1 = start1 + w <= self.nf1;
+        let first1 = self.nf1 - start1;
 
         for &wt0 in &w0[..w] {
             let c_row = Complex::new(c.re * wt0, c.im * wt0);
-
-            if r >= first_row_offset {
+            let row = if r >= first_row_offset {
                 let row_base = (r - first_row_offset) * self.nf1;
-                spread_row_periodic(
-                    &mut first[row_base..row_base + self.nf1],
-                    start1,
-                    c_row,
-                    &w1[..w],
-                );
+                &mut first[row_base..row_base + self.nf1]
             } else {
                 let row_base = r * self.nf1;
-                spread_row_periodic(
-                    &mut second[row_base..row_base + self.nf1],
-                    start1,
-                    c_row,
-                    &w1[..w],
-                );
+                &mut second[row_base..row_base + self.nf1]
+            };
+
+            if contiguous1 {
+                spread_complex_row(&mut row[start1..start1 + w], c_row, &w1[..w]);
+            } else {
+                spread_complex_row(&mut row[start1..self.nf1], c_row, &w1[..first1]);
+                spread_complex_row(&mut row[..w - first1], c_row, &w1[first1..w]);
             }
 
             r += 1;
             if r == self.nf0 {
                 r = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn spread_folded_point(&self, grid: &mut [Complex<F>], u0: f64, u1: f64, c: Complex<F>) {
+        let w = self.kernel_width;
+        let poly = self.poly.as_ref();
+
+        let mut w0 = [F::ZERO; MAX_ES_WIDTH];
+        let mut w1 = [F::ZERO; MAX_ES_WIDTH];
+
+        let mut r = eval_axis_support(
+            u0,
+            self.nf0,
+            w,
+            self.half_w,
+            self.inv_half_w,
+            self.beta,
+            poly,
+            &mut w0,
+        );
+        let start1 = eval_axis_support(
+            u1,
+            self.nf1,
+            w,
+            self.half_w,
+            self.inv_half_w,
+            self.beta,
+            poly,
+            &mut w1,
+        );
+
+        if start1 + w <= self.nf1 {
+            for &wt0 in &w0[..w] {
+                let c_row = Complex::new(c.re * wt0, c.im * wt0);
+                let base = r * self.nf1 + start1;
+                spread_complex_row(&mut grid[base..base + w], c_row, &w1[..w]);
+
+                r += 1;
+                if r == self.nf0 {
+                    r = 0;
+                }
+            }
+        } else {
+            let first1 = self.nf1 - start1;
+
+            for &wt0 in &w0[..w] {
+                let c_row = Complex::new(c.re * wt0, c.im * wt0);
+                let row_base = r * self.nf1;
+                spread_complex_row(
+                    &mut grid[row_base + start1..row_base + self.nf1],
+                    c_row,
+                    &w1[..first1],
+                );
+                spread_complex_row(
+                    &mut grid[row_base..row_base + w - first1],
+                    c_row,
+                    &w1[first1..w],
+                );
+
+                r += 1;
+                if r == self.nf0 {
+                    r = 0;
+                }
             }
         }
     }
@@ -270,76 +365,87 @@ impl<F: Float> NufftPlan2D<F> {
     #[doc(hidden)]
     #[inline]
     pub fn spread_point_finite(&self, grid: &mut [Complex<F>], x: F, y: F, c: Complex<F>) {
+        let u0 = fold_to_grid_finite(x.to_f64(), self.nf0, self.inv_h0);
+        let u1 = fold_to_grid_finite(y.to_f64(), self.nf1, self.inv_h1);
+        self.spread_folded_point(grid, u0, u1, c);
+    }
+
+    #[inline]
+    fn interp_folded_point(&self, grid: &[Complex<F>], u0: f64, u1: f64) -> Complex<F> {
         let w = self.kernel_width;
-        let half_w = 0.5 * (w as f64);
-        let inv_half_w = 2.0 / (w as f64);
-        let inv_h0 = (self.nf0 as f64) / TAU;
-        let inv_h1 = (self.nf1 as f64) / TAU;
+        let poly = self.poly.as_ref();
 
         let mut w0 = [F::ZERO; MAX_ES_WIDTH];
         let mut w1 = [F::ZERO; MAX_ES_WIDTH];
 
-        let u0 = fold_to_grid_finite(x.to_f64(), self.nf0, inv_h0);
-        let u1 = fold_to_grid_finite(y.to_f64(), self.nf1, inv_h1);
+        let mut r = eval_axis_support(
+            u0,
+            self.nf0,
+            w,
+            self.half_w,
+            self.inv_half_w,
+            self.beta,
+            poly,
+            &mut w0,
+        );
+        let start1 = eval_axis_support(
+            u1,
+            self.nf1,
+            w,
+            self.half_w,
+            self.inv_half_w,
+            self.beta,
+            poly,
+            &mut w1,
+        );
 
-        let mut r = eval_axis_support(u0, self.nf0, w, half_w, inv_half_w, self.beta, &mut w0);
-        let start1 = eval_axis_support(u1, self.nf1, w, half_w, inv_half_w, self.beta, &mut w1);
+        let mut acc_re = F::ZERO;
+        let mut acc_im = F::ZERO;
 
-        for &wt0 in &w0[..w] {
-            let c_row = Complex::new(c.re * wt0, c.im * wt0);
-            let row_base = r * self.nf1;
+        if start1 + w <= self.nf1 {
+            for &wt0 in &w0[..w] {
+                let base = r * self.nf1 + start1;
+                let row_val = interp_complex_row(&grid[base..base + w], &w1[..w]);
 
-            spread_row_periodic(
-                &mut grid[row_base..row_base + self.nf1],
-                start1,
-                c_row,
-                &w1[..w],
-            );
+                acc_re = row_val.re.mul_add(wt0, acc_re);
+                acc_im = row_val.im.mul_add(wt0, acc_im);
 
-            r += 1;
-            if r == self.nf0 {
-                r = 0;
+                r += 1;
+                if r == self.nf0 {
+                    r = 0;
+                }
+            }
+        } else {
+            let first1 = self.nf1 - start1;
+
+            for &wt0 in &w0[..w] {
+                let row_base = r * self.nf1;
+                let a = interp_complex_row(
+                    &grid[row_base + start1..row_base + self.nf1],
+                    &w1[..first1],
+                );
+                let b = interp_complex_row(&grid[row_base..row_base + w - first1], &w1[first1..w]);
+
+                acc_re = (a.re + b.re).mul_add(wt0, acc_re);
+                acc_im = (a.im + b.im).mul_add(wt0, acc_im);
+
+                r += 1;
+                if r == self.nf0 {
+                    r = 0;
+                }
             }
         }
+
+        Complex::new(acc_re, acc_im)
     }
 
     /// Internal single-point 2D SIMD interpolation from `grid` (for `furrier-parallel`).
     #[doc(hidden)]
     #[inline]
     pub fn interp_point_finite(&self, grid: &[Complex<F>], x: F, y: F) -> Complex<F> {
-        let w = self.kernel_width;
-        let half_w = 0.5 * (w as f64);
-        let inv_half_w = 2.0 / (w as f64);
-        let inv_h0 = (self.nf0 as f64) / TAU;
-        let inv_h1 = (self.nf1 as f64) / TAU;
-
-        let mut w0 = [F::ZERO; MAX_ES_WIDTH];
-        let mut w1 = [F::ZERO; MAX_ES_WIDTH];
-
-        let u0 = fold_to_grid_finite(x.to_f64(), self.nf0, inv_h0);
-        let u1 = fold_to_grid_finite(y.to_f64(), self.nf1, inv_h1);
-
-        let mut r = eval_axis_support(u0, self.nf0, w, half_w, inv_half_w, self.beta, &mut w0);
-        let start1 = eval_axis_support(u1, self.nf1, w, half_w, inv_half_w, self.beta, &mut w1);
-
-        let mut acc_re = F::ZERO;
-        let mut acc_im = F::ZERO;
-
-        for &wt0 in &w0[..w] {
-            let row_base = r * self.nf1;
-            let row_val =
-                interp_row_periodic(&grid[row_base..row_base + self.nf1], start1, &w1[..w]);
-
-            acc_re += row_val.re * wt0;
-            acc_im += row_val.im * wt0;
-
-            r += 1;
-            if r == self.nf0 {
-                r = 0;
-            }
-        }
-
-        Complex::new(acc_re, acc_im)
+        let u0 = fold_to_grid_finite(x.to_f64(), self.nf0, self.inv_h0);
+        let u1 = fold_to_grid_finite(y.to_f64(), self.nf1, self.inv_h1);
+        self.interp_folded_point(grid, u0, u1)
     }
 
     /// Internal per-row centered mode extraction + separable deconvolution (for `furrier-parallel`).
@@ -465,34 +571,37 @@ impl<F: Float> NufftPlan2D<F> {
         let (mut grid, rest) =
             stack.make_with(self.nf0 * self.nf1, |_| Complex::new(F::ZERO, F::ZERO));
 
-        let inv_h0 = (self.nf0 as f64) / TAU;
-        let inv_h1 = (self.nf1 as f64) / TAU;
+        let grid_elems = self.nf0 * self.nf1;
         let nb0 = self.nf0.div_ceil(BIN_WIDTH_2D);
         let nb1 = self.nf1.div_ceil(BIN_WIDTH_2D);
         let num_bins = nb0 * nb1;
-        let b_req = bucket_scratch_req(num_bins, x.len());
+        let b_req = bucket_scratch_req::<F>(num_bins, x.len(), grid_elems);
+        let fold_req = StackReq::new::<f64>(x.len())
+            .and(StackReq::new::<f64>(x.len()))
+            .and(b_req);
 
-        // Step 1: Separable 2D SIMD spreading (tile-bucketed for large M).
-        if x.len() >= BUCKET_THRESHOLD && num_bins > 1 && rest.can_hold(b_req) {
-            with_bucketed_order(
-                x.len(),
-                num_bins,
-                rest,
-                |j| {
-                    let b0 = ((fold_to_grid_finite(x[j].to_f64(), self.nf0, inv_h0) as usize)
-                        / BIN_WIDTH_2D)
-                        .min(nb0 - 1);
-                    let b1 = ((fold_to_grid_finite(y[j].to_f64(), self.nf1, inv_h1) as usize)
-                        / BIN_WIDTH_2D)
-                        .min(nb1 - 1);
-                    b0 * nb1 + b1
-                },
-                |order| {
-                    for &j in order {
-                        self.spread_point_finite(&mut grid, x[j], y[j], strengths[j]);
-                    }
-                },
-            );
+        // Step 1: Separable 2D SIMD spreading (tile-bucketed for large grids).
+        if should_bucket::<F>(x.len(), num_bins, grid_elems) && rest.can_hold(fold_req) {
+            let (mut u0_buf, r1) = rest.make_with(x.len(), |_| 0.0_f64);
+            let (mut u1_buf, r2) = r1.make_with(x.len(), |_| 0.0_f64);
+            let (mut bins, b_stack) = r2.make_with(x.len(), |_| 0u32);
+
+            for j in 0..x.len() {
+                let u0 = fold_to_grid_finite(x[j].to_f64(), self.nf0, self.inv_h0);
+                let u1 = fold_to_grid_finite(y[j].to_f64(), self.nf1, self.inv_h1);
+                u0_buf[j] = u0;
+                u1_buf[j] = u1;
+
+                let b0 = ((u0 as usize) / BIN_WIDTH_2D).min(nb0 - 1);
+                let b1 = ((u1 as usize) / BIN_WIDTH_2D).min(nb1 - 1);
+                bins[j] = (b0 * nb1 + b1) as u32;
+            }
+
+            sort_by_bins(&bins, num_bins, b_stack, |order| {
+                for &j in order {
+                    self.spread_folded_point(&mut grid, u0_buf[j], u1_buf[j], strengths[j]);
+                }
+            });
         } else {
             for j in 0..x.len() {
                 self.spread_point_finite(&mut grid, x[j], y[j], strengths[j]);
@@ -614,34 +723,37 @@ impl<F: Float> NufftPlan2D<F> {
         // Step 2: Unnormalized 2D fine-grid FFT.
         self.fft.process_with_stack(&mut grid, direction, rest)?;
 
-        // Step 3: Separable 2D SIMD interpolation (tile-bucketed for large M).
-        let inv_h0 = (self.nf0 as f64) / TAU;
-        let inv_h1 = (self.nf1 as f64) / TAU;
+        // Step 3: Separable 2D SIMD interpolation (tile-bucketed for large grids).
+        let grid_elems = self.nf0 * self.nf1;
         let nb0 = self.nf0.div_ceil(BIN_WIDTH_2D);
         let nb1 = self.nf1.div_ceil(BIN_WIDTH_2D);
         let num_bins = nb0 * nb1;
-        let b_req = bucket_scratch_req(num_bins, x.len());
+        let b_req = bucket_scratch_req::<F>(num_bins, x.len(), grid_elems);
+        let fold_req = StackReq::new::<f64>(x.len())
+            .and(StackReq::new::<f64>(x.len()))
+            .and(b_req);
 
-        if x.len() >= BUCKET_THRESHOLD && num_bins > 1 && rest.can_hold(b_req) {
-            with_bucketed_order(
-                x.len(),
-                num_bins,
-                rest,
-                |j| {
-                    let b0 = ((fold_to_grid_finite(x[j].to_f64(), self.nf0, inv_h0) as usize)
-                        / BIN_WIDTH_2D)
-                        .min(nb0 - 1);
-                    let b1 = ((fold_to_grid_finite(y[j].to_f64(), self.nf1, inv_h1) as usize)
-                        / BIN_WIDTH_2D)
-                        .min(nb1 - 1);
-                    b0 * nb1 + b1
-                },
-                |order| {
-                    for &j in order {
-                        output[j] = self.interp_point_finite(&grid, x[j], y[j]);
-                    }
-                },
-            );
+        if should_bucket::<F>(x.len(), num_bins, grid_elems) && rest.can_hold(fold_req) {
+            let (mut u0_buf, r1) = rest.make_with(x.len(), |_| 0.0_f64);
+            let (mut u1_buf, r2) = r1.make_with(x.len(), |_| 0.0_f64);
+            let (mut bins, b_stack) = r2.make_with(x.len(), |_| 0u32);
+
+            for j in 0..x.len() {
+                let u0 = fold_to_grid_finite(x[j].to_f64(), self.nf0, self.inv_h0);
+                let u1 = fold_to_grid_finite(y[j].to_f64(), self.nf1, self.inv_h1);
+                u0_buf[j] = u0;
+                u1_buf[j] = u1;
+
+                let b0 = ((u0 as usize) / BIN_WIDTH_2D).min(nb0 - 1);
+                let b1 = ((u1 as usize) / BIN_WIDTH_2D).min(nb1 - 1);
+                bins[j] = (b0 * nb1 + b1) as u32;
+            }
+
+            sort_by_bins(&bins, num_bins, b_stack, |order| {
+                for &j in order {
+                    output[j] = self.interp_folded_point(&grid, u0_buf[j], u1_buf[j]);
+                }
+            });
         } else {
             for j in 0..x.len() {
                 output[j] = self.interp_point_finite(&grid, x[j], y[j]);

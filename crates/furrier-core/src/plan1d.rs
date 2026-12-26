@@ -2081,12 +2081,29 @@ impl<F: Float> FftPlan<F> {
         output: &mut [Complex<F>],
         stack: &mut MemStack,
     ) -> Result<(), FftError> {
-        self.process_out_of_place_with_stack(input, output, Direction::Inverse, stack)?;
-
-        let scale = F::from_f64(1.0 / (self.len as f64));
-        for x in output.iter_mut() {
-            *x = Complex::new(x.re * scale, x.im * scale);
+        if input.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: input.len(),
+            });
         }
+
+        if output.len() != self.len {
+            return Err(FftError::LengthMismatch {
+                expected: self.len,
+                actual: output.len(),
+            });
+        }
+
+        check_stack(stack, self.scratch_req())?;
+        let scale = F::from_f64(1.0 / (self.len as f64));
+        self.process_out_of_place_scaled_unchecked(
+            input,
+            output,
+            Direction::Inverse,
+            Some(scale),
+            stack,
+        );
 
         Ok(())
     }
@@ -2120,7 +2137,7 @@ impl<F: Float> FftPlan<F> {
         }
 
         check_stack(stack, self.scratch_req())?;
-        self.process_out_of_place_unchecked(input, output, direction, stack);
+        self.process_out_of_place_scaled_unchecked(input, output, direction, None, stack);
         Ok(())
     }
 
@@ -2133,11 +2150,24 @@ impl<F: Float> FftPlan<F> {
         direction: Direction,
         stack: &mut MemStack,
     ) {
+        self.process_out_of_place_scaled_unchecked(input, output, direction, None, stack);
+    }
+
+    #[inline]
+    fn process_out_of_place_scaled_unchecked(
+        &self,
+        input: &[Complex<F>],
+        output: &mut [Complex<F>],
+        direction: Direction,
+        scale: Option<F>,
+        stack: &mut MemStack,
+    ) {
         let inverse = direction == Direction::Inverse;
 
         match &self.kind {
             PlanKind::VerticalFourStep(v) => {
-                run_vertical_four_step_aos_out_of_place(v, input, output, inverse, None, stack);
+                run_vertical_four_step_aos_out_of_place(v, input, output, inverse, scale, stack);
+                return;
             }
 
             PlanKind::Stockham(stages) => {
@@ -2146,11 +2176,13 @@ impl<F: Float> FftPlan<F> {
             }
 
             PlanKind::DifSplit(d) => {
-                run_dif_split_out_of_place(d, input, output, direction, None, stack);
+                run_dif_split_out_of_place(d, input, output, direction, scale, stack);
+                return;
             }
 
             PlanKind::FourStep(fs) => {
-                run_four_step_aos(fs, Some(input), output, direction, None, stack);
+                run_four_step_aos(fs, Some(input), output, direction, scale, stack);
+                return;
             }
 
             PlanKind::Rader(r) => {
@@ -2163,8 +2195,13 @@ impl<F: Float> FftPlan<F> {
 
             _ => {
                 output.copy_from_slice(input);
-                self.process_unchecked(output, direction, stack);
+                self.process_scaled_unchecked(output, direction, scale, stack);
+                return;
             }
+        }
+
+        if let Some(s) = scale {
+            kernels::scale_slice(output, s);
         }
     }
 

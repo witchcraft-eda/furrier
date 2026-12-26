@@ -33,6 +33,10 @@ pub(crate) trait SimdVec: Copy {
     /// Fused multiply-subtract: `self * b - c`.
     unsafe fn fmsub(self, b: Self, c: Self) -> Self;
 
+    /// Fused negative multiply-add: `c - self * b`.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    unsafe fn fnmadd(self, b: Self, c: Self) -> Self;
+
     /// Load `LANES` contiguous real scalars.
     unsafe fn load_real(ptr: *const Self::Scalar) -> Self;
 
@@ -539,6 +543,22 @@ pub(crate) fn try_vertical_four_step_aos_in_place<F: Float>(
             let tii =
                 core::slice::from_raw_parts(tw_inter_im.as_ptr().cast::<f64>(), tw_inter_im.len());
 
+            #[cfg(target_arch = "aarch64")]
+            if n1 == 16 && n2 == 16 {
+                crate::kernels::codelets::neon_codelets::v4s_aos_16x16_f64(
+                    bp,
+                    bp,
+                    sr,
+                    si,
+                    s_stride,
+                    tir,
+                    tii,
+                    inverse,
+                    scale.map(Float::to_f64),
+                );
+                return true;
+            }
+
             call_backend_f64!(vertical_four_step_aos(
                 bp,
                 bp,
@@ -576,6 +596,22 @@ pub(crate) fn try_vertical_four_step_aos_in_place<F: Float>(
                 core::slice::from_raw_parts(tw_inter_re.as_ptr().cast::<f32>(), tw_inter_re.len());
             let tii =
                 core::slice::from_raw_parts(tw_inter_im.as_ptr().cast::<f32>(), tw_inter_im.len());
+
+            #[cfg(target_arch = "aarch64")]
+            if n1 == 16 && n2 == 16 {
+                crate::kernels::codelets::neon_codelets::v4s_aos_16x16_f32(
+                    bp,
+                    bp,
+                    sr,
+                    si,
+                    s_stride,
+                    tir,
+                    tii,
+                    inverse,
+                    scale.map(|v| v.to_f64() as f32),
+                );
+                return true;
+            }
 
             call_backend_f32!(vertical_four_step_aos(
                 bp,
@@ -642,6 +678,22 @@ pub(crate) fn try_vertical_four_step_aos_out_of_place<F: Float>(
             let tii =
                 core::slice::from_raw_parts(tw_inter_im.as_ptr().cast::<f64>(), tw_inter_im.len());
 
+            #[cfg(target_arch = "aarch64")]
+            if n1 == 16 && n2 == 16 {
+                crate::kernels::codelets::neon_codelets::v4s_aos_16x16_f64(
+                    ip,
+                    op,
+                    sr,
+                    si,
+                    s_stride,
+                    tir,
+                    tii,
+                    inverse,
+                    scale.map(Float::to_f64),
+                );
+                return true;
+            }
+
             call_backend_f64!(vertical_four_step_aos(
                 ip,
                 op,
@@ -680,6 +732,22 @@ pub(crate) fn try_vertical_four_step_aos_out_of_place<F: Float>(
                 core::slice::from_raw_parts(tw_inter_re.as_ptr().cast::<f32>(), tw_inter_re.len());
             let tii =
                 core::slice::from_raw_parts(tw_inter_im.as_ptr().cast::<f32>(), tw_inter_im.len());
+
+            #[cfg(target_arch = "aarch64")]
+            if n1 == 16 && n2 == 16 {
+                crate::kernels::codelets::neon_codelets::v4s_aos_16x16_f32(
+                    ip,
+                    op,
+                    sr,
+                    si,
+                    s_stride,
+                    tir,
+                    tii,
+                    inverse,
+                    scale.map(|v| v.to_f64() as f32),
+                );
+                return true;
+            }
 
             call_backend_f32!(vertical_four_step_aos(
                 ip,
@@ -744,6 +812,22 @@ pub(crate) fn try_vertical_four_step_split_in_place<F: Float>(
             let tii =
                 core::slice::from_raw_parts(tw_inter_im.as_ptr().cast::<f64>(), tw_inter_im.len());
 
+            #[cfg(target_arch = "aarch64")]
+            if n1 == 16 && n2 == 16 {
+                crate::kernels::codelets::neon_codelets::v4s_split_16x16_f64(
+                    r,
+                    i,
+                    sr,
+                    si,
+                    s_stride,
+                    tir,
+                    tii,
+                    inverse,
+                    scale.map(Float::to_f64),
+                );
+                return true;
+            }
+
             call_backend_f64!(vertical_four_step_split(
                 r,
                 i,
@@ -782,6 +866,22 @@ pub(crate) fn try_vertical_four_step_split_in_place<F: Float>(
                 core::slice::from_raw_parts(tw_inter_re.as_ptr().cast::<f32>(), tw_inter_re.len());
             let tii =
                 core::slice::from_raw_parts(tw_inter_im.as_ptr().cast::<f32>(), tw_inter_im.len());
+
+            #[cfg(target_arch = "aarch64")]
+            if n1 == 16 && n2 == 16 {
+                crate::kernels::codelets::neon_codelets::v4s_split_16x16_f32(
+                    r,
+                    i,
+                    sr,
+                    si,
+                    s_stride,
+                    tir,
+                    tii,
+                    inverse,
+                    scale.map(|v| v.to_f64() as f32),
+                );
+                return true;
+            }
 
             call_backend_f32!(vertical_four_step_split(
                 r,
@@ -845,6 +945,49 @@ pub(crate) fn try_eval_es_weights<F: Float>(
 }
 
 #[inline]
+pub(crate) fn try_eval_es_poly_weights<F: Float>(
+    x_loc: f64,
+    coeffs: &[F],
+    degree: usize,
+    stride: usize,
+    w: usize,
+    out: &mut [F; 24],
+) -> bool {
+    if !simd_available() {
+        return false;
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f64>() {
+        // SAFETY: `TypeId` proves `F == f64` and `simd_available()` verified ISA support.
+        unsafe {
+            let cp = core::slice::from_raw_parts(coeffs.as_ptr().cast::<f64>(), coeffs.len());
+            let out_f64 = &mut *out.as_mut_ptr().cast::<[f64; 24]>();
+            call_backend_f64!(eval_es_poly_weights(x_loc, cp, degree, stride, w, out_f64));
+        }
+        return true;
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f32>() {
+        // SAFETY: `TypeId` proves `F == f32` and `simd_available()` verified ISA support.
+        unsafe {
+            let cp = core::slice::from_raw_parts(coeffs.as_ptr().cast::<f32>(), coeffs.len());
+            let out_f32 = &mut *out.as_mut_ptr().cast::<[f32; 24]>();
+            call_backend_f32!(eval_es_poly_weights(
+                x_loc as f32,
+                cp,
+                degree,
+                stride,
+                w,
+                out_f32
+            ));
+        }
+        return true;
+    }
+
+    false
+}
+
+#[inline]
 pub(crate) fn try_spread_complex_row<F: Float>(
     dst: &mut [Complex<F>],
     c: Complex<F>,
@@ -860,7 +1003,7 @@ pub(crate) fn try_spread_complex_row<F: Float>(
             let d =
                 core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<Complex<f64>>(), dst.len());
             let w = core::slice::from_raw_parts(weights.as_ptr().cast::<f64>(), weights.len());
-            let c64 = Complex::new(c.re.to_f64(), c.im.to_f64());
+            let c64 = *(&raw const c).cast::<Complex<f64>>();
 
             call_backend_f64!(spread_complex_row(d, c64, w));
         }
@@ -873,7 +1016,7 @@ pub(crate) fn try_spread_complex_row<F: Float>(
             let d =
                 core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<Complex<f32>>(), dst.len());
             let w = core::slice::from_raw_parts(weights.as_ptr().cast::<f32>(), weights.len());
-            let c32 = Complex::new(c.re.to_f64() as f32, c.im.to_f64() as f32);
+            let c32 = *(&raw const c).cast::<Complex<f32>>();
 
             call_backend_f32!(spread_complex_row(d, c32, w));
         }
@@ -901,7 +1044,8 @@ pub(crate) fn try_interp_complex_row<F: Float>(
             call_backend_f64!(interp_complex_row(s, w))
         };
 
-        return Some(Complex::new(F::from_f64(z.re), F::from_f64(z.im)));
+        // SAFETY: `TypeId` proves `Complex<f64>` has identical type and layout to `Complex<F>`.
+        return Some(unsafe { *(&raw const z).cast::<Complex<F>>() });
     }
 
     if TypeId::of::<F>() == TypeId::of::<f32>() {
@@ -913,10 +1057,8 @@ pub(crate) fn try_interp_complex_row<F: Float>(
             call_backend_f32!(interp_complex_row(s, w))
         };
 
-        return Some(Complex::new(
-            F::from_f64(f64::from(z.re)),
-            F::from_f64(f64::from(z.im)),
-        ));
+        // SAFETY: `TypeId` proves `Complex<f32>` has identical type and layout to `Complex<F>`.
+        return Some(unsafe { *(&raw const z).cast::<Complex<F>>() });
     }
 
     None

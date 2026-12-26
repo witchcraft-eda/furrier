@@ -26,6 +26,9 @@ use broomstick_core::{Elementary, Float};
 /// (divisible by 2, 4, and 8 and strictly greater than the maximum kernel width 20).
 pub(crate) const MAX_ES_WIDTH: usize = 24;
 
+/// Stride per polynomial degree for SIMD Horner ES kernel tables (divisible by 2, 4, 8, and 16).
+pub(crate) const ES_POLY_STRIDE: usize = 32;
+
 /// View an initialized `Copy` slice as `&mut [MaybeUninit<T>]`.
 ///
 /// # Safety
@@ -422,6 +425,47 @@ pub(crate) fn eval_es_weights<F: Float>(
             0.0
         };
         *slot = F::from_f64(val);
+    }
+}
+
+/// Evaluate `w` ES kernel weights at local cell coordinate `x_loc ∈ [-1, 1]` using precomputed
+/// degree-major Horner polynomial coefficients `coeffs` (stride `stride >= w`, length `(degree + 1) * stride`).
+#[inline]
+pub(crate) fn eval_es_poly_weights<F: Float>(
+    x_loc: f64,
+    coeffs: &[F],
+    degree: usize,
+    stride: usize,
+    w: usize,
+    out: &mut [F; MAX_ES_WIDTH],
+) {
+    debug_assert!(w <= MAX_ES_WIDTH);
+    debug_assert!(coeffs.len() >= (degree + 1) * stride);
+
+    #[cfg(all(
+        feature = "simd",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        )
+    ))]
+    {
+        if simd::try_eval_es_poly_weights(x_loc, coeffs, degree, stride, w, out) {
+            return;
+        }
+    }
+
+    let x = F::from_f64(x_loc);
+
+    for (m, slot) in out[..w].iter_mut().enumerate() {
+        let mut acc = coeffs[degree * stride + m];
+
+        for d in (0..degree).rev() {
+            acc = x.mul_add(acc, coeffs[d * stride + m]);
+        }
+
+        *slot = acc;
     }
 }
 

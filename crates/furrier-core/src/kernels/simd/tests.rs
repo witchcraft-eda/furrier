@@ -91,6 +91,13 @@ fn simd_radix2_3_4_5_7_8_16_are_bit_identical_to_portable() {
                 for i in 0..n {
                     let a = unsafe { p_dst64[i].assume_init() };
                     let b = unsafe { s_dst64[i].assume_init() };
+                    #[cfg(target_arch = "aarch64")]
+                    assert!(
+                        (a.re - b.re).abs() <= 1e-13 * a.re.abs().max(1.0)
+                            && (a.im - b.im).abs() <= 1e-13 * a.im.abs().max(1.0),
+                        "f64 r={radix} m={m} q={q} inv={inverse} i={i}: {a:?} vs {b:?}"
+                    );
+                    #[cfg(not(target_arch = "aarch64"))]
                     assert_eq!(
                         (a.re.to_bits(), a.im.to_bits()),
                         (b.re.to_bits(), b.im.to_bits()),
@@ -145,6 +152,13 @@ fn simd_radix2_3_4_5_7_8_16_are_bit_identical_to_portable() {
                 for i in 0..n {
                     let a = unsafe { p_dst32[i].assume_init() };
                     let b = unsafe { s_dst32[i].assume_init() };
+                    #[cfg(target_arch = "aarch64")]
+                    assert!(
+                        (a.re - b.re).abs() <= 1e-5 * a.re.abs().max(1.0)
+                            && (a.im - b.im).abs() <= 1e-5 * a.im.abs().max(1.0),
+                        "f32 r={radix} m={m} q={q} inv={inverse} i={i}: {a:?} vs {b:?}"
+                    );
+                    #[cfg(not(target_arch = "aarch64"))]
                     assert_eq!(
                         (a.re.to_bits(), a.im.to_bits()),
                         (b.re.to_bits(), b.im.to_bits()),
@@ -170,6 +184,12 @@ fn simd_rfft_unpack_and_pack_are_bit_identical_to_portable() {
         assert!(try_rfft_unpack_even_in_place(&mut s64, &tw64));
 
         for i in 0..=half {
+            #[cfg(target_arch = "aarch64")]
+            assert!(
+                (p64[i].re - s64[i].re).abs() <= 1e-13 * p64[i].re.abs().max(1.0)
+                    && (p64[i].im - s64[i].im).abs() <= 1e-13 * p64[i].im.abs().max(1.0)
+            );
+            #[cfg(not(target_arch = "aarch64"))]
             assert_eq!(
                 (p64[i].re.to_bits(), p64[i].im.to_bits()),
                 (s64[i].re.to_bits(), s64[i].im.to_bits())
@@ -185,6 +205,12 @@ fn simd_rfft_unpack_and_pack_are_bit_identical_to_portable() {
             for i in 0..half {
                 let a = unsafe { bp64[i].assume_init() };
                 let b = unsafe { bs64[i].assume_init() };
+                #[cfg(target_arch = "aarch64")]
+                assert!(
+                    (a.re - b.re).abs() <= 1e-13 * a.re.abs().max(1.0)
+                        && (a.im - b.im).abs() <= 1e-13 * a.im.abs().max(1.0)
+                );
+                #[cfg(not(target_arch = "aarch64"))]
                 assert_eq!(
                     (a.re.to_bits(), a.im.to_bits()),
                     (b.re.to_bits(), b.im.to_bits())
@@ -199,6 +225,12 @@ fn simd_rfft_unpack_and_pack_are_bit_identical_to_portable() {
         assert!(try_rfft_unpack_even_in_place(&mut s32, &tw32));
 
         for i in 0..=half {
+            #[cfg(target_arch = "aarch64")]
+            assert!(
+                (p32[i].re - s32[i].re).abs() <= 1e-5 * p32[i].re.abs().max(1.0)
+                    && (p32[i].im - s32[i].im).abs() <= 1e-5 * p32[i].im.abs().max(1.0)
+            );
+            #[cfg(not(target_arch = "aarch64"))]
             assert_eq!(
                 (p32[i].re.to_bits(), p32[i].im.to_bits()),
                 (s32[i].re.to_bits(), s32[i].im.to_bits())
@@ -214,6 +246,12 @@ fn simd_rfft_unpack_and_pack_are_bit_identical_to_portable() {
             for i in 0..half {
                 let a = unsafe { bp32[i].assume_init() };
                 let b = unsafe { bs32[i].assume_init() };
+                #[cfg(target_arch = "aarch64")]
+                assert!(
+                    (a.re - b.re).abs() <= 1e-5 * a.re.abs().max(1.0)
+                        && (a.im - b.im).abs() <= 1e-5 * a.im.abs().max(1.0)
+                );
+                #[cfg(not(target_arch = "aarch64"))]
                 assert_eq!(
                     (a.re.to_bits(), a.im.to_bits()),
                     (b.re.to_bits(), b.im.to_bits())

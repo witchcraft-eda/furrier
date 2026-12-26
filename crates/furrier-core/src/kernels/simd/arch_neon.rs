@@ -4,12 +4,13 @@ use core::arch::aarch64::{
     float32x4_t, float32x4x2_t, float64x2_t, float64x2x2_t, vaddq_f32, vaddq_f64, vaddq_u32,
     vaddq_u64, vaddvq_f32, vaddvq_f64, vandq_u32, vandq_u64, vbslq_f32, vbslq_f64, vcgtq_f32,
     vcgtq_f64, vcombine_f32, vdupq_n_f32, vdupq_n_f64, vdupq_n_u32, vdupq_n_u64, vextq_f32,
-    vextq_f64, vfmaq_f32, vfmaq_f64, vld1_f32, vld1q_f32, vld1q_f64, vld2q_f32, vld2q_f64,
-    vld3q_f32, vld3q_f64, vmaxq_f32, vmaxq_f64, vmulq_f32, vmulq_f64, vnegq_f32, vnegq_f64,
-    vreinterpretq_f32_f64, vreinterpretq_f32_u32, vreinterpretq_f64_f32, vreinterpretq_f64_u64,
-    vreinterpretq_u32_f32, vreinterpretq_u64_f64, vrev64q_f32, vshlq_n_u32, vshlq_n_u64,
-    vsqrtq_f32, vsqrtq_f64, vst1q_f32, vst1q_f64, vst2q_f32, vst2q_f64, vsubq_f32, vsubq_f64,
-    vtrn1q_f32, vtrn1q_f64, vtrn2q_f32, vtrn2q_f64, vuzp1q_f32, vuzp2q_f32, vzip1q_f64, vzip2q_f64,
+    vextq_f64, vfmaq_f32, vfmaq_f64, vfmsq_f32, vfmsq_f64, vld1_f32, vld1q_f32, vld1q_f64,
+    vld2q_f32, vld2q_f64, vld3q_f32, vld3q_f64, vmaxq_f32, vmaxq_f64, vmulq_f32, vmulq_f64,
+    vnegq_f32, vnegq_f64, vreinterpretq_f32_f64, vreinterpretq_f32_u32, vreinterpretq_f64_f32,
+    vreinterpretq_f64_u64, vreinterpretq_u32_f32, vreinterpretq_u64_f64, vrev64q_f32, vshlq_n_u32,
+    vshlq_n_u64, vsqrtq_f32, vsqrtq_f64, vst1q_f32, vst1q_f64, vst2q_f32, vst2q_f64, vsubq_f32,
+    vsubq_f64, vtrn1q_f32, vtrn1q_f64, vtrn2q_f32, vtrn2q_f64, vuzp1q_f32, vuzp2q_f32, vzip1q_f64,
+    vzip2q_f64,
 };
 use core::mem::MaybeUninit;
 
@@ -79,6 +80,11 @@ impl SimdVec for NeonF64x2 {
     #[inline(always)]
     unsafe fn fmsub(self, b: Self, c: Self) -> Self {
         Self(unsafe { vfmaq_f64(vnegq_f64(c.0), self.0, b.0) })
+    }
+
+    #[inline(always)]
+    unsafe fn fnmadd(self, b: Self, c: Self) -> Self {
+        Self(unsafe { vfmsq_f64(c.0, self.0, b.0) })
     }
 
     #[inline(always)]
@@ -370,6 +376,11 @@ impl SimdVec for NeonF32x4 {
     #[inline(always)]
     unsafe fn fmsub(self, b: Self, c: Self) -> Self {
         Self(unsafe { vfmaq_f32(vnegq_f32(c.0), self.0, b.0) })
+    }
+
+    #[inline(always)]
+    unsafe fn fnmadd(self, b: Self, c: Self) -> Self {
+        Self(unsafe { vfmsq_f32(c.0, self.0, b.0) })
     }
 
     #[inline(always)]

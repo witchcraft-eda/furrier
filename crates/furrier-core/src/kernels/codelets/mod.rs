@@ -1099,7 +1099,7 @@ pub(crate) fn try_fft_cols_direct<F: Float>(
 }
 
 #[cfg(all(feature = "simd", target_arch = "aarch64"))]
-mod neon_codelets;
+pub(crate) mod neon_codelets;
 
 #[cfg(all(test, feature = "simd", target_arch = "aarch64"))]
 mod tests;

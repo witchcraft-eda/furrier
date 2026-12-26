@@ -161,6 +161,7 @@ pub(crate) fn transpose_square_in_place<T: Copy>(data: &mut [T], n: usize) {
 
 /// Cache-blocked 8x8 stack-buffered transpose from `rows x cols` (stride `src_stride`)
 /// into `cols x rows` (stride `dst_stride`) without requiring `dst` to be pre-initialized.
+#[cfg(test)]
 pub(crate) fn transpose_strided_uninit<T: Copy>(
     src: &[T],
     src_stride: usize,
@@ -210,39 +211,6 @@ pub(crate) fn transpose_strided_init<T: Copy>(
     unsafe {
         transpose_strided_raw(
             src.as_ptr(),
-            src_stride,
-            dst.as_mut_ptr(),
-            dst_stride,
-            rows,
-            cols,
-        );
-    }
-}
-
-/// Cache-blocked 8x8 stack-buffered transpose from initialized prefix `rows x cols`
-/// (with row stride `src_stride >= cols`) inside `&[MaybeUninit<T>]` into initialized `dst`.
-///
-/// # Safety
-/// Every element `src[r * src_stride + c]` for `r in 0..rows`, `c in 0..cols` must be initialized.
-pub(crate) unsafe fn transpose_strided_from_uninit<T: Copy>(
-    src: &[MaybeUninit<T>],
-    src_stride: usize,
-    dst: &mut [T],
-    dst_stride: usize,
-    rows: usize,
-    cols: usize,
-) {
-    if rows == 0 || cols == 0 {
-        return;
-    }
-
-    assert!(src.len() >= (rows - 1) * src_stride + cols);
-    assert!(dst.len() >= (cols - 1) * dst_stride + rows);
-
-    // SAFETY: caller guarantees `src[..rows, ..cols]` is initialized; bounds checked above.
-    unsafe {
-        transpose_strided_raw(
-            src.as_ptr().cast::<T>(),
             src_stride,
             dst.as_mut_ptr(),
             dst_stride,
@@ -4128,7 +4096,8 @@ impl<F: Float> RfftPlan2D<F> {
             StackReq::EMPTY
         } else {
             let stride = padded_trans_stride(self.rows);
-            StackReq::new::<Complex<F>>(spec_cols * stride)
+            let bw = col_panel_width::<F>(self.rows, spec_cols);
+            StackReq::new::<Complex<F>>(bw * stride)
         };
 
         let inner = StackReq::any_of(&[
@@ -4151,7 +4120,8 @@ impl<F: Float> RfftPlan2D<F> {
             StackReq::EMPTY
         } else {
             let stride = padded_trans_stride(self.rows);
-            StackReq::new::<Complex<F>>(spec_cols * stride)
+            let bw = col_panel_width::<F>(self.rows, spec_cols);
+            StackReq::new::<Complex<F>>(bw * stride)
         };
 
         let inner = StackReq::any_of(&[
@@ -4219,34 +4189,46 @@ impl<F: Float> RfftPlan2D<F> {
         }
 
         let trans_stride = padded_trans_stride(self.rows);
-        let (transposed, rest) = stack.make_uninit::<Complex<F>>(spec_cols * trans_stride);
+        let bw_max = col_panel_width::<F>(self.rows, spec_cols);
+        let (panel, rest) = stack.make_uninit::<Complex<F>>(bw_max * trans_stride);
 
-        transpose_complex_strided_uninit(
-            output,
-            spec_cols,
-            transposed,
-            trans_stride,
-            self.rows,
-            spec_cols,
-        );
+        let mut c0 = 0usize;
+        while c0 < spec_cols {
+            let bw = bw_max.min(spec_cols - c0);
 
-        for col_padded in transposed.chunks_exact_mut(trans_stride) {
-            // SAFETY: `transpose_complex_strided_uninit` initialized `col_padded[..self.rows]`.
-            let col = unsafe { assume_init_slice_mut(&mut col_padded[..self.rows]) };
-            self.col_plan
-                .process_unchecked(col, Direction::Forward, rest);
-        }
-
-        // SAFETY: `transposed[c * trans_stride + r]` for `c < spec_cols, r < self.rows` is initialized.
-        unsafe {
-            transpose_complex_strided_from_uninit(
-                transposed,
+            transpose_complex_strided_uninit(
+                &output[c0..],
+                spec_cols,
+                &mut panel[..bw * trans_stride],
                 trans_stride,
-                output,
-                spec_cols,
-                spec_cols,
                 self.rows,
+                bw,
             );
+
+            for dc in 0..bw {
+                // SAFETY: `transpose_complex_strided_uninit` initialized `panel[dc * trans_stride .. + self.rows]`.
+                let col = unsafe {
+                    assume_init_slice_mut(
+                        &mut panel[dc * trans_stride..dc * trans_stride + self.rows],
+                    )
+                };
+                self.col_plan
+                    .process_unchecked(col, Direction::Forward, rest);
+            }
+
+            // SAFETY: `panel[dc * trans_stride + r]` for `dc < bw, r < self.rows` is initialized.
+            unsafe {
+                transpose_complex_strided_from_uninit(
+                    &panel[..bw * trans_stride],
+                    trans_stride,
+                    &mut output[c0..],
+                    spec_cols,
+                    bw,
+                    self.rows,
+                );
+            }
+
+            c0 += bw;
         }
 
         Ok(())
@@ -4359,38 +4341,49 @@ impl<F: Float> RfftPlan2D<F> {
         }
 
         let trans_stride = padded_trans_stride(self.rows);
-        let (transposed, rest) = rest.make_uninit::<Complex<F>>(spec_cols * trans_stride);
+        let bw_max = col_panel_width::<F>(self.rows, spec_cols);
+        let (panel, rest) = rest.make_uninit::<Complex<F>>(bw_max * trans_stride);
 
-        transpose_complex_strided_uninit(
-            spectrum,
-            spec_cols,
-            transposed,
-            trans_stride,
-            self.rows,
-            spec_cols,
-        );
+        let mut c0 = 0usize;
+        while c0 < spec_cols {
+            let bw = bw_max.min(spec_cols - c0);
 
-        for col_padded in transposed.chunks_exact_mut(trans_stride) {
-            // SAFETY: `transpose_complex_strided_uninit` initialized `col_padded[..self.rows]`.
-            let col = unsafe { assume_init_slice_mut(&mut col_padded[..self.rows]) };
-            self.col_plan
-                .process_scaled_unchecked(col, Direction::Inverse, scale, rest);
-        }
-
-        // Transpose initialized `spec_cols x rows` into `work_uninit` (`rows x spec_cols`).
-        // SAFETY: `transposed[c * trans_stride + r]` for `c < spec_cols, r < self.rows` is initialized.
-        unsafe {
-            transpose_complex_strided_uninit_to_uninit(
-                transposed,
+            transpose_complex_strided_uninit(
+                &spectrum[c0..],
+                spec_cols,
+                &mut panel[..bw * trans_stride],
                 trans_stride,
-                work_uninit,
-                spec_cols,
-                spec_cols,
                 self.rows,
+                bw,
             );
+
+            for dc in 0..bw {
+                // SAFETY: `transpose_complex_strided_uninit` initialized `panel[dc * trans_stride .. + self.rows]`.
+                let col = unsafe {
+                    assume_init_slice_mut(
+                        &mut panel[dc * trans_stride..dc * trans_stride + self.rows],
+                    )
+                };
+                self.col_plan
+                    .process_scaled_unchecked(col, Direction::Inverse, scale, rest);
+            }
+
+            // SAFETY: `panel[dc * trans_stride + r]` for `dc < bw, r < self.rows` is initialized.
+            unsafe {
+                transpose_complex_strided_uninit_to_uninit(
+                    &panel[..bw * trans_stride],
+                    trans_stride,
+                    &mut work_uninit[c0..],
+                    spec_cols,
+                    bw,
+                    self.rows,
+                );
+            }
+
+            c0 += bw;
         }
 
-        // SAFETY: every slot `0..spec_len` of `work_uninit` was initialized above.
+        // SAFETY: every slot `0..spec_len` of `work_uninit` was initialized across all column panels.
         let work = unsafe { crate::kernels::assume_init_slice_mut(work_uninit) };
 
         for (row_in, row_out) in work

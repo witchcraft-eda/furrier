@@ -149,6 +149,12 @@ impl SimdVec for Avx512F64x8 {
 
     #[inline]
     #[target_feature(enable = "avx512f")]
+    unsafe fn fnmadd(self, b: Self, c: Self) -> Self {
+        Self(_mm512_fnmadd_pd(self.0, b.0, c.0))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
     unsafe fn load_real(ptr: *const f64) -> Self {
         Self(unsafe { _mm512_loadu_pd(ptr) })
     }
@@ -556,6 +562,12 @@ impl SimdVec for Avx512F32x16 {
     #[target_feature(enable = "avx512f")]
     unsafe fn fmsub(self, b: Self, c: Self) -> Self {
         Self(_mm512_fmsub_ps(self.0, b.0, c.0))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn fnmadd(self, b: Self, c: Self) -> Self {
+        Self(_mm512_fnmadd_ps(self.0, b.0, c.0))
     }
 
     #[inline]

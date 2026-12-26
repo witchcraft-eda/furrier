@@ -10,7 +10,9 @@ use dyn_stack::{MemBuffer, MemStack, StackReq};
 
 use crate::kernels::assume_init_slice_mut;
 use crate::plan1d::check_stack;
-use crate::plan2d::padded_trans_stride;
+use crate::plan2d::{
+    padded_trans_stride, transpose_complex_strided_from_uninit, transpose_complex_strided_uninit,
+};
 use crate::{Direction, FftError, FftPlan, FftPlan2D, FftWorkspace, RfftPlan2D};
 
 /// Number of adjacent plane elements gathered together per axis-0 pass for cache-line efficiency.
@@ -42,26 +44,32 @@ pub(crate) fn process_axis0_blocked<F: Float>(
     while c0 < plane {
         let cnt = block.min(plane - c0);
 
-        for i in 0..d0 {
-            let row = &data[i * plane + c0..i * plane + c0 + cnt];
-            for b in 0..cnt {
-                buf_uninit[b * stride + i].write(row[b]);
-            }
-        }
+        transpose_complex_strided_uninit(
+            &data[c0..],
+            plane,
+            &mut buf_uninit[..cnt * stride],
+            stride,
+            d0,
+            cnt,
+        );
 
         for b in 0..cnt {
-            // SAFETY: `buf_uninit[b * stride .. b * stride + d0]` was fully initialized above.
+            // SAFETY: `transpose_complex_strided_uninit` initialized `buf_uninit[b * stride .. + d0]`.
             let line =
                 unsafe { assume_init_slice_mut(&mut buf_uninit[b * stride..b * stride + d0]) };
             plan0.process_scaled_unchecked(line, direction, scale, rest);
         }
 
-        for i in 0..d0 {
-            let row = &mut data[i * plane + c0..i * plane + c0 + cnt];
-            for (b, slot) in row.iter_mut().enumerate().take(cnt) {
-                // SAFETY: `buf_uninit[b * stride + i]` is initialized.
-                *slot = unsafe { buf_uninit[b * stride + i].assume_init() };
-            }
+        // SAFETY: `buf_uninit[b * stride .. + d0]` is initialized for all `b < cnt`.
+        unsafe {
+            transpose_complex_strided_from_uninit(
+                &buf_uninit[..cnt * stride],
+                stride,
+                &mut data[c0..],
+                plane,
+                cnt,
+                d0,
+            );
         }
 
         c0 += cnt;

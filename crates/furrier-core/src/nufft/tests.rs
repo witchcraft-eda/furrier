@@ -70,7 +70,16 @@ fn continuous_to_discrete_deconv_constant_is_exact() {
     let x0 = 0.37_f64;
     let u = fold_to_grid_finite(x0, nf, inv_h);
     let mut weights = [0.0_f64; MAX_ES_WIDTH];
-    let start = eval_axis_support(u, nf, w, half_w, inv_half_w, plan.beta(), &mut weights);
+    let start = eval_axis_support(
+        u,
+        nf,
+        w,
+        half_w,
+        inv_half_w,
+        plan.beta(),
+        None,
+        &mut weights,
+    );
 
     let mut grid = vec![Complex64::new(0.0, 0.0); nf];
     spread_row_periodic(&mut grid, start, Complex64::new(1.0, 0.0), &weights[..w]);
@@ -116,5 +125,60 @@ fn wrap_to_tau_preserves_phase_for_large_angles() {
         let (sr, cr) = Elementary::sin_cos(r);
         let diff = Elementary::sqrt((sx - sr) * (sx - sr) + (cx - cr) * (cx - cr));
         assert!(diff < 1e-12, "phase drift for x={x}: diff={diff:e}");
+    }
+}
+
+#[test]
+fn es_poly_table_activates_and_matches_exact_kernel() {
+    for &tol in &[1e-3, 1e-6, 1e-9, 1e-12] {
+        let (w, beta) = choose_es_params(tol, 2.0);
+        let poly = EsPolyTable::<f64>::try_build(w, beta, tol)
+            .unwrap_or_else(|| panic!("expected EsPolyTable<f64> for tol={tol:e}, w={w}"));
+
+        let half_w = 0.5 * (w as f64);
+        let inv_half_w = 2.0 / (w as f64);
+        let mut poly_w = [0.0_f64; MAX_ES_WIDTH];
+        let mut exact_w = [0.0_f64; MAX_ES_WIDTH];
+
+        for step in 0..41 {
+            let u = 10.0 + (step as f64) / 40.0;
+            let s_poly =
+                eval_axis_support(u, 64, w, half_w, inv_half_w, beta, Some(&poly), &mut poly_w);
+            let s_exact = eval_axis_support(u, 64, w, half_w, inv_half_w, beta, None, &mut exact_w);
+            assert_eq!(s_poly, s_exact);
+
+            for m in 0..w {
+                let err = (poly_w[m] - exact_w[m]).abs();
+                assert!(
+                    err <= 0.1 * tol + 1e-14,
+                    "f64 poly mismatch tol={tol:e} u={u} m={m}: err={err:e}"
+                );
+            }
+        }
+    }
+
+    for &tol in &[1e-3, 1e-6] {
+        let (w, beta) = choose_es_params(tol, 2.0);
+        let poly = EsPolyTable::<f32>::try_build(w, beta, tol)
+            .unwrap_or_else(|| panic!("expected EsPolyTable<f32> for tol={tol:e}, w={w}"));
+
+        let half_w = 0.5 * (w as f64);
+        let inv_half_w = 2.0 / (w as f64);
+        let mut poly_w = [0.0_f32; MAX_ES_WIDTH];
+        let mut exact_w = [0.0_f32; MAX_ES_WIDTH];
+
+        for step in 0..21 {
+            let u = 10.0 + (step as f64) / 20.0;
+            eval_axis_support(u, 64, w, half_w, inv_half_w, beta, Some(&poly), &mut poly_w);
+            eval_axis_support(u, 64, w, half_w, inv_half_w, beta, None, &mut exact_w);
+
+            for m in 0..w {
+                let err = (poly_w[m] - exact_w[m]).abs();
+                assert!(
+                    f64::from(err) <= tol + 5e-7,
+                    "f32 poly mismatch tol={tol:e} u={u} m={m}: err={err:e}"
+                );
+            }
+        }
     }
 }

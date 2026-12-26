@@ -39,9 +39,13 @@ pub struct NufftPlan1D<F: Float> {
     num_modes: usize,
     grid_len: usize,
     kernel_width: usize,
+    half_w: f64,
+    inv_half_w: f64,
+    inv_h: f64,
     beta: f64,
     tol: f64,
     oversample: f64,
+    poly: Option<EsPolyTable<F>>,
     deconv: Vec<F>,
     fft: FftPlan<F>,
 }
@@ -68,14 +72,19 @@ impl<F: Float> NufftPlan1D<F> {
 
         let quad = EsFourierQuad::new(beta);
         let deconv = build_deconv_1d(num_modes, grid_len, kernel_width, &quad);
+        let poly = EsPolyTable::<F>::try_build(kernel_width, beta, options.tol);
 
         Ok(Self {
             num_modes,
             grid_len,
             kernel_width,
+            half_w: 0.5 * (kernel_width as f64),
+            inv_half_w: 2.0 / (kernel_width as f64),
+            inv_h: (grid_len as f64) / TAU,
             beta,
             tol: options.tol,
             oversample: options.oversample,
+            poly,
             deconv,
             fft,
         })
@@ -134,7 +143,10 @@ impl<F: Float> NufftPlan1D<F> {
     /// Estimated heap memory footprint of this plan in bytes.
     #[must_use]
     pub fn estimated_bytes(&self) -> usize {
-        size_of::<Self>() + self.deconv.len() * size_of::<F>() + self.fft.estimated_bytes()
+        size_of::<Self>()
+            + self.deconv.len() * size_of::<F>()
+            + self.poly.as_ref().map_or(0, EsPolyTable::heap_bytes)
+            + self.fft.estimated_bytes()
     }
 
     /// Minimum scratch memory requirement for [`Self::type1_with_stack`] and [`Self::type2_with_stack`].
@@ -143,16 +155,19 @@ impl<F: Float> NufftPlan1D<F> {
         StackReq::new::<Complex<F>>(self.grid_len).and(self.fft.scratch_req())
     }
 
-    /// Scratch memory requirement enabling cache-friendly fine-grid bin bucketing for `num_points >= 4096`.
+    /// Scratch memory requirement enabling cache-friendly fine-grid bin bucketing for large grids.
     ///
     /// Used automatically by [`Self::type1_with`], [`Self::type2_with`], [`Self::type1`], and [`Self::type2`].
     #[must_use]
     pub fn bucketed_scratch_req(&self, num_points: usize) -> StackReq {
         let num_bins = self.grid_len.div_ceil(BIN_WIDTH_1D);
-        let inner = self
-            .fft
-            .scratch_req()
-            .or(bucket_scratch_req(num_bins, num_points));
+        let b_req = bucket_scratch_req::<F>(num_bins, num_points, self.grid_len);
+        let fold_req = if should_bucket::<F>(num_points, num_bins, self.grid_len) {
+            StackReq::new::<f64>(num_points).and(b_req)
+        } else {
+            StackReq::EMPTY
+        };
+        let inner = self.fft.scratch_req().or(fold_req);
 
         StackReq::new::<Complex<F>>(self.grid_len).and(inner)
     }
@@ -185,10 +200,8 @@ impl<F: Float> NufftPlan1D<F> {
     #[doc(hidden)]
     #[inline]
     pub fn fold_start_cell(&self, x: F) -> usize {
-        let inv_h = (self.grid_len as f64) / TAU;
-        let half_w = 0.5 * (self.kernel_width as f64);
-        let u = fold_to_grid_finite(x.to_f64(), self.grid_len, inv_h);
-        let i0 = Float::ceil(u - half_w) as isize;
+        let u = fold_to_grid_finite(x.to_f64(), self.grid_len, self.inv_h);
+        let i0 = Float::ceil(u - self.half_w) as isize;
 
         if i0 < 0 {
             (i0 + (self.grid_len as isize)) as usize
@@ -213,13 +226,19 @@ impl<F: Float> NufftPlan1D<F> {
     ) {
         let nf = self.grid_len;
         let w = self.kernel_width;
-        let half_w = 0.5 * (w as f64);
-        let inv_half_w = 2.0 / (w as f64);
-        let inv_h = (nf as f64) / TAU;
 
         let mut weights = [F::ZERO; MAX_ES_WIDTH];
-        let u = fold_to_grid_finite(x.to_f64(), nf, inv_h);
-        let start = eval_axis_support(u, nf, w, half_w, inv_half_w, self.beta, &mut weights);
+        let u = fold_to_grid_finite(x.to_f64(), nf, self.inv_h);
+        let start = eval_axis_support(
+            u,
+            nf,
+            w,
+            self.half_w,
+            self.inv_half_w,
+            self.beta,
+            self.poly.as_ref(),
+            &mut weights,
+        );
 
         debug_assert!(start >= first_offset);
         let local = start - first_offset;
@@ -239,13 +258,19 @@ impl<F: Float> NufftPlan1D<F> {
     pub fn spread_point_finite(&self, grid: &mut [Complex<F>], x: F, c: Complex<F>) {
         let nf = self.grid_len;
         let w = self.kernel_width;
-        let half_w = 0.5 * (w as f64);
-        let inv_half_w = 2.0 / (w as f64);
-        let inv_h = (nf as f64) / TAU;
 
         let mut weights = [F::ZERO; MAX_ES_WIDTH];
-        let u = fold_to_grid_finite(x.to_f64(), nf, inv_h);
-        let start = eval_axis_support(u, nf, w, half_w, inv_half_w, self.beta, &mut weights);
+        let u = fold_to_grid_finite(x.to_f64(), nf, self.inv_h);
+        let start = eval_axis_support(
+            u,
+            nf,
+            w,
+            self.half_w,
+            self.inv_half_w,
+            self.beta,
+            self.poly.as_ref(),
+            &mut weights,
+        );
 
         spread_row_periodic(grid, start, c, &weights[..w]);
     }
@@ -256,13 +281,19 @@ impl<F: Float> NufftPlan1D<F> {
     pub fn interp_point_finite(&self, grid: &[Complex<F>], x: F) -> Complex<F> {
         let nf = self.grid_len;
         let w = self.kernel_width;
-        let half_w = 0.5 * (w as f64);
-        let inv_half_w = 2.0 / (w as f64);
-        let inv_h = (nf as f64) / TAU;
 
         let mut weights = [F::ZERO; MAX_ES_WIDTH];
-        let u = fold_to_grid_finite(x.to_f64(), nf, inv_h);
-        let start = eval_axis_support(u, nf, w, half_w, inv_half_w, self.beta, &mut weights);
+        let u = fold_to_grid_finite(x.to_f64(), nf, self.inv_h);
+        let start = eval_axis_support(
+            u,
+            nf,
+            w,
+            self.half_w,
+            self.inv_half_w,
+            self.beta,
+            self.poly.as_ref(),
+            &mut weights,
+        );
 
         interp_row_periodic(grid, start, &weights[..w])
     }
@@ -361,39 +392,49 @@ impl<F: Float> NufftPlan1D<F> {
 
         let nf = self.grid_len;
         let w = self.kernel_width;
-        let half_w = 0.5 * (w as f64);
-        let inv_half_w = 2.0 / (w as f64);
-        let inv_h = (nf as f64) / TAU;
+        let half_w = self.half_w;
+        let inv_half_w = self.inv_half_w;
+        let inv_h = self.inv_h;
         let beta = self.beta;
+        let poly = self.poly.as_ref();
 
-        // Step 1: Spread each non-uniform source onto w fine-grid cells (bucketed for large M).
+        // Step 1: Spread each non-uniform source onto w fine-grid cells (bucketed for large grids).
         let num_bins = nf.div_ceil(BIN_WIDTH_1D);
-        let b_req = bucket_scratch_req(num_bins, x.len());
+        let b_req = bucket_scratch_req::<F>(num_bins, x.len(), nf);
+        let fold_req = StackReq::new::<f64>(x.len()).and(b_req);
         let mut weights = [F::ZERO; MAX_ES_WIDTH];
 
-        if x.len() >= BUCKET_THRESHOLD && num_bins > 1 && rest.can_hold(b_req) {
-            with_bucketed_order(
-                x.len(),
-                num_bins,
-                rest,
-                |j| {
-                    let u = fold_to_grid_finite(x[j].to_f64(), nf, inv_h);
-                    ((u as usize) / BIN_WIDTH_1D).min(num_bins - 1)
-                },
-                |order| {
-                    for &j in order {
-                        let u = fold_to_grid_finite(x[j].to_f64(), nf, inv_h);
-                        let start =
-                            eval_axis_support(u, nf, w, half_w, inv_half_w, beta, &mut weights);
+        if should_bucket::<F>(x.len(), num_bins, nf) && rest.can_hold(fold_req) {
+            let (mut folded, r1) = rest.make_with(x.len(), |_| 0.0_f64);
+            let (mut bins, b_stack) = r1.make_with(x.len(), |_| 0u32);
 
-                        spread_row_periodic(&mut grid, start, strengths[j], &weights[..w]);
-                    }
-                },
-            );
+            for (j, &xj) in x.iter().enumerate() {
+                let u = fold_to_grid_finite(xj.to_f64(), nf, inv_h);
+                folded[j] = u;
+                bins[j] = (((u as usize) / BIN_WIDTH_1D).min(num_bins - 1)) as u32;
+            }
+
+            sort_by_bins(&bins, num_bins, b_stack, |order| {
+                for &j in order {
+                    let start = eval_axis_support(
+                        folded[j],
+                        nf,
+                        w,
+                        half_w,
+                        inv_half_w,
+                        beta,
+                        poly,
+                        &mut weights,
+                    );
+
+                    spread_row_periodic(&mut grid, start, strengths[j], &weights[..w]);
+                }
+            });
         } else {
             for (&xj, &cj) in x.iter().zip(strengths.iter()) {
                 let u = fold_to_grid_finite(xj.to_f64(), nf, inv_h);
-                let start = eval_axis_support(u, nf, w, half_w, inv_half_w, beta, &mut weights);
+                let start =
+                    eval_axis_support(u, nf, w, half_w, inv_half_w, beta, poly, &mut weights);
 
                 spread_row_periodic(&mut grid, start, cj, &weights[..w]);
             }
@@ -506,38 +547,48 @@ impl<F: Float> NufftPlan1D<F> {
         // Step 3: Interpolate from w fine-grid cells at each target coordinate.
         let nf = self.grid_len;
         let w = self.kernel_width;
-        let half_w = 0.5 * (w as f64);
-        let inv_half_w = 2.0 / (w as f64);
-        let inv_h = (nf as f64) / TAU;
+        let half_w = self.half_w;
+        let inv_half_w = self.inv_half_w;
+        let inv_h = self.inv_h;
         let beta = self.beta;
+        let poly = self.poly.as_ref();
 
         let num_bins = nf.div_ceil(BIN_WIDTH_1D);
-        let b_req = bucket_scratch_req(num_bins, x.len());
+        let b_req = bucket_scratch_req::<F>(num_bins, x.len(), nf);
+        let fold_req = StackReq::new::<f64>(x.len()).and(b_req);
         let mut weights = [F::ZERO; MAX_ES_WIDTH];
 
-        if x.len() >= BUCKET_THRESHOLD && num_bins > 1 && rest.can_hold(b_req) {
-            with_bucketed_order(
-                x.len(),
-                num_bins,
-                rest,
-                |j| {
-                    let u = fold_to_grid_finite(x[j].to_f64(), nf, inv_h);
-                    ((u as usize) / BIN_WIDTH_1D).min(num_bins - 1)
-                },
-                |order| {
-                    for &j in order {
-                        let u = fold_to_grid_finite(x[j].to_f64(), nf, inv_h);
-                        let start =
-                            eval_axis_support(u, nf, w, half_w, inv_half_w, beta, &mut weights);
+        if should_bucket::<F>(x.len(), num_bins, nf) && rest.can_hold(fold_req) {
+            let (mut folded, r1) = rest.make_with(x.len(), |_| 0.0_f64);
+            let (mut bins, b_stack) = r1.make_with(x.len(), |_| 0u32);
 
-                        output[j] = interp_row_periodic(&grid, start, &weights[..w]);
-                    }
-                },
-            );
+            for (j, &xj) in x.iter().enumerate() {
+                let u = fold_to_grid_finite(xj.to_f64(), nf, inv_h);
+                folded[j] = u;
+                bins[j] = (((u as usize) / BIN_WIDTH_1D).min(num_bins - 1)) as u32;
+            }
+
+            sort_by_bins(&bins, num_bins, b_stack, |order| {
+                for &j in order {
+                    let start = eval_axis_support(
+                        folded[j],
+                        nf,
+                        w,
+                        half_w,
+                        inv_half_w,
+                        beta,
+                        poly,
+                        &mut weights,
+                    );
+
+                    output[j] = interp_row_periodic(&grid, start, &weights[..w]);
+                }
+            });
         } else {
             for (&xj, out) in x.iter().zip(output.iter_mut()) {
                 let u = fold_to_grid_finite(xj.to_f64(), nf, inv_h);
-                let start = eval_axis_support(u, nf, w, half_w, inv_half_w, beta, &mut weights);
+                let start =
+                    eval_axis_support(u, nf, w, half_w, inv_half_w, beta, poly, &mut weights);
 
                 *out = interp_row_periodic(&grid, start, &weights[..w]);
             }

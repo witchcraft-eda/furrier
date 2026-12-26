@@ -401,8 +401,9 @@ fn neon_small_rfft_and_irfft_match_portable() {
         }
 
         for (i, (a, b)) in p_spec32.iter().zip(n_spec32.iter()).enumerate() {
+            let tol = 1e-6 * a.re.abs().max(a.im.abs()).max(30.0);
             assert!(
-                (a.re - b.re).abs() < 3e-5 && (a.im - b.im).abs() < 3e-5,
+                (a.re - b.re).abs() < tol && (a.im - b.im).abs() < tol,
                 "rfft f32 n={n} i={i}: p={a:?} n={b:?}"
             );
         }

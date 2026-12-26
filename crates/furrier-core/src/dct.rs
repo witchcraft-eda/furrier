@@ -16,7 +16,9 @@ use dyn_stack::{MemBuffer, MemStack, StackReq};
 use crate::kernels::assume_init_slice_mut;
 use crate::kernels::portable::cmul;
 use crate::plan1d::check_stack;
-use crate::plan2d::{padded_trans_stride, transpose_strided_from_uninit, transpose_strided_uninit};
+use crate::plan2d::{
+    padded_trans_stride, transpose_real_strided_from_uninit, transpose_real_strided_uninit,
+};
 use crate::{Direction, FftError, FftPlan, FftWorkspace, RfftPlan};
 
 /// Normalization mode for Discrete Cosine and Sine Transforms (`DctPlan` / `DstPlan`).
@@ -76,25 +78,32 @@ enum DctInner<F: Float> {
     Trivial,
     Type1 {
         rfft: RfftPlan<F>,
+        ortho_scale: F,
+        ortho_end_scale: F,
     },
     Type2 {
         rfft: RfftPlan<F>,
         twiddles: Vec<Complex<F>>,
+        ortho_scale0: F,
+        ortho_scale: F,
     },
     Type3 {
         rfft: RfftPlan<F>,
         twiddles: Vec<Complex<F>>,
+        out_scale: F,
     },
     Type4Even {
         half: usize,
         fft: FftPlan<F>,
         pre_twiddles: Vec<Complex<F>>,
         post_twiddles: Vec<Complex<F>>,
+        out_scale: F,
     },
     Type4Odd {
         fft: FftPlan<F>,
         pre_twiddles: Vec<Complex<F>>,
         post_twiddles: Vec<Complex<F>>,
+        out_scale: F,
     },
 }
 
@@ -129,12 +138,18 @@ impl<F: Float> DctPlan<F> {
             });
         }
 
+        let ortho = norm == DctNorm::Ortho;
+
         let inner = match dct_type {
             DctType::Type1 => {
                 let m2 = (len - 1).checked_mul(2).ok_or(FftError::SizeOverflow)?;
                 let rfft = RfftPlan::new(m2)?;
 
-                DctInner::Type1 { rfft }
+                DctInner::Type1 {
+                    rfft,
+                    ortho_scale: F::from_f64(1.0 / (m2 as f64).sqrt()),
+                    ortho_end_scale: F::from_f64(1.0 / ((m2 as f64) * 2.0).sqrt()),
+                }
             }
 
             DctType::Type2 => {
@@ -147,7 +162,12 @@ impl<F: Float> DctPlan<F> {
                         .map(|k| unit_exp_pi(-(k as f64) / (2.0 * (len as f64))))
                         .collect();
 
-                    DctInner::Type2 { rfft, twiddles }
+                    DctInner::Type2 {
+                        rfft,
+                        twiddles,
+                        ortho_scale0: F::from_f64(1.0 / (4.0 * (len as f64)).sqrt()),
+                        ortho_scale: F::from_f64(1.0 / (2.0 * (len as f64)).sqrt()),
+                    }
                 }
             }
 
@@ -160,12 +180,27 @@ impl<F: Float> DctPlan<F> {
                     let twiddles: Vec<Complex<F>> = (0..spec_len)
                         .map(|k| unit_exp_pi((k as f64) / (2.0 * (len as f64))))
                         .collect();
+                    let out_scale = if ortho {
+                        F::from_f64(1.0 / (2.0 * (len as f64)).sqrt())
+                    } else {
+                        F::ONE
+                    };
 
-                    DctInner::Type3 { rfft, twiddles }
+                    DctInner::Type3 {
+                        rfft,
+                        twiddles,
+                        out_scale,
+                    }
                 }
             }
 
             DctType::Type4 => {
+                let out_scale = if ortho {
+                    F::from_f64((2.0 / (len as f64)).sqrt())
+                } else {
+                    F::from_f64(2.0)
+                };
+
                 if len == 1 {
                     DctInner::Trivial
                 } else if len.is_multiple_of(2) {
@@ -183,6 +218,7 @@ impl<F: Float> DctPlan<F> {
                         fft,
                         pre_twiddles,
                         post_twiddles,
+                        out_scale,
                     }
                 } else {
                     let two_n = len.checked_mul(2).ok_or(FftError::SizeOverflow)?;
@@ -198,6 +234,7 @@ impl<F: Float> DctPlan<F> {
                         fft,
                         pre_twiddles,
                         post_twiddles,
+                        out_scale,
                     }
                 }
             }
@@ -254,8 +291,8 @@ impl<F: Float> DctPlan<F> {
 
         match &self.inner {
             DctInner::Trivial => own,
-            DctInner::Type1 { rfft } => own + rfft.estimated_bytes(),
-            DctInner::Type2 { rfft, twiddles } | DctInner::Type3 { rfft, twiddles } => {
+            DctInner::Type1 { rfft, .. } => own + rfft.estimated_bytes(),
+            DctInner::Type2 { rfft, twiddles, .. } | DctInner::Type3 { rfft, twiddles, .. } => {
                 own + rfft.estimated_bytes() + twiddles.len() * elem
             }
             DctInner::Type4Even {
@@ -268,6 +305,7 @@ impl<F: Float> DctPlan<F> {
                 fft,
                 pre_twiddles,
                 post_twiddles,
+                ..
             } => own + fft.estimated_bytes() + (pre_twiddles.len() + post_twiddles.len()) * elem,
         }
     }
@@ -278,7 +316,7 @@ impl<F: Float> DctPlan<F> {
     pub fn scratch_req(&self) -> StackReq {
         match &self.inner {
             DctInner::Trivial => StackReq::EMPTY,
-            DctInner::Type1 { rfft } => StackReq::new::<F>(rfft.len())
+            DctInner::Type1 { rfft, .. } => StackReq::new::<F>(rfft.len())
                 .and(StackReq::new::<Complex<F>>(rfft.spectrum_len()))
                 .and(rfft.forward_scratch_req()),
             DctInner::Type2 { rfft, .. } => StackReq::new::<F>(self.len)
@@ -450,7 +488,11 @@ impl<F: Float> DctPlan<F> {
                 };
             }
 
-            DctInner::Type1 { rfft } => {
+            DctInner::Type1 {
+                rfft,
+                ortho_scale,
+                ortho_end_scale,
+            } => {
                 let m2 = rfft.len();
                 let spec_len = rfft.spectrum_len();
                 let (u_uninit, rest) = stack.make_uninit::<F>(m2);
@@ -481,8 +523,8 @@ impl<F: Float> DctPlan<F> {
                     .expect("validated DCT-I scratch");
 
                 if ortho {
-                    let scale = F::from_f64(1.0 / ((m2 as f64).sqrt()));
-                    let end_scale = F::from_f64(1.0 / ((m2 as f64) * 2.0).sqrt());
+                    let scale = *ortho_scale;
+                    let end_scale = *ortho_end_scale;
                     output[0] = spec[0].re * end_scale;
                     output[n - 1] = spec[n - 1].re * end_scale;
 
@@ -496,7 +538,12 @@ impl<F: Float> DctPlan<F> {
                 }
             }
 
-            DctInner::Type2 { rfft, twiddles } => {
+            DctInner::Type2 {
+                rfft,
+                twiddles,
+                ortho_scale0,
+                ortho_scale,
+            } => {
                 let spec_len = rfft.spectrum_len();
                 let (v_uninit, rest) = stack.make_uninit::<F>(n);
                 let (spec_uninit, rest) = rest.make_uninit::<Complex<F>>(spec_len);
@@ -538,8 +585,8 @@ impl<F: Float> DctPlan<F> {
                 }
 
                 if ortho {
-                    let scale0 = F::from_f64(1.0 / (4.0 * (n as f64)).sqrt());
-                    let scale = F::from_f64(1.0 / (2.0 * (n as f64)).sqrt());
+                    let scale0 = *ortho_scale0;
+                    let scale = *ortho_scale;
                     output[0] *= scale0;
 
                     for y in &mut output[1..] {
@@ -548,7 +595,11 @@ impl<F: Float> DctPlan<F> {
                 }
             }
 
-            DctInner::Type3 { rfft, twiddles } => {
+            DctInner::Type3 {
+                rfft,
+                twiddles,
+                out_scale,
+            } => {
                 let spec_len = rfft.spectrum_len();
                 let (spec_uninit, rest) = stack.make_uninit::<Complex<F>>(spec_len);
                 let (u_uninit, rest) = rest.make_uninit::<F>(n);
@@ -587,11 +638,7 @@ impl<F: Float> DctPlan<F> {
                 rfft.inverse_with_stack(spec, u, rest)
                     .expect("validated DCT-III scratch");
 
-                let scale = if ortho {
-                    F::from_f64(1.0 / (2.0 * (n as f64)).sqrt())
-                } else {
-                    F::ONE
-                };
+                let scale = *out_scale;
 
                 let even_count = n.div_ceil(2);
                 for m in 0..even_count {
@@ -608,6 +655,7 @@ impl<F: Float> DctPlan<F> {
                 fft,
                 pre_twiddles,
                 post_twiddles,
+                out_scale,
             } => {
                 let half = *half;
                 let (buf_uninit, rest) = stack.make_uninit::<Complex<F>>(half);
@@ -622,11 +670,7 @@ impl<F: Float> DctPlan<F> {
 
                 fft.process_unchecked(buf, Direction::Forward, rest);
 
-                let scale = if ortho {
-                    F::from_f64((2.0 / (n as f64)).sqrt())
-                } else {
-                    two
-                };
+                let scale = *out_scale;
 
                 for r in 0..half {
                     let w = cmul(buf[r], post_twiddles[r]);
@@ -639,6 +683,7 @@ impl<F: Float> DctPlan<F> {
                 fft,
                 pre_twiddles,
                 post_twiddles,
+                out_scale,
             } => {
                 let two_n = fft.len();
                 let (buf_uninit, rest) = stack.make_uninit::<Complex<F>>(two_n);
@@ -659,11 +704,7 @@ impl<F: Float> DctPlan<F> {
 
                 fft.process_unchecked(buf, Direction::Forward, rest);
 
-                let scale = if ortho {
-                    F::from_f64((2.0 / (n as f64)).sqrt())
-                } else {
-                    two
-                };
+                let scale = *out_scale;
 
                 for k in 0..n {
                     let w = cmul(buf[k], post_twiddles[k]);
@@ -676,7 +717,7 @@ impl<F: Float> DctPlan<F> {
 
 #[derive(Clone, Debug)]
 enum DstInner<F: Float> {
-    Type1 { rfft: RfftPlan<F> },
+    Type1 { rfft: RfftPlan<F>, out_scale: F },
     ViaDct(DctPlan<F>),
 }
 
@@ -709,8 +750,14 @@ impl<F: Float> DstPlan<F> {
                     .checked_add(1)
                     .and_then(|v| v.checked_mul(2))
                     .ok_or(FftError::SizeOverflow)?;
+                let out_scale = if norm == DctNorm::Ortho {
+                    F::from_f64(-1.0 / (m2 as f64).sqrt())
+                } else {
+                    -F::ONE
+                };
                 DstInner::Type1 {
                     rfft: RfftPlan::new(m2)?,
+                    out_scale,
                 }
             }
             DstType::Type2 => DstInner::ViaDct(DctPlan::new(len, DctType::Type2, norm)?),
@@ -767,7 +814,7 @@ impl<F: Float> DstPlan<F> {
         let own = size_of::<Self>();
 
         match &self.inner {
-            DstInner::Type1 { rfft } => own + rfft.estimated_bytes(),
+            DstInner::Type1 { rfft, .. } => own + rfft.estimated_bytes(),
             DstInner::ViaDct(dct) => own + dct.estimated_bytes(),
         }
     }
@@ -777,7 +824,7 @@ impl<F: Float> DstPlan<F> {
     #[inline]
     pub fn scratch_req(&self) -> StackReq {
         match &self.inner {
-            DstInner::Type1 { rfft } => StackReq::new::<F>(rfft.len())
+            DstInner::Type1 { rfft, .. } => StackReq::new::<F>(rfft.len())
                 .and(StackReq::new::<Complex<F>>(rfft.spectrum_len()))
                 .and(rfft.forward_scratch_req()),
             DstInner::ViaDct(dct) => StackReq::new::<F>(self.len).and(dct.scratch_req()),
@@ -826,10 +873,9 @@ impl<F: Float> DstPlan<F> {
 
     pub(crate) fn process_unchecked(&self, input: &[F], output: &mut [F], stack: &mut MemStack) {
         let n = self.len;
-        let ortho = self.is_ortho();
 
         match &self.inner {
-            DstInner::Type1 { rfft } => {
+            DstInner::Type1 { rfft, out_scale } => {
                 let m2 = rfft.len();
                 let spec_len = rfft.spectrum_len();
                 let (u_uninit, rest) = stack.make_uninit::<F>(m2);
@@ -856,11 +902,7 @@ impl<F: Float> DstPlan<F> {
                 rfft.forward_with_stack(u, spec, rest)
                     .expect("validated DST-I scratch");
 
-                let scale = if ortho {
-                    F::from_f64(-1.0 / (m2 as f64).sqrt())
-                } else {
-                    -F::ONE
-                };
+                let scale = *out_scale;
 
                 for k in 0..n {
                     output[k] = spec[k + 1].im * scale;
@@ -1148,7 +1190,7 @@ impl<F: Float> DctPlan2D<F> {
             self.row_plan.process_unchecked(in_row, out_row, rest);
         }
 
-        transpose_strided_uninit(
+        transpose_real_strided_uninit(
             output,
             self.cols,
             transposed,
@@ -1158,14 +1200,14 @@ impl<F: Float> DctPlan2D<F> {
         );
 
         for col_padded in transposed.chunks_exact_mut(trans_stride) {
-            // SAFETY: `transpose_strided_uninit` initialized `col_padded[..self.rows]`.
+            // SAFETY: `transpose_real_strided_uninit` initialized `col_padded[..self.rows]`.
             let col = unsafe { assume_init_slice_mut(&mut col_padded[..self.rows]) };
             self.col_plan.process_in_place_with_stack(col, rest)?;
         }
 
         // SAFETY: `transposed[c * trans_stride + r]` for `c < self.cols, r < self.rows` is initialized.
         unsafe {
-            transpose_strided_from_uninit(
+            transpose_real_strided_from_uninit(
                 transposed,
                 trans_stride,
                 output,
@@ -1206,7 +1248,7 @@ impl<F: Float> DctPlan2D<F> {
             self.row_plan.process_in_place_with_stack(row, rest)?;
         }
 
-        transpose_strided_uninit(
+        transpose_real_strided_uninit(
             data,
             self.cols,
             transposed,
@@ -1216,14 +1258,14 @@ impl<F: Float> DctPlan2D<F> {
         );
 
         for col_padded in transposed.chunks_exact_mut(trans_stride) {
-            // SAFETY: `transpose_strided_uninit` initialized `col_padded[..self.rows]`.
+            // SAFETY: `transpose_real_strided_uninit` initialized `col_padded[..self.rows]`.
             let col = unsafe { assume_init_slice_mut(&mut col_padded[..self.rows]) };
             self.col_plan.process_in_place_with_stack(col, rest)?;
         }
 
         // SAFETY: `transposed[c * trans_stride + r]` for `c < self.cols, r < self.rows` is initialized.
         unsafe {
-            transpose_strided_from_uninit(
+            transpose_real_strided_from_uninit(
                 transposed,
                 trans_stride,
                 data,
@@ -1442,7 +1484,7 @@ impl<F: Float> DstPlan2D<F> {
             self.row_plan.process_unchecked(in_row, out_row, rest);
         }
 
-        transpose_strided_uninit(
+        transpose_real_strided_uninit(
             output,
             self.cols,
             transposed,
@@ -1452,14 +1494,14 @@ impl<F: Float> DstPlan2D<F> {
         );
 
         for col_padded in transposed.chunks_exact_mut(trans_stride) {
-            // SAFETY: `transpose_strided_uninit` initialized `col_padded[..self.rows]`.
+            // SAFETY: `transpose_real_strided_uninit` initialized `col_padded[..self.rows]`.
             let col = unsafe { assume_init_slice_mut(&mut col_padded[..self.rows]) };
             self.col_plan.process_in_place_with_stack(col, rest)?;
         }
 
         // SAFETY: `transposed[c * trans_stride + r]` for `c < self.cols, r < self.rows` is initialized.
         unsafe {
-            transpose_strided_from_uninit(
+            transpose_real_strided_from_uninit(
                 transposed,
                 trans_stride,
                 output,
@@ -1500,7 +1542,7 @@ impl<F: Float> DstPlan2D<F> {
             self.row_plan.process_in_place_with_stack(row, rest)?;
         }
 
-        transpose_strided_uninit(
+        transpose_real_strided_uninit(
             data,
             self.cols,
             transposed,
@@ -1510,14 +1552,14 @@ impl<F: Float> DstPlan2D<F> {
         );
 
         for col_padded in transposed.chunks_exact_mut(trans_stride) {
-            // SAFETY: `transpose_strided_uninit` initialized `col_padded[..self.rows]`.
+            // SAFETY: `transpose_real_strided_uninit` initialized `col_padded[..self.rows]`.
             let col = unsafe { assume_init_slice_mut(&mut col_padded[..self.rows]) };
             self.col_plan.process_in_place_with_stack(col, rest)?;
         }
 
         // SAFETY: `transposed[c * trans_stride + r]` for `c < self.cols, r < self.rows` is initialized.
         unsafe {
-            transpose_strided_from_uninit(
+            transpose_real_strided_from_uninit(
                 transposed,
                 trans_stride,
                 data,

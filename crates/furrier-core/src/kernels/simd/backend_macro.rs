@@ -23,11 +23,20 @@ macro_rules! define_simd_backend {
                     if inverse {
                         // a * conj(b) = (ar*br + ai*bi) + i*(ai*br - ar*bi)
                         let re = ar.fmadd(br, ai.mul(bi));
+
+                        #[cfg(target_arch = "aarch64")]
+                        let im = ar.fnmadd(bi, ai.mul(br));
+                        #[cfg(not(target_arch = "aarch64"))]
                         let im = ai.fmsub(br, ar.mul(bi));
+
                         (re, im)
                     } else {
                         // a * b = (ar*br - ai*bi) + i*(ar*bi + ai*br)
+                        #[cfg(target_arch = "aarch64")]
+                        let re = ai.fnmadd(bi, ar.mul(br));
+                        #[cfg(not(target_arch = "aarch64"))]
                         let re = ar.fmsub(br, ai.mul(bi));
+
                         let im = ar.fmadd(bi, ai.mul(br));
                         (re, im)
                     }
@@ -2474,6 +2483,99 @@ macro_rules! define_simd_backend {
 
                         m += lanes;
                         m_v = m_v.add(step_v);
+                    }
+                }
+            }
+
+            #[inline]
+            $(#[target_feature(enable = $feat)])?
+            pub(super) unsafe fn eval_es_poly_weights(
+                x_loc: S,
+                coeffs: &[S],
+                degree: usize,
+                stride: usize,
+                w: usize,
+                out: &mut [S; 24],
+            ) {
+                debug_assert!(w <= 24);
+                debug_assert!(stride >= w.next_multiple_of(V::LANES));
+                debug_assert!(coeffs.len() >= (degree + 1) * stride);
+
+                let lanes = V::LANES;
+                let cp = coeffs.as_ptr();
+                let out_ptr = out.as_mut_ptr().cast::<MaybeUninit<S>>();
+
+                unsafe {
+                    let xv = V::splat(x_loc);
+                    let mut m = 0usize;
+
+                    // 4-way parallel Horner chains saturate multi-pipe FMA units (e.g. 4x f64x2 = 8 taps
+                    // or 4x f32x4 = 16 taps in a single latency chain).
+                    while m + 3 * lanes < w && m + 4 * lanes <= out.len() {
+                        let top = degree * stride + m;
+                        let mut a0 = V::load_real(cp.add(top));
+                        let mut a1 = V::load_real(cp.add(top + lanes));
+                        let mut a2 = V::load_real(cp.add(top + 2 * lanes));
+                        let mut a3 = V::load_real(cp.add(top + 3 * lanes));
+
+                        let mut d = degree;
+                        while d > 0 {
+                            d -= 1;
+                            let base = d * stride + m;
+                            a0 = xv.fmadd(a0, V::load_real(cp.add(base)));
+                            a1 = xv.fmadd(a1, V::load_real(cp.add(base + lanes)));
+                            a2 = xv.fmadd(a2, V::load_real(cp.add(base + 2 * lanes)));
+                            a3 = xv.fmadd(a3, V::load_real(cp.add(base + 3 * lanes)));
+                        }
+
+                        V::store_real(out_ptr.add(m), a0);
+                        V::store_real(out_ptr.add(m + lanes), a1);
+                        V::store_real(out_ptr.add(m + 2 * lanes), a2);
+                        V::store_real(out_ptr.add(m + 3 * lanes), a3);
+
+                        m += 4 * lanes;
+                    }
+
+                    // 2-way parallel Horner chains for remaining 2*lanes taps.
+                    while m + lanes < w && m + 2 * lanes <= out.len() {
+                        let top = degree * stride + m;
+                        let mut a0 = V::load_real(cp.add(top));
+                        let mut a1 = V::load_real(cp.add(top + lanes));
+
+                        let mut d = degree;
+                        while d > 0 {
+                            d -= 1;
+                            let base = d * stride + m;
+                            a0 = xv.fmadd(a0, V::load_real(cp.add(base)));
+                            a1 = xv.fmadd(a1, V::load_real(cp.add(base + lanes)));
+                        }
+
+                        V::store_real(out_ptr.add(m), a0);
+                        V::store_real(out_ptr.add(m + lanes), a1);
+
+                        m += 2 * lanes;
+                    }
+
+                    while m < w {
+                        let mut a0 = V::load_real(cp.add(degree * stride + m));
+                        let mut d = degree;
+                        while d > 0 {
+                            d -= 1;
+                            a0 = xv.fmadd(a0, V::load_real(cp.add(d * stride + m)));
+                        }
+
+                        if m + lanes <= out.len() {
+                            V::store_real(out_ptr.add(m), a0);
+                        } else {
+                            let mut tail = [MaybeUninit::<S>::uninit(); 16];
+                            V::store_real(tail.as_mut_ptr(), a0);
+                            let rem = w - m;
+                            for k in 0..rem {
+                                *out.get_unchecked_mut(m + k) = tail[k].assume_init();
+                            }
+                        }
+
+                        m += lanes;
                     }
                 }
             }
