@@ -4,7 +4,7 @@ Fast Fourier transforms, non-uniform FFTs, spectral analysis, and Apple Silicon 
 
 ```toml
 [dependencies]
-furrier = { git = "https://github.com/witchcraft-eda/furrier.git" }
+furrier = "0.2"
 ```
 
 Default features enable `std`, `simd`, and `spectral`. Disable default features (`default-features = false`) for `no_std + alloc` core and spectral support, or use `features = ["full"]` to enable parallel CPU execution (`parallel`) and Apple Silicon Metal GPU transforms (`metal`).
@@ -80,8 +80,6 @@ Measured on Apple Silicon (`aarch64-apple-darwin`, `--release`) via [`benchmarks
 | Metal HB Torus DS (`64 × 30×24` 2-tone / `64 × 24×14×14` 3-tone) | `298.9 µs` / `3.12 ms` (fused IFFT+FFT) | — | — | — | — |
 
 ## Development
-
-For a local checkout, place [broomstick](https://github.com/witchcraft-eda/broomstick) and [cauldrun](https://github.com/witchcraft-eda/cauldrun) beside `furrier`.
 
 Run `cargo test --workspace --all-features` from this directory.
 
