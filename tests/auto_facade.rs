@@ -374,5 +374,65 @@ fn auto_torus_apft_welch_and_zero_copy_device_buffers() {
             );
             assert!((z - *want).norm() < 1e-10);
         }
+
+        // Zero-copy UMA chaining on AutoNufftPlan1D (`type1_device -> type2_device`).
+        let nufft = AutoNufftPlan1D::<f32>::new(64, NufftOptions::new(1e-5), &eng).unwrap();
+        let x_pts: Vec<f32> = (0..128)
+            .map(|i| -std::f32::consts::PI + (TAU as f32) * ((i as f32) / 128.0))
+            .collect();
+        let c_host: Vec<Complex32> = (0..128)
+            .map(|i| Complex32::new(((i as f32) * 0.2).cos(), ((i as f32) * 0.1).sin()))
+            .collect();
+        let ref_modes = nufft.type1(&x_pts, &c_host, Direction::Forward).unwrap();
+        let ref_eval = nufft.type2(&x_pts, &ref_modes, Direction::Inverse).unwrap();
+
+        let mut c_dev = AutoDeviceBuffer::alloc_complex::<f32>(AutoBackend::Metal, 128).unwrap();
+        let mut m_dev = AutoDeviceBuffer::alloc_complex::<f32>(AutoBackend::Metal, 64).unwrap();
+        let mut e_dev = AutoDeviceBuffer::alloc_complex::<f32>(AutoBackend::Metal, 128).unwrap();
+        {
+            let dst = c_dev.as_metal_mut().unwrap().as_mut_slice::<[f32; 2]>(128);
+            for (slot, z) in dst.iter_mut().zip(c_host.iter()) {
+                *slot = [z.re, z.im];
+            }
+        }
+
+        nufft
+            .type1_device(&x_pts, &c_dev, &mut m_dev, Direction::Forward)
+            .unwrap();
+        nufft
+            .type2_device(&x_pts, &m_dev, &mut e_dev, Direction::Inverse)
+            .unwrap();
+
+        let got_e = e_dev.as_metal().unwrap().as_slice::<[f32; 2]>(128);
+        for (raw, want) in got_e.iter().zip(ref_eval.iter()) {
+            assert!((raw[0] - want.re).abs() < 1e-3 && (raw[1] - want.im).abs() < 1e-3);
+        }
+
+        // Zero-copy UMA execution on AutoWelchPlan (`psd_device`).
+        let w_opts = WelchOptions::new(128).with_overlap(64);
+        let w_plan = AutoWelchPlan::<f32>::new(w_opts, &eng).unwrap();
+        let sig_w: Vec<f32> = (0..1024)
+            .map(|i| (TAU as f32 * 8.0 * (i as f32) / 128.0).sin())
+            .collect();
+        let ref_psd = w_plan.welch(&sig_w, 4096.0).unwrap();
+
+        let mut sig_dev = AutoDeviceBuffer::alloc_real::<f32>(AutoBackend::Metal, 1024).unwrap();
+        let mut psd_dev =
+            AutoDeviceBuffer::alloc_real::<f32>(AutoBackend::Metal, w_plan.bins()).unwrap();
+        sig_dev
+            .as_metal_mut()
+            .unwrap()
+            .as_mut_slice::<f32>(1024)
+            .copy_from_slice(&sig_w);
+
+        let segs = w_plan
+            .psd_device(&sig_dev, &mut psd_dev, 1024, 1, 4096.0)
+            .unwrap();
+        assert_eq!(segs, ref_psd.segments);
+
+        let got_psd = psd_dev.as_metal().unwrap().as_slice::<f32>(w_plan.bins());
+        for (&a, &b) in got_psd.iter().zip(ref_psd.values.iter()) {
+            assert!((a - b).abs() <= 1e-5 * b.abs().max(1.0));
+        }
     }
 }

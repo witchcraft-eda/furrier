@@ -6,8 +6,9 @@
 use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::f64::consts::{FRAC_2_SQRT_PI, SQRT_2};
+use core::f64::consts::SQRT_2;
 
+use broomstick_core::special::{erfc as broomstick_erfc, normal_inv_cdf};
 use broomstick_core::{Elementary, Float};
 
 use crate::SpectralError;
@@ -269,71 +270,9 @@ impl SerdesEyeReport {
 /// to full double precision (`< 1e-14` relative error across all finite `x`, including deep SerDes
 /// BER tails up to `x = 10`).
 #[must_use]
+#[inline]
 pub fn erfc_exact(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-
-    if x < 0.0 {
-        return 2.0 - erfc_exact(-x);
-    }
-
-    if x == 0.0 {
-        return 1.0;
-    }
-
-    if x > 27.0 {
-        return 0.0;
-    }
-
-    // Power series for erf(x) when x < 2.2; continued fraction for erfc(x) when x >= 2.2.
-    if x < 2.2 {
-        let x2 = x * x;
-        let mut term = x;
-        let mut sum = term;
-
-        for k in 1..=80 {
-            term *= -x2 / (k as f64);
-            let contrib = term / ((2 * k + 1) as f64);
-            sum += contrib;
-            if contrib.abs() <= sum.abs() * 1e-16 {
-                break;
-            }
-        }
-
-        (1.0 - FRAC_2_SQRT_PI * sum).clamp(0.0, 1.0)
-    } else {
-        // Lentz continued fraction for erfc(x) = (exp(-x^2) / (sqrt(pi) * x)) * CF:
-        //   1 / (x + (1/2) / (x + (2/2) / (x + (3/2) / ...)))
-        // Equivalent form: erfc(x) = exp(-x^2) / sqrt(pi) * (1 / (x + 0.5 / (x + 1.0 / (x + 1.5 / ...))))
-        let tiny = 1e-300_f64;
-        let mut b = x;
-        let mut c = 1.0 / tiny;
-        let mut d = 1.0 / b;
-        let mut h = d;
-
-        for k in 1..=120 {
-            let a = 0.5 * (k as f64);
-            b = x;
-            d = b + a * d;
-            if d.abs() < tiny {
-                d = tiny;
-            }
-            c = b + a / c;
-            if c.abs() < tiny {
-                c = tiny;
-            }
-            d = 1.0 / d;
-            let delta = d * c;
-            h *= delta;
-            if (delta - 1.0).abs() < 1e-15 {
-                break;
-            }
-        }
-
-        let pref = Elementary::exp(-x * x) * (0.5 * FRAC_2_SQRT_PI);
-        (pref * h).max(0.0)
-    }
+    broomstick_erfc(x)
 }
 
 /// Convert a one-sided Gaussian Q-factor `q` to Bit Error Rate `BER = 0.5 * erfc(q / sqrt(2))`.
@@ -368,39 +307,7 @@ pub fn q_factor_from_ber(ber: f64) -> Result<f64, SpectralError> {
         });
     }
 
-    // Initial asymptotic estimate: Q ≈ sqrt(-2 * ln(ber * sqrt(2*pi))) refined by Newton-Halley
-    // in log-BER space (monotone and quadratic even at ber = 1e-30!).
-    let t = Elementary::sqrt(-2.0 * Elementary::ln(ber));
-    let mut q = t
-        - (2.515_517 + 0.802_853 * t + 0.010_328 * t * t)
-            / (1.0 + 1.432_788 * t + 0.189_269 * t * t + 0.001_308 * t * t * t);
-    q = q.max(1e-6);
-
-    let target_ln = Elementary::ln(ber);
-    let inv_sqrt_2pi = 0.5 * FRAC_2_SQRT_PI / SQRT_2;
-
-    for _ in 0..16 {
-        let f_ber = ber_from_q_factor(q);
-        if f_ber <= 0.0 {
-            q *= 0.9;
-            continue;
-        }
-
-        // Work on `g(q) = ln(BER(q)) - ln(target)` whose derivative is
-        // `g'(q) = -pdf(q) / BER(q)` (never underflows or stalls in extreme tails!).
-        let g = Elementary::ln(f_ber) - target_ln;
-        let pdf = inv_sqrt_2pi * Elementary::exp(-0.5 * q * q);
-        let g_prime = -pdf / f_ber;
-
-        let step = g / g_prime;
-        q -= step;
-
-        if step.abs() <= q.abs() * 1e-14 {
-            break;
-        }
-    }
-
-    Ok(q)
+    Ok(-normal_inv_cdf(ber))
 }
 
 /// Analyze a real-valued SerDes transient waveform, performing CDR clock recovery, UI eye folding,

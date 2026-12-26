@@ -715,6 +715,193 @@ impl<S: MetalScalar> MetalNufftPlan1D<S> {
         Ok(())
     }
 
+    /// Execute 1D Type-1 GPU NUFFT writing modes directly into a caller-owned UMA
+    /// [`SharedMetalBuffer`] (`modes_out`) with zero host download.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on non-finite coordinates or overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if point counts exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if buffers are undersized or GPU execution fails.
+    pub fn type1_shared(
+        &self,
+        x: &[S],
+        strengths: &SharedMetalBuffer,
+        modes_out: &mut SharedMetalBuffer,
+        direction: Direction,
+    ) -> Result<(), MetalFftError> {
+        validate_finite(x, "NUFFT coordinates must be finite")?;
+
+        let in_bytes = x
+            .len()
+            .checked_mul(S::COMPLEX_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let out_bytes = self
+            .num_modes
+            .checked_mul(S::COMPLEX_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+
+        if strengths.byte_len() < in_bytes {
+            return Err(MetalError::InvalidArgument {
+                message: "SharedMetalBuffer too small for MetalNufftPlan1D strengths".into(),
+            }
+            .into());
+        }
+
+        if modes_out.byte_len() < out_bytes {
+            return Err(MetalError::InvalidArgument {
+                message: "SharedMetalBuffer too small for MetalNufftPlan1D modes_out".into(),
+            }
+            .into());
+        }
+
+        if x.is_empty() {
+            let zeros = vec![Complex::new(S::ZERO, S::ZERO); self.num_modes];
+            S::upload_complex(&zeros, modes_out);
+            return Ok(());
+        }
+
+        let _ = to_u32(x.len())?;
+        let mut host_strengths = vec![Complex::new(S::ZERO, S::ZERO); x.len()];
+        S::download_complex(strengths, &mut host_strengths);
+
+        let inv_h = (self.grid_len as f64) / TAU;
+        let mut u0 = Vec::with_capacity(x.len());
+        let mut bins = Vec::with_capacity(x.len());
+
+        for &xj in x {
+            let (u, cell) = fold_to_grid_scalar(xj, self.grid_len, inv_h);
+            u0.push(u);
+            bins.push((cell / self.bin_size).min(self.num_bins - 1));
+        }
+
+        let (u0_sorted, c_sorted, offsets) =
+            sort_points_1d(&u0, &host_strengths, &bins, self.num_bins);
+        let u0_buf = S::alloc_real_table(self.ctx, &u0_sorted)?;
+        let c_buf = alloc_complex_buffer(self.ctx, &c_sorted)?;
+        let off_buf = alloc_u32_buffer(self.ctx, &offsets)?;
+
+        let fine_bytes = self
+            .grid_len
+            .checked_mul(S::COMPLEX_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+
+        let params = make_nufft_params::<S>(
+            [self.num_modes, 1, 1],
+            [self.grid_len, 1, 1],
+            [self.num_bins, 1, 1],
+            [self.bin_size, 1, 1],
+            x.len(),
+            self.kernel_width,
+            self.beta,
+        )?;
+
+        let mut graph = MetalFftGraph::with_context(self.ctx);
+        let fine_grid = graph.alloc_transient(fine_bytes)?;
+
+        graph.recorder_mut().push_1d(
+            S::pipe_nufft_spread_1d(self.kernels),
+            &[
+                PassBufferBinding::new(0, &u0_buf),
+                PassBufferBinding::new(1, &c_buf),
+                PassBufferBinding::new(2, &off_buf),
+                PassBufferBinding::new(3, fine_grid),
+            ],
+            4,
+            crate::plan1d::ParamBox::Nufft(params),
+            self.grid_len,
+        );
+
+        self.fft.encode_shared(
+            fine_grid,
+            GraphScratch::Auto,
+            1,
+            direction,
+            Normalization::Unnormalized,
+            &mut graph,
+        )?;
+
+        graph.recorder_mut().push_1d(
+            S::pipe_nufft_deconv_extract_1d(self.kernels),
+            &[
+                PassBufferBinding::new(0, fine_grid),
+                PassBufferBinding::new(1, &*modes_out),
+                PassBufferBinding::new(2, &self.deconv0),
+            ],
+            3,
+            crate::plan1d::ParamBox::Nufft(params),
+            self.num_modes,
+        );
+
+        let mut ws = MetalWorkspace::with_context(self.ctx);
+        // SAFETY: All buffers are verified large enough and exclusively borrowed for `modes_out`.
+        unsafe { graph.execute_with_workspace(&mut ws)? };
+
+        Ok(())
+    }
+
+    /// Execute 1D Type-2 GPU NUFFT directly between caller-owned UMA [`SharedMetalBuffer`]s
+    /// (`modes` -> `out`) with zero host copies of spectral modes or evaluations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on non-finite coordinates or overflow,
+    /// [`MetalFftError::ExceedsGpuLimit`] if point counts exceed `u32::MAX`, or
+    /// [`MetalFftError::Metal`] if buffers are undersized or GPU execution fails.
+    pub fn type2_shared(
+        &self,
+        x: &[S],
+        modes: &SharedMetalBuffer,
+        out: &mut SharedMetalBuffer,
+        direction: Direction,
+    ) -> Result<(), MetalFftError> {
+        validate_finite(x, "NUFFT coordinates must be finite")?;
+
+        let mode_bytes = self
+            .num_modes
+            .checked_mul(S::COMPLEX_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let out_bytes = x
+            .len()
+            .checked_mul(S::COMPLEX_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+
+        if modes.byte_len() < mode_bytes {
+            return Err(MetalError::InvalidArgument {
+                message: "SharedMetalBuffer too small for MetalNufftPlan1D modes".into(),
+            }
+            .into());
+        }
+
+        if out.byte_len() < out_bytes {
+            return Err(MetalError::InvalidArgument {
+                message: "SharedMetalBuffer too small for MetalNufftPlan1D output".into(),
+            }
+            .into());
+        }
+
+        if x.is_empty() {
+            return Ok(());
+        }
+
+        let _ = to_u32(x.len())?;
+        let inv_h = (self.grid_len as f64) / TAU;
+        let u0: Vec<S> = x
+            .iter()
+            .map(|&xj| fold_to_grid_scalar(xj, self.grid_len, inv_h).0)
+            .collect();
+        let u0_buf = S::alloc_real_table(self.ctx, &u0)?;
+
+        let mut graph = MetalFftGraph::with_context(self.ctx);
+        self.encode_type2_from_buf(&u0_buf, modes.into(), out, x.len(), direction, &mut graph)?;
+
+        let mut ws = MetalWorkspace::with_context(self.ctx);
+        // SAFETY: Buffers are verified large enough and exclusively borrowed for `out`.
+        unsafe { graph.execute_with_workspace(&mut ws)? };
+
+        Ok(())
+    }
+
     /// Execute 1D Type-1 GPU NUFFT returning a newly allocated mode vector.
     ///
     /// # Errors

@@ -1466,6 +1466,78 @@ impl<F: AutoScalar> AutoNufftPlan1D<F> {
 
         Ok(out)
     }
+
+    /// Execute 1D Type-1 NUFFT writing modes directly into a resident GPU [`AutoDeviceBuffer`]
+    /// (`strengths` -> `modes_out`) with zero host download of spectral modes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError::UnsupportedBackend`] if plan and buffer backends do not match, or
+    /// the underlying GPU error.
+    pub fn type1_device(
+        &self,
+        x: &[F],
+        strengths: &AutoDeviceBuffer,
+        modes_out: &mut AutoDeviceBuffer,
+        direction: Direction,
+    ) -> Result<(), AutoError> {
+        #[cfg(not(feature = "metal"))]
+        let _ = (x, direction);
+
+        match (&self.inner, strengths, modes_out) {
+            #[cfg(feature = "metal")]
+            (
+                AutoNufftInner::Metal(p),
+                AutoDeviceBuffer::Metal(sbuf),
+                AutoDeviceBuffer::Metal(mbuf),
+            ) => {
+                p.type1_shared(x, sbuf, mbuf, direction)?;
+                Ok(())
+            }
+            _ => Err(AutoError::UnsupportedBackend {
+                message: std::format!(
+                    "AutoNufftPlan1D::type1_device requires matching GPU plan ({:?}) and GPU buffers",
+                    self.backend
+                ),
+            }),
+        }
+    }
+
+    /// Execute 1D Type-2 NUFFT directly between resident GPU [`AutoDeviceBuffer`]s
+    /// (`modes` -> `out`) with zero host copies of spectral modes or evaluations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError::UnsupportedBackend`] if plan and buffer backends do not match, or
+    /// the underlying GPU error.
+    pub fn type2_device(
+        &self,
+        x: &[F],
+        modes: &AutoDeviceBuffer,
+        out: &mut AutoDeviceBuffer,
+        direction: Direction,
+    ) -> Result<(), AutoError> {
+        #[cfg(not(feature = "metal"))]
+        let _ = (x, direction);
+
+        match (&self.inner, modes, out) {
+            #[cfg(feature = "metal")]
+            (
+                AutoNufftInner::Metal(p),
+                AutoDeviceBuffer::Metal(mbuf),
+                AutoDeviceBuffer::Metal(obuf),
+            ) => {
+                p.type2_shared(x, mbuf, obuf, direction)?;
+                Ok(())
+            }
+            _ => Err(AutoError::UnsupportedBackend {
+                message: std::format!(
+                    "AutoNufftPlan1D::type2_device requires matching GPU plan ({:?}) and GPU buffers",
+                    self.backend
+                ),
+            }),
+        }
+    }
 }
 
 // ============================================================================
@@ -2246,6 +2318,72 @@ impl<F: AutoScalar> AutoWelchPlan<F> {
     #[inline]
     pub const fn backend(&self) -> AutoBackend {
         self.backend
+    }
+
+    /// Number of output spectral bins per channel.
+    #[must_use]
+    pub fn bins(&self) -> usize {
+        match &self.inner {
+            AutoWelchInner::Cpu(p) => p.bins(),
+            #[cfg(feature = "parallel")]
+            AutoWelchInner::Parallel(p, _) => p.bins(),
+            #[cfg(feature = "metal")]
+            AutoWelchInner::Metal(mplan, _) => mplan.bins(),
+            #[cfg(feature = "hip")]
+            AutoWelchInner::Hip(p) => p.bins(),
+        }
+    }
+
+    /// Execute batched GPU Welch PSD directly on resident GPU [`AutoDeviceBuffer`]s
+    /// (`signal` -> `output`, length `batch * self.bins()`) with zero host copies, returning
+    /// the number of segments averaged per channel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError::UnsupportedBackend`] if plan and buffer backends do not match, or
+    /// the underlying GPU error on size mismatch / execution failure.
+    pub fn psd_device(
+        &self,
+        signal: &AutoDeviceBuffer,
+        output: &mut AutoDeviceBuffer,
+        signal_len: usize,
+        batch: usize,
+        sample_rate_hz: F,
+    ) -> Result<usize, AutoError> {
+        #[cfg(not(feature = "metal"))]
+        let _ = (signal_len, batch, sample_rate_hz);
+
+        match (&self.inner, signal, output) {
+            #[cfg(feature = "metal")]
+            (
+                AutoWelchInner::Metal(mplan, cpu_plan),
+                AutoDeviceBuffer::Metal(sbuf),
+                AutoDeviceBuffer::Metal(obuf),
+            ) => {
+                let density = cpu_plan.options().scaling == SpectrumScaling::Density;
+                let sb = mplan.scratch_bytes(signal_len, batch).max(16);
+                let mut scratch = mplan
+                    .context()
+                    .alloc_shared_bytes(sb)
+                    .map_err(MetalFftError::from)?;
+                mplan.psd_shared(
+                    sbuf,
+                    obuf,
+                    &mut scratch,
+                    signal_len,
+                    batch,
+                    sample_rate_hz,
+                    density,
+                )?;
+                Ok(mplan.segment_count(signal_len))
+            }
+            _ => Err(AutoError::UnsupportedBackend {
+                message: std::format!(
+                    "AutoWelchPlan::psd_device requires matching GPU plan ({:?}) and GPU buffers",
+                    self.backend
+                ),
+            }),
+        }
     }
 
     /// Estimate the Welch PSD of `samples` at `sample_rate_hz`.

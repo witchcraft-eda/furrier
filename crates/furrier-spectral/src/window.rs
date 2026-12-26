@@ -56,140 +56,15 @@ pub struct WindowCoefficients<F: Float> {
     power_sum: f64,
 }
 
-/// Error-free two-sum `(s, e)` with `a + b == s + e` exactly.
-#[inline]
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
-    let s = a + b;
-    let bb = s - a;
-    let e = (a - (s - bb)) + (b - bb);
-    (s, e)
-}
-
-/// Evaluate `sum_{k=0}^{...} ((x/2)^2)^k / (k!)^2` in double-double (~106-bit) precision
-/// so `bessel_i0` and `bessel_i0e` stay within `<= 1 ULP` all the way to the crossover `x = 25`.
-#[inline]
-fn i0_power_series_dd(ax: f64) -> (f64, f64) {
-    let half_x = 0.5 * ax;
-    let y_hi = half_x * half_x;
-    let y_lo = half_x.mul_add(half_x, -y_hi);
-
-    let mut t_hi = 1.0_f64;
-    let mut t_lo = 0.0_f64;
-    let mut s_hi = 1.0_f64;
-    let mut s_lo = 0.0_f64;
-
-    for k in 1..=120 {
-        let d = (k * k) as f64;
-        let p_hi = t_hi * y_hi;
-        let p_lo = t_hi.mul_add(y_hi, -p_hi) + t_hi * y_lo + t_lo * y_hi;
-
-        let q_hi = p_hi / d;
-        let q_lo = (q_hi.mul_add(-d, p_hi) + p_lo) / d;
-        let (nt_hi, nt_lo) = two_sum(q_hi, q_lo);
-        t_hi = nt_hi;
-        t_lo = nt_lo;
-
-        let (ns_hi, e) = two_sum(s_hi, t_hi);
-        let (ns_hi, ns_lo) = two_sum(ns_hi, s_lo + t_lo + e);
-        s_hi = ns_hi;
-        s_lo = ns_lo;
-
-        if t_hi <= s_hi * 1e-22 {
-            break;
-        }
-    }
-
-    (s_hi, s_lo)
-}
-
-/// Evaluate `exp(-ax) * I_0(ax)` via the asymptotic expansion for `ax >= 25.0`
-/// in double-double precision (`<= 1 ULP`).
-#[inline]
-fn i0e_asymptotic_dd(ax: f64) -> (f64, f64) {
-    // High/low split of `2 * pi = 6.28318530717958647692528676655900577...`.
-    const TAU_HI: f64 = core::f64::consts::TAU;
-    const TAU_LO: f64 = 2.449_293_598_294_706_4e-16;
-
-    // Accumulate `A(x) = sum_{k=0}^{...} ((2k-1)!!)^2 / (k! * (8x)^k)` in double-double.
-    let mut t_hi = 1.0_f64;
-    let mut t_lo = 0.0_f64;
-    let mut s_hi = 1.0_f64;
-    let mut s_lo = 0.0_f64;
-
-    for k in 1..=28 {
-        let odd = (2 * k - 1) as f64;
-        let num = odd * odd;
-        let p_hi = t_hi * num;
-        let p_lo = t_hi.mul_add(num, -p_hi) + t_lo * num;
-
-        // Divide by `8 * k` (exact for k <= 28) then by `ax`.
-        let d1 = (8 * k) as f64;
-        let r1_hi = p_hi / d1;
-        let r1_lo = (r1_hi.mul_add(-d1, p_hi) + p_lo) / d1;
-
-        let q_hi = r1_hi / ax;
-        let q_lo = (q_hi.mul_add(-ax, r1_hi) + r1_lo) / ax;
-        let (nt_hi, nt_lo) = two_sum(q_hi, q_lo);
-
-        if nt_hi > t_hi {
-            break;
-        }
-
-        t_hi = nt_hi;
-        t_lo = nt_lo;
-
-        let (ns_hi, e) = two_sum(s_hi, t_hi);
-        let (ns_hi, ns_lo) = two_sum(ns_hi, s_lo + t_lo + e);
-        s_hi = ns_hi;
-        s_lo = ns_lo;
-
-        if t_hi <= s_hi * 1e-22 {
-            break;
-        }
-    }
-
-    // Compute `sqrt(2 * pi * ax)` to double-double precision with one Heron refinement.
-    let m_hi = TAU_HI * ax;
-    let m_lo = TAU_HI.mul_add(ax, -m_hi) + TAU_LO * ax;
-    let sq_hi = m_hi.sqrt();
-    let sq_rem = sq_hi.mul_add(-sq_hi, m_hi) + m_lo;
-    let sq_lo = sq_rem / (2.0 * sq_hi);
-    let (den_hi, den_lo) = two_sum(sq_hi, sq_lo);
-
-    // Double-double quotient `s / sqrt(2 * pi * ax)`.
-    let q_hi = s_hi / den_hi;
-    let prod_hi = q_hi * den_hi;
-    let prod_lo = q_hi.mul_add(den_hi, -prod_hi) + q_hi * den_lo;
-    let rem = (s_hi - prod_hi) + (s_lo - prod_lo);
-    let q_lo = rem / den_hi;
-
-    two_sum(q_hi, q_lo)
-}
-
 /// Exponentially scaled modified Bessel function of the first kind, order zero:
 /// `exp(-|x|) * I_0(x)`.
 ///
 /// Remains finite and accurate to `< 2 ULP` across `[0, 700]` (and for arbitrarily large `|x|`),
 /// preventing overflow in ratios such as `I_0(beta * sqrt(1 - u^2)) / I_0(beta)`.
 #[must_use]
+#[inline]
 pub fn bessel_i0e(x: f64) -> f64 {
-    let ax = x.abs();
-
-    if !ax.is_finite() {
-        return if x.is_nan() { f64::NAN } else { 0.0 };
-    }
-    if ax == 0.0 {
-        return 1.0;
-    }
-
-    if ax < 25.0 {
-        let (s_hi, s_lo) = i0_power_series_dd(ax);
-        let e = (-ax).exp();
-        s_hi.mul_add(e, s_lo * e)
-    } else {
-        let (q_hi, q_lo) = i0e_asymptotic_dd(ax);
-        q_hi + q_lo
-    }
+    broomstick_core::special::i0e(x)
 }
 
 /// Modified Bessel function of the first kind, order zero: `I_0(x)`.
@@ -197,28 +72,9 @@ pub fn bessel_i0e(x: f64) -> f64 {
 /// Accurate to `< 2 ULP` across `[0, 700]` and remains finite up to the IEEE-754 overflow
 /// threshold (`|x| ≈ 713.986`).
 #[must_use]
+#[inline]
 pub fn bessel_i0(x: f64) -> f64 {
-    let ax = x.abs();
-
-    if !ax.is_finite() {
-        return if x.is_nan() { f64::NAN } else { f64::INFINITY };
-    }
-    if ax == 0.0 {
-        return 1.0;
-    }
-
-    if ax < 25.0 {
-        let (s_hi, s_lo) = i0_power_series_dd(ax);
-        s_hi + s_lo
-    } else if ax <= 709.0 {
-        let (q_hi, q_lo) = i0e_asymptotic_dd(ax);
-        let e = ax.exp();
-        q_hi.mul_add(e, q_lo * e)
-    } else {
-        let (q_hi, q_lo) = i0e_asymptotic_dd(ax);
-        let half_e = (0.5 * ax).exp();
-        q_hi.mul_add(half_e, q_lo * half_e) * half_e
-    }
+    broomstick_core::special::i0(x)
 }
 
 /// Evaluate Chebyshev polynomial of the first kind `T_order(x)` for integer `order`.
