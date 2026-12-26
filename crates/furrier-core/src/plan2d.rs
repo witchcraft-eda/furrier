@@ -2127,8 +2127,9 @@ mod avx512_transpose {
         }
     }
 
-    /// Zen 5 L1d-blocked (`32x32`, 16 KiB src + 16 KiB dst <= 48 KiB L1d) AVX-512F transpose
-    /// for `Complex<f64>` using 4x4 512-bit ZMM register micro-tiles.
+    /// Zen 5 L1d-blocked AVX-512F transpose for `Complex<f64>` using 4x4 512-bit ZMM register
+    /// micro-tiles. Dynamically shrinks row/column block size from 32 to 8 when `src_stride` or
+    /// `dst_stride` aliases Zen 5's 4 KiB 12-way L1d cache sets (`stride >= 256` and multiple of 64).
     #[target_feature(enable = "avx512f")]
     pub(super) unsafe fn transpose_strided_complex_f64(
         src: *const Complex<f64>,
@@ -2138,7 +2139,16 @@ mod avx512_transpose {
         rows: usize,
         cols: usize,
     ) {
-        const BLOCK: usize = 32;
+        let r_block: usize = if src_stride >= 256 && src_stride.is_multiple_of(64) {
+            8
+        } else {
+            32
+        };
+        let c_block: usize = if dst_stride >= 256 && dst_stride.is_multiple_of(64) {
+            8
+        } else {
+            32
+        };
         let sp = src.cast::<f64>();
         let dp = dst.cast::<f64>();
         let s_stride = 2 * src_stride;
@@ -2146,10 +2156,10 @@ mod avx512_transpose {
 
         let mut rb = 0usize;
         while rb < rows {
-            let r_end = (rb + BLOCK).min(rows);
+            let r_end = (rb + r_block).min(rows);
             let mut cb = 0usize;
             while cb < cols {
-                let c_end = (cb + BLOCK).min(cols);
+                let c_end = (cb + c_block).min(cols);
 
                 let mut r0 = rb;
                 while r0 + 4 <= r_end {
@@ -2194,8 +2204,8 @@ mod avx512_transpose {
         }
     }
 
-    /// Zen 5 L1d-blocked (`32x32`, 8 KiB src + 8 KiB dst <= 48 KiB L1d, <= 32 DTLB pages)
-    /// AVX-512F transpose for `Complex<f32>` using 8x8 512-bit ZMM register micro-tiles.
+    /// Zen 5 L1d-blocked AVX-512F transpose for `Complex<f32>` using 8x8 512-bit ZMM register
+    /// micro-tiles. Shrinks block size to 8 on 4 KiB L1d set-aliasing strides.
     #[target_feature(enable = "avx512f")]
     pub(super) unsafe fn transpose_strided_complex_f32(
         src: *const Complex<f32>,
@@ -2205,7 +2215,16 @@ mod avx512_transpose {
         rows: usize,
         cols: usize,
     ) {
-        const BLOCK: usize = 32;
+        let r_block: usize = if src_stride >= 512 && src_stride.is_multiple_of(128) {
+            8
+        } else {
+            32
+        };
+        let c_block: usize = if dst_stride >= 512 && dst_stride.is_multiple_of(128) {
+            8
+        } else {
+            32
+        };
         let sp = src.cast::<f32>();
         let dp = dst.cast::<f32>();
         let s_stride = 2 * src_stride;
@@ -2213,10 +2232,10 @@ mod avx512_transpose {
 
         let mut rb = 0usize;
         while rb < rows {
-            let r_end = (rb + BLOCK).min(rows);
+            let r_end = (rb + r_block).min(rows);
             let mut cb = 0usize;
             while cb < cols {
-                let c_end = (cb + BLOCK).min(cols);
+                let c_end = (cb + c_block).min(cols);
 
                 let mut r0 = rb;
                 while r0 + 8 <= r_end {
@@ -2306,8 +2325,8 @@ mod avx512_transpose {
         }
     }
 
-    /// Zen 5 L1d-blocked (`32x32`, 8 KiB src + 8 KiB dst <= 48 KiB L1d, <= 32 DTLB pages)
-    /// AVX-512F transpose for real `f64` planes using 8x8 512-bit ZMM register micro-tiles.
+    /// Zen 5 L1d-blocked AVX-512F transpose for real `f64` planes using 8x8 512-bit ZMM register
+    /// micro-tiles. Shrinks block size to 8 on 4 KiB L1d set-aliasing strides.
     #[target_feature(enable = "avx512f")]
     pub(super) unsafe fn transpose_strided_real_f64(
         src: *const f64,
@@ -2317,14 +2336,23 @@ mod avx512_transpose {
         rows: usize,
         cols: usize,
     ) {
-        const BLOCK: usize = 32;
+        let r_block: usize = if src_stride >= 512 && src_stride.is_multiple_of(128) {
+            8
+        } else {
+            32
+        };
+        let c_block: usize = if dst_stride >= 512 && dst_stride.is_multiple_of(128) {
+            8
+        } else {
+            32
+        };
 
         let mut rb = 0usize;
         while rb < rows {
-            let r_end = (rb + BLOCK).min(rows);
+            let r_end = (rb + r_block).min(rows);
             let mut cb = 0usize;
             while cb < cols {
-                let c_end = (cb + BLOCK).min(cols);
+                let c_end = (cb + c_block).min(cols);
 
                 let mut r0 = rb;
                 while r0 + 8 <= r_end {
@@ -2414,8 +2442,8 @@ mod avx512_transpose {
         }
     }
 
-    /// Zen 5 L1d-blocked (`64x64`, 16 KiB src + 16 KiB dst <= 48 KiB L1d) AVX-512F transpose
-    /// for real `f32` planes using 16x16 512-bit ZMM register micro-tiles.
+    /// Zen 5 L1d-blocked AVX-512F transpose for real `f32` planes using 16x16 512-bit ZMM
+    /// register micro-tiles. Shrinks block size to 16 on 4 KiB L1d set-aliasing strides.
     #[target_feature(enable = "avx512f")]
     pub(super) unsafe fn transpose_strided_real_f32(
         src: *const f32,
@@ -2425,14 +2453,23 @@ mod avx512_transpose {
         rows: usize,
         cols: usize,
     ) {
-        const BLOCK: usize = 64;
+        let r_block: usize = if src_stride >= 1024 && src_stride.is_multiple_of(256) {
+            16
+        } else {
+            64
+        };
+        let c_block: usize = if dst_stride >= 1024 && dst_stride.is_multiple_of(256) {
+            16
+        } else {
+            64
+        };
 
         let mut rb = 0usize;
         while rb < rows {
-            let r_end = (rb + BLOCK).min(rows);
+            let r_end = (rb + r_block).min(rows);
             let mut cb = 0usize;
             while cb < cols {
-                let c_end = (cb + BLOCK).min(cols);
+                let c_end = (cb + c_block).min(cols);
 
                 let mut r0 = rb;
                 while r0 + 16 <= r_end {
@@ -3402,21 +3439,15 @@ pub fn transpose_tiled<T: Copy>(
     Ok(())
 }
 
-/// Zen 5 L2-sized panel width for 2D column-phase panel-fused FFTs (`<= 266 KiB << 1 MiB L2`,
-/// at least 32 cols so strided transposes hit 32x32 L1d+DTLB blocks with full hardware prefetching).
+/// Zen 5 L2-hot / DTLB-friendly panel width for 2D column-phase panel-fused FFTs:
+/// pairs with conflict-free `r_block = 8` / `c_block = 8` AVX-512F transposes so each sweep keeps
+/// the transposed panel comfortably inside Zen 5's 1 MiB L2 while amortizing DTLB misses across
+/// 4 sequential cache lines per row (`16 x Complex<f64>` or `32 x Complex<f32>`).
 #[inline]
 const fn col_panel_width<F: Float>(rows: usize, cols: usize) -> usize {
     let target = if core::mem::size_of::<F>() == 4 {
-        if rows <= 512 {
-            64
-        } else if rows <= 1_024 {
-            32
-        } else {
-            16
-        }
-    } else if rows <= 512 {
-        32
-    } else if rows <= 1_024 {
+        if rows <= 1_024 { 32 } else { 16 }
+    } else if rows <= 2_048 {
         16
     } else {
         8

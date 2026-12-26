@@ -1,7 +1,10 @@
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use cauldrun_scheduler::{DispatchOptions, WorkScheduler};
-use furrier_core::__internal::{cmul_slice_dir, padded_trans_stride, scale_slice};
+use furrier_core::__internal::{
+    cmul_slice_dir, dif_padded_stride, dif_split_radix4, dif_split_radix8, padded_trans_stride,
+    scale_slice,
+};
 use furrier_core::{Direction, FftError, FftPlan, FftWorkspace, MemBuffer, MemStack, StackReq};
 
 use crate::disjoint::{
@@ -24,8 +27,13 @@ pub fn par_fft_1d_scratch_req<F: Float>(plan: &FftPlan<F>) -> StackReq {
             return StackReq::new::<Complex<F>>(fs.n2 * trans_stride);
         }
 
+        if let Some(d) = plan.dif_split_view() {
+            let stride = dif_padded_stride(d.m);
+            return StackReq::new::<Complex<F>>(d.radix * stride);
+        }
+
         if let Some(b) = plan.bluestein_view()
-            && b.inner.four_step_view().is_some()
+            && (b.inner.four_step_view().is_some() || b.inner.dif_split_view().is_some())
         {
             return StackReq::new::<Complex<F>>(b.fft_len).and(par_fft_1d_scratch_req(b.inner));
         }
@@ -146,8 +154,46 @@ fn par_fft_1d_scaled_with_stack<F: Float>(
             return Ok(());
         }
 
+        if let Some(d) = plan.dif_split_view() {
+            let m = d.m;
+            let stride = dif_padded_stride(m);
+            let inverse = direction == Direction::Inverse;
+            let (scratch, _) = stack.make_uninit::<Complex<F>>(d.radix * stride);
+
+            match d.radix {
+                4 => dif_split_radix4(data, scratch, m, stride, d.twiddles, inverse),
+                8 => dif_split_radix8(data, scratch, m, stride, d.twiddles, inverse),
+                _ => unreachable!(),
+            }
+
+            scheduler
+                .dispatch(opts.clone())
+                .scratch(d.sub.scratch_req())
+                .for_each_chunks_mut(scratch, stride, |_, raw, ctx| {
+                    // SAFETY: DIF pass above initialized `raw[..m]` for every radix row.
+                    let row = unsafe {
+                        std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<Complex<F>>(), m)
+                    };
+                    d.sub
+                        .process_with_stack(row, direction, ctx.stack)
+                        .expect("scheduler guaranteed scratch and valid length");
+                    if let Some(s) = scale {
+                        scale_slice(row, s);
+                    }
+                })?;
+
+            // SAFETY: All `d.radix * m` elements in `scratch` are initialized.
+            unsafe {
+                par_transpose_strided_from_uninit(
+                    scheduler, scratch, stride, data, d.radix, d.radix, m, opts,
+                )?;
+            }
+
+            return Ok(());
+        }
+
         if let Some(b) = plan.bluestein_view()
-            && b.inner.four_step_view().is_some()
+            && (b.inner.four_step_view().is_some() || b.inner.dif_split_view().is_some())
         {
             const CHUNK: usize = 4096;
 

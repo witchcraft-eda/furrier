@@ -18,3 +18,7 @@ path = "fuzz_targets/fuzz_spectral_and_nufft.rs"
 test = false
 doc = false
 bench = false
+
+[workspace]
+members = ["."]
+

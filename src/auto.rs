@@ -2693,9 +2693,9 @@ enum AutoTorusInner<F: AutoScalar> {
     #[cfg(feature = "parallel")]
     Parallel(RealTorusPlanNd<F>, DispatchOptions),
     #[cfg(feature = "metal")]
-    Metal(MetalTorusPlanNd<F>),
+    Metal(Box<MetalTorusPlanNd<F>>),
     #[cfg(feature = "hip")]
-    Hip(HipTorusPlanNd<F>),
+    Hip(Box<HipTorusPlanNd<F>>),
 }
 
 /// Unified backend-neutral multi-tone Harmonic Balance real torus plan (`RealTorusPlanNd` /
@@ -2796,7 +2796,7 @@ impl<F: AutoScalar> AutoTorusPlan<F> {
                     num_tones: p.num_tones(),
                     num_samples: p.num_samples(),
                     backend,
-                    inner: AutoTorusInner::Metal(p),
+                    inner: AutoTorusInner::Metal(Box::new(p)),
                 })
             }
             #[cfg(not(feature = "metal"))]
@@ -2808,7 +2808,7 @@ impl<F: AutoScalar> AutoTorusPlan<F> {
                     num_tones: p.num_tones(),
                     num_samples: p.num_samples(),
                     backend,
-                    inner: AutoTorusInner::Hip(p),
+                    inner: AutoTorusInner::Hip(Box::new(p)),
                 })
             }
             #[cfg(not(feature = "hip"))]

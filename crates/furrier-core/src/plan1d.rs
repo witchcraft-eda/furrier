@@ -23,18 +23,31 @@ use crate::wisdom::{FftWisdom, PlanStrategy};
 use crate::wisdom::{PlanEffort, WisdomEntry, WisdomPrecision};
 use crate::{Direction, FftError, FftWorkspace};
 
-/// Minimum 7-smooth 1D FFT length that switches from cache-blocked DIF-split to full
-/// Bailey 4-step decomposition (`N = n1 * n2`), aligning with `furrier-parallel`'s
-/// `PAR_1D_SINGLE_THRESHOLD`.
-const FOUR_STEP_SMOOTH_THRESHOLD: usize = 65_536;
+/// Minimum 7-smooth 1D FFT length that switches from cache-blocked recursive DIF-split to full
+/// Bailey 4-step decomposition (`N = n1 * n2`). Below `524_288`, recursive radix-8/4 DIF-split
+/// keeps every sub-FFT inside Zen 5's 1 MiB L2 / 48 KiB L1d without 4 KiB-strided 2D transposes.
+const FOUR_STEP_SMOOTH_THRESHOLD: usize = 524_288;
 
-/// Maximum working-set size (64 KiB) for zero-global-transpose `VerticalFourStep`:
-/// keeps column-strided passes strictly within 8-way L1D associativity (`N <= 4096` for `f64`,
-/// `N <= 8192` for `f32`). Larger power-of-two lengths (`8192..=32768` in `f64`,
-/// `16384..=32768` in `f32`) use `DifSplit(radix=4/8)` so each sub-FFT stays L1D-resident with
-/// zero power-of-two conflict misses.
+/// Maximum working-set size for zero-global-transpose `VerticalFourStep`:
+/// keeps column-strided passes strictly within Zen 5's 32 ZMM registers and 48 KiB L1d
+/// (`N <= 2048`: `16x16`, `16x32`, `32x32`, `32x64`). Length `4096` (`64x64`) and `f32 8192`
+/// (`64x128`) spill ZMM registers on AVX-512F and run significantly faster via `DifSplit(4/8, 1024)`.
 #[inline]
 const fn vertical_four_step_factors<F: Float>(len: usize) -> Option<(usize, usize)> {
+    let _ = size_of::<F>();
+    match len {
+        256 => Some((16, 16)),
+        512 => Some((16, 32)),
+        1_024 => Some((32, 32)),
+        2_048 => Some((32, 64)),
+        _ => None,
+    }
+}
+
+/// All `(n1, n2)` factorizations supported by [`PlanStrategy::VerticalFourStep`] (including
+/// wisdom-selected `64x64` / `64x128`).
+#[inline]
+const fn valid_vertical_four_step_factors<F: Float>(len: usize) -> Option<(usize, usize)> {
     let max_len = if size_of::<F>() == 4 { 8_192 } else { 4_096 };
     if len > max_len {
         return None;
@@ -68,23 +81,15 @@ const fn padded_real_stride<F: Float>(rows: usize) -> usize {
     }
 }
 
-/// Zen 5 L2-sized panel width for AoS 2-sweep 4-step FFT:
-/// keeps panels at most 266 KiB (well inside Zen 5's 1 MiB L2) while keeping every transpose
-/// micro-block at least 32 rows/cols so strided column sweeps stay inside Zen 5's 72-entry
-/// L1 DTLB with 4–8 sequential cache lines per row for full hardware stream prefetching.
+/// Zen 5 L2-hot / DTLB-friendly panel width for AoS 2-sweep 4-step FFT:
+/// pairs with conflict-free `r_block = 8` / `c_block = 8` AVX-512F transposes so each sweep keeps
+/// panels inside Zen 5's 1 MiB L2 (`<= 526 KiB` at `sub_len = 2048`) while amortizing DTLB misses
+/// across 4 sequential cache lines per row (`16 x Complex<f64>` or `32 x Complex<f32>`).
 #[inline]
 const fn four_step_aos_panel_width<F: Float>(sub_len: usize, limit: usize) -> usize {
     let target = if size_of::<F>() == 4 {
-        if sub_len <= 512 {
-            64
-        } else if sub_len <= 1_024 {
-            32
-        } else {
-            16
-        }
-    } else if sub_len <= 512 {
-        32
-    } else if sub_len <= 1_024 {
+        if sub_len <= 1_024 { 32 } else { 16 }
+    } else if sub_len <= 2_048 {
         16
     } else {
         8
@@ -93,20 +98,12 @@ const fn four_step_aos_panel_width<F: Float>(sub_len: usize, limit: usize) -> us
     if clamped == 0 { 1 } else { clamped }
 }
 
-/// Zen 5 L2-sized panel width for SoA 2-sweep 4-step FFT (`<= 270 KiB << 1 MiB L2`).
+/// Zen 5 L2-hot / DTLB-friendly panel width for SoA 2-sweep 4-step FFT.
 #[inline]
 const fn four_step_split_panel_width<F: Float>(sub_len: usize, limit: usize) -> usize {
     let target = if size_of::<F>() == 4 {
-        if sub_len <= 512 {
-            64
-        } else if sub_len <= 1_024 {
-            32
-        } else {
-            16
-        }
-    } else if sub_len <= 512 {
-        32
-    } else if sub_len <= 1_024 {
+        if sub_len <= 1_024 { 32 } else { 16 }
+    } else if sub_len <= 2_048 {
         16
     } else {
         8
@@ -215,6 +212,20 @@ enum PlanKind<F: Float> {
     FourStep(FourStepData<F>),
     Rader(RaderData<F>),
     Bluestein(BluesteinData<F>),
+}
+
+/// Internal borrowed view of a DIF radix-4/radix-8 split decomposition for `furrier-parallel`.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct DifSplitView<'a, F: Float> {
+    /// Split radix (`4` or `8`).
+    pub radix: usize,
+    /// Sub-transform length (`N / radix`).
+    pub m: usize,
+    /// Length-`m` sub-plan.
+    pub sub: &'a FftPlan<F>,
+    /// Forward DIF split twiddles (`(radix - 1) * m`).
+    pub twiddles: &'a [Complex<F>],
 }
 
 /// Internal borrowed view of a four-step decomposition for `furrier-parallel`.
@@ -686,8 +697,9 @@ const fn split_plane_len(len: usize) -> usize {
 }
 
 /// Padded row stride for AoS `DifSplit` scratch avoiding 4 KiB L1d cache-set conflicts.
+#[doc(hidden)]
 #[inline]
-const fn dif_padded_stride(m: usize) -> usize {
+pub const fn dif_padded_stride(m: usize) -> usize {
     if m >= 256 && m.is_multiple_of(64) {
         m + 8
     } else {
@@ -706,18 +718,17 @@ const fn dif_padded_stride_real<F: Float>(m: usize) -> usize {
     }
 }
 
-/// Build a cache-blocked DIF radix-4 or radix-8 split for medium L2-resident smooth lengths
-/// below [`FOUR_STEP_SMOOTH_THRESHOLD`] so each contiguous sub-FFT stays hot inside Zen 5's
-/// 48 KiB L1d (`m <= 2048` = 32 KiB for `f64`, `m <= 4096` = 32 KiB for `f32`).
+/// Build a cache-blocked recursive DIF radix-4 or radix-8 split for medium L1/L2-resident smooth
+/// lengths below [`FOUR_STEP_SMOOTH_THRESHOLD`] so each contiguous sub-FFT stays hot inside
+/// Zen 5's 48 KiB L1d / 1 MiB L2 with zero power-of-two conflict misses.
 fn try_build_dif_split<F: Float>(len: usize) -> Result<Option<DifSplitData<F>>, FftError> {
-    if !(8_192..FOUR_STEP_SMOOTH_THRESHOLD).contains(&len) {
+    if !(4_096..FOUR_STEP_SMOOTH_THRESHOLD).contains(&len) {
         return Ok(None);
     }
 
-    let max_l1_sub = if size_of::<F>() == 4 { 4_096 } else { 2_048 };
-    let radix = if len.is_multiple_of(4) && len / 4 <= max_l1_sub {
+    let radix = if len.is_multiple_of(4) && len / 4 <= 2_048 {
         4
-    } else if len.is_multiple_of(8) && len / 8 <= 4_096 {
+    } else if len.is_multiple_of(8) {
         8
     } else if len.is_multiple_of(4) {
         4
@@ -1112,7 +1123,7 @@ impl<F: Float> FftPlan<F> {
             }
 
             PlanStrategy::VerticalFourStep { n1, n2 } => {
-                let valid = vertical_four_step_factors::<F>(len) == Some((*n1, *n2));
+                let valid = valid_vertical_four_step_factors::<F>(len) == Some((*n1, *n2));
                 if !valid {
                     return Err(FftError::InvalidParameter {
                         message: alloc::format!(
@@ -1402,6 +1413,22 @@ impl<F: Float> FftPlan<F> {
                 plan1: &fs.plan1,
                 plan2: &fs.plan2,
                 twiddles: &fs.twiddles,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Internal decomposition accessor for `furrier-parallel`'s multi-threaded DIF-split 1D FFT.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn dif_split_view(&self) -> Option<DifSplitView<'_, F>> {
+        match &self.kind {
+            PlanKind::DifSplit(d) => Some(DifSplitView {
+                radix: d.radix,
+                m: d.m,
+                sub: &d.sub,
+                twiddles: &d.twiddles,
             }),
             _ => None,
         }
@@ -2701,20 +2728,12 @@ fn run_bluestein_out_of_place<F: Float>(
     let zero = Complex::new(F::ZERO, F::ZERO);
 
     if inverse {
-        for ((dst, &src), &w) in padded_uninit[..len]
-            .iter_mut()
-            .zip(input.iter())
-            .zip(b.chirp.iter())
-        {
-            dst.write(kernels::portable::cmul(src.conj(), w));
+        for (dst, &src) in padded_uninit[..len].iter_mut().zip(input.iter()) {
+            dst.write(src.conj());
         }
     } else {
-        for ((dst, &src), &w) in padded_uninit[..len]
-            .iter_mut()
-            .zip(input.iter())
-            .zip(b.chirp.iter())
-        {
-            dst.write(kernels::portable::cmul(src, w));
+        for (dst, &src) in padded_uninit[..len].iter_mut().zip(input.iter()) {
+            dst.write(src);
         }
     }
 
@@ -2724,17 +2743,16 @@ fn run_bluestein_out_of_place<F: Float>(
 
     // SAFETY: every element of `padded_uninit` was initialized above.
     let padded = unsafe { assume_init_slice_mut(padded_uninit) };
+    kernels::cmul_slice_dir(&mut padded[..len], &b.chirp, false);
     b.inner.process_unchecked(padded, Direction::Forward, rest);
     kernels::cmul_slice_dir(padded, &b.kernel_fft_scaled, false);
     b.inner.process_unchecked(padded, Direction::Inverse, rest);
 
+    output.copy_from_slice(&padded[..len]);
+    kernels::cmul_slice_dir(output, &b.chirp, false);
     if inverse {
-        for ((dst, &conv), &w) in output.iter_mut().zip(padded.iter()).zip(b.chirp.iter()) {
-            *dst = kernels::portable::cmul(conv, w).conj();
-        }
-    } else {
-        for ((dst, &conv), &w) in output.iter_mut().zip(padded.iter()).zip(b.chirp.iter()) {
-            *dst = kernels::portable::cmul(conv, w);
+        for dst in output.iter_mut() {
+            dst.im = -dst.im;
         }
     }
 }
@@ -2750,20 +2768,12 @@ fn run_bluestein_in_place<F: Float>(
     let zero = Complex::new(F::ZERO, F::ZERO);
 
     if inverse {
-        for ((dst, &src), &w) in padded_uninit[..len]
-            .iter_mut()
-            .zip(buffer.iter())
-            .zip(b.chirp.iter())
-        {
-            dst.write(kernels::portable::cmul(src.conj(), w));
+        for (dst, &src) in padded_uninit[..len].iter_mut().zip(buffer.iter()) {
+            dst.write(src.conj());
         }
     } else {
-        for ((dst, &src), &w) in padded_uninit[..len]
-            .iter_mut()
-            .zip(buffer.iter())
-            .zip(b.chirp.iter())
-        {
-            dst.write(kernels::portable::cmul(src, w));
+        for (dst, &src) in padded_uninit[..len].iter_mut().zip(buffer.iter()) {
+            dst.write(src);
         }
     }
 
@@ -2773,17 +2783,16 @@ fn run_bluestein_in_place<F: Float>(
 
     // SAFETY: every element of `padded_uninit` was initialized above.
     let padded = unsafe { assume_init_slice_mut(padded_uninit) };
+    kernels::cmul_slice_dir(&mut padded[..len], &b.chirp, false);
     b.inner.process_unchecked(padded, Direction::Forward, rest);
     kernels::cmul_slice_dir(padded, &b.kernel_fft_scaled, false);
     b.inner.process_unchecked(padded, Direction::Inverse, rest);
 
+    buffer.copy_from_slice(&padded[..len]);
+    kernels::cmul_slice_dir(buffer, &b.chirp, false);
     if inverse {
-        for ((dst, &conv), &w) in buffer.iter_mut().zip(padded.iter()).zip(b.chirp.iter()) {
-            *dst = kernels::portable::cmul(conv, w).conj();
-        }
-    } else {
-        for ((dst, &conv), &w) in buffer.iter_mut().zip(padded.iter()).zip(b.chirp.iter()) {
-            *dst = kernels::portable::cmul(conv, w);
+        for dst in buffer.iter_mut() {
+            dst.im = -dst.im;
         }
     }
 }

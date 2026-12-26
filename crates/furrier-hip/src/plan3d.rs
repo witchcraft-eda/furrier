@@ -4,20 +4,56 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::fmt;
+use std::sync::Arc;
 
 use broomstick_complex::Complex;
-use cauldrun_hip::{HipBuffer, HipContext, HipError, HipFlight};
+use cauldrun_hip::{Dim3, HipBuffer, HipContext, HipError, HipFlight, HipPipeline};
 use furrier_core::{Direction, FftError, Normalization};
 
 use crate::HipFftError;
-use crate::graph::{DispatchTarget, GraphCacheKey, HipCapturedPlan, PlanGraphCache};
-use crate::kernels::{GpuPrecision, ScaleCopyParams};
+use crate::graph::{
+    DispatchTarget, GraphCacheKey, HipCapturedPlan, HipFftGraph, HipGraphBuffer, HipGraphScratch,
+    PlanGraphCache,
+};
+use crate::kernels::{FourStepPassParams, GpuPrecision, ScaleCopyParams, lds_padded_cap};
 use crate::plan1d::{
-    HipFftPlan, SUB_BUFFER_ALIGN, checked_align_up, encode_transpose_target, to_u32,
+    HipFftPlan, SUB_BUFFER_ALIGN, checked_align_up, encode_transpose_target, fs_pass2_pipeline,
+    fs_tile_and_block, is_unit_scale, to_u32,
 };
 use crate::rfft::HipRfftPlan;
 use crate::scalar::{HipFftPrecision, HipScalar};
 use crate::workspace::HipWorkspace;
+
+struct ZtAxis {
+    pipeline: Arc<HipPipeline>,
+    tile: usize,
+    block_x: u32,
+    p_cap: u32,
+    smem_bytes: usize,
+}
+
+fn try_zt_axis(
+    kernels: &crate::kernels::PrecisionKernels,
+    len: usize,
+    prec: GpuPrecision,
+    max_smem: usize,
+) -> Result<Option<ZtAxis>, HipFftError> {
+    if let Some(pipeline) = fs_pass2_pipeline(kernels, len) {
+        let (tile, block_x) = fs_tile_and_block(len, prec);
+        let p_cap = lds_padded_cap(tile * len);
+        let smem_bytes = p_cap * prec.complex_bytes();
+        if max_smem == 0 || smem_bytes <= max_smem {
+            return Ok(Some(ZtAxis {
+                pipeline,
+                tile,
+                block_x,
+                p_cap: to_u32(p_cap)?,
+                smem_bytes,
+            }));
+        }
+    }
+    Ok(None)
+}
 
 /// AMD HIP GPU 3D complex FFT plan over row-major `(nx, ny, nz)` volumes (`nz` contiguous).
 pub struct HipFftPlan3D<S: HipScalar> {
@@ -27,6 +63,7 @@ pub struct HipFftPlan3D<S: HipScalar> {
     plan_x: HipFftPlan<S>,
     plan_y: HipFftPlan<S>,
     plan_z: HipFftPlan<S>,
+    zt_xy: Option<(ZtAxis, ZtAxis)>,
     graph_cache: PlanGraphCache,
 }
 
@@ -87,6 +124,16 @@ impl<S: HipScalar> HipFftPlan3D<S> {
         let plan_x = HipFftPlan::<S>::with_context_and_precision(ctx, nx, precision)?;
         let plan_y = HipFftPlan::<S>::with_context_and_precision(ctx, ny, precision)?;
         let plan_z = HipFftPlan::<S>::with_context_and_precision(ctx, nz, precision)?;
+        let prec = plan_z.gpu_precision();
+        let kernels = plan_z.kernels();
+        let max_smem = ctx.info().shared_mem_per_block;
+        let zt_xy = match (
+            try_zt_axis(kernels, nx, prec, max_smem)?,
+            try_zt_axis(kernels, ny, prec, max_smem)?,
+        ) {
+            (Some(ax), Some(ay)) => Some((ax, ay)),
+            _ => None,
+        };
         Ok(Self {
             nx,
             ny,
@@ -94,6 +141,7 @@ impl<S: HipScalar> HipFftPlan3D<S> {
             plan_x,
             plan_y,
             plan_z,
+            zt_xy,
             graph_cache: PlanGraphCache::new(),
         })
     }
@@ -141,6 +189,13 @@ impl<S: HipScalar> HipFftPlan3D<S> {
         if batch == 0 {
             return Ok(0);
         }
+        let bz = batch
+            .checked_mul(self.nx)
+            .and_then(|v| v.checked_mul(self.ny))
+            .ok_or(FftError::SizeOverflow)?;
+        if self.zt_xy.is_some() {
+            return self.plan_z.checked_scratch_bytes(bz);
+        }
         let cbytes = self.plan_z.gpu_precision().complex_bytes();
         let vol_raw = batch
             .checked_mul(self.len())
@@ -155,10 +210,6 @@ impl<S: HipScalar> HipFftPlan3D<S> {
             .checked_mul(self.nx)
             .and_then(|v| v.checked_mul(self.nz))
             .ok_or(FftError::SizeOverflow)?;
-        let bz = batch
-            .checked_mul(self.nx)
-            .and_then(|v| v.checked_mul(self.ny))
-            .ok_or(FftError::SizeOverflow)?;
         let inner = self
             .plan_x
             .checked_scratch_bytes(bx)?
@@ -169,22 +220,92 @@ impl<S: HipScalar> HipFftPlan3D<S> {
             .ok_or(FftError::SizeOverflow.into())
     }
 
-    /// Encode in-place 3D FFT passes onto `target`.
-    ///
-    /// # Safety
-    /// Buffers must be disjoint, sized for `batch` volumes + scratch, and alive until completion.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn encode_passes_target(
+    pub(crate) unsafe fn encode_passes_target_opt(
         &self,
         target: &mut DispatchTarget<'_>,
         dev: &HipBuffer,
         dev_off: usize,
-        scratch: &HipBuffer,
+        scratch: Option<&HipBuffer>,
         scratch_off: usize,
         batch: usize,
         inverse: bool,
         scale: f64,
     ) -> Result<(), HipFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let b_nx = batch.checked_mul(self.nx).ok_or(FftError::SizeOverflow)?;
+        let ny_nz = self.ny.checked_mul(self.nz).ok_or(FftError::SizeOverflow)?;
+        let bz = b_nx.checked_mul(self.ny).ok_or(FftError::SizeOverflow)?;
+
+        if let Some((ax, ay)) = &self.zt_xy {
+            let inv_u32 = u32::from(inverse);
+            let need_scale = !is_unit_scale(scale);
+            let (scale_hi, scale_lo, scale_f64) = S::scale_components(scale);
+
+            let py_params = FourStepPassParams {
+                n1: to_u32(self.nz)?,
+                n2: to_u32(self.ny)?,
+                batch: to_u32(b_nx)?,
+                inverse: inv_u32,
+                p_cap: ay.p_cap,
+                need_scale: 0,
+                scale_hi: 1.0,
+                scale_lo: 0.0,
+                scale_f64: 1.0,
+            };
+            let px_params = FourStepPassParams {
+                n1: to_u32(ny_nz)?,
+                n2: to_u32(self.nx)?,
+                batch: to_u32(batch)?,
+                inverse: inv_u32,
+                p_cap: ax.p_cap,
+                need_scale: u32::from(need_scale),
+                scale_hi,
+                scale_lo,
+                scale_f64,
+            };
+            let gxy = to_u32(self.nz.div_ceil(ay.tile))?;
+            let gxx = to_u32(ny_nz.div_ceil(ax.tile))?;
+
+            // SAFETY: 3-pass zero-transpose 3D FFT: Z in-place -> Y in-place -> X in-place.
+            unsafe {
+                self.plan_z.encode_passes_target(
+                    target,
+                    dev,
+                    dev_off,
+                    scratch,
+                    scratch_off,
+                    bz,
+                    inverse,
+                    1.0,
+                )?;
+                target.launch_explicit(
+                    &ay.pipeline,
+                    &[(dev, dev_off), (dev, dev_off)],
+                    &py_params,
+                    Dim3::new_2d(gxy, to_u32(b_nx)?),
+                    Dim3::new_1d(ay.block_x),
+                    ay.smem_bytes,
+                )?;
+                target.launch_explicit(
+                    &ax.pipeline,
+                    &[(dev, dev_off), (dev, dev_off)],
+                    &px_params,
+                    Dim3::new_2d(gxx, to_u32(batch)?),
+                    Dim3::new_1d(ax.block_x),
+                    ax.smem_bytes,
+                )?;
+            }
+            return Ok(());
+        }
+
+        let scratch = scratch.ok_or_else(|| {
+            HipFftError::Hip(HipError::InvalidArgument {
+                message: "missing VRAM scratch for transposed HipFftPlan3D".into(),
+            })
+        })?;
         let prec = self.plan_z.gpu_precision();
         let kernels = self.plan_z.kernels();
         let data_bytes = batch
@@ -197,11 +318,8 @@ impl<S: HipScalar> HipFftPlan3D<S> {
             .checked_add(vol_span)
             .ok_or(FftError::SizeOverflow)?;
 
-        let b_nx = batch.checked_mul(self.nx).ok_or(FftError::SizeOverflow)?;
-        let ny_nz = self.ny.checked_mul(self.nz).ok_or(FftError::SizeOverflow)?;
         let bx = batch.checked_mul(ny_nz).ok_or(FftError::SizeOverflow)?;
         let by = b_nx.checked_mul(self.nz).ok_or(FftError::SizeOverflow)?;
-        let bz = b_nx.checked_mul(self.ny).ok_or(FftError::SizeOverflow)?;
 
         // SAFETY: Caller guarantees `dev[dev_off..]` and `scratch[scratch_off..]` are disjoint
         // and sized for `batch` volumes + inner 1D scratch until completion.
@@ -434,6 +552,37 @@ impl<S: HipScalar> HipFftPlan3D<S> {
         Ok(())
     }
 
+    /// Encode in-place 3D FFT passes onto `target`.
+    ///
+    /// # Safety
+    /// Buffers must be disjoint, sized for `batch` volumes + scratch, and alive until completion.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn encode_passes_target(
+        &self,
+        target: &mut DispatchTarget<'_>,
+        dev: &HipBuffer,
+        dev_off: usize,
+        scratch: &HipBuffer,
+        scratch_off: usize,
+        batch: usize,
+        inverse: bool,
+        scale: f64,
+    ) -> Result<(), HipFftError> {
+        // SAFETY: Caller guarantees buffer bounds and lifetimes.
+        unsafe {
+            self.encode_passes_target_opt(
+                target,
+                dev,
+                dev_off,
+                Some(scratch),
+                scratch_off,
+                batch,
+                inverse,
+                scale,
+            )
+        }
+    }
+
     /// Encode in-place 3D FFT passes onto `flight`.
     ///
     /// # Safety
@@ -444,7 +593,7 @@ impl<S: HipScalar> HipFftPlan3D<S> {
         flight: &HipFlight,
         dev: &HipBuffer,
         dev_off: usize,
-        scratch: &HipBuffer,
+        scratch: Option<&HipBuffer>,
         scratch_off: usize,
         batch: usize,
         inverse: bool,
@@ -453,7 +602,7 @@ impl<S: HipScalar> HipFftPlan3D<S> {
         let mut target = DispatchTarget::Flight(flight);
         // SAFETY: Caller guarantees buffer bounds and lifetimes through `flight.synchronize()`.
         unsafe {
-            self.encode_passes_target(
+            self.encode_passes_target_opt(
                 &mut target,
                 dev,
                 dev_off,
@@ -499,6 +648,33 @@ impl<S: HipScalar> HipFftPlan3D<S> {
         Ok(())
     }
 
+    /// Asynchronously enqueue `batch` 3D complex FFTs in-place on `data` onto `flight`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if buffers are too small or launch fails.
+    ///
+    /// # Safety
+    /// Caller must keep `self`, `data`, and `scratch` alive and race-free until `flight` syncs.
+    pub unsafe fn enqueue_device(
+        &self,
+        data: &mut HipBuffer,
+        scratch: &mut HipBuffer,
+        batch: usize,
+        dir: Direction,
+        norm: Normalization,
+        flight: &HipFlight,
+    ) -> Result<(), HipFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+        self.validate_device_buffers(data, scratch, batch, "enqueue_device")?;
+        let inverse = matches!(dir, Direction::Inverse);
+        let scale = norm.scale_factor(dir, self.len()).unwrap_or(1.0);
+        // SAFETY: Caller guarantees buffer lifetimes through `flight` completion.
+        unsafe { self.encode_passes(flight, data, 0, Some(scratch), 0, batch, inverse, scale) }
+    }
+
     /// Execute `batch` 3D complex FFTs directly on VRAM-resident `data` (zero PCIe DMA),
     /// auto-caching the 7-pass DAG in a `HipGraphExec` when supported.
     ///
@@ -520,32 +696,110 @@ impl<S: HipScalar> HipFftPlan3D<S> {
         self.validate_device_buffers(data, scratch, batch, "process_device")?;
         let inverse = matches!(dir, Direction::Inverse);
         let scale = norm.scale_factor(dir, self.len()).unwrap_or(1.0);
-        let key = GraphCacheKey::from_3(
-            1,
-            batch,
-            data.device_addr(),
-            scratch.device_addr(),
-            0,
-            (u64::from(inverse) << 2) | crate::graph::norm_tag(norm),
-        );
-        // SAFETY: `self`, `data`, and `scratch` remain live and exclusive through synchronous replay.
-        if let Some(ms) = unsafe {
-            self.graph_cache
-                .launch_or_capture_sync(self.context(), flight, key, |cap_flight| {
-                    self.encode_passes(cap_flight, data, 0, scratch, 0, batch, inverse, scale)
-                })?
-        } {
-            return Ok(ms);
+        if self.zt_xy.is_none() {
+            let key = GraphCacheKey::from_3(
+                1,
+                batch,
+                data.device_addr(),
+                scratch.device_addr(),
+                0,
+                (u64::from(inverse) << 2) | crate::graph::norm_tag(norm),
+            );
+            // SAFETY: `self`, `data`, and `scratch` remain live and exclusive through synchronous replay.
+            if let Some(ms) = unsafe {
+                self.graph_cache.launch_or_capture_sync(
+                    self.context(),
+                    flight,
+                    key,
+                    |cap_flight| {
+                        self.encode_passes(
+                            cap_flight,
+                            data,
+                            0,
+                            Some(scratch),
+                            0,
+                            batch,
+                            inverse,
+                            scale,
+                        )
+                    },
+                )?
+            } {
+                return Ok(ms);
+            }
         }
 
         flight.record_start()?;
         // SAFETY: Validated disjoint buffers stay live through `flight.synchronize()`.
         unsafe {
-            self.encode_passes(flight, data, 0, scratch, 0, batch, inverse, scale)?;
+            self.encode_passes(flight, data, 0, Some(scratch), 0, batch, inverse, scale)?;
         }
         flight.record_end()?;
         flight.synchronize()?;
         Ok(flight.elapsed_ms().ok())
+    }
+
+    /// Record `batch` in-place 3D complex FFTs into a composable [`HipFftGraph`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`] on size mismatch or aliasing errors.
+    pub fn encode_device<'b>(
+        &'b self,
+        data: impl Into<HipGraphBuffer<'b>>,
+        scratch: impl Into<HipGraphScratch<'b>>,
+        batch: usize,
+        dir: Direction,
+        norm: Normalization,
+        graph: &mut HipFftGraph<'b>,
+    ) -> Result<(), HipFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let data_buf = data.into();
+        graph.validate_buffer(data_buf)?;
+        let need_data = batch
+            .checked_mul(self.len())
+            .and_then(|v| v.checked_mul(self.gpu_precision().complex_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+        if data_buf.logical_bytes() < need_data {
+            return Err(HipError::InvalidArgument {
+                message: format!(
+                    "HipFftPlan3D::encode_device data buffer too small ({} < {need_data})",
+                    data_buf.logical_bytes()
+                ),
+            }
+            .into());
+        }
+        let need_scratch = self.checked_scratch_bytes(batch)?;
+        let scratch_buf =
+            graph.resolve_scratch(scratch.into(), need_scratch, &[data_buf], "HipFftPlan3D")?;
+        let inverse = matches!(dir, Direction::Inverse);
+        let scale = norm.scale_factor(dir, self.len()).unwrap_or(1.0);
+        let mut ops = [data_buf, data_buf];
+        let ops_slice = if let Some(sb) = scratch_buf {
+            ops[1] = sb;
+            &ops[..2]
+        } else {
+            &ops[..1]
+        };
+        graph.push_step(ops_slice, move |target, arena, offsets| {
+            let (d_buf, d_off) = data_buf.resolve(arena, offsets)?;
+            let (s_buf, s_off) = match scratch_buf {
+                Some(sb) => {
+                    let (b, o) = sb.resolve(arena, offsets)?;
+                    (Some(b), o)
+                }
+                None => (None, 0),
+            };
+            // SAFETY: Graph lifetime `'b` guarantees plan and buffers stay alive across replay.
+            unsafe {
+                self.encode_passes_target_opt(
+                    target, d_buf, d_off, s_buf, s_off, batch, inverse, scale,
+                )
+            }
+        });
+        Ok(())
     }
 
     /// Capture the full 3D multi-pass FFT DAG over persistent VRAM buffers into a replayable
@@ -600,14 +854,13 @@ impl<S: HipScalar> HipFftPlan3D<S> {
         let scratch_bytes = self.checked_scratch_bytes(batch)?;
 
         let (flight, pin, dev, scratch) = ws.acquire_inplace(data_bytes, scratch_bytes)?;
-        let scratch = scratch.expect("3D FFT always requests transpose scratch");
         S::pack_complex_pinned(prec, data, pin);
 
         flight.record_start()?;
         // SAFETY: `scratch` and `dev` are disjoint pooled allocations alive until synchronization.
         unsafe {
             flight.upload_async(pin, dev, data_bytes)?;
-            self.encode_passes(flight, dev, 0, scratch, 0, batch, inverse, scale)?;
+            self.encode_passes(flight, dev, 0, scratch.as_deref(), 0, batch, inverse, scale)?;
             flight.download_async(dev, pin, data_bytes)?;
         }
         flight.record_end()?;
@@ -794,6 +1047,7 @@ pub struct HipRfftPlan3D<S: HipScalar> {
     plan_x: HipFftPlan<S>,
     plan_y: HipFftPlan<S>,
     rfft_z: HipRfftPlan<S>,
+    zt_xy: Option<(ZtAxis, ZtAxis)>,
     graph_cache: PlanGraphCache,
 }
 
@@ -855,6 +1109,16 @@ impl<S: HipScalar> HipRfftPlan3D<S> {
         let plan_x = HipFftPlan::<S>::with_context_and_precision(ctx, nx, precision)?;
         let plan_y = HipFftPlan::<S>::with_context_and_precision(ctx, ny, precision)?;
         let rfft_z = HipRfftPlan::<S>::with_context_and_precision(ctx, nz, precision)?;
+        let prec = rfft_z.gpu_precision();
+        let kernels = rfft_z.kernels();
+        let max_smem = ctx.info().shared_mem_per_block;
+        let zt_xy = match (
+            try_zt_axis(kernels, nx, prec, max_smem)?,
+            try_zt_axis(kernels, ny, prec, max_smem)?,
+        ) {
+            (Some(ax), Some(ay)) => Some((ax, ay)),
+            _ => None,
+        };
         Ok(Self {
             nx,
             ny,
@@ -862,6 +1126,7 @@ impl<S: HipScalar> HipRfftPlan3D<S> {
             plan_x,
             plan_y,
             rfft_z,
+            zt_xy,
             graph_cache: PlanGraphCache::new(),
         })
     }
@@ -935,12 +1200,24 @@ impl<S: HipScalar> HipRfftPlan3D<S> {
         let spec_span =
             checked_align_up(spec_raw, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
         let b_nx = batch.checked_mul(self.nx).ok_or(FftError::SizeOverflow)?;
+        let bz = b_nx.checked_mul(self.ny).ok_or(FftError::SizeOverflow)?;
+
+        if self.zt_xy.is_some() {
+            let z_s = self.rfft_z.checked_scratch_bytes(bz)?;
+            return if inverse {
+                spec_span
+                    .checked_add(z_s)
+                    .ok_or(FftError::SizeOverflow.into())
+            } else {
+                Ok(z_s)
+            };
+        }
+
         let bx = batch
             .checked_mul(self.ny)
             .and_then(|v| v.checked_mul(sz))
             .ok_or(FftError::SizeOverflow)?;
         let by = b_nx.checked_mul(sz).ok_or(FftError::SizeOverflow)?;
-        let bz = b_nx.checked_mul(self.ny).ok_or(FftError::SizeOverflow)?;
         let inner = self
             .plan_x
             .checked_scratch_bytes(bx)?
@@ -957,23 +1234,89 @@ impl<S: HipScalar> HipRfftPlan3D<S> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn encode_forward_target(
+    pub(crate) unsafe fn encode_forward_target_opt(
         &self,
         target: &mut DispatchTarget<'_>,
         dev_real: &HipBuffer,
         real_offset: usize,
         dev_spec: &HipBuffer,
         spec_offset: usize,
-        scratch: &HipBuffer,
+        scratch: Option<&HipBuffer>,
         scratch_offset: usize,
         batch: usize,
     ) -> Result<(), HipFftError> {
         if batch == 0 {
             return Ok(());
         }
+        let sz = self.rfft_z.spectrum_len();
+        let b_nx = batch.checked_mul(self.nx).ok_or(FftError::SizeOverflow)?;
+        let ny_sz = self.ny.checked_mul(sz).ok_or(FftError::SizeOverflow)?;
+        let bz = b_nx.checked_mul(self.ny).ok_or(FftError::SizeOverflow)?;
+
+        if let Some((ax, ay)) = &self.zt_xy {
+            let py_params = FourStepPassParams {
+                n1: to_u32(sz)?,
+                n2: to_u32(self.ny)?,
+                batch: to_u32(b_nx)?,
+                inverse: 0,
+                p_cap: ay.p_cap,
+                need_scale: 0,
+                scale_hi: 1.0,
+                scale_lo: 0.0,
+                scale_f64: 1.0,
+            };
+            let px_params = FourStepPassParams {
+                n1: to_u32(ny_sz)?,
+                n2: to_u32(self.nx)?,
+                batch: to_u32(batch)?,
+                inverse: 0,
+                p_cap: ax.p_cap,
+                need_scale: 0,
+                scale_hi: 1.0,
+                scale_lo: 0.0,
+                scale_f64: 1.0,
+            };
+            let gxy = to_u32(sz.div_ceil(ay.tile))?;
+            let gxx = to_u32(ny_sz.div_ceil(ax.tile))?;
+            // SAFETY: 3-pass zero-transpose 3D RFFT: RFFT(z) -> in-place Y -> in-place X.
+            unsafe {
+                self.rfft_z.encode_forward_target(
+                    target,
+                    dev_real,
+                    real_offset,
+                    dev_spec,
+                    spec_offset,
+                    scratch,
+                    scratch_offset,
+                    bz,
+                )?;
+                target.launch_explicit(
+                    &ay.pipeline,
+                    &[(dev_spec, spec_offset), (dev_spec, spec_offset)],
+                    &py_params,
+                    Dim3::new_2d(gxy, to_u32(b_nx)?),
+                    Dim3::new_1d(ay.block_x),
+                    ay.smem_bytes,
+                )?;
+                target.launch_explicit(
+                    &ax.pipeline,
+                    &[(dev_spec, spec_offset), (dev_spec, spec_offset)],
+                    &px_params,
+                    Dim3::new_2d(gxx, to_u32(batch)?),
+                    Dim3::new_1d(ax.block_x),
+                    ax.smem_bytes,
+                )?;
+            }
+            return Ok(());
+        }
+
+        let scratch = scratch.ok_or_else(|| {
+            HipFftError::Hip(HipError::InvalidArgument {
+                message: "missing VRAM scratch for HipRfftPlan3D::encode_forward".into(),
+            })
+        })?;
         let prec = self.rfft_z.gpu_precision();
         let kernels = self.rfft_z.kernels();
-        let sz = self.rfft_z.spectrum_len();
         let out_bytes = batch
             .checked_mul(self.spectrum_len())
             .and_then(|v| v.checked_mul(prec.complex_bytes()))
@@ -984,11 +1327,9 @@ impl<S: HipScalar> HipRfftPlan3D<S> {
             .checked_add(spec_span)
             .ok_or(FftError::SizeOverflow)?;
 
-        let b_nx = batch.checked_mul(self.nx).ok_or(FftError::SizeOverflow)?;
         let sz_ny = sz.checked_mul(self.ny).ok_or(FftError::SizeOverflow)?;
         let bx = batch.checked_mul(sz_ny).ok_or(FftError::SizeOverflow)?;
         let by = b_nx.checked_mul(sz).ok_or(FftError::SizeOverflow)?;
-        let bz = b_nx.checked_mul(self.ny).ok_or(FftError::SizeOverflow)?;
 
         // SAFETY: Caller guarantees disjoint buffers sized for `batch` volumes + scratch.
         unsafe {
@@ -1173,6 +1514,33 @@ impl<S: HipScalar> HipRfftPlan3D<S> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn encode_forward_target(
+        &self,
+        target: &mut DispatchTarget<'_>,
+        dev_real: &HipBuffer,
+        real_offset: usize,
+        dev_spec: &HipBuffer,
+        spec_offset: usize,
+        scratch: &HipBuffer,
+        scratch_offset: usize,
+        batch: usize,
+    ) -> Result<(), HipFftError> {
+        // SAFETY: Caller guarantees buffer bounds and lifetimes.
+        unsafe {
+            self.encode_forward_target_opt(
+                target,
+                dev_real,
+                real_offset,
+                dev_spec,
+                spec_offset,
+                Some(scratch),
+                scratch_offset,
+                batch,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn encode_inverse_scaled_target(
         &self,
         target: &mut DispatchTarget<'_>,
@@ -1189,7 +1557,6 @@ impl<S: HipScalar> HipRfftPlan3D<S> {
             return Ok(());
         }
         let prec = self.rfft_z.gpu_precision();
-        let kernels = self.rfft_z.kernels();
         let sz = self.rfft_z.spectrum_len();
         let in_bytes = batch
             .checked_mul(self.spectrum_len())
@@ -1197,6 +1564,72 @@ impl<S: HipScalar> HipRfftPlan3D<S> {
             .ok_or(FftError::SizeOverflow)?;
         let spec_span =
             checked_align_up(in_bytes, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
+        let b_nx = batch.checked_mul(self.nx).ok_or(FftError::SizeOverflow)?;
+        let ny_sz = self.ny.checked_mul(sz).ok_or(FftError::SizeOverflow)?;
+        let bz = b_nx.checked_mul(self.ny).ok_or(FftError::SizeOverflow)?;
+
+        if let Some((ax, ay)) = &self.zt_xy {
+            let inner_off = scratch_offset
+                .checked_add(spec_span)
+                .ok_or(FftError::SizeOverflow)?;
+            let px_params = FourStepPassParams {
+                n1: to_u32(ny_sz)?,
+                n2: to_u32(self.nx)?,
+                batch: to_u32(batch)?,
+                inverse: 1,
+                p_cap: ax.p_cap,
+                need_scale: 0,
+                scale_hi: 1.0,
+                scale_lo: 0.0,
+                scale_f64: 1.0,
+            };
+            let py_params = FourStepPassParams {
+                n1: to_u32(sz)?,
+                n2: to_u32(self.ny)?,
+                batch: to_u32(b_nx)?,
+                inverse: 1,
+                p_cap: ay.p_cap,
+                need_scale: 0,
+                scale_hi: 1.0,
+                scale_lo: 0.0,
+                scale_f64: 1.0,
+            };
+            let gxx = to_u32(ny_sz.div_ceil(ax.tile))?;
+            let gxy = to_u32(sz.div_ceil(ay.tile))?;
+            // SAFETY: 3-pass zero-transpose 3D IRFFT keeping `dev_spec` read-only.
+            unsafe {
+                target.launch_explicit(
+                    &ax.pipeline,
+                    &[(dev_spec, spec_offset), (scratch, scratch_offset)],
+                    &px_params,
+                    Dim3::new_2d(gxx, to_u32(batch)?),
+                    Dim3::new_1d(ax.block_x),
+                    ax.smem_bytes,
+                )?;
+                target.launch_explicit(
+                    &ay.pipeline,
+                    &[(scratch, scratch_offset), (scratch, scratch_offset)],
+                    &py_params,
+                    Dim3::new_2d(gxy, to_u32(b_nx)?),
+                    Dim3::new_1d(ay.block_x),
+                    ay.smem_bytes,
+                )?;
+                self.rfft_z.encode_inverse_scaled_target(
+                    target,
+                    scratch,
+                    scratch_offset,
+                    dev_real,
+                    real_offset,
+                    Some(scratch),
+                    inner_off,
+                    bz,
+                    scale,
+                )?;
+            }
+            return Ok(());
+        }
+
+        let kernels = self.rfft_z.kernels();
         let spec_b_off = scratch_offset
             .checked_add(spec_span)
             .ok_or(FftError::SizeOverflow)?;
@@ -1204,11 +1637,9 @@ impl<S: HipScalar> HipRfftPlan3D<S> {
             .checked_add(spec_span)
             .ok_or(FftError::SizeOverflow)?;
 
-        let b_nx = batch.checked_mul(self.nx).ok_or(FftError::SizeOverflow)?;
         let sz_ny = sz.checked_mul(self.ny).ok_or(FftError::SizeOverflow)?;
         let bx = batch.checked_mul(sz_ny).ok_or(FftError::SizeOverflow)?;
         let by = b_nx.checked_mul(sz).ok_or(FftError::SizeOverflow)?;
-        let bz = b_nx.checked_mul(self.ny).ok_or(FftError::SizeOverflow)?;
 
         // SAFETY: Disjoint scratch sub-ranges `[scratch_offset..spec_b_off]`,
         // `[spec_b_off..inner_off]`, and `[inner_off..]`.
@@ -1644,7 +2075,6 @@ impl<S: HipScalar> HipRfftPlan3D<S> {
 
         let (flight, pin_in, pin_out, dev_in, dev_out, scratch) =
             ws.acquire_io(in_bytes, out_bytes, in_bytes, out_bytes, scratch_bytes)?;
-        let scratch = scratch.expect("3D RFFT requires transpose scratch");
         S::pack_real_pinned(prec, input, pin_in);
 
         flight.record_start()?;
@@ -1652,7 +2082,16 @@ impl<S: HipScalar> HipRfftPlan3D<S> {
         unsafe {
             flight.upload_async(pin_in, dev_in, in_bytes)?;
             let mut target = DispatchTarget::Flight(flight);
-            self.encode_forward_target(&mut target, dev_in, 0, dev_out, 0, scratch, 0, batch)?;
+            self.encode_forward_target_opt(
+                &mut target,
+                dev_in,
+                0,
+                dev_out,
+                0,
+                scratch.as_deref(),
+                0,
+                batch,
+            )?;
             flight.download_async(dev_out, pin_out, out_bytes)?;
         }
         flight.record_end()?;

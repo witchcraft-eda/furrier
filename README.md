@@ -16,7 +16,7 @@ Default features enable `std`, `simd`, and `spectral`. Disable default features 
 | `spectral` | Windows (incl. `< 2 ULP` `bessel_i0`/`i0e` via `broomstick_core::special`), zero-alloc Welch/CSD/coherence/tfestimate, **single-pass zero-alloc dual-channel FRF (`H1`/`H2`/`Hv` TLS + Bendat–Piersol confidence intervals + `bode_stability_margins`)**, **uniform & non-uniform adaptive-timestep SPICE `.tran` oscillator `phase_noise` (4-point cubic + Fritsch–Carlson PCHIP crossings, `TIE`/period/cycle-to-cycle jitter, overlapping Allan deviation, pre-whitened Welch/Multitaper IEEE-1139 `L(f)` + band-integrated RMS jitter)**, **zero-alloc cyclostationary `pnoise` sideband-folding covariance, LPTV folding & carrier AM/PM decomposition**, **higher-order spectra (`Bispectrum`/`Bicoherence` & signed-query `Trispectrum`/`IMD3`), `GMP` & `Volterra` nonlinear RF PA behavioral models + `ILA` `DPD` (`nonlinear`)**, **standards-grade `QAM`/`OFDM` (`Wi-Fi 20 MHz`)/`GFSK` (`BLE 1M`) PHY toolkit with RRC, Oerder–Meyr/Gardner timing, Costas carrier recovery & spectral emission masks (`comms`)**, **lock-free ring-buffered Gardner `NUPOLS` streaming convolution (`stream`)**, **zero-alloc `LMS`/`NLMS`/`RLS`/`FFE`+`DFE` SerDes equalizers & Joseph-form scalar/block Kalman filters (`adaptive`)**, **zero-alloc DFT-modulated polyphase `DDC`/`DUC` channelizers (`channelizer`, `> 90 dB` adjacent-channel rejection)**, **off-grid compressed-sensing sparse spectral super-resolution (`NOMP`, adaptive-restart `FISTA`/`LASSO`, and iteratively reweighted $\ell_1$ in `sparse`)**, **zero-alloc sparse-kernel RFFT Constant-Q Transform (`CqtPlan`) + `vco_lock_profile`**, STFT/ISTFT (COLA/NOLA), streaming Welch/STFT/ISTFT & **bounded-RAM `100M+`-sample `OutOfCoreSpectralReader`**, UPOLS partitioned convolution, **diamond/hyperbolic-cross multi-tone `ApftPlan` (`κ < 2.5`)**, **exact `$1/f^\alpha$` colored flicker-noise SOS cascades & Verilog-A `noise_table`**, **Kramers–Kronig causal/passive `.sNp` impulse extraction**, **NRZ & PAM-4 SerDes eye/jitter (`RJ`/`DJ`/`DCD`/`PJ`/`ISI`/`TJ@BER=1e-12`, 3-eye `RLM`/`ES1`/`ES2`/`VEC`/`TDECQ` + streaming accumulators)**, **RF PA sign-off (`ACPR`/`ACLR`, `EVM`, `PAPR`/`CCDF`, `AM–AM`/`AM–PM`)**, exact & fast $O((N+M)\log M)$ Lomb–Scargle, DPSS multitaper PSD, 1D/2D DWT/IDWT/MODWT & CWT wavelets + synchrosqueezed STFT, SOS IIR (`Butterworth`/`Chebyshev1`/`2`/`Elliptic`/`Bessel` + `filtfilt`), Remez FIR & polyphase resamplers, Burg/Yule–Walker/MUSIC/ESPRIT super-resolution, Fast Spherical Harmonic (`SHT`) & Fast Hankel (`FHT` FFTLog + Ogata), cepstrum, minimum-phase, FFT resampling, IEEE-1241 tone metrics, two-tone IP3, SSB phase-noise jitter, and N-tone harmonic-balance tori (`#![forbid(unsafe_code)]`) |
 | `parallel` | Multi-threaded 1D/2D/3D/ND FFT/RFFT, 2D DCT/DST, lock-free two-color 1D/2D/3D NUFFT, batched FFT/RFFT/DCT/DST/CZT, parallel 2D convolution, parallel batched HB tori, and parallel Welch/out-of-core Welch/CSD/coherence/STFT via `cauldrun-scheduler` (`FftExecutor`) |
 | `metal` | Apple Silicon Metal GPU 1D/2D/3D FFT & RFFT (XOR-swizzled radix-4/8 SRAM up to `N = 8192` **`FP16` (`half2`)** / `4096` FP32 / `2048` DS, fused single-pass SRAM RFFT/IRFFT up to `N = 16384` `FP16`), **GPU batched `MetalApftPlan`**, race-free bin-sorted 1D/2D/3D GPU NUFFT (Types 1–3), 1D/2D DCT/DST I–IV, batched `MetalConvolver`, GPU `MetalStftPlan` / `MetalWelchPlan`, batched 1–3 tone Harmonic Balance `MetalTorusPlan` / `MetalTorusPlanNd`, single-command-buffer `MetalFftGraph` with liveness-interval transient aliasing, and `PreparedMetalGraph` / double-buffered `MetalFlight` async streaming in `FP16`, native FP32, and ~48-bit double-single (`f64`) |
-| `hip` | AMD ROCm HIP GPU (`furrier-hip` atop `cauldrun-hip`, zero build-time `hipcc` dependency) wave32 / 64 KiB-LDS 1D/2D/3D FFT & RFFT, batched convolution, STFT/Welch, HB tori, APFT, and 1D/2D/3D NUFFT in FP32, ~48-bit double-single (RDNA), and native FP64 (CDNA) |
+| `hip` | AMD ROCm HIP GPU (`furrier-hip` atop `cauldrun-hip`, zero build-time `hipcc` dependency) wave32 / 64 KiB-LDS zero-shuffle Stockham 1D/2D/3D FFT (single-pass up to `N = 8192` `FP16`/`FP32` & `2048` `ds_float2`, 2-pass 4-step up to `262144`, 3-pass 3-step `512K..4M`, single-pass `32×32`/`64×64` & zero-transpose 2D/3D), fused single-pass RFFT/IRFFT up to `N = 8192` FP32, **1D & 2D `HipDctPlan`/`HipDstPlan` (Types I–IV, `Unnormalized`/`Ortho`)**, **composable `HipFftGraph` / `PreparedHipGraph` with liveness-interval transient VRAM aliasing (`~1.1 µs` host replay)**, batched convolution, STFT/Welch, HB tori, APFT, and 1D/2D/3D NUFFT in `FP16`, `FP32`, ~48-bit `ds_float2` (RDNA default), and native `FP64` (CDNA) |
 | `distributed` | Multi-GPU / multi-node distributed 3D Slab & 2D Pencil FFT/RFFT (`DistributedFftPlan3D`, `DistributedRfftPlan3D`, `DistributedFftWorker`) over `cauldrun-cluster` with cooperative cancellation and automatic per-node `SpectralEngine` acceleration |
 | `interval` | Opt-in certified outward-rounded **Interval FFT** (`IntervalFftPlan`, `IntervalComplex`) over `broomstick-interval` (`no_std + alloc`) |
 | `double-double` | Opt-in **~106-bit `DoubleDouble` FFT** (`DoubleDoubleFftPlan`, `ComplexDd`) over `broomstick-core::DoubleDouble` (`> 200 dB` SFDR, `no_std + alloc`) |
@@ -86,7 +86,58 @@ Measured on Apple M6 (`aarch64-apple-darwin`, `--release`) via [`benchmarks/`](b
 | Zero-alloc `FrfPlan` (`H1`/`H2`/`Hv`, `65k` / `seg 512`) & `CqtPlan` (`32k`, 96 bins / 4 oct) | `770.5 µs` (`85.1 Ms/s`) / `4.45 ms` (`57.6 kfr/s`) | — | — | — | — |
 | `OutOfCoreSpectralReader` streaming Welch (`16M` `f64`, `< 16 MB` RAM) | `0.066 s` (`243.8 Ms/s`, `1.95 GB/s`; `LeF64+Welch`: `230.2 Ms/s`) | — | — | — | — |
 
-> *Note:* x86-64 Zen 5 `AVX-512F` vs. `FFTW3` and AMD Radeon RX 9070 XT `furrier-hip` vs. `rocFFT` benchmark sweeps are measured on the dedicated Windows/WSL2 Zen 5 + RDNA 4 host.
+## AMD Zen 5 (AVX-512F) Benchmarks vs. FFTW3
+
+Measured on AMD Ryzen 7 9800X3D (Zen 5, 8C/16T, native 512-bit AVX-512F + AVX2+FMA, `--release`) against `FFTW3 3.3.10` (`FFTW_MEASURE`, `mflops = 5 N log2(N) / us` for C2C; `2.5 N log2(N) / us` for R2C; all transforms verified to `< 7e-16` `f64` / `< 2.3e-7` `f32` relative $L_2$ and `0` warm-loop heap allocations):
+
+| Workload | `furrier` | FFTW3 (`MEASURE`) | `furrier` / FFTW3 | Rel $L_2$ |
+|:---------|----------:|------------------:|------------------:|----------:|
+| 1D C2C `f64` `N = 64` (AoS / Split SoA) | `0.03 µs` / `0.02 µs` (`94.2 Gf`) | `0.05 µs` (`36.5 Gf`) | **1.89× / 2.58×** | `1.72e-16` |
+| 1D C2C `f64` `N = 256` (AoS / Split SoA) | `0.13 µs` / `0.13 µs` (`79.9 Gf`) | `0.24 µs` (`43.1 Gf`) | **1.80× / 1.85×** | `2.04e-16` |
+| 1D C2C `f64` `N = 1024` (AoS / Split SoA) | `0.61 µs` / `0.58 µs` (`87.6 Gf`) | `0.94 µs` (`54.3 Gf`) | **1.55× / 1.61×** | `2.48e-16` |
+| 1D C2C `f64` `N = 4096` (AoS / Split SoA) | `4.45 µs` (`55.2 Gf`) / `4.61 µs` | `5.07 µs` (`48.4 Gf`) | **1.14× / 1.10×** | `2.95e-16` |
+| 1D C2C `f64` `N = 16384` (AoS / Split SoA) | `24.68 µs` (`46.5 Gf`) / `24.88 µs` | `29.17 µs` (`39.3 Gf`) | **1.18× / 1.17×** | `3.27e-16` |
+| 1D C2C `f64` `N = 65536` (AoS / Split SoA) | `145.4 µs` / `133.6 µs` (`39.3 Gf`) | `162.9 µs` (`32.2 Gf`) | **1.12× / 1.22×** | `3.60e-16` |
+| 1D C2C `f64` `N = 262144` (AoS / Split SoA) | `710.9 µs` (`33.2 Gf`) / `771.8 µs` | `869.0 µs` (`27.2 Gf`) | **1.22× / 1.13×** | `3.86e-16` |
+| 1D C2C `f64` `N = 1048576` (AoS / Split SoA) | `3736 µs` (`28.1 Gf`) / `4232 µs` | `7471 µs` (`14.0 Gf`) | **2.00× / 1.77×** | `4.09e-16` |
+| 1D C2C `f64` `N = 2097152` (AoS / Split SoA) | `11.19 ms` (`19.7 Gf`) / `12.61 ms` | `23.92 ms` (`9.2 Gf`) | **2.14× / 1.90×** | `4.30e-16` |
+| 1D C2C `f64` `N = 4194304` (AoS / Split SoA) | `30.60 ms` / `30.05 ms` (`15.4 Gf`) | `37.11 ms` (`12.4 Gf`) | **1.21× / 1.24×** | `4.44e-16` |
+| 1D C2C `f64` `prime:127` / `509` / `4093` | `0.59 µs` / `1.63 µs` / `22.32 µs` | `0.77 µs` / `3.16 µs` / `34.07 µs` | **1.30× / 1.94× / 1.53×** | `≤ 6.94e-16` |
+| 1D C2C `f32` `N = 64` / `1024` / `16384` | `0.02 µs` / `0.28 µs` (`185.6 Gf`) / `9.67 µs` | `0.04 µs` / `0.51 µs` / `17.15 µs` | **1.70× / 1.84× / 1.77×** | `≤ 1.77e-7` |
+| 1D C2C `f32` `N = 65536` / `1048576` / `4194304` | `63.0 µs` / `1538 µs` (`68.2 Gf`) / `11.63 ms` | `86.6 µs` / `7144 µs` / `25.99 ms` | **1.37× / 4.64× / 2.23×** | `≤ 2.30e-7` |
+| 1D R2C `f64` `N = 256` / `4096` / `65536` / `1M` | `0.11 µs` / `2.15 µs` / `73.7 µs` / `1810 µs` | `0.12 µs` / `2.57 µs` / `90.3 µs` / `5194 µs` | **1.10× / 1.20× / 1.22× / 2.87×** | `≤ 4.1e-16` |
+| 1D R2C `f32` `N = 256` / `4096` / `1M` / `4M` | `0.06 µs` / `1.07 µs` / `905 µs` / `4909 µs` | `0.10 µs` / `2.05 µs` / `1993 µs` / `16425 µs` | **1.57× / 1.91× / 2.20× / 3.35×** | `≤ 2.3e-7` |
+| 2D C2C `f64` `64×64` / `256×256` / `512×512` (1T / par) | `3.1 µs` / `125.9` (`47.4`) / `593.9` (`136.7`) µs | `5.8 µs` / `162.3 µs` / `681.9 µs` (1T) | **1.89× / 1.29× (3.42×) / 1.15× (4.99×)** | `≤ 4.0e-16` |
+| 2D C2C `f64` `1024×1024` / `2048×2048` (1T / par) | `2.38 ms` (`496 µs`, `211 Gf`) / `15.73` (`8.51`) ms | `37.93 ms` / `136.41 ms` (1T) | **15.94× (76.4×) / 8.67× (16.0×)** | `≤ 4.5e-16` |
+| 3D C2C `f64` `32³` / `64³` / `128³` (1T / par) | `54.8` (`36.0`) / `563.9` (`412.6`) / `7676` (`3398`) µs | `59.4` / `650.6` / `18583` µs (1T) | **1.08× (1.65×) / 1.15× (1.58×) / 2.42× (5.47×)** | `≤ 4.5e-16` |
+| 1D DCT-II `f64` `N = 64` / `256` / `1024` / `4096` / `65536` | `0.06` / `0.16` / `0.78` / `3.22` / `94.7 µs` | `0.10` / `0.53` / `2.20` / `10.02` / `287.8 µs` | **1.69× / 3.37× / 2.81× / 3.12× / 3.04×** | `≤ 6.0e-16` |
+| CPU NUFFT-1D T1 (`10k, 1024, 1e-12`) / APFT 3-tone / NUPOLS (`8k/256`) | `306.3 µs` (`32.7 Mpts/s`) / `0.63 µs` / `13.6 µs/blk` | — | — | `< 1e-12` |
+
+## AMD Radeon RX 9070 XT (`gfx1201`) `furrier-hip` Benchmarks vs. `rocFFT`
+
+Measured on AMD Radeon RX 9070 XT (RDNA 4, `gfx1201`, 64 CUs, wave32, 64 KiB LDS/CU, ROCm 7.2) with VRAM-resident plans (`GPU-event` amortized µs, zero register spills across all 4 precision modules, and `0` warm-loop heap allocations verified via counting allocator):
+
+| Workload | `furrier-hip` | `rocFFT` | `rocFFT` / `furrier-hip` | Rel $L_2$ | Passes |
+|:---------|--------------:|---------:|-------------------------:|----------:|-------:|
+| 1D C2C `FP32` `16384×64` / `4096×256` / `2048×512` | `23.2` / `19.7` / `19.2 µs` (`2457 Gf`) | `22.7` / `18.0` / `18.4 µs` | **0.98× / 0.92× / 0.96×** | `≤ 1.26e-7` | `1` |
+| 1D C2C `FP32` `1024×1024` / `512×2048` / `256×4096` | `21.8` / `21.1` / `23.3 µs` (`2697 Gf`) | `19.1` / `26.6` / `37.2 µs` | **0.88× / 1.26× / 1.60×** | `≤ 1.55e-7` | `1` |
+| 1D C2C `FP32` `128×8192` (exact-64 KiB XOR-swizzle LDS) | `24.6 µs` (`2773 Gf`) | `41.3 µs` (`1650 Gf`) | **1.68×** | `1.71e-7` | `1` |
+| 1D C2C `FP32` `32×32768` / `16×65536` / `8×131072` / `4×262144` | `43.4` / `47.5` / `47.3` / `43.9 µs` (`2148 Gf`) | `40.4` / `40.4` / `46.6` / `45.4 µs` | **0.93× / 0.85× / 0.98× / 1.03×** | `≤ 2.03e-7` | `2` |
+| 1D C2C `FP32` `2×524288` / `1×1M` / `1×2M` / `1×4M` (3-step) | `77.5` / `84.1` / `152.2` / `259.4 µs` (`1779 Gf`) | `84.7` / `86.9` / `147.2` / `247.5 µs` | **1.09× / 1.03× / 0.97× / 0.95×** | `≤ 2.36e-7` | `3` |
+| 1D C2C `ds_float2` (`Auto f64`) `16384×64` / `8192×128` / `512×2048` | `60.9` / `80.6` / `123.6 µs` | `74.8` / `128.8` / `209.0 µs` (`FP64`) | **1.23× / 1.60× / 1.69×** | `≤ 4.55e-15` | `1` |
+| 1D C2C `ds_float2` `256×4096` / `32×32768` / `8×131072` | `134.2` / `181.7` / `240.3 µs` | `139.6` / `214.4` / `272.4 µs` (`FP64`) | **1.04× / 1.18× / 1.13×** | `≤ 5.65e-15` | `2` |
+| 1D C2C `ds_float2` `2×524288` / `1×1M` / `1×2M` / `1×4M` | `250.2` / `267.7` / `576.3` / `1443 µs` | `346.4` / `355.8` / `769.9` / `1845 µs` (`FP64`) | **1.38× / 1.33× / 1.34× / 1.28×** | `≤ 6.66e-15` | `3` |
+| 1D C2C `FP16` `16384×64` / `4096×256` / `1024×1024` | `15.3` / `13.6` / `15.9 µs` (`3299 Gf`) | `14.2` / `11.7` / `13.4 µs` (`half`) | **0.93× / 0.86× / 0.84×** | — | `1` |
+| 1D C2C `FP16` `256×4096` / `128×8192` | `17.0 µs` (`3708 Gf`) / `20.1 µs` (`3394 Gf`) | `23.3 µs` / `34.5 µs` (`half`) | **1.37× / 1.72×** | — | `1` |
+| 1D R2C `FP32` `1024×1024` / `256×4096` / `128×8192` (fused LDS) | `16.1` (`1626 Gf`) / `23.4` / `24.3 µs` | `29.8` / `26.3` / `27.7 µs` | **1.85× / 1.12× / 1.14×** | `≤ 1.67e-7` | `1` |
+| 1D R2C `FP32` `16×65536` / `4×262144` / `1×1M` | `50.8` / `54.5` / `75.5 µs` | `56.6` / `64.7` / `92.1 µs` | **1.11× / 1.19× / 1.22×** | `≤ 2.29e-7` | `4–5` |
+| 2D C2C `FP32` `32×32` / `64×64` (single-pass 2D LDS) | `5.4 µs` / `7.1 µs` | `5.3 µs` / `8.0 µs` | **0.99× / 1.13×** | `≤ 1.53e-7` | `1` |
+| 2D C2C `FP32` `512×512` / `1024×1024` / `2048×2048` | `21.2` / `70.4` / `218.4 µs` (`2112 Gf`) | `18.5` / `65.0` / `197.2 µs` | **0.87× / 0.92× / 0.90×** | `≤ 2.17e-7` | `2–4` |
+| 3D C2C `FP32` `32³` / `128³` (zero-transpose 3-pass) | `12.2 µs` / `107.9 µs` (`2042 Gf`) | `21.3 µs` / `125.5 µs` | **1.75× / 1.16×** | `≤ 2.12e-7` | `3` |
+| `HipDctPlan` 1D DCT-II `1024×1024` / `256×4096` (`FP32` / `ds`) | `52.2` / `55.9 µs` (`FP32`); `135.2` / `168.6 µs` (`ds`) | — | — | `1.3e-7` / `5.4e-15` | `3` |
+| `HipDctPlan2D` / `HipDstPlan2D` `256×256` (`FP32` / `ds`) | `50.2 µs` (`DCT-II FP32`) / `109.2 µs` (`DST-II ds`) | — | — | `1.7e-7` / `6.5e-15` | `4–6` |
+| `HipFftGraph` 4-stage `RFFT→IRFFT→DCT2→DCT3` (8 nodes) | `1.08 µs` host submit, `51.7 µs` GPU; `131.6 KiB` peak vs `230.1 KiB` unaliased (**42.8% VRAM saved**) | — | — | `< 2e-7` | `1 graph` |
+| `HipNufftPlan1D` (`100k, 4096`) / `HipApftPlan` (`ds`) / `HipConvolver` (`262k`) | `487.8 µs` (`205 Mpts/s`) / `35.9 µs` / `62.5 µs` (`4.19 Gs/s`) | — | — | `≤ 1e-6` | — |
 
 ## Development
 

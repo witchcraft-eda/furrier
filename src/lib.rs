@@ -254,12 +254,14 @@ pub mod prelude {
 
     #[cfg(feature = "hip")]
     pub use crate::hip::{
-        HipApftPlan, HipBuffer, HipCapturedPlan, HipContext, HipConvolver, HipError, HipFftError,
-        HipFftPlan, HipFftPlan2D, HipFftPlan3D, HipFftPlanF16, HipFftPrecision, HipFlight,
-        HipFp64Preference, HipNufftPlan1D, HipNufftPlan2D, HipNufftPlan3D, HipPipelineTelemetry,
-        HipRfftPlan, HipRfftPlan2D, HipRfftPlan3D, HipScalar, HipStftPlan, HipTorusPlan,
-        HipTorusPlanNd, HipTripleBufferedPipeline, HipWelchPlan, HipWorkspace, PinnedHostBuffer,
-        hip_disabled_by_env,
+        HipApftPlan, HipBuffer, HipCapturedPlan, HipContext, HipConvolver, HipDctPlan,
+        HipDctPlan2D, HipDstPlan, HipDstPlan2D, HipError, HipFftError, HipFftGraph, HipFftPlan,
+        HipFftPlan2D, HipFftPlan3D, HipFftPlanF16, HipFftPrecision, HipFlight, HipFp64Preference,
+        HipGraphBuffer, HipGraphScratch, HipNufftPlan1D, HipNufftPlan2D, HipNufftPlan3D,
+        HipPipelineTelemetry, HipRfftPlan, HipRfftPlan2D, HipRfftPlan3D, HipScalar, HipStftPlan,
+        HipTorusPlan, HipTorusPlanNd, HipTransientAllocation, HipTransientBuffer,
+        HipTransientMemoryPlan, HipTripleBufferedPipeline, HipWelchPlan, HipWorkspace,
+        PinnedHostBuffer, PreparedHipGraph, hip_disabled_by_env,
     };
 
     #[cfg(feature = "std")]
