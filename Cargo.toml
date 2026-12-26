@@ -1,6 +1,6 @@
 [workspace]
 members = [".", "crates/*"]
-exclude = ["benchmarks"]
+exclude = ["benchmarks", "fuzz"]
 resolver = "3"
 
 [workspace.package]
@@ -48,7 +48,7 @@ rust-version.workspace = true
 license.workspace = true
 categories.workspace = true
 readme = "README.md"
-exclude = ["benchmarks/", ".github/", "scripts/", "tools/"]
+exclude = ["benchmarks/", "fuzz/", ".github/", "scripts/", "tools/"]
 keywords = ["fft", "dft", "dsp", "spectral", "metal"]
 description = "Fast Fourier transforms, spectral analysis, and Apple Metal / AMD HIP GPU DFTs"
 

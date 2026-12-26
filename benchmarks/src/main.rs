@@ -475,6 +475,7 @@ fn run_bench_suite(suite: Suite, min_time: Duration, out: &mut Vec<BenchRow>) {
     bench_batched_c2c(suite, min_time, out);
     bench_metal_shared_extra(suite, min_time, out);
     bench_nufft_1d(suite, min_time, out);
+    bench_phase34_apple_silicon(min_time, out);
 }
 
 fn bench_1d_c2c_f64(suite: Suite, min_time: Duration, out: &mut Vec<BenchRow>) {
@@ -1519,6 +1520,144 @@ fn bench_nufft_1d(suite: Suite, min_time: Duration, out: &mut Vec<BenchRow>) {
     let mpts_t3 = (m3 as f64) / us_t3;
     println!("| nufft1d3 | {:<14} | 1e-9 | {us_t3:10.2} | {mpts_t3:10.2} |", "M=1024,K=1024");
     push_bench(out, "nufft-1d-f64", "t3:M=1024,K=1024:1e-9", "furrier-nufft", us_t3, mpts_t3, None);
+    println!();
+}
+
+fn bench_phase34_apple_silicon(min_time: Duration, out: &mut Vec<BenchRow>) {
+    println!("## 10. Performance: Phase-3/4 Metal FP16 SRAM, Metal APFT, FRF & Sparse CQT");
+    println!("| Kind | Problem | Latency / Rate |");
+    println!("|---|---|---:|");
+
+    if let Some(ctx) = MetalContext::global() {
+        for &(batch, n) in &[(256usize, 4096usize), (256, 8192)] {
+            let plan = MetalFftPlanF16::new(ctx, n).unwrap();
+            let shared = ctx.alloc_shared::<u32>(batch * n).unwrap();
+            let mut graph = MetalFftGraph::with_context(ctx);
+            plan.encode_shared(
+                &mut graph,
+                &shared,
+                batch,
+                Direction::Forward,
+                Normalization::Unnormalized,
+            )
+            .unwrap();
+            let us = measure_us(min_time, || {
+                // SAFETY: No CPU slices borrow `shared` during GPU execution.
+                unsafe { graph.execute().unwrap() };
+            });
+            let mf = mflops_batch(batch, n, us);
+            let label = format!("{batch}x{n}");
+            println!("| metal-fft-f16 | {label:<14} | {} |", fmt_cell(Some((us, mf))));
+            push_bench(out, "metal-fft-f16", &label, "furrier-metal-f16", us, mf, None);
+        }
+
+        for &(batch, n) in &[(256usize, 8192usize), (256, 16_384)] {
+            let plan = MetalRfftPlanF16::new(ctx, n).unwrap();
+            let real_in = ctx.alloc_shared::<u16>(batch * n).unwrap();
+            let spec_out = ctx.alloc_shared::<u32>(batch * plan.spectrum_len()).unwrap();
+            let mut graph = MetalFftGraph::with_context(ctx);
+            plan.encode_forward_shared(&mut graph, &real_in, &spec_out, batch)
+                .unwrap();
+            let us = measure_us(min_time, || {
+                // SAFETY: No CPU slices borrow `real_in` or `spec_out` during GPU execution.
+                unsafe { graph.execute().unwrap() };
+            });
+            let mf = 2.5 * (batch as f64) * (n as f64) * (n as f64).log2() / us;
+            let label = format!("{batch}x{n}");
+            println!("| metal-rfft-f16 | {label:<14} | {} |", fmt_cell(Some((us, mf))));
+            push_bench(out, "metal-rfft-f16", &label, "furrier-metal-rfft-f16", us, mf, None);
+        }
+
+        let cfg_a = ApftConfig::new(
+            vec![1.0e9, 1.137e9, 1.1493e9],
+            vec![4, 3, 2],
+            ApftTruncation::Diamond,
+        );
+        let cpu_apft = ApftPlan::new(cfg_a).unwrap();
+        let batch = 64usize;
+
+        let apft_f32 = MetalApftPlan::<f32>::new(
+            ctx,
+            cpu_apft.num_tones(),
+            cpu_apft.num_samples(),
+            cpu_apft.forward_matrix(),
+            cpu_apft.inverse_matrix(),
+        )
+        .unwrap();
+        let spec32 = ctx.alloc_shared::<[f32; 2]>(batch * apft_f32.num_tones()).unwrap();
+        let mut samp32 = ctx.alloc_shared::<f32>(batch * apft_f32.num_samples()).unwrap();
+        let us_a32 = measure_us(min_time, || {
+            apft_f32.freq_to_time_shared(&spec32, &mut samp32, batch).unwrap();
+        });
+        let label_a = format!("64x{}t/{}s", apft_f32.num_tones(), apft_f32.num_samples());
+        println!("| metal-apft-f32 | {label_a:<14} | {us_a32:7.2} us |");
+        push_bench(out, "metal-apft-f32", &label_a, "furrier-metal-apft-f32", us_a32, 0.0, None);
+
+        let apft_ds = MetalApftPlan::<f64>::new(
+            ctx,
+            cpu_apft.num_tones(),
+            cpu_apft.num_samples(),
+            cpu_apft.forward_matrix(),
+            cpu_apft.inverse_matrix(),
+        )
+        .unwrap();
+        let spec64 = ctx.alloc_shared::<[f32; 4]>(batch * apft_ds.num_tones()).unwrap();
+        let mut samp64 = ctx.alloc_shared::<[f32; 2]>(batch * apft_ds.num_samples()).unwrap();
+        let us_a64 = measure_us(min_time, || {
+            apft_ds.freq_to_time_shared(&spec64, &mut samp64, batch).unwrap();
+        });
+        println!("| metal-apft-ds  | {label_a:<14} | {us_a64:7.2} us |");
+        push_bench(out, "metal-apft-ds", &label_a, "furrier-metal-apft-ds", us_a64, 0.0, None);
+    }
+
+    // Zero-alloc FRF (H1/H2/Hv) on 65,536-sample dual-channel stream
+    {
+        let n = 65_536usize;
+        let x: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.13).sin()).collect();
+        let y: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.13 + 0.4).sin()).collect();
+        let plan = FrfPlan::<f64>::new(FrfOptions::new(512)).unwrap();
+        let bins = plan.bins();
+        let mut h1 = vec![Complex64::ZERO; bins];
+        let mut h2 = vec![Complex64::ZERO; bins];
+        let mut hv = vec![Complex64::ZERO; bins];
+        let mut coh = vec![0.0_f64; bins];
+        let mut ws = FftWorkspace::new();
+
+        let us = measure_us(min_time, || {
+            let _ = plan
+                .estimate_into_with(
+                    black_box(&x),
+                    black_box(&y),
+                    48_000.0,
+                    &mut h1,
+                    &mut h2,
+                    &mut hv,
+                    &mut coh,
+                    &mut ws,
+                )
+                .unwrap();
+        });
+        let msps = (n as f64) / us;
+        println!("| frf-h1-h2-hv   | {:<14} | {us:7.2} us ({msps:.1} Ms/s) |", "65k/seg512");
+        push_bench(out, "frf-f64", "65k/seg512", "furrier-frf", us, msps, None);
+    }
+
+    // Zero-alloc Sparse-Kernel CQT (4 octaves, 96 bins, 32,768 samples, hop 128)
+    {
+        let n = 32_768usize;
+        let sig: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.21).cos()).collect();
+        let plan = CqtPlan::<f64>::new(CqtOptions::new(32_768.0, 256.0, 24, 96, 128)).unwrap();
+        let nf = plan.frame_count(n);
+        let mut out_cqt = vec![Complex64::ZERO; nf * plan.num_bins()];
+        let mut ws = FftWorkspace::new();
+
+        let us = measure_us(min_time, || {
+            let _ = plan.cqt_into_with(black_box(&sig), &mut out_cqt, &mut ws).unwrap();
+        });
+        let kfps = (nf as f64) * 1e3 / us;
+        println!("| cqt-sparse     | {:<14} | {us:7.2} us ({kfps:.1} kfr/s) |", "32k/96b/h128");
+        push_bench(out, "cqt-f64", "32k/96b/h128", "furrier-cqt", us, kfps, None);
+    }
     println!();
 }
 

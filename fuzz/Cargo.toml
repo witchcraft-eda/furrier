@@ -1,0 +1,20 @@
+[package]
+name = "furrier-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+furrier = { path = "..", default-features = false, features = ["std", "simd", "spectral", "serde"] }
+
+[[bin]]
+name = "fuzz_spectral_and_nufft"
+path = "fuzz_targets/fuzz_spectral_and_nufft.rs"
+test = false
+doc = false
+bench = false

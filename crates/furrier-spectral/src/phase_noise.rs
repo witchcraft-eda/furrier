@@ -789,9 +789,9 @@ pub fn analyze_transient_phase_noise<F: Float>(
         PhaseNoiseMethod::Welch => {
             let n_dphi = dphi.len();
             let seg_len = opts.segment_len.unwrap_or_else(|| {
-                let target = (n_dphi / 4).clamp(16, 4096);
+                let target = (n_dphi / 4).clamp(8, 4096);
                 let pow2 = target.next_power_of_two() / 2;
-                pow2.clamp(16, n_dphi)
+                pow2.clamp(8, n_dphi)
             });
 
             if seg_len < 8 || seg_len > n_dphi {
