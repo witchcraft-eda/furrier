@@ -79,7 +79,10 @@ enum DctInner<F: Float> {
     },
     Type2 {
         rfft: RfftPlan<F>,
+        /// Pre-scaled twiddles (`2 * exp(-i*pi*k/(2N))` for unnormalized,
+        /// `sqrt(2/N) * exp(-i*pi*k/(2N))` for orthonormal).
         twiddles: Vec<Complex<F>>,
+        scale0: F,
     },
     Type3 {
         rfft: RfftPlan<F>,
@@ -143,11 +146,26 @@ impl<F: Float> DctPlan<F> {
                 } else {
                     let rfft = RfftPlan::new(len)?;
                     let spec_len = rfft.spectrum_len();
+                    let (scale0_f64, scale_f64) = match norm {
+                        DctNorm::Unnormalized => (2.0, 2.0),
+                        DctNorm::Ortho => (
+                            2.0 / (4.0 * (len as f64)).sqrt(),
+                            2.0 / (2.0 * (len as f64)).sqrt(),
+                        ),
+                    };
                     let twiddles: Vec<Complex<F>> = (0..spec_len)
-                        .map(|k| unit_exp_pi(-(k as f64) / (2.0 * (len as f64))))
+                        .map(|k| {
+                            let angle_pi = -(k as f64) / (2.0 * (len as f64));
+                            let (s, c) = angle_pi.sin_cos_pi();
+                            Complex::new(F::from_f64(c * scale_f64), F::from_f64(s * scale_f64))
+                        })
                         .collect();
 
-                    DctInner::Type2 { rfft, twiddles }
+                    DctInner::Type2 {
+                        rfft,
+                        twiddles,
+                        scale0: F::from_f64(scale0_f64),
+                    }
                 }
             }
 
@@ -255,7 +273,7 @@ impl<F: Float> DctPlan<F> {
         match &self.inner {
             DctInner::Trivial => own,
             DctInner::Type1 { rfft } => own + rfft.estimated_bytes(),
-            DctInner::Type2 { rfft, twiddles } | DctInner::Type3 { rfft, twiddles } => {
+            DctInner::Type2 { rfft, twiddles, .. } | DctInner::Type3 { rfft, twiddles } => {
                 own + rfft.estimated_bytes() + twiddles.len() * elem
             }
             DctInner::Type4Even {
@@ -496,26 +514,35 @@ impl<F: Float> DctPlan<F> {
                 }
             }
 
-            DctInner::Type2 { rfft, twiddles } => {
+            DctInner::Type2 {
+                rfft,
+                twiddles,
+                scale0,
+            } => {
                 let spec_len = rfft.spectrum_len();
                 let (v_uninit, rest) = stack.make_uninit::<F>(n);
                 let (spec_uninit, rest) = rest.make_uninit::<Complex<F>>(spec_len);
 
-                let even_count = n.div_ceil(2);
-                for m in 0..even_count {
-                    v_uninit[m].write(input[2 * m]);
-                }
+                #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+                let reordered = crate::kernels::avx512_aos::try_dct2_reorder(input, v_uninit);
+                #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+                let reordered = false;
 
-                for m in 0..(n / 2) {
-                    v_uninit[n - 1 - m].write(input[2 * m + 1]);
+                if !reordered {
+                    let even_count = n.div_ceil(2);
+                    for m in 0..even_count {
+                        v_uninit[m].write(input[2 * m]);
+                    }
+
+                    for m in 0..(n / 2) {
+                        v_uninit[n - 1 - m].write(input[2 * m + 1]);
+                    }
                 }
 
                 // SAFETY: `0..even_count` and `even_count..n` partition `0..n`.
                 let v = unsafe { assume_init_slice_mut(v_uninit) };
 
-                for s in spec_uninit.iter_mut() {
-                    s.write(Complex::new(F::ZERO, F::ZERO));
-                }
+                spec_uninit.fill(core::mem::MaybeUninit::new(Complex::new(F::ZERO, F::ZERO)));
 
                 // SAFETY: initialized above.
                 let spec = unsafe { assume_init_slice_mut(spec_uninit) };
@@ -523,27 +550,25 @@ impl<F: Float> DctPlan<F> {
                 rfft.forward_with_stack(v, spec, rest)
                     .expect("validated DCT-II scratch");
 
-                output[0] = two * spec[0].re;
-                let pairs = (n - 1) / 2;
-                for k in 1..=pairs {
-                    let prod = cmul(spec[k], twiddles[k]);
-                    output[k] = two * prod.re;
-                    output[n - k] = -(two * prod.im);
-                }
+                #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+                let done_post =
+                    crate::kernels::avx512_aos::try_dct2_post(spec, twiddles, output, *scale0);
+                #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+                let done_post = false;
 
-                if n.is_multiple_of(2) {
-                    let mid = n / 2;
-                    let prod = cmul(spec[mid], twiddles[mid]);
-                    output[mid] = two * prod.re;
-                }
+                if !done_post {
+                    output[0] = *scale0 * spec[0].re;
+                    let pairs = (n - 1) / 2;
+                    for k in 1..=pairs {
+                        let prod = cmul(spec[k], twiddles[k]);
+                        output[k] = prod.re;
+                        output[n - k] = -prod.im;
+                    }
 
-                if ortho {
-                    let scale0 = F::from_f64(1.0 / (4.0 * (n as f64)).sqrt());
-                    let scale = F::from_f64(1.0 / (2.0 * (n as f64)).sqrt());
-                    output[0] *= scale0;
-
-                    for y in &mut output[1..] {
-                        *y *= scale;
+                    if n.is_multiple_of(2) {
+                        let mid = n / 2;
+                        let prod = cmul(spec[mid], twiddles[mid]);
+                        output[mid] = prod.re;
                     }
                 }
             }

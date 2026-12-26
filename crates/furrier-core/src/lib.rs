@@ -77,8 +77,8 @@ pub use workspace::FftWorkspace;
 
 #[doc(hidden)]
 pub mod __internal {
-    pub use crate::kernels::{cmul_slice_dir, scale_slice};
-    pub use crate::plan1d::{BluesteinView, FourStepView};
+    pub use crate::kernels::{cmul_slice_dir, dif_split_radix4, dif_split_radix8, scale_slice};
+    pub use crate::plan1d::{BluesteinView, DifSplitView, FourStepView, dif_padded_stride};
     pub use crate::plan2d::padded_trans_stride;
 }
 

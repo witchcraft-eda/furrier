@@ -7,8 +7,7 @@
 use std::sync::{Arc, OnceLock};
 
 use cauldrun_hip::{
-    Dim3, HipBuffer, HipCompileOptions, HipContext, HipError, HipFlight, HipKernelArgs,
-    HipPipeline, HipPod,
+    Dim3, HipBuffer, HipCompileOptions, HipContext, HipError, HipFlight, HipPipeline, HipPod,
 };
 
 use crate::graph::DispatchTarget;
@@ -337,6 +336,55 @@ pub(crate) struct ZeroU32Params {
     pub _pad: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ThreeStepP1Params {
+    pub n1: u32,
+    pub n2: u32,
+    pub n3: u32,
+    pub batch: u32,
+    pub inverse: u32,
+    pub p_cap: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ThreeStepP2Params {
+    pub n1: u32,
+    pub n2: u32,
+    pub n3: u32,
+    pub batch: u32,
+    pub inverse: u32,
+    pub p_cap: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Fft2dLdsParams {
+    pub batch: u32,
+    pub inverse: u32,
+    pub p_cap: u32,
+    pub need_scale: u32,
+    pub scale_hi: f32,
+    pub scale_lo: f32,
+    pub scale_f64: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DctParams {
+    pub n: u32,
+    pub spec_len: u32,
+    pub batch: u32,
+    pub flags: u32,
+    pub scale0_hi: f32,
+    pub scale0_lo: f32,
+    pub scale_hi: f32,
+    pub scale_lo: f32,
+    pub scale0_f64: f64,
+    pub scale_f64: f64,
+}
+
 // SAFETY: All parameter structs above are `#[repr(C)]`, `Copy`, and contain only `u32`/`f32`/`f64`
 // scalars and arrays matching the exact HIP C++ struct definitions in `hip_src.rs` with zero padding.
 unsafe impl HipPod for LdsMixedParams {}
@@ -364,6 +412,10 @@ unsafe impl HipPod for NufftDeconv3dParams {}
 unsafe impl HipPod for NufftInterp3dParams {}
 unsafe impl HipPod for ApftBatchParams {}
 unsafe impl HipPod for ZeroU32Params {}
+unsafe impl HipPod for ThreeStepP1Params {}
+unsafe impl HipPod for ThreeStepP2Params {}
+unsafe impl HipPod for Fft2dLdsParams {}
+unsafe impl HipPod for DctParams {}
 
 /// Compiled HIP pipeline bundle for one precision (`FP32`, `ds_float2`, or native `FP64`).
 pub(crate) struct PrecisionKernels {
@@ -375,10 +427,19 @@ pub(crate) struct PrecisionKernels {
     pub fft_w32_1024: Arc<HipPipeline>,
     pub fft_w32_2048: Arc<HipPipeline>,
     pub fft_w32_4096: Option<Arc<HipPipeline>>,
+    pub fft_w32_8192: Option<Arc<HipPipeline>>,
+    pub rfft_even_w32_32: Arc<HipPipeline>,
+    pub rfft_even_w32_64: Arc<HipPipeline>,
+    pub rfft_even_w32_128: Arc<HipPipeline>,
+    pub rfft_even_w32_256: Arc<HipPipeline>,
     pub rfft_even_w32_512: Arc<HipPipeline>,
     pub rfft_even_w32_1024: Arc<HipPipeline>,
     pub rfft_even_w32_2048: Arc<HipPipeline>,
     pub rfft_even_w32_4096: Option<Arc<HipPipeline>>,
+    pub irfft_even_w32_32: Arc<HipPipeline>,
+    pub irfft_even_w32_64: Arc<HipPipeline>,
+    pub irfft_even_w32_128: Arc<HipPipeline>,
+    pub irfft_even_w32_256: Arc<HipPipeline>,
     pub irfft_even_w32_512: Arc<HipPipeline>,
     pub irfft_even_w32_1024: Arc<HipPipeline>,
     pub irfft_even_w32_2048: Arc<HipPipeline>,
@@ -386,9 +447,19 @@ pub(crate) struct PrecisionKernels {
     pub fft_fs_p1_64: Arc<HipPipeline>,
     pub fft_fs_p1_128: Arc<HipPipeline>,
     pub fft_fs_p1_256: Arc<HipPipeline>,
+    pub fft_fs_p1_512: Arc<HipPipeline>,
+    pub fft_fs_p2_32: Arc<HipPipeline>,
     pub fft_fs_p2_64: Arc<HipPipeline>,
     pub fft_fs_p2_128: Arc<HipPipeline>,
     pub fft_fs_p2_256: Arc<HipPipeline>,
+    pub fft_fs_p2_512: Arc<HipPipeline>,
+    pub fft_3step_p1_64: Arc<HipPipeline>,
+    pub fft_3step_p1_128: Arc<HipPipeline>,
+    pub fft_3step_p1_256: Arc<HipPipeline>,
+    pub fft_3step_p2_64: Arc<HipPipeline>,
+    pub fft_3step_p2_128: Arc<HipPipeline>,
+    pub fft_2d_lds_32x32: Arc<HipPipeline>,
+    pub fft_2d_lds_64x64: Option<Arc<HipPipeline>>,
     pub fft_lds_mixed: Arc<HipPipeline>,
     pub stockham_r2: Arc<HipPipeline>,
     pub stockham_r3: Arc<HipPipeline>,
@@ -400,6 +471,7 @@ pub(crate) struct PrecisionKernels {
     pub scale_copy: Arc<HipPipeline>,
     pub four_step_twiddle: Arc<HipPipeline>,
     pub transpose_2d: Arc<HipPipeline>,
+    pub transpose_real_2d: Arc<HipPipeline>,
     pub bluestein_prep: Arc<HipPipeline>,
     pub bluestein_mul: Arc<HipPipeline>,
     pub bluestein_finish: Arc<HipPipeline>,
@@ -432,6 +504,18 @@ pub(crate) struct PrecisionKernels {
     pub nufft_interp_3d: Arc<HipPipeline>,
     pub apft_inverse_batch: Arc<HipPipeline>,
     pub apft_forward_batch: Arc<HipPipeline>,
+    pub dct1_reflect: Arc<HipPipeline>,
+    pub dct1_extract: Arc<HipPipeline>,
+    pub dst1_reflect: Arc<HipPipeline>,
+    pub dst1_extract: Arc<HipPipeline>,
+    pub dct2_reorder: Arc<HipPipeline>,
+    pub dct2_post: Arc<HipPipeline>,
+    pub dct3_pre: Arc<HipPipeline>,
+    pub dct3_unreorder: Arc<HipPipeline>,
+    pub dct4_even_pre: Arc<HipPipeline>,
+    pub dct4_even_post: Arc<HipPipeline>,
+    pub dct4_odd_pre: Arc<HipPipeline>,
+    pub dct4_odd_post: Arc<HipPipeline>,
 }
 
 /// Compiled HIP pipeline bundle for `FP16` (`half2` storage, `FP32` compute accumulation) FFTs.
@@ -470,19 +554,19 @@ impl PrecisionKernels {
         let ctx = HipContext::global().ok_or(HipError::Unavailable)?;
         let (label, src, opts, has_4096) = match prec {
             GpuPrecision::Fp32 => (
-                "furrier_hip_f32_v2",
+                "furrier_hip_f32_v5",
                 source_f32(),
                 HipCompileOptions::fast_math(),
                 true,
             ),
             GpuPrecision::DoubleSingle => (
-                "furrier_hip_ds_v2",
+                "furrier_hip_ds_v3",
                 source_ds(),
                 HipCompileOptions::strict_ieee(),
                 false,
             ),
             GpuPrecision::Fp64 => (
-                "furrier_hip_f64_v2",
+                "furrier_hip_f64_v3",
                 source_f64(),
                 HipCompileOptions::fast_math(),
                 false,
@@ -497,18 +581,35 @@ impl PrecisionKernels {
             "fft_w32_512",
             "fft_w32_1024",
             "fft_w32_2048",
+            "rfft_even_w32_32",
+            "rfft_even_w32_64",
+            "rfft_even_w32_128",
+            "rfft_even_w32_256",
             "rfft_even_w32_512",
             "rfft_even_w32_1024",
             "rfft_even_w32_2048",
+            "irfft_even_w32_32",
+            "irfft_even_w32_64",
+            "irfft_even_w32_128",
+            "irfft_even_w32_256",
             "irfft_even_w32_512",
             "irfft_even_w32_1024",
             "irfft_even_w32_2048",
             "fft_fs_p1_64",
             "fft_fs_p1_128",
             "fft_fs_p1_256",
+            "fft_fs_p1_512",
+            "fft_fs_p2_32",
             "fft_fs_p2_64",
             "fft_fs_p2_128",
             "fft_fs_p2_256",
+            "fft_fs_p2_512",
+            "fft_3step_p1_64",
+            "fft_3step_p1_128",
+            "fft_3step_p1_256",
+            "fft_3step_p2_64",
+            "fft_3step_p2_128",
+            "fft_2d_lds_32x32",
             "fft_lds_mixed",
             "stockham_r2",
             "stockham_r3",
@@ -520,6 +621,7 @@ impl PrecisionKernels {
             "scale_copy",
             "four_step_twiddle",
             "transpose_2d",
+            "transpose_real_2d",
             "bluestein_prep",
             "bluestein_mul",
             "bluestein_finish",
@@ -552,11 +654,25 @@ impl PrecisionKernels {
             "nufft_interp_3d",
             "apft_inverse_batch",
             "apft_forward_batch",
+            "dct1_reflect",
+            "dct1_extract",
+            "dst1_reflect",
+            "dst1_extract",
+            "dct2_reorder",
+            "dct2_post",
+            "dct3_pre",
+            "dct3_unreorder",
+            "dct4_even_pre",
+            "dct4_even_post",
+            "dct4_odd_pre",
+            "dct4_odd_post",
         ];
         if has_4096 {
             names.push("fft_w32_4096");
+            names.push("fft_w32_8192");
             names.push("rfft_even_w32_4096");
             names.push("irfft_even_w32_4096");
+            names.push("fft_2d_lds_64x64");
         }
 
         let mut iter = ctx
@@ -570,18 +686,35 @@ impl PrecisionKernels {
         let fft_w32_512 = iter.next().expect("fft_w32_512");
         let fft_w32_1024 = iter.next().expect("fft_w32_1024");
         let fft_w32_2048 = iter.next().expect("fft_w32_2048");
+        let rfft_even_w32_32 = iter.next().expect("rfft_even_w32_32");
+        let rfft_even_w32_64 = iter.next().expect("rfft_even_w32_64");
+        let rfft_even_w32_128 = iter.next().expect("rfft_even_w32_128");
+        let rfft_even_w32_256 = iter.next().expect("rfft_even_w32_256");
         let rfft_even_w32_512 = iter.next().expect("rfft_even_w32_512");
         let rfft_even_w32_1024 = iter.next().expect("rfft_even_w32_1024");
         let rfft_even_w32_2048 = iter.next().expect("rfft_even_w32_2048");
+        let irfft_even_w32_32 = iter.next().expect("irfft_even_w32_32");
+        let irfft_even_w32_64 = iter.next().expect("irfft_even_w32_64");
+        let irfft_even_w32_128 = iter.next().expect("irfft_even_w32_128");
+        let irfft_even_w32_256 = iter.next().expect("irfft_even_w32_256");
         let irfft_even_w32_512 = iter.next().expect("irfft_even_w32_512");
         let irfft_even_w32_1024 = iter.next().expect("irfft_even_w32_1024");
         let irfft_even_w32_2048 = iter.next().expect("irfft_even_w32_2048");
         let fft_fs_p1_64 = iter.next().expect("fft_fs_p1_64");
         let fft_fs_p1_128 = iter.next().expect("fft_fs_p1_128");
         let fft_fs_p1_256 = iter.next().expect("fft_fs_p1_256");
+        let fft_fs_p1_512 = iter.next().expect("fft_fs_p1_512");
+        let fft_fs_p2_32 = iter.next().expect("fft_fs_p2_32");
         let fft_fs_p2_64 = iter.next().expect("fft_fs_p2_64");
         let fft_fs_p2_128 = iter.next().expect("fft_fs_p2_128");
         let fft_fs_p2_256 = iter.next().expect("fft_fs_p2_256");
+        let fft_fs_p2_512 = iter.next().expect("fft_fs_p2_512");
+        let fft_3step_p1_64 = iter.next().expect("fft_3step_p1_64");
+        let fft_3step_p1_128 = iter.next().expect("fft_3step_p1_128");
+        let fft_3step_p1_256 = iter.next().expect("fft_3step_p1_256");
+        let fft_3step_p2_64 = iter.next().expect("fft_3step_p2_64");
+        let fft_3step_p2_128 = iter.next().expect("fft_3step_p2_128");
+        let fft_2d_lds_32x32 = iter.next().expect("fft_2d_lds_32x32");
         let fft_lds_mixed = iter.next().expect("fft_lds_mixed");
         let stockham_r2 = iter.next().expect("stockham_r2");
         let stockham_r3 = iter.next().expect("stockham_r3");
@@ -593,6 +726,7 @@ impl PrecisionKernels {
         let scale_copy = iter.next().expect("scale_copy");
         let four_step_twiddle = iter.next().expect("four_step_twiddle");
         let transpose_2d = iter.next().expect("transpose_2d");
+        let transpose_real_2d = iter.next().expect("transpose_real_2d");
         let bluestein_prep = iter.next().expect("bluestein_prep");
         let bluestein_mul = iter.next().expect("bluestein_mul");
         let bluestein_finish = iter.next().expect("bluestein_finish");
@@ -625,15 +759,30 @@ impl PrecisionKernels {
         let nufft_interp_3d = iter.next().expect("nufft_interp_3d");
         let apft_inverse_batch = iter.next().expect("apft_inverse_batch");
         let apft_forward_batch = iter.next().expect("apft_forward_batch");
-        let (fft_w32_4096, rfft_even_w32_4096, irfft_even_w32_4096) = if has_4096 {
-            (
-                Some(iter.next().expect("fft_w32_4096")),
-                Some(iter.next().expect("rfft_even_w32_4096")),
-                Some(iter.next().expect("irfft_even_w32_4096")),
-            )
-        } else {
-            (None, None, None)
-        };
+        let dct1_reflect = iter.next().expect("dct1_reflect");
+        let dct1_extract = iter.next().expect("dct1_extract");
+        let dst1_reflect = iter.next().expect("dst1_reflect");
+        let dst1_extract = iter.next().expect("dst1_extract");
+        let dct2_reorder = iter.next().expect("dct2_reorder");
+        let dct2_post = iter.next().expect("dct2_post");
+        let dct3_pre = iter.next().expect("dct3_pre");
+        let dct3_unreorder = iter.next().expect("dct3_unreorder");
+        let dct4_even_pre = iter.next().expect("dct4_even_pre");
+        let dct4_even_post = iter.next().expect("dct4_even_post");
+        let dct4_odd_pre = iter.next().expect("dct4_odd_pre");
+        let dct4_odd_post = iter.next().expect("dct4_odd_post");
+        let (fft_w32_4096, fft_w32_8192, rfft_even_w32_4096, irfft_even_w32_4096, fft_2d_lds_64x64) =
+            if has_4096 {
+                (
+                    Some(iter.next().expect("fft_w32_4096")),
+                    Some(iter.next().expect("fft_w32_8192")),
+                    Some(iter.next().expect("rfft_even_w32_4096")),
+                    Some(iter.next().expect("irfft_even_w32_4096")),
+                    Some(iter.next().expect("fft_2d_lds_64x64")),
+                )
+            } else {
+                (None, None, None, None, None)
+            };
 
         Ok(Self {
             fft_w32_32,
@@ -644,10 +793,19 @@ impl PrecisionKernels {
             fft_w32_1024,
             fft_w32_2048,
             fft_w32_4096,
+            fft_w32_8192,
+            rfft_even_w32_32,
+            rfft_even_w32_64,
+            rfft_even_w32_128,
+            rfft_even_w32_256,
             rfft_even_w32_512,
             rfft_even_w32_1024,
             rfft_even_w32_2048,
             rfft_even_w32_4096,
+            irfft_even_w32_32,
+            irfft_even_w32_64,
+            irfft_even_w32_128,
+            irfft_even_w32_256,
             irfft_even_w32_512,
             irfft_even_w32_1024,
             irfft_even_w32_2048,
@@ -655,9 +813,19 @@ impl PrecisionKernels {
             fft_fs_p1_64,
             fft_fs_p1_128,
             fft_fs_p1_256,
+            fft_fs_p1_512,
+            fft_fs_p2_32,
             fft_fs_p2_64,
             fft_fs_p2_128,
             fft_fs_p2_256,
+            fft_fs_p2_512,
+            fft_3step_p1_64,
+            fft_3step_p1_128,
+            fft_3step_p1_256,
+            fft_3step_p2_64,
+            fft_3step_p2_128,
+            fft_2d_lds_32x32,
+            fft_2d_lds_64x64,
             fft_lds_mixed,
             stockham_r2,
             stockham_r3,
@@ -669,6 +837,7 @@ impl PrecisionKernels {
             scale_copy,
             four_step_twiddle,
             transpose_2d,
+            transpose_real_2d,
             bluestein_prep,
             bluestein_mul,
             bluestein_finish,
@@ -701,6 +870,18 @@ impl PrecisionKernels {
             nufft_interp_3d,
             apft_inverse_batch,
             apft_forward_batch,
+            dct1_reflect,
+            dct1_extract,
+            dst1_reflect,
+            dst1_extract,
+            dct2_reorder,
+            dct2_post,
+            dct3_pre,
+            dct3_unreorder,
+            dct4_even_pre,
+            dct4_even_post,
+            dct4_odd_pre,
+            dct4_odd_post,
         })
     }
 }
@@ -730,7 +911,7 @@ impl Fp16Kernels {
         ];
         let mut iter = ctx
             .compile_module_kernels(
-                "furrier_hip_f16_v1",
+                "furrier_hip_f16_v2",
                 &src,
                 &names,
                 &HipCompileOptions::fast_math(),
@@ -795,20 +976,21 @@ pub(crate) unsafe fn launch_1d<P: HipPod>(
     let total_u32 = u32::try_from(total_threads).map_err(|_| HipError::InvalidArgument {
         message: "HIP 1D dispatch thread count exceeds u32".into(),
     })?;
-    let mut args = HipKernelArgs::with_capacity(buffers.len() + 1);
-    for &(buf, off) in buffers {
-        if off == 0 {
-            args.push_buffer(buf);
-        } else {
-            args.push_buffer_offset(buf, off)?;
-        }
-    }
-    args.push_pod(param);
     let block_x = pipeline.recommended_1d_block_size(total_threads);
     let grid = Dim3::grid_1d_for(total_u32, block_x);
     let block = Dim3::new_1d(block_x);
-    // SAFETY: Caller guarantees buffer bounds and lifetimes until stream synchronization.
-    unsafe { flight.launch(pipeline, grid, block, 0, &args) }
+    crate::graph::with_scratch_kernel_args(|args| {
+        for &(buf, off) in buffers {
+            if off == 0 {
+                args.push_buffer(buf);
+            } else {
+                args.push_buffer_offset(buf, off)?;
+            }
+        }
+        args.push_pod(param);
+        // SAFETY: Caller guarantees buffer bounds and lifetimes until stream synchronization.
+        unsafe { flight.launch(pipeline, grid, block, 0, args) }
+    })
 }
 
 /// Launch an explicit `(grid, block, shared_mem_bytes)` kernel with `(bufs, param)` arguments.
@@ -828,15 +1010,16 @@ pub(crate) unsafe fn launch_explicit<P: HipPod>(
     let smem_u32 = u32::try_from(shared_mem_bytes).map_err(|_| HipError::InvalidArgument {
         message: "HIP dynamic shared memory exceeds u32".into(),
     })?;
-    let mut args = HipKernelArgs::with_capacity(buffers.len() + 1);
-    for &(buf, off) in buffers {
-        if off == 0 {
-            args.push_buffer(buf);
-        } else {
-            args.push_buffer_offset(buf, off)?;
+    crate::graph::with_scratch_kernel_args(|args| {
+        for &(buf, off) in buffers {
+            if off == 0 {
+                args.push_buffer(buf);
+            } else {
+                args.push_buffer_offset(buf, off)?;
+            }
         }
-    }
-    args.push_pod(param);
-    // SAFETY: Caller guarantees buffer bounds and lifetimes until stream synchronization.
-    unsafe { flight.launch(pipeline, grid, block, smem_u32, &args) }
+        args.push_pod(param);
+        // SAFETY: Caller guarantees buffer bounds and lifetimes until stream synchronization.
+        unsafe { flight.launch(pipeline, grid, block, smem_u32, args) }
+    })
 }

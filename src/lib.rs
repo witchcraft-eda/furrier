@@ -239,11 +239,13 @@ pub mod prelude {
 
     #[cfg(feature = "hip")]
     pub use crate::hip::{
-        HipApftPlan, HipCapturedPlan, HipContext, HipConvolver, HipFftError, HipFftPlan,
-        HipFftPlan2D, HipFftPlan3D, HipFftPlanF16, HipFftPrecision, HipNufftPlan1D, HipNufftPlan2D,
-        HipNufftPlan3D, HipRfftPlan, HipRfftPlan2D, HipRfftPlan3D, HipScalar, HipStftPlan,
-        HipTorusPlan, HipTorusPlanNd, HipWelchPlan, HipWorkspace, complex32_to_f16_bits,
-        f16_bits_to_complex32,
+        HipApftPlan, HipCapturedPlan, HipContext, HipConvolver, HipDctPlan, HipDctPlan2D,
+        HipDstPlan, HipDstPlan2D, HipFftError, HipFftGraph, HipFftPlan, HipFftPlan2D, HipFftPlan3D,
+        HipFftPlanF16, HipFftPrecision, HipGraphBuffer, HipGraphScratch, HipNufftPlan1D,
+        HipNufftPlan2D, HipNufftPlan3D, HipRfftPlan, HipRfftPlan2D, HipRfftPlan3D, HipScalar,
+        HipStftPlan, HipTorusPlan, HipTorusPlanNd, HipTransientAllocation, HipTransientBuffer,
+        HipTransientMemoryPlan, HipWelchPlan, HipWorkspace, PreparedHipGraph,
+        complex32_to_f16_bits, f16_bits_to_complex32,
     };
 
     #[cfg(all(feature = "hip", not(feature = "metal")))]

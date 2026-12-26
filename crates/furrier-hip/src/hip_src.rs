@@ -17,10 +17,10 @@ use std::fmt::Write;
 use broomstick_core::Float;
 use cauldrun_hip::{DS_FLOAT2_HIP_HEADER, f64_to_ds};
 
-fn gen_tw256_table_f32() -> String {
-    let mut s = String::from("__device__ __constant__ float2 TW256_TBL[128] = {\n");
-    for k in 0..128usize {
-        let angle_pi = (2.0 * (k as f64)) / 256.0;
+fn gen_tw512_table_f32() -> String {
+    let mut s = String::from("__device__ __constant__ float2 TW512_TBL[256] = {\n");
+    for k in 0..256usize {
+        let angle_pi = (2.0 * (k as f64)) / 512.0;
         let (sin_v, cos_v) = angle_pi.sin_cos_pi();
         let _ = writeln!(
             s,
@@ -33,10 +33,10 @@ fn gen_tw256_table_f32() -> String {
     s
 }
 
-fn gen_tw256_table_ds() -> String {
-    let mut s = String::from("__device__ __constant__ float4 TW256_TBL[128] = {\n");
-    for k in 0..128usize {
-        let angle_pi = (2.0 * (k as f64)) / 256.0;
+fn gen_tw512_table_ds() -> String {
+    let mut s = String::from("__device__ __constant__ float4 TW512_TBL[256] = {\n");
+    for k in 0..256usize {
+        let angle_pi = (2.0 * (k as f64)) / 512.0;
         let (sin_v, cos_v) = angle_pi.sin_cos_pi();
         let [cr_hi, cr_lo] = f64_to_ds(cos_v);
         let [ci_hi, ci_lo] = f64_to_ds(-sin_v);
@@ -49,10 +49,10 @@ fn gen_tw256_table_ds() -> String {
     s
 }
 
-fn gen_tw256_table_f64() -> String {
-    let mut s = String::from("__device__ __constant__ double2 TW256_TBL[128] = {\n");
-    for k in 0..128usize {
-        let angle_pi = (2.0 * (k as f64)) / 256.0;
+fn gen_tw512_table_f64() -> String {
+    let mut s = String::from("__device__ __constant__ double2 TW512_TBL[256] = {\n");
+    for k in 0..256usize {
+        let angle_pi = (2.0 * (k as f64)) / 512.0;
         let (sin_v, cos_v) = angle_pi.sin_cos_pi();
         let _ = writeln!(s, "    {{{cos_v:.17e}, {:.17e}}},", -sin_v);
     }
@@ -284,6 +284,47 @@ struct ZeroU32Params {
     unsigned int _pad;
 };
 
+struct ThreeStepP1Params {
+    unsigned int n1;
+    unsigned int n2;
+    unsigned int n3;
+    unsigned int batch;
+    unsigned int inverse;
+    unsigned int p_cap;
+};
+
+struct ThreeStepP2Params {
+    unsigned int n1;
+    unsigned int n2;
+    unsigned int n3;
+    unsigned int batch;
+    unsigned int inverse;
+    unsigned int p_cap;
+};
+
+struct Fft2dLdsParams {
+    unsigned int batch;
+    unsigned int inverse;
+    unsigned int p_cap;
+    unsigned int need_scale;
+    float scale_hi;
+    float scale_lo;
+    double scale_f64;
+};
+
+struct DctParams {
+    unsigned int n;
+    unsigned int spec_len;
+    unsigned int batch;
+    unsigned int flags;
+    float scale0_hi;
+    float scale0_lo;
+    float scale_hi;
+    float scale_lo;
+    double scale0_f64;
+    double scale_f64;
+};
+
 // 32-bank conflict-free LDS indexing for RDNA 4 (32 banks x 4B):
 // Strictly injective and 0-conflict for every power-of-2 stride 1..1024.
 __device__ __forceinline__ unsigned int pad32(unsigned int i) {
@@ -496,11 +537,15 @@ __device__ __forceinline__ void lds_store(unsigned char* smem, unsigned int p_ca
 "#;
 
 const KERNELS_BODY_HIP: &str = r#"
-// ---- Constant W_256 lookup (covers W_16, W_32, W_64, W_128, W_256 in registers) ----
-__device__ __forceinline__ Cplx tw256(unsigned int k, bool inv) {
-    Cplx z = TW256_TBL[k & 127u];
-    if ((k & 128u) != 0u) { z = c_neg(z); }
+// ---- Constant W_512 lookup (covers W_16, W_32, W_64, W_128, W_256, W_512 in registers) ----
+__device__ __forceinline__ Cplx tw512(unsigned int k, bool inv) {
+    Cplx z = TW512_TBL[k & 255u];
+    if ((k & 256u) != 0u) { z = c_neg(z); }
     return inv ? c_conj(z) : z;
+}
+
+__device__ __forceinline__ Cplx tw256(unsigned int k, bool inv) {
+    return tw512(k << 1, inv);
 }
 
 // ---- Mixed-radix register-blocked butterfly helpers (radices 2, 3, 4, 5, 7, 8) ----
@@ -644,7 +689,620 @@ __device__ __forceinline__ void bfly8(
     out[7] = c_sub(e[3], u3);
 }
 
-// ---- RDNA 4 wave32 intra-wavefront radix-4x4 / radix-4x8 shuffle butterflies ----
+#ifdef FURRIER_IS_F32
+__device__ __forceinline__ void bfly16(Cplx* v, bool inv) {
+    Cplx t0[4], t1[4], t2[4], t3[4];
+    bfly4(v[0], v[4], v[8],  v[12], inv, t0);
+    bfly4(v[1], v[5], v[9],  v[13], inv, t1);
+    bfly4(v[2], v[6], v[10], v[14], inv, t2);
+    bfly4(v[3], v[7], v[11], v[15], inv, t3);
+
+    const float c8 = 0.9238795325112867f;
+    const float s8 = inv ? 0.3826834323650898f : -0.3826834323650898f;
+    const float c3 = 0.3826834323650898f;
+    const float s3 = inv ? 0.9238795325112867f : -0.9238795325112867f;
+    const float sq = 0.7071067811865475f;
+    const float sq_i = inv ? sq : -sq;
+
+    const Cplx w1 = make_float2(c8, s8);
+    const Cplx w2 = make_float2(sq, sq_i);
+    const Cplx w3 = make_float2(c3, s3);
+    const Cplx w6 = make_float2(-sq, sq_i);
+    const Cplx w9 = make_float2(-c8, -s8);
+
+    t1[1] = c_mul(t1[1], w1);
+    t2[1] = c_mul(t2[1], w2);
+    t3[1] = c_mul(t3[1], w3);
+
+    t1[2] = c_mul(t1[2], w2);
+    t2[2] = inv ? c_mul_i(t2[2]) : c_mul_neg_i(t2[2]);
+    t3[2] = c_mul(t3[2], w6);
+
+    t1[3] = c_mul(t1[3], w3);
+    t2[3] = c_mul(t2[3], w6);
+    t3[3] = c_mul(t3[3], w9);
+
+    Cplx r[4];
+    bfly4(t0[0], t1[0], t2[0], t3[0], inv, r);
+    v[0] = r[0]; v[4] = r[1]; v[8]  = r[2]; v[12] = r[3];
+    bfly4(t0[1], t1[1], t2[1], t3[1], inv, r);
+    v[1] = r[0]; v[5] = r[1]; v[9]  = r[2]; v[13] = r[3];
+    bfly4(t0[2], t1[2], t2[2], t3[2], inv, r);
+    v[2] = r[0]; v[6] = r[1]; v[10] = r[2]; v[14] = r[3];
+    bfly4(t0[3], t1[3], t2[3], t3[3], inv, r);
+    v[3] = r[0]; v[7] = r[1]; v[11] = r[2]; v[15] = r[3];
+}
+#endif
+
+// ---- Zero-shuffle register-blocked Stockham LDS FFT cores (ZERO ds_bpermute, 0 VGPR spills!) ----
+// Each template transforms `N` elements sitting in `smem_raw[w_off .. w_off + N - 1]` in-place,
+// using `N / R` cooperating threads (`lt in 0..N/R-1`). All `__syncthreads()` are unconditional!
+
+// N = 32: 4 x 8 (8 threads/FFT, R = 4 regs)
+__device__ __forceinline__ void stockham_lds_32(
+    unsigned char* smem_raw, unsigned int p_cap, unsigned int w_off, unsigned int lt, bool inv)
+{
+    Cplx v[4];
+    #pragma unroll
+    for (unsigned int e = 0u; e < 4u; ++e) { v[e] = lds_load(smem_raw, p_cap, w_off + e * 8u + lt); }
+    Cplx o[4];
+    bfly4(v[0], v[1], v[2], v[3], inv, o);
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 4u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 8u + lt, o[e]); }
+    __syncthreads();
+    // Stage 1: r = 8, m = 4, q = 1 (4 butterflies, threads lt < 4 execute!)
+    Cplx u[8];
+    if (lt < 4u) {
+        u[0] = lds_load(smem_raw, p_cap, w_off + lt * 8u);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            u[e] = c_mul(lds_load(smem_raw, p_cap, w_off + lt * 8u + e), tw512((e * lt) << 4, inv));
+        }
+        bfly8(u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], inv, u);
+    }
+    __syncthreads();
+    if (lt < 4u) {
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 4u + lt, u[e]); }
+    }
+    __syncthreads();
+}
+
+// N = 64: 8 x 8 (8 threads/FFT, R = 8 regs)
+__device__ __forceinline__ void stockham_lds_64(
+    unsigned char* smem_raw, unsigned int p_cap, unsigned int w_off, unsigned int lt, bool inv)
+{
+    Cplx v[8];
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { v[e] = lds_load(smem_raw, p_cap, w_off + e * 8u + lt); }
+    bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 8u + lt, v[e]); }
+    __syncthreads();
+    v[0] = lds_load(smem_raw, p_cap, w_off + lt * 8u);
+    #pragma unroll
+    for (unsigned int e = 1u; e < 8u; ++e) {
+        v[e] = c_mul(lds_load(smem_raw, p_cap, w_off + lt * 8u + e), tw512((e * lt) << 3, inv));
+    }
+    bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 8u + lt, v[e]); }
+    __syncthreads();
+}
+
+// N = 128: FP32 uses 16 x 8 (8 thr/FFT, R=16); DS/FP64 uses 8 x 4 x 4 (16 thr/FFT, R=8, 0 spills!)
+__device__ __forceinline__ void stockham_lds_128(
+    unsigned char* smem_raw, unsigned int p_cap, unsigned int w_off, unsigned int lt, bool inv)
+{
+#ifdef FURRIER_IS_F32
+    Cplx v[16];
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { v[e] = lds_load(smem_raw, p_cap, w_off + e * 8u + lt); }
+    bfly16(v, inv);
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 8u + lt, v[e]); }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int j = u * 8u + lt;
+        Cplx* vp = &v[u * 8u];
+        vp[0] = lds_load(smem_raw, p_cap, w_off + j * 8u);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            vp[e] = c_mul(lds_load(smem_raw, p_cap, w_off + j * 8u + e), tw512((e * j) << 2, inv));
+        }
+        bfly8(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5], vp[6], vp[7], inv, vp);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int j = u * 8u + lt;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) {
+            lds_store(smem_raw, p_cap, w_off + e * 16u + j, v[u * 8u + e]);
+        }
+    }
+    __syncthreads();
+#else
+    // 16 threads/FFT: 8 x 4 x 4
+    Cplx v[8];
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { v[e] = lds_load(smem_raw, p_cap, w_off + e * 16u + lt); }
+    bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 16u + lt, v[e]); }
+    __syncthreads();
+    // Stage 1: r = 4, m = 8, q = 4 (32 butterflies -> 2 per thread)
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int idx = u * 16u + lt;
+        unsigned int j = idx >> 2;
+        unsigned int lane = idx & 3u;
+        unsigned int sb = w_off + j * 16u + lane;
+        Cplx* vp = &v[u * 4u];
+        vp[0] = lds_load(smem_raw, p_cap, sb);
+        vp[1] = c_mul(lds_load(smem_raw, p_cap, sb + 4u),  tw512((1u * j) << 4, inv));
+        vp[2] = c_mul(lds_load(smem_raw, p_cap, sb + 8u),  tw512((2u * j) << 4, inv));
+        vp[3] = c_mul(lds_load(smem_raw, p_cap, sb + 12u), tw512((3u * j) << 4, inv));
+        bfly4(vp[0], vp[1], vp[2], vp[3], inv, vp);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int idx = u * 16u + lt;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 4u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 32u + idx, v[u * 4u + e]); }
+    }
+    __syncthreads();
+    // Stage 2: r = 4, m = 32, q = 1 (32 butterflies -> 2 per thread)
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int j = u * 16u + lt;
+        unsigned int sb = w_off + j * 4u;
+        Cplx* vp = &v[u * 4u];
+        vp[0] = lds_load(smem_raw, p_cap, sb);
+        vp[1] = c_mul(lds_load(smem_raw, p_cap, sb + 1u), tw512((1u * j) << 2, inv));
+        vp[2] = c_mul(lds_load(smem_raw, p_cap, sb + 2u), tw512((2u * j) << 2, inv));
+        vp[3] = c_mul(lds_load(smem_raw, p_cap, sb + 3u), tw512((3u * j) << 2, inv));
+        bfly4(vp[0], vp[1], vp[2], vp[3], inv, vp);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int j = u * 16u + lt;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 4u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 32u + j, v[u * 4u + e]); }
+    }
+    __syncthreads();
+#endif
+}
+
+// N = 256: FP32 uses 16 x 16 (16 thr/FFT, R=16); DS/FP64 uses 8 x 8 x 4 (32 thr/FFT, R=8, 0 spills!)
+__device__ __forceinline__ void stockham_lds_256(
+    unsigned char* smem_raw, unsigned int p_cap, unsigned int w_off, unsigned int lt, bool inv)
+{
+#ifdef FURRIER_IS_F32
+    Cplx v[16];
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { v[e] = lds_load(smem_raw, p_cap, w_off + e * 16u + lt); }
+    bfly16(v, inv);
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 16u + lt, v[e]); }
+    __syncthreads();
+    v[0] = lds_load(smem_raw, p_cap, w_off + lt * 16u);
+    #pragma unroll
+    for (unsigned int e = 1u; e < 16u; ++e) {
+        v[e] = c_mul(lds_load(smem_raw, p_cap, w_off + lt * 16u + e), tw512((e * lt) << 1, inv));
+    }
+    bfly16(v, inv);
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 16u + lt, v[e]); }
+    __syncthreads();
+#else
+    // 32 threads/FFT: 8 x 8 x 4
+    Cplx v[8];
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { v[e] = lds_load(smem_raw, p_cap, w_off + e * 32u + lt); }
+    bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 32u + lt, v[e]); }
+    __syncthreads();
+    // Stage 1: r = 8, m = 8, q = 4 (32 butterflies -> 1 per thread)
+    {
+        unsigned int j = lt >> 2;
+        unsigned int lane = lt & 3u;
+        unsigned int sb = w_off + j * 32u + lane;
+        v[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            v[e] = c_mul(lds_load(smem_raw, p_cap, sb + e * 4u), tw512((e * j) << 3, inv));
+        }
+        bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 32u + lt, v[e]); }
+    __syncthreads();
+    // Stage 2: r = 4, m = 64, q = 1 (64 butterflies -> 2 per thread)
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int j = u * 32u + lt;
+        unsigned int sb = w_off + j * 4u;
+        Cplx* vp = &v[u * 4u];
+        vp[0] = lds_load(smem_raw, p_cap, sb);
+        vp[1] = c_mul(lds_load(smem_raw, p_cap, sb + 1u), tw512((1u * j) << 1, inv));
+        vp[2] = c_mul(lds_load(smem_raw, p_cap, sb + 2u), tw512((2u * j) << 1, inv));
+        vp[3] = c_mul(lds_load(smem_raw, p_cap, sb + 3u), tw512((3u * j) << 1, inv));
+        bfly4(vp[0], vp[1], vp[2], vp[3], inv, vp);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int j = u * 32u + lt;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 4u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 64u + j, v[u * 4u + e]); }
+    }
+    __syncthreads();
+#endif
+}
+
+// N = 512: 8 x 8 x 8 (64 threads/FFT, R = 8 regs, ZERO global twiddles via TW512_TBL!)
+__device__ __forceinline__ void stockham_lds_512(
+    unsigned char* smem_raw, unsigned int p_cap, unsigned int w_off, unsigned int lt, bool inv)
+{
+    Cplx v[8];
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { v[e] = lds_load(smem_raw, p_cap, w_off + e * 64u + lt); }
+    bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 64u + lt, v[e]); }
+    __syncthreads();
+    // Stage 1: r = 8, m = 8, q = 8
+    {
+        unsigned int j = lt >> 3;
+        unsigned int lane = lt & 7u;
+        unsigned int sb = w_off + j * 64u + lane;
+        v[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            v[e] = c_mul(lds_load(smem_raw, p_cap, sb + e * 8u), tw512((e * j) << 3, inv));
+        }
+        bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 64u + lt, v[e]); }
+    __syncthreads();
+    // Stage 2: r = 8, m = 64, q = 1
+    {
+        unsigned int sb = w_off + lt * 8u;
+        v[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            v[e] = c_mul(lds_load(smem_raw, p_cap, sb + e), tw512(e * lt, inv));
+        }
+        bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 64u + lt, v[e]); }
+    __syncthreads();
+}
+
+// N = 1024: FP32 uses 16 x 8 x 8 (64 thr/FFT, tw = 7*128); DS/FP64 uses 8 x 8 x 4 x 4 (128 thr/FFT, tw = 3*256)
+__device__ __forceinline__ void stockham_lds_1024(
+    unsigned char* smem_raw, unsigned int p_cap, unsigned int w_off, unsigned int lt,
+    const Cplx* tw_final, bool inv)
+{
+#ifdef FURRIER_IS_F32
+    Cplx v[16];
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { v[e] = lds_load(smem_raw, p_cap, w_off + e * 64u + lt); }
+    bfly16(v, inv);
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 64u + lt, v[e]); }
+    __syncthreads();
+    // Stage 1: r = 8, m = 16, q = 8 (128 butterflies -> 2 per thread)
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int idx = u * 64u + lt;
+        unsigned int j = idx >> 3;
+        unsigned int lane = idx & 7u;
+        unsigned int sb = w_off + j * 64u + lane;
+        Cplx* vp = &v[u * 8u];
+        vp[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            vp[e] = c_mul(lds_load(smem_raw, p_cap, sb + e * 8u), tw512((e * j) << 2, inv));
+        }
+        bfly8(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5], vp[6], vp[7], inv, vp);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int idx = u * 64u + lt;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 128u + idx, v[u * 8u + e]); }
+    }
+    __syncthreads();
+    // Stage 2: r = 8, m = 128, q = 1 (128 butterflies -> 2 per thread)
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int j = u * 64u + lt;
+        unsigned int sb = w_off + j * 8u;
+        Cplx* vp = &v[u * 8u];
+        vp[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            Cplx w = tw_final[(e - 1u) * 128u + j];
+            if (inv) { w = c_conj(w); }
+            vp[e] = c_mul(lds_load(smem_raw, p_cap, sb + e), w);
+        }
+        bfly8(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5], vp[6], vp[7], inv, vp);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int j = u * 64u + lt;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 128u + j, v[u * 8u + e]); }
+    }
+    __syncthreads();
+#else
+    // 128 threads/FFT: 8 x 8 x 4 x 4
+    Cplx v[8];
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { v[e] = lds_load(smem_raw, p_cap, w_off + e * 128u + lt); }
+    bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 128u + lt, v[e]); }
+    __syncthreads();
+    // Stage 1: r = 8, m = 8, q = 16
+    {
+        unsigned int j = lt >> 4;
+        unsigned int lane = lt & 15u;
+        unsigned int sb = w_off + j * 128u + lane;
+        v[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            v[e] = c_mul(lds_load(smem_raw, p_cap, sb + e * 16u), tw512((e * j) << 3, inv));
+        }
+        bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 128u + lt, v[e]); }
+    __syncthreads();
+    // Stage 2: r = 4, m = 64, q = 4 (256 butterflies -> 2 per thread)
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int idx = u * 128u + lt;
+        unsigned int j = idx >> 2;
+        unsigned int lane = idx & 3u;
+        unsigned int sb = w_off + j * 16u + lane;
+        Cplx* vp = &v[u * 4u];
+        vp[0] = lds_load(smem_raw, p_cap, sb);
+        vp[1] = c_mul(lds_load(smem_raw, p_cap, sb + 4u),  tw512((1u * j) << 1, inv));
+        vp[2] = c_mul(lds_load(smem_raw, p_cap, sb + 8u),  tw512((2u * j) << 1, inv));
+        vp[3] = c_mul(lds_load(smem_raw, p_cap, sb + 12u), tw512((3u * j) << 1, inv));
+        bfly4(vp[0], vp[1], vp[2], vp[3], inv, vp);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int idx = u * 128u + lt;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 4u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 256u + idx, v[u * 4u + e]); }
+    }
+    __syncthreads();
+    // Stage 3: r = 4, m = 256, q = 1 (256 butterflies -> 2 per thread)
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int j = u * 128u + lt;
+        unsigned int sb = w_off + j * 4u;
+        Cplx* vp = &v[u * 4u];
+        vp[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 4u; ++e) {
+            Cplx w = tw_final[(e - 1u) * 256u + j];
+            if (inv) { w = c_conj(w); }
+            vp[e] = c_mul(lds_load(smem_raw, p_cap, sb + e), w);
+        }
+        bfly4(vp[0], vp[1], vp[2], vp[3], inv, vp);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int j = u * 128u + lt;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 4u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 256u + j, v[u * 4u + e]); }
+    }
+    __syncthreads();
+#endif
+}
+
+// N = 2048: FP32 uses 16 x 16 x 8 (128 thr/FFT, tw = 7*256); DS/FP64 uses 8 x 8 x 8 x 4 (256 thr/FFT, tw = 3*512)
+__device__ __forceinline__ void stockham_lds_2048(
+    unsigned char* smem_raw, unsigned int p_cap, unsigned int w_off, unsigned int lt,
+    const Cplx* tw_final, bool inv)
+{
+#ifdef FURRIER_IS_F32
+    Cplx v[16];
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { v[e] = lds_load(smem_raw, p_cap, w_off + e * 128u + lt); }
+    bfly16(v, inv);
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 128u + lt, v[e]); }
+    __syncthreads();
+    // Stage 1: r = 16, m = 16, q = 8 (128 butterflies -> 1 per thread)
+    {
+        unsigned int j = lt >> 3;
+        unsigned int lane = lt & 7u;
+        unsigned int sb = w_off + j * 128u + lane;
+        v[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 16u; ++e) {
+            v[e] = c_mul(lds_load(smem_raw, p_cap, sb + e * 8u), tw512((e * j) << 1, inv));
+        }
+        bfly16(v, inv);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 128u + lt, v[e]); }
+    __syncthreads();
+    // Stage 2: r = 8, m = 256, q = 1 (256 butterflies -> 2 per thread)
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int j = u * 128u + lt;
+        unsigned int sb = w_off + j * 8u;
+        Cplx* vp = &v[u * 8u];
+        vp[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            Cplx w = tw_final[(e - 1u) * 256u + j];
+            if (inv) { w = c_conj(w); }
+            vp[e] = c_mul(lds_load(smem_raw, p_cap, sb + e), w);
+        }
+        bfly8(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5], vp[6], vp[7], inv, vp);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int j = u * 128u + lt;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 256u + j, v[u * 8u + e]); }
+    }
+    __syncthreads();
+#else
+    // 256 threads/FFT: 8 x 8 x 8 x 4 (Stage 2 uses TW512_TBL! Only Stage 3 uses tw_final[3*512]!)
+    Cplx v[8];
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { v[e] = lds_load(smem_raw, p_cap, w_off + e * 256u + lt); }
+    bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 256u + lt, v[e]); }
+    __syncthreads();
+    // Stage 1: r = 8, m = 8, q = 32
+    {
+        unsigned int j = lt >> 5;
+        unsigned int lane = lt & 31u;
+        unsigned int sb = w_off + j * 256u + lane;
+        v[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            v[e] = c_mul(lds_load(smem_raw, p_cap, sb + e * 32u), tw512((e * j) << 3, inv));
+        }
+        bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 256u + lt, v[e]); }
+    __syncthreads();
+    // Stage 2: r = 8, m = 64, q = 4 (rm = 512 -> TW512_TBL!)
+    {
+        unsigned int j = lt >> 2;
+        unsigned int lane = lt & 3u;
+        unsigned int sb = w_off + j * 32u + lane;
+        v[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            v[e] = c_mul(lds_load(smem_raw, p_cap, sb + e * 4u), tw512(e * j, inv));
+        }
+        bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 256u + lt, v[e]); }
+    __syncthreads();
+    // Stage 3: r = 4, m = 512, q = 1 (512 butterflies -> 2 per thread)
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int j = u * 256u + lt;
+        unsigned int sb = w_off + j * 4u;
+        Cplx* vp = &v[u * 4u];
+        vp[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 4u; ++e) {
+            Cplx w = tw_final[(e - 1u) * 512u + j];
+            if (inv) { w = c_conj(w); }
+            vp[e] = c_mul(lds_load(smem_raw, p_cap, sb + e), w);
+        }
+        bfly4(vp[0], vp[1], vp[2], vp[3], inv, vp);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int j = u * 256u + lt;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 4u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 512u + j, v[u * 4u + e]); }
+    }
+    __syncthreads();
+#endif
+}
+
+#ifdef FURRIER_IS_F32
+// N = 4096: FP32 16 x 16 x 16 (256 thr/FFT, tw_final = 15 * 256)
+__device__ __forceinline__ void stockham_lds_4096(
+    unsigned char* smem_raw, unsigned int p_cap, unsigned int w_off, unsigned int lt,
+    const Cplx* tw_final, bool inv)
+{
+    Cplx v[16];
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { v[e] = lds_load(smem_raw, p_cap, w_off + e * 256u + lt); }
+    bfly16(v, inv);
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 256u + lt, v[e]); }
+    __syncthreads();
+    // Stage 1: r = 16, m = 16, q = 16
+    {
+        unsigned int j = lt >> 4;
+        unsigned int lane = lt & 15u;
+        unsigned int sb = w_off + j * 256u + lane;
+        v[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 16u; ++e) {
+            v[e] = c_mul(lds_load(smem_raw, p_cap, sb + e * 16u), tw512((e * j) << 1, inv));
+        }
+        bfly16(v, inv);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 256u + lt, v[e]); }
+    __syncthreads();
+    // Stage 2: r = 16, m = 256, q = 1
+    {
+        unsigned int sb = w_off + lt * 16u;
+        v[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 16u; ++e) {
+            Cplx w = tw_final[(e - 1u) * 256u + lt];
+            if (inv) { w = c_conj(w); }
+            v[e] = c_mul(lds_load(smem_raw, p_cap, sb + e), w);
+        }
+        bfly16(v, inv);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 256u + lt, v[e]); }
+    __syncthreads();
+}
+#endif
+
+// ---- RDNA 4 wave32 intra-wavefront radix-4x8 butterfly (used for N = 32 zero-LDS kernel) ----
 // Unified single-add butterflies (zero add/sub SIMT divergence) + 1 c_mul total per 16/32-pt FFT!
 
 // Two independent in-order 16-point radix-4x4 FFTs inside one wave32 (lanes 0..15 and 16..31).
@@ -807,9 +1465,10 @@ __device__ __forceinline__ void wave32_fft_pow2<256u>(Cplx* v, bool inv) {
     bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
 }
 
-// ---- Pure wave32 multi-FFT-per-block kernel for N = 32, 64, 128, 256 ----
+// ---- Zero-shuffle Stockham 1D FFT kernels (N = 32..4096) with __launch_bounds__ ----
 
-extern "C" __global__ void fft_w32_32(Cplx* data, Wave32FftParams p) {
+extern "C" __global__ __launch_bounds__(256)
+void fft_w32_32(Cplx* data, Wave32FftParams p) {
     unsigned int wid = threadIdx.x >> 5;
     unsigned int lane = threadIdx.x & 31u;
     unsigned int waves_per_blk = blockDim.x >> 5;
@@ -821,180 +1480,726 @@ extern "C" __global__ void fft_w32_32(Cplx* data, Wave32FftParams p) {
     data[idx] = c_scale(x, s);
 }
 
-template<unsigned int N_LEN>
-__device__ __forceinline__ void fft_w32_small_impl(Cplx* data, Wave32FftParams p) {
+// N = 64: 8 x 8 (1 barrier, 0 shuffles, 0 global twiddles!)
+// FP32: 32 FFTs / 256-thr blk; DS/FP64: 16 FFTs / 128-thr blk
+#ifdef FURRIER_IS_F32
+extern "C" __global__ __launch_bounds__(256)
+#else
+extern "C" __global__ __launch_bounds__(128)
+#endif
+void fft_w32_64(Cplx* data, Wave32FftParams p) {
     extern __shared__ unsigned char smem_raw[];
-    constexpr unsigned int E = N_LEN / 32u;
     unsigned int tid = threadIdx.x;
-    unsigned int wid = tid >> 5;
-    unsigned int lane = tid & 31u;
-    unsigned int waves_per_blk = blockDim.x >> 5;
-    unsigned int bid = blockIdx.x * waves_per_blk + wid;
+    unsigned int fid = tid >> 3;
+    unsigned int lt = tid & 7u;
+    unsigned int ffts_per_blk = blockDim.x >> 3;
+    unsigned int bid = blockIdx.x * ffts_per_blk + fid;
     unsigned int p_cap = p.p_cap;
-    unsigned int w_off = wid * N_LEN;
+    unsigned int w_off = fid * 64u;
+    bool inv = (p.inverse != 0u);
 
+    Cplx v[8];
     if (bid < p.batch) {
-        unsigned int base = bid * N_LEN;
+        unsigned int base = bid * 64u;
         #pragma unroll
-        for (unsigned int e = 0u; e < E; ++e) {
-            unsigned int pos = e * 32u + lane;
-            lds_store(smem_raw, p_cap, w_off + pos, data[base + pos]);
-        }
+        for (unsigned int e = 0u; e < 8u; ++e) { v[e] = data[base + e * 8u + lt]; }
+        bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 8u + lt, v[e]); }
     }
     __syncthreads();
 
     if (bid < p.batch) {
-        Cplx v[E];
-        #pragma unroll
-        for (unsigned int e = 0u; e < E; ++e) {
-            v[e] = lds_load(smem_raw, p_cap, w_off + lane * E + e);
-        }
-        wave32_fft_pow2<N_LEN>(v, p.inverse != 0u);
+        unsigned int base = bid * 64u;
         RealT s = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
-        unsigned int base = bid * N_LEN;
+        v[0] = lds_load(smem_raw, p_cap, w_off + lt * 8u);
         #pragma unroll
-        for (unsigned int k_hi = 0u; k_hi < E; ++k_hi) {
-            data[base + k_hi * 32u + lane] = c_scale(v[k_hi], s);
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            v[e] = c_mul(lds_load(smem_raw, p_cap, w_off + lt * 8u + e), tw512((e * lt) << 3, inv));
         }
+        bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { data[base + e * 8u + lt] = c_scale(v[e], s); }
     }
 }
 
-extern "C" __global__ void fft_w32_64(Cplx* data, Wave32FftParams p) {
-    fft_w32_small_impl<64u>(data, p);
-}
-
-extern "C" __global__ void fft_w32_128(Cplx* data, Wave32FftParams p) {
-    fft_w32_small_impl<128u>(data, p);
-}
-
-extern "C" __global__ void fft_w32_256(Cplx* data, Wave32FftParams p) {
-    fft_w32_small_impl<256u>(data, p);
-}
-
-// ---- Single-pass 1x SoA pad32 LDS + wave32 core (N = N1 * N2, blockDim.x = 256) ----
-// Transforms sbuf[0..N-1] in place, leaving in-order X[0..N-1] in sbuf[pad32(0..N-1)].
-template<unsigned int N1, unsigned int N2>
-__device__ __forceinline__ void wave32_lds_core(
-    unsigned char* smem_raw,
-    unsigned int p_cap,
-    const Cplx* twiddles,
-    bool inv)
-{
-    constexpr unsigned int E2 = N2 / 32u;
-    constexpr unsigned int ROWS_PER_WAVE = N1 / 8u;
-    unsigned int tid = threadIdx.x;
-    unsigned int wid = tid >> 5;
-    unsigned int lane = tid & 31u;
-
-    // Pass 1: N2 column FFTs of length N1 + W_N^{k1 * n2} twiddle multiply
-    if constexpr (N1 == 16u) {
-        unsigned int hid = tid >> 4;
-        unsigned int l16 = tid & 15u;
-        #pragma unroll
-        for (unsigned int n2 = hid; n2 < N2; n2 += 16u) {
-            Cplx x = lds_load(smem_raw, p_cap, l16 * N2 + n2);
-            x = wave32_fft16(x, inv);
-            Cplx w = twiddles[l16 * N2 + n2];
-            if (inv) { w = c_conj(w); }
-            lds_store(smem_raw, p_cap, l16 * N2 + n2, c_mul(x, w));
-        }
-    } else {
-        constexpr unsigned int E1 = N1 / 32u;
-        for (unsigned int n2 = wid; n2 < N2; n2 += 8u) {
-            Cplx v[E1];
-            #pragma unroll
-            for (unsigned int e = 0u; e < E1; ++e) {
-                v[e] = lds_load(smem_raw, p_cap, (lane * E1 + e) * N2 + n2);
-            }
-            wave32_fft_pow2<N1>(v, inv);
-            #pragma unroll
-            for (unsigned int k_hi = 0u; k_hi < E1; ++k_hi) {
-                unsigned int k1 = k_hi * 32u + lane;
-                Cplx w = twiddles[k1 * N2 + n2];
-                if (inv) { w = c_conj(w); }
-                lds_store(smem_raw, p_cap, k1 * N2 + n2, c_mul(v[k_hi], w));
-            }
-        }
-    }
-    __syncthreads();
-
-    // Pass 2: N1 row FFTs of length N2 held in registers, then transposed back to sbuf
-    Cplx regs[ROWS_PER_WAVE * E2];
-    #pragma unroll
-    for (unsigned int r_idx = 0u; r_idx < ROWS_PER_WAVE; ++r_idx) {
-        unsigned int k1 = wid + r_idx * 8u;
-        Cplx v[E2];
-        #pragma unroll
-        for (unsigned int e = 0u; e < E2; ++e) {
-            v[e] = lds_load(smem_raw, p_cap, k1 * N2 + lane * E2 + e);
-        }
-        wave32_fft_pow2<N2>(v, inv);
-        #pragma unroll
-        for (unsigned int k_hi = 0u; k_hi < E2; ++k_hi) {
-            regs[r_idx * E2 + k_hi] = v[k_hi];
-        }
-    }
-    __syncthreads();
-
-    #pragma unroll
-    for (unsigned int r_idx = 0u; r_idx < ROWS_PER_WAVE; ++r_idx) {
-        unsigned int k1 = wid + r_idx * 8u;
-        #pragma unroll
-        for (unsigned int k_hi = 0u; k_hi < E2; ++k_hi) {
-            unsigned int k2 = k_hi * 32u + lane;
-            lds_store(smem_raw, p_cap, k2 * N1 + k1, regs[r_idx * E2 + k_hi]);
-        }
-    }
-    __syncthreads();
-}
-
-template<unsigned int N1, unsigned int N2>
-__device__ __forceinline__ void fft_w32_lds_entry(
-    Cplx* data, const Cplx* twiddles, Wave32FftParams p)
-{
+// N = 128: FP32 16 x 8 (16 FFTs / 128-thr blk, 1 barrier!); DS/FP64 8 x 4 x 4 (8 FFTs / 128-thr blk, 0 spills!)
+extern "C" __global__ __launch_bounds__(128)
+void fft_w32_128(Cplx* data, Wave32FftParams p) {
     extern __shared__ unsigned char smem_raw[];
-    constexpr unsigned int N_LEN = N1 * N2;
+    unsigned int tid = threadIdx.x;
+    unsigned int p_cap = p.p_cap;
+    bool inv = (p.inverse != 0u);
+#ifdef FURRIER_IS_F32
+    unsigned int fid = tid >> 3;
+    unsigned int lt = tid & 7u;
+    unsigned int bid = blockIdx.x * 16u + fid;
+    unsigned int w_off = fid * 128u;
+    Cplx v[16];
+    if (bid < p.batch) {
+        unsigned int base = bid * 128u;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 16u; ++e) { v[e] = data[base + e * 8u + lt]; }
+        bfly16(v, inv);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 16u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 8u + lt, v[e]); }
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        unsigned int base = bid * 128u;
+        RealT s = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
+        #pragma unroll
+        for (unsigned int u = 0u; u < 2u; ++u) {
+            unsigned int j = u * 8u + lt;
+            Cplx* vp = &v[u * 8u];
+            vp[0] = lds_load(smem_raw, p_cap, w_off + j * 8u);
+            #pragma unroll
+            for (unsigned int e = 1u; e < 8u; ++e) {
+                vp[e] = c_mul(lds_load(smem_raw, p_cap, w_off + j * 8u + e), tw512((e * j) << 2, inv));
+            }
+            bfly8(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5], vp[6], vp[7], inv, vp);
+            #pragma unroll
+            for (unsigned int e = 0u; e < 8u; ++e) { data[base + e * 16u + j] = c_scale(vp[e], s); }
+        }
+    }
+#else
+    unsigned int fid = tid >> 4;
+    unsigned int lt = tid & 15u;
+    unsigned int bid = blockIdx.x * 8u + fid;
+    unsigned int w_off = fid * 128u;
+    Cplx v[8];
+    if (bid < p.batch) {
+        unsigned int base = bid * 128u;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { v[e] = data[base + e * 16u + lt]; }
+        bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 16u + lt, v[e]); }
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        #pragma unroll
+        for (unsigned int u = 0u; u < 2u; ++u) {
+            unsigned int idx = u * 16u + lt;
+            unsigned int j = idx >> 2;
+            unsigned int lane = idx & 3u;
+            unsigned int sb = w_off + j * 16u + lane;
+            Cplx* vp = &v[u * 4u];
+            vp[0] = lds_load(smem_raw, p_cap, sb);
+            vp[1] = c_mul(lds_load(smem_raw, p_cap, sb + 4u),  tw512((1u * j) << 4, inv));
+            vp[2] = c_mul(lds_load(smem_raw, p_cap, sb + 8u),  tw512((2u * j) << 4, inv));
+            vp[3] = c_mul(lds_load(smem_raw, p_cap, sb + 12u), tw512((3u * j) << 4, inv));
+            bfly4(vp[0], vp[1], vp[2], vp[3], inv, vp);
+        }
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        #pragma unroll
+        for (unsigned int u = 0u; u < 2u; ++u) {
+            unsigned int idx = u * 16u + lt;
+            #pragma unroll
+            for (unsigned int e = 0u; e < 4u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 32u + idx, v[u * 4u + e]); }
+        }
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        unsigned int base = bid * 128u;
+        RealT s = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
+        #pragma unroll
+        for (unsigned int u = 0u; u < 2u; ++u) {
+            unsigned int j = u * 16u + lt;
+            unsigned int sb = w_off + j * 4u;
+            Cplx* vp = &v[u * 4u];
+            vp[0] = lds_load(smem_raw, p_cap, sb);
+            vp[1] = c_mul(lds_load(smem_raw, p_cap, sb + 1u), tw512((1u * j) << 2, inv));
+            vp[2] = c_mul(lds_load(smem_raw, p_cap, sb + 2u), tw512((2u * j) << 2, inv));
+            vp[3] = c_mul(lds_load(smem_raw, p_cap, sb + 3u), tw512((3u * j) << 2, inv));
+            bfly4(vp[0], vp[1], vp[2], vp[3], inv, vp);
+            #pragma unroll
+            for (unsigned int e = 0u; e < 4u; ++e) { data[base + e * 32u + j] = c_scale(vp[e], s); }
+        }
+    }
+#endif
+}
+
+// N = 256: FP32 16 x 16 (8 FFTs / 128-thr blk, 1 barrier!); DS/FP64 8 x 8 x 4 (4 FFTs / 128-thr blk, 0 spills!)
+extern "C" __global__ __launch_bounds__(128)
+void fft_w32_256(Cplx* data, Wave32FftParams p) {
+    extern __shared__ unsigned char smem_raw[];
+    unsigned int tid = threadIdx.x;
+    unsigned int p_cap = p.p_cap;
+    bool inv = (p.inverse != 0u);
+#ifdef FURRIER_IS_F32
+    unsigned int fid = tid >> 4;
+    unsigned int lt = tid & 15u;
+    unsigned int bid = blockIdx.x * 8u + fid;
+    unsigned int w_off = fid * 256u;
+    Cplx v[16];
+    if (bid < p.batch) {
+        unsigned int base = bid * 256u;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 16u; ++e) { v[e] = data[base + e * 16u + lt]; }
+        bfly16(v, inv);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 16u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 16u + lt, v[e]); }
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        unsigned int base = bid * 256u;
+        RealT s = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
+        v[0] = lds_load(smem_raw, p_cap, w_off + lt * 16u);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 16u; ++e) {
+            v[e] = c_mul(lds_load(smem_raw, p_cap, w_off + lt * 16u + e), tw512((e * lt) << 1, inv));
+        }
+        bfly16(v, inv);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 16u; ++e) { data[base + e * 16u + lt] = c_scale(v[e], s); }
+    }
+#else
+    unsigned int fid = tid >> 5;
+    unsigned int lt = tid & 31u;
+    unsigned int bid = blockIdx.x * 4u + fid;
+    unsigned int w_off = fid * 256u;
+    Cplx v[8];
+    if (bid < p.batch) {
+        unsigned int base = bid * 256u;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { v[e] = data[base + e * 32u + lt]; }
+        bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 32u + lt, v[e]); }
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        unsigned int j = lt >> 2;
+        unsigned int lane = lt & 3u;
+        unsigned int sb = w_off + j * 32u + lane;
+        v[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            v[e] = c_mul(lds_load(smem_raw, p_cap, sb + e * 4u), tw512((e * j) << 3, inv));
+        }
+        bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 32u + lt, v[e]); }
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        unsigned int base = bid * 256u;
+        RealT s = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
+        #pragma unroll
+        for (unsigned int u = 0u; u < 2u; ++u) {
+            unsigned int j = u * 32u + lt;
+            unsigned int sb = w_off + j * 4u;
+            Cplx* vp = &v[u * 4u];
+            vp[0] = lds_load(smem_raw, p_cap, sb);
+            vp[1] = c_mul(lds_load(smem_raw, p_cap, sb + 1u), tw512((1u * j) << 1, inv));
+            vp[2] = c_mul(lds_load(smem_raw, p_cap, sb + 2u), tw512((2u * j) << 1, inv));
+            vp[3] = c_mul(lds_load(smem_raw, p_cap, sb + 3u), tw512((3u * j) << 1, inv));
+            bfly4(vp[0], vp[1], vp[2], vp[3], inv, vp);
+            #pragma unroll
+            for (unsigned int e = 0u; e < 4u; ++e) { data[base + e * 64u + j] = c_scale(vp[e], s); }
+        }
+    }
+#endif
+}
+
+// N = 512: 8 x 8 x 8 (FP32: 4 FFTs / 256-thr blk; DS/FP64: 2 FFTs / 128-thr blk; ZERO global twiddles!)
+#ifdef FURRIER_IS_F32
+extern "C" __global__ __launch_bounds__(256)
+#else
+extern "C" __global__ __launch_bounds__(128)
+#endif
+void fft_w32_512(Cplx* data, Wave32FftParams p) {
+    extern __shared__ unsigned char smem_raw[];
+    unsigned int tid = threadIdx.x;
+    unsigned int fid = tid >> 6;
+    unsigned int lt = tid & 63u;
+    unsigned int ffts_per_blk = blockDim.x >> 6;
+    unsigned int bid = blockIdx.x * ffts_per_blk + fid;
+    unsigned int p_cap = p.p_cap;
+    unsigned int w_off = fid * 512u;
+    bool inv = (p.inverse != 0u);
+
+    Cplx v[8];
+    if (bid < p.batch) {
+        unsigned int base = bid * 512u;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { v[e] = data[base + e * 64u + lt]; }
+        bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 64u + lt, v[e]); }
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        unsigned int j = lt >> 3;
+        unsigned int lane = lt & 7u;
+        unsigned int sb = w_off + j * 64u + lane;
+        v[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            v[e] = c_mul(lds_load(smem_raw, p_cap, sb + e * 8u), tw512((e * j) << 3, inv));
+        }
+        bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 64u + lt, v[e]); }
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        unsigned int base = bid * 512u;
+        RealT s = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
+        unsigned int sb = w_off + lt * 8u;
+        v[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            v[e] = c_mul(lds_load(smem_raw, p_cap, sb + e), tw512(e * lt, inv));
+        }
+        bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { data[base + e * 64u + lt] = c_scale(v[e], s); }
+    }
+}
+
+// N = 1024: FP32 16 x 8 x 8 (2 FFTs / 128-thr blk, 3 barriers!); DS/FP64 8 x 8 x 4 x 4 (1 FFT / 128-thr blk, 0 spills!)
+extern "C" __global__ __launch_bounds__(128)
+void fft_w32_1024(Cplx* data, const Cplx* tw_final, Wave32FftParams p) {
+    extern __shared__ unsigned char smem_raw[];
+    unsigned int tid = threadIdx.x;
+    unsigned int p_cap = p.p_cap;
+    bool inv = (p.inverse != 0u);
+#ifdef FURRIER_IS_F32
+    unsigned int fid = tid >> 6;
+    unsigned int lt = tid & 63u;
+    unsigned int bid = blockIdx.x * 2u + fid;
+    unsigned int w_off = fid * 1024u;
+    Cplx v[16];
+    if (bid < p.batch) {
+        unsigned int base = bid * 1024u;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 16u; ++e) { v[e] = data[base + e * 64u + lt]; }
+        bfly16(v, inv);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 16u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 64u + lt, v[e]); }
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        #pragma unroll
+        for (unsigned int u = 0u; u < 2u; ++u) {
+            unsigned int idx = u * 64u + lt;
+            unsigned int j = idx >> 3;
+            unsigned int lane = idx & 7u;
+            unsigned int sb = w_off + j * 64u + lane;
+            Cplx* vp = &v[u * 8u];
+            vp[0] = lds_load(smem_raw, p_cap, sb);
+            #pragma unroll
+            for (unsigned int e = 1u; e < 8u; ++e) {
+                vp[e] = c_mul(lds_load(smem_raw, p_cap, sb + e * 8u), tw512((e * j) << 2, inv));
+            }
+            bfly8(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5], vp[6], vp[7], inv, vp);
+        }
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        #pragma unroll
+        for (unsigned int u = 0u; u < 2u; ++u) {
+            unsigned int idx = u * 64u + lt;
+            #pragma unroll
+            for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, w_off + e * 128u + idx, v[u * 8u + e]); }
+        }
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        unsigned int base = bid * 1024u;
+        RealT s = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
+        #pragma unroll
+        for (unsigned int u = 0u; u < 2u; ++u) {
+            unsigned int j = u * 64u + lt;
+            unsigned int sb = w_off + j * 8u;
+            Cplx* vp = &v[u * 8u];
+            vp[0] = lds_load(smem_raw, p_cap, sb);
+            #pragma unroll
+            for (unsigned int e = 1u; e < 8u; ++e) {
+                Cplx w = tw_final[(e - 1u) * 128u + j];
+                if (inv) { w = c_conj(w); }
+                vp[e] = c_mul(lds_load(smem_raw, p_cap, sb + e), w);
+            }
+            bfly8(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5], vp[6], vp[7], inv, vp);
+            #pragma unroll
+            for (unsigned int e = 0u; e < 8u; ++e) { data[base + e * 128u + j] = c_scale(vp[e], s); }
+        }
+    }
+#else
+    unsigned int bid = blockIdx.x;
+    if (bid >= p.batch) { return; }
+    unsigned int base = bid * 1024u;
+    Cplx v[8];
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { v[e] = data[base + e * 128u + tid]; }
+    bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, e * 128u + tid, v[e]); }
+    __syncthreads();
+    {
+        unsigned int j = tid >> 4;
+        unsigned int lane = tid & 15u;
+        unsigned int sb = j * 128u + lane;
+        v[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            v[e] = c_mul(lds_load(smem_raw, p_cap, sb + e * 16u), tw512((e * j) << 3, inv));
+        }
+        bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, e * 128u + tid, v[e]); }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int idx = u * 128u + tid;
+        unsigned int j = idx >> 2;
+        unsigned int lane = idx & 3u;
+        unsigned int sb = j * 16u + lane;
+        Cplx* vp = &v[u * 4u];
+        vp[0] = lds_load(smem_raw, p_cap, sb);
+        vp[1] = c_mul(lds_load(smem_raw, p_cap, sb + 4u),  tw512((1u * j) << 1, inv));
+        vp[2] = c_mul(lds_load(smem_raw, p_cap, sb + 8u),  tw512((2u * j) << 1, inv));
+        vp[3] = c_mul(lds_load(smem_raw, p_cap, sb + 12u), tw512((3u * j) << 1, inv));
+        bfly4(vp[0], vp[1], vp[2], vp[3], inv, vp);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int idx = u * 128u + tid;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 4u; ++e) { lds_store(smem_raw, p_cap, e * 256u + idx, v[u * 4u + e]); }
+    }
+    __syncthreads();
+    RealT s = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int j = u * 128u + tid;
+        unsigned int sb = j * 4u;
+        Cplx* vp = &v[u * 4u];
+        vp[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 4u; ++e) {
+            Cplx w = tw_final[(e - 1u) * 256u + j];
+            if (inv) { w = c_conj(w); }
+            vp[e] = c_mul(lds_load(smem_raw, p_cap, sb + e), w);
+        }
+        bfly4(vp[0], vp[1], vp[2], vp[3], inv, vp);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 4u; ++e) { data[base + e * 256u + j] = c_scale(vp[e], s); }
+    }
+#endif
+}
+
+// N = 2048: FP32 16 x 16 x 8 (1 FFT / 128-thr blk); DS/FP64 8 x 8 x 8 x 4 (1 FFT / 256-thr blk)
+#ifdef FURRIER_IS_F32
+extern "C" __global__ __launch_bounds__(128)
+#else
+extern "C" __global__ __launch_bounds__(256)
+#endif
+void fft_w32_2048(Cplx* data, const Cplx* tw_final, Wave32FftParams p) {
+    extern __shared__ unsigned char smem_raw[];
     unsigned int bid = blockIdx.x;
     if (bid >= p.batch) { return; }
     unsigned int tid = threadIdx.x;
-    unsigned int base = bid * N_LEN;
     unsigned int p_cap = p.p_cap;
-
-    for (unsigned int i = tid; i < N_LEN; i += 256u) {
-        lds_store(smem_raw, p_cap, i, data[base + i]);
+    unsigned int base = bid * 2048u;
+    bool inv = (p.inverse != 0u);
+    RealT s = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
+#ifdef FURRIER_IS_F32
+    Cplx v[16];
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { v[e] = data[base + e * 128u + tid]; }
+    bfly16(v, inv);
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { lds_store(smem_raw, p_cap, e * 128u + tid, v[e]); }
+    __syncthreads();
+    {
+        unsigned int j = tid >> 3;
+        unsigned int lane = tid & 7u;
+        unsigned int sb = j * 128u + lane;
+        v[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 16u; ++e) {
+            v[e] = c_mul(lds_load(smem_raw, p_cap, sb + e * 8u), tw512((e * j) << 1, inv));
+        }
+        bfly16(v, inv);
     }
     __syncthreads();
-
-    wave32_lds_core<N1, N2>(smem_raw, p_cap, twiddles, p.inverse != 0u);
-
-    RealT s = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
-    for (unsigned int i = tid; i < N_LEN; i += 256u) {
-        data[base + i] = c_scale(lds_load(smem_raw, p_cap, i), s);
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { lds_store(smem_raw, p_cap, e * 128u + tid, v[e]); }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int j = u * 128u + tid;
+        unsigned int sb = j * 8u;
+        Cplx* vp = &v[u * 8u];
+        vp[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            Cplx w = tw_final[(e - 1u) * 256u + j];
+            if (inv) { w = c_conj(w); }
+            vp[e] = c_mul(lds_load(smem_raw, p_cap, sb + e), w);
+        }
+        bfly8(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5], vp[6], vp[7], inv, vp);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { data[base + e * 256u + j] = c_scale(vp[e], s); }
     }
-}
-
-extern "C" __global__ void fft_w32_512(Cplx* data, const Cplx* twiddles, Wave32FftParams p) {
-    fft_w32_lds_entry<16u, 32u>(data, twiddles, p);
-}
-
-extern "C" __global__ void fft_w32_1024(Cplx* data, const Cplx* twiddles, Wave32FftParams p) {
-    fft_w32_lds_entry<32u, 32u>(data, twiddles, p);
-}
-
-extern "C" __global__ void fft_w32_2048(Cplx* data, const Cplx* twiddles, Wave32FftParams p) {
-    fft_w32_lds_entry<64u, 32u>(data, twiddles, p);
+#else
+    Cplx v[8];
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { v[e] = data[base + e * 256u + tid]; }
+    bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, e * 256u + tid, v[e]); }
+    __syncthreads();
+    {
+        unsigned int j = tid >> 5;
+        unsigned int lane = tid & 31u;
+        unsigned int sb = j * 256u + lane;
+        v[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            v[e] = c_mul(lds_load(smem_raw, p_cap, sb + e * 32u), tw512((e * j) << 3, inv));
+        }
+        bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, e * 256u + tid, v[e]); }
+    __syncthreads();
+    {
+        unsigned int j = tid >> 2;
+        unsigned int lane = tid & 3u;
+        unsigned int sb = j * 32u + lane;
+        v[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            v[e] = c_mul(lds_load(smem_raw, p_cap, sb + e * 4u), tw512(e * j, inv));
+        }
+        bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 8u; ++e) { lds_store(smem_raw, p_cap, e * 256u + tid, v[e]); }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int j = u * 256u + tid;
+        unsigned int sb = j * 4u;
+        Cplx* vp = &v[u * 4u];
+        vp[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 4u; ++e) {
+            Cplx w = tw_final[(e - 1u) * 512u + j];
+            if (inv) { w = c_conj(w); }
+            vp[e] = c_mul(lds_load(smem_raw, p_cap, sb + e), w);
+        }
+        bfly4(vp[0], vp[1], vp[2], vp[3], inv, vp);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 4u; ++e) { data[base + e * 512u + j] = c_scale(vp[e], s); }
+    }
+#endif
 }
 
 #ifdef FURRIER_IS_F32
-extern "C" __global__ void fft_w32_4096(Cplx* data, const Cplx* twiddles, Wave32FftParams p) {
-    fft_w32_lds_entry<64u, 64u>(data, twiddles, p);
+// N = 4096 FP32: 16 x 16 x 16 (1 FFT / 256-thr blk, ONLY 3 barriers, 0 shuffles!)
+extern "C" __global__ __launch_bounds__(256)
+void fft_w32_4096(Cplx* data, const Cplx* tw_final, Wave32FftParams p) {
+    extern __shared__ unsigned char smem_raw[];
+    unsigned int bid = blockIdx.x;
+    if (bid >= p.batch) { return; }
+    unsigned int tid = threadIdx.x;
+    unsigned int p_cap = p.p_cap;
+    unsigned int base = bid * 4096u;
+    bool inv = (p.inverse != 0u);
+    RealT s = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
+
+    Cplx v[16];
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { v[e] = data[base + e * 256u + tid]; }
+    bfly16(v, inv);
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { lds_store(smem_raw, p_cap, e * 256u + tid, v[e]); }
+    __syncthreads();
+    {
+        unsigned int j = tid >> 4;
+        unsigned int lane = tid & 15u;
+        unsigned int sb = j * 256u + lane;
+        v[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 16u; ++e) {
+            v[e] = c_mul(lds_load(smem_raw, p_cap, sb + e * 16u), tw512((e * j) << 1, inv));
+        }
+        bfly16(v, inv);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { lds_store(smem_raw, p_cap, e * 256u + tid, v[e]); }
+    __syncthreads();
+    {
+        unsigned int sb = tid * 16u;
+        v[0] = lds_load(smem_raw, p_cap, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 16u; ++e) {
+            Cplx w = tw_final[(e - 1u) * 256u + tid];
+            if (inv) { w = c_conj(w); }
+            v[e] = c_mul(lds_load(smem_raw, p_cap, sb + e), w);
+        }
+        bfly16(v, inv);
+    }
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { data[base + e * 256u + tid] = c_scale(v[e], s); }
+}
+
+// Strict bijection on [0, 8192) eliminating bank conflicts for strides 1, 32, and q=4 with ZERO padding (exact 64 KiB LDS!).
+__device__ __forceinline__ unsigned int swz8192(unsigned int i) {
+    return i ^ (((i >> 5) & 7u) << 2) ^ ((i >> 8) & 3u);
+}
+
+// N = 8192 FP32 single-pass in exact 64 KiB SoA LDS: 16 x 16 x 8 x 4 (1 FFT / 512-thr blk, ZERO global scratch!)
+// tw_final packs Stage 2 [0..1792) (W_2048) and Stage 3 [1792..7936) (W_8192).
+extern "C" __global__ __launch_bounds__(512)
+void fft_w32_8192(Cplx* data, const Cplx* tw_final, Wave32FftParams p) {
+    extern __shared__ unsigned char smem_raw[];
+    unsigned int bid = blockIdx.x;
+    if (bid >= p.batch) { return; }
+    unsigned int tid = threadIdx.x;
+    unsigned int base = bid * 8192u;
+    bool inv = (p.inverse != 0u);
+    RealT s = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
+    float* sr = reinterpret_cast<float*>(smem_raw);
+    float* si = sr + 8192u;
+
+    Cplx v[16];
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { v[e] = data[base + e * 512u + tid]; }
+    bfly16(v, inv);
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) {
+        unsigned int idx = swz8192(e * 512u + tid);
+        sr[idx] = v[e].x;
+        si[idx] = v[e].y;
+    }
+    __syncthreads();
+    // Stage 1: r = 16, m = 16, q = 32
+    {
+        unsigned int j = tid >> 5;
+        unsigned int lane = tid & 31u;
+        unsigned int sb = j * 512u + lane;
+        unsigned int i0 = swz8192(sb);
+        v[0] = make_float2(sr[i0], si[i0]);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 16u; ++e) {
+            unsigned int ie = swz8192(sb + e * 32u);
+            v[e] = c_mul(make_float2(sr[ie], si[ie]), tw512((e * j) << 1, inv));
+        }
+        bfly16(v, inv);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) {
+        unsigned int idx = swz8192(e * 512u + tid);
+        sr[idx] = v[e].x;
+        si[idx] = v[e].y;
+    }
+    __syncthreads();
+    // Stage 2: r = 8, m = 256, q = 4 (1024 butterflies -> 2 per thread)
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int idx = u * 512u + tid;
+        unsigned int j = idx >> 2;
+        unsigned int lane = idx & 3u;
+        unsigned int sb = j * 32u + lane;
+        Cplx* vp = &v[u * 8u];
+        unsigned int i0 = swz8192(sb);
+        vp[0] = make_float2(sr[i0], si[i0]);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            Cplx w = tw_final[(e - 1u) * 256u + j];
+            if (inv) { w = c_conj(w); }
+            unsigned int ie = swz8192(sb + e * 4u);
+            vp[e] = c_mul(make_float2(sr[ie], si[ie]), w);
+        }
+        bfly8(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5], vp[6], vp[7], inv, vp);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int idx = u * 512u + tid;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) {
+            unsigned int d = swz8192(e * 1024u + idx);
+            sr[d] = v[u * 8u + e].x;
+            si[d] = v[u * 8u + e].y;
+        }
+    }
+    __syncthreads();
+    // Stage 3: r = 4, m = 2048, q = 1 (2048 butterflies -> 4 per thread)
+    const Cplx* tw_s3 = tw_final + 1792u;
+    #pragma unroll
+    for (unsigned int u = 0u; u < 4u; ++u) {
+        unsigned int j = u * 512u + tid;
+        unsigned int sb = j * 4u;
+        Cplx* vp = &v[u * 4u];
+        unsigned int i0 = swz8192(sb);
+        vp[0] = make_float2(sr[i0], si[i0]);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 4u; ++e) {
+            Cplx w = tw_s3[(e - 1u) * 2048u + j];
+            if (inv) { w = c_conj(w); }
+            unsigned int ie = swz8192(sb + e);
+            vp[e] = c_mul(make_float2(sr[ie], si[ie]), w);
+        }
+        bfly4(vp[0], vp[1], vp[2], vp[3], inv, vp);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 4u; ++e) { data[base + e * 2048u + j] = c_scale(vp[e], s); }
+    }
 }
 #endif
 
-// ---- Fused single-pass even RFFT / IRFFT using wave32 LDS (ZERO scratch, 1 launch!) ----
+// ---- Fused single-pass even RFFT / IRFFT using zero-shuffle Stockham LDS (H = 32..4096) ----
 
-template<unsigned int N1, unsigned int N2>
-__device__ __forceinline__ void rfft_even_w32_entry(
+template<unsigned int H>
+__device__ __forceinline__ void stockham_lds_dispatch(
+    unsigned char* smem_raw, unsigned int p_cap, unsigned int w_off, unsigned int lt,
+    const Cplx* fft_tw, bool inv)
+{
+    if constexpr (H == 32u) {
+        stockham_lds_32(smem_raw, p_cap, w_off, lt, inv);
+    } else if constexpr (H == 64u) {
+        stockham_lds_64(smem_raw, p_cap, w_off, lt, inv);
+    } else if constexpr (H == 128u) {
+        stockham_lds_128(smem_raw, p_cap, w_off, lt, inv);
+    } else if constexpr (H == 256u) {
+        stockham_lds_256(smem_raw, p_cap, w_off, lt, inv);
+    } else if constexpr (H == 512u) {
+        stockham_lds_512(smem_raw, p_cap, w_off, lt, inv);
+    } else if constexpr (H == 1024u) {
+        stockham_lds_1024(smem_raw, p_cap, w_off, lt, fft_tw, inv);
+    } else if constexpr (H == 2048u) {
+        stockham_lds_2048(smem_raw, p_cap, w_off, lt, fft_tw, inv);
+    }
+#ifdef FURRIER_IS_F32
+    else if constexpr (H == 4096u) {
+        stockham_lds_4096(smem_raw, p_cap, w_off, lt, fft_tw, inv);
+    }
+#endif
+}
+
+template<unsigned int H, unsigned int THRS_PER_FFT, unsigned int FFTS_PER_BLK>
+__device__ __forceinline__ void rfft_even_stockham_entry(
     const Cplx* real_as_cplx,
     Cplx* spec_out,
     const Cplx* fft_twiddles,
@@ -1002,43 +2207,50 @@ __device__ __forceinline__ void rfft_even_w32_entry(
     RfftWave32Params p)
 {
     extern __shared__ unsigned char smem_raw[];
-    constexpr unsigned int H = N1 * N2;
-    unsigned int bid = blockIdx.x;
-    if (bid >= p.batch) { return; }
     unsigned int tid = threadIdx.x;
+    unsigned int fid = tid / THRS_PER_FFT;
+    unsigned int lt = tid - fid * THRS_PER_FFT;
+    unsigned int bid = blockIdx.x * FFTS_PER_BLK + fid;
     unsigned int p_cap = p.p_cap;
-    unsigned int in_base = bid * H;
-    unsigned int out_base = bid * (H + 1u);
+    unsigned int w_off = fid * H;
 
-    for (unsigned int i = tid; i < H; i += 256u) {
-        lds_store(smem_raw, p_cap, i, real_as_cplx[in_base + i]);
+    if (bid < p.batch) {
+        unsigned int in_base = bid * H;
+        #pragma unroll
+        for (unsigned int i = lt; i < H; i += THRS_PER_FFT) {
+            lds_store(smem_raw, p_cap, w_off + i, real_as_cplx[in_base + i]);
+        }
     }
     __syncthreads();
 
-    wave32_lds_core<N1, N2>(smem_raw, p_cap, fft_twiddles, false);
+    stockham_lds_dispatch<H>(smem_raw, p_cap, w_off, lt, fft_twiddles, false);
 
-    RealT half_v = r_from_ds_const(0.5f, 0.0f, 0.5);
-    for (unsigned int k = tid; k <= H; k += 256u) {
-        if (k == 0u) {
-            Cplx z0 = lds_load(smem_raw, p_cap, 0u);
-            spec_out[out_base] = c_make(r_add(c_re(z0), c_im(z0)), r_zero());
-        } else if (k == H) {
-            Cplx z0 = lds_load(smem_raw, p_cap, 0u);
-            spec_out[out_base + H] = c_make(r_sub(c_re(z0), c_im(z0)), r_zero());
-        } else {
-            Cplx a = lds_load(smem_raw, p_cap, k);
-            Cplx bval = c_conj(lds_load(smem_raw, p_cap, H - k));
-            Cplx even_part = c_scale(c_add(a, bval), half_v);
-            RealT odd_re = r_mul(r_sub(c_im(a), c_im(bval)), half_v);
-            RealT odd_im = r_mul(r_sub(c_re(bval), c_re(a)), half_v);
-            Cplx odd_part = c_make(odd_re, odd_im);
-            spec_out[out_base + k] = c_add(even_part, c_mul(odd_part, half_twiddles[k]));
+    if (bid < p.batch) {
+        unsigned int out_base = bid * (H + 1u);
+        RealT half_v = r_from_ds_const(0.5f, 0.0f, 0.5);
+        #pragma unroll
+        for (unsigned int k = lt; k <= H; k += THRS_PER_FFT) {
+            if (k == 0u) {
+                Cplx z0 = lds_load(smem_raw, p_cap, w_off);
+                spec_out[out_base] = c_make(r_add(c_re(z0), c_im(z0)), r_zero());
+            } else if (k == H) {
+                Cplx z0 = lds_load(smem_raw, p_cap, w_off);
+                spec_out[out_base + H] = c_make(r_sub(c_re(z0), c_im(z0)), r_zero());
+            } else {
+                Cplx a = lds_load(smem_raw, p_cap, w_off + k);
+                Cplx bval = c_conj(lds_load(smem_raw, p_cap, w_off + (H - k)));
+                Cplx even_part = c_scale(c_add(a, bval), half_v);
+                RealT odd_re = r_mul(r_sub(c_im(a), c_im(bval)), half_v);
+                RealT odd_im = r_mul(r_sub(c_re(bval), c_re(a)), half_v);
+                Cplx odd_part = c_make(odd_re, odd_im);
+                spec_out[out_base + k] = c_add(even_part, c_mul(odd_part, half_twiddles[k]));
+            }
         }
     }
 }
 
-template<unsigned int N1, unsigned int N2>
-__device__ __forceinline__ void irfft_even_w32_entry(
+template<unsigned int H, unsigned int THRS_PER_FFT, unsigned int FFTS_PER_BLK>
+__device__ __forceinline__ void irfft_even_stockham_entry(
     const Cplx* spec_in,
     Cplx* real_as_cplx_out,
     const Cplx* fft_twiddles,
@@ -1046,93 +2258,101 @@ __device__ __forceinline__ void irfft_even_w32_entry(
     RfftWave32Params p)
 {
     extern __shared__ unsigned char smem_raw[];
-    constexpr unsigned int H = N1 * N2;
-    unsigned int bid = blockIdx.x;
-    if (bid >= p.batch) { return; }
     unsigned int tid = threadIdx.x;
+    unsigned int fid = tid / THRS_PER_FFT;
+    unsigned int lt = tid - fid * THRS_PER_FFT;
+    unsigned int bid = blockIdx.x * FFTS_PER_BLK + fid;
     unsigned int p_cap = p.p_cap;
-    unsigned int sbase = bid * (H + 1u);
-    unsigned int obase = bid * H;
+    unsigned int w_off = fid * H;
 
-    for (unsigned int k = tid; k < H; k += 256u) {
-        Cplx z;
-        if (k == 0u) {
-            RealT dc = c_re(spec_in[sbase]);
-            RealT nyq = c_re(spec_in[sbase + H]);
-            z = c_make(r_add(dc, nyq), r_sub(dc, nyq));
-        } else {
-            Cplx a = spec_in[sbase + k];
-            Cplx bval = c_conj(spec_in[sbase + (H - k)]);
-            Cplx sum = c_add(a, bval);
-            Cplx diff = c_sub(a, bval);
-            Cplx rot = c_mul(diff, c_conj(half_twiddles[k]));
-            z = c_make(r_sub(c_re(sum), c_im(rot)), r_add(c_im(sum), c_re(rot)));
+    if (bid < p.batch) {
+        unsigned int sbase = bid * (H + 1u);
+        #pragma unroll
+        for (unsigned int k = lt; k < H; k += THRS_PER_FFT) {
+            Cplx z;
+            if (k == 0u) {
+                RealT dc = c_re(spec_in[sbase]);
+                RealT nyq = c_re(spec_in[sbase + H]);
+                z = c_make(r_add(dc, nyq), r_sub(dc, nyq));
+            } else {
+                Cplx a = spec_in[sbase + k];
+                Cplx bval = c_conj(spec_in[sbase + (H - k)]);
+                Cplx sum = c_add(a, bval);
+                Cplx diff = c_sub(a, bval);
+                Cplx rot = c_mul(diff, c_conj(half_twiddles[k]));
+                z = c_make(r_sub(c_re(sum), c_im(rot)), r_add(c_im(sum), c_re(rot)));
+            }
+            lds_store(smem_raw, p_cap, w_off + k, z);
         }
-        lds_store(smem_raw, p_cap, k, z);
     }
     __syncthreads();
 
-    wave32_lds_core<N1, N2>(smem_raw, p_cap, fft_twiddles, true);
+    stockham_lds_dispatch<H>(smem_raw, p_cap, w_off, lt, fft_twiddles, true);
 
-    RealT s = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
-    for (unsigned int i = tid; i < H; i += 256u) {
-        real_as_cplx_out[obase + i] = c_scale(lds_load(smem_raw, p_cap, i), s);
+    if (bid < p.batch) {
+        unsigned int obase = bid * H;
+        RealT s = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
+        #pragma unroll
+        for (unsigned int i = lt; i < H; i += THRS_PER_FFT) {
+            real_as_cplx_out[obase + i] = c_scale(lds_load(smem_raw, p_cap, w_off + i), s);
+        }
     }
 }
 
-extern "C" __global__ void rfft_even_w32_512(
-    const Cplx* rin, Cplx* sout, const Cplx* ftw, const Cplx* htw, RfftWave32Params p)
-{ rfft_even_w32_entry<16u, 32u>(rin, sout, ftw, htw, p); }
-
-extern "C" __global__ void rfft_even_w32_1024(
-    const Cplx* rin, Cplx* sout, const Cplx* ftw, const Cplx* htw, RfftWave32Params p)
-{ rfft_even_w32_entry<32u, 32u>(rin, sout, ftw, htw, p); }
-
-extern "C" __global__ void rfft_even_w32_2048(
-    const Cplx* rin, Cplx* sout, const Cplx* ftw, const Cplx* htw, RfftWave32Params p)
-{ rfft_even_w32_entry<64u, 32u>(rin, sout, ftw, htw, p); }
-
-extern "C" __global__ void irfft_even_w32_512(
-    const Cplx* sin_b, Cplx* rout, const Cplx* ftw, const Cplx* htw, RfftWave32Params p)
-{ irfft_even_w32_entry<16u, 32u>(sin_b, rout, ftw, htw, p); }
-
-extern "C" __global__ void irfft_even_w32_1024(
-    const Cplx* sin_b, Cplx* rout, const Cplx* ftw, const Cplx* htw, RfftWave32Params p)
-{ irfft_even_w32_entry<32u, 32u>(sin_b, rout, ftw, htw, p); }
-
-extern "C" __global__ void irfft_even_w32_2048(
-    const Cplx* sin_b, Cplx* rout, const Cplx* ftw, const Cplx* htw, RfftWave32Params p)
-{ irfft_even_w32_entry<64u, 32u>(sin_b, rout, ftw, htw, p); }
-
 #ifdef FURRIER_IS_F32
-extern "C" __global__ void rfft_even_w32_4096(
-    const Cplx* rin, Cplx* sout, const Cplx* ftw, const Cplx* htw, RfftWave32Params p)
-{ rfft_even_w32_entry<64u, 64u>(rin, sout, ftw, htw, p); }
+extern "C" __global__ __launch_bounds__(256) void rfft_even_w32_32(const Cplx* r, Cplx* s, const Cplx* f, const Cplx* h, RfftWave32Params p) { rfft_even_stockham_entry<32u, 8u, 32u>(r, s, f, h, p); }
+extern "C" __global__ __launch_bounds__(256) void rfft_even_w32_64(const Cplx* r, Cplx* s, const Cplx* f, const Cplx* h, RfftWave32Params p) { rfft_even_stockham_entry<64u, 8u, 32u>(r, s, f, h, p); }
+extern "C" __global__ __launch_bounds__(128) void rfft_even_w32_128(const Cplx* r, Cplx* s, const Cplx* f, const Cplx* h, RfftWave32Params p) { rfft_even_stockham_entry<128u, 8u, 16u>(r, s, f, h, p); }
+extern "C" __global__ __launch_bounds__(128) void rfft_even_w32_256(const Cplx* r, Cplx* s, const Cplx* f, const Cplx* h, RfftWave32Params p) { rfft_even_stockham_entry<256u, 16u, 8u>(r, s, f, h, p); }
+extern "C" __global__ __launch_bounds__(256) void rfft_even_w32_512(const Cplx* r, Cplx* s, const Cplx* f, const Cplx* h, RfftWave32Params p) { rfft_even_stockham_entry<512u, 64u, 4u>(r, s, f, h, p); }
+extern "C" __global__ __launch_bounds__(128) void rfft_even_w32_1024(const Cplx* r, Cplx* s, const Cplx* f, const Cplx* h, RfftWave32Params p) { rfft_even_stockham_entry<1024u, 64u, 2u>(r, s, f, h, p); }
+extern "C" __global__ __launch_bounds__(128) void rfft_even_w32_2048(const Cplx* r, Cplx* s, const Cplx* f, const Cplx* h, RfftWave32Params p) { rfft_even_stockham_entry<2048u, 128u, 1u>(r, s, f, h, p); }
+extern "C" __global__ __launch_bounds__(256) void rfft_even_w32_4096(const Cplx* r, Cplx* s, const Cplx* f, const Cplx* h, RfftWave32Params p) { rfft_even_stockham_entry<4096u, 256u, 1u>(r, s, f, h, p); }
 
-extern "C" __global__ void irfft_even_w32_4096(
-    const Cplx* sin_b, Cplx* rout, const Cplx* ftw, const Cplx* htw, RfftWave32Params p)
-{ irfft_even_w32_entry<64u, 64u>(sin_b, rout, ftw, htw, p); }
+extern "C" __global__ __launch_bounds__(256) void irfft_even_w32_32(const Cplx* s, Cplx* r, const Cplx* f, const Cplx* h, RfftWave32Params p) { irfft_even_stockham_entry<32u, 8u, 32u>(s, r, f, h, p); }
+extern "C" __global__ __launch_bounds__(256) void irfft_even_w32_64(const Cplx* s, Cplx* r, const Cplx* f, const Cplx* h, RfftWave32Params p) { irfft_even_stockham_entry<64u, 8u, 32u>(s, r, f, h, p); }
+extern "C" __global__ __launch_bounds__(128) void irfft_even_w32_128(const Cplx* s, Cplx* r, const Cplx* f, const Cplx* h, RfftWave32Params p) { irfft_even_stockham_entry<128u, 8u, 16u>(s, r, f, h, p); }
+extern "C" __global__ __launch_bounds__(128) void irfft_even_w32_256(const Cplx* s, Cplx* r, const Cplx* f, const Cplx* h, RfftWave32Params p) { irfft_even_stockham_entry<256u, 16u, 8u>(s, r, f, h, p); }
+extern "C" __global__ __launch_bounds__(256) void irfft_even_w32_512(const Cplx* s, Cplx* r, const Cplx* f, const Cplx* h, RfftWave32Params p) { irfft_even_stockham_entry<512u, 64u, 4u>(s, r, f, h, p); }
+extern "C" __global__ __launch_bounds__(128) void irfft_even_w32_1024(const Cplx* s, Cplx* r, const Cplx* f, const Cplx* h, RfftWave32Params p) { irfft_even_stockham_entry<1024u, 64u, 2u>(s, r, f, h, p); }
+extern "C" __global__ __launch_bounds__(128) void irfft_even_w32_2048(const Cplx* s, Cplx* r, const Cplx* f, const Cplx* h, RfftWave32Params p) { irfft_even_stockham_entry<2048u, 128u, 1u>(s, r, f, h, p); }
+extern "C" __global__ __launch_bounds__(256) void irfft_even_w32_4096(const Cplx* s, Cplx* r, const Cplx* f, const Cplx* h, RfftWave32Params p) { irfft_even_stockham_entry<4096u, 256u, 1u>(s, r, f, h, p); }
+#else
+extern "C" __global__ __launch_bounds__(128) void rfft_even_w32_32(const Cplx* r, Cplx* s, const Cplx* f, const Cplx* h, RfftWave32Params p) { rfft_even_stockham_entry<32u, 8u, 16u>(r, s, f, h, p); }
+extern "C" __global__ __launch_bounds__(128) void rfft_even_w32_64(const Cplx* r, Cplx* s, const Cplx* f, const Cplx* h, RfftWave32Params p) { rfft_even_stockham_entry<64u, 8u, 16u>(r, s, f, h, p); }
+extern "C" __global__ __launch_bounds__(128) void rfft_even_w32_128(const Cplx* r, Cplx* s, const Cplx* f, const Cplx* h, RfftWave32Params p) { rfft_even_stockham_entry<128u, 16u, 8u>(r, s, f, h, p); }
+extern "C" __global__ __launch_bounds__(128) void rfft_even_w32_256(const Cplx* r, Cplx* s, const Cplx* f, const Cplx* h, RfftWave32Params p) { rfft_even_stockham_entry<256u, 32u, 4u>(r, s, f, h, p); }
+extern "C" __global__ __launch_bounds__(128) void rfft_even_w32_512(const Cplx* r, Cplx* s, const Cplx* f, const Cplx* h, RfftWave32Params p) { rfft_even_stockham_entry<512u, 64u, 2u>(r, s, f, h, p); }
+extern "C" __global__ __launch_bounds__(128) void rfft_even_w32_1024(const Cplx* r, Cplx* s, const Cplx* f, const Cplx* h, RfftWave32Params p) { rfft_even_stockham_entry<1024u, 128u, 1u>(r, s, f, h, p); }
+extern "C" __global__ __launch_bounds__(256) void rfft_even_w32_2048(const Cplx* r, Cplx* s, const Cplx* f, const Cplx* h, RfftWave32Params p) { rfft_even_stockham_entry<2048u, 256u, 1u>(r, s, f, h, p); }
+
+extern "C" __global__ __launch_bounds__(128) void irfft_even_w32_32(const Cplx* s, Cplx* r, const Cplx* f, const Cplx* h, RfftWave32Params p) { irfft_even_stockham_entry<32u, 8u, 16u>(s, r, f, h, p); }
+extern "C" __global__ __launch_bounds__(128) void irfft_even_w32_64(const Cplx* s, Cplx* r, const Cplx* f, const Cplx* h, RfftWave32Params p) { irfft_even_stockham_entry<64u, 8u, 16u>(s, r, f, h, p); }
+extern "C" __global__ __launch_bounds__(128) void irfft_even_w32_128(const Cplx* s, Cplx* r, const Cplx* f, const Cplx* h, RfftWave32Params p) { irfft_even_stockham_entry<128u, 16u, 8u>(s, r, f, h, p); }
+extern "C" __global__ __launch_bounds__(128) void irfft_even_w32_256(const Cplx* s, Cplx* r, const Cplx* f, const Cplx* h, RfftWave32Params p) { irfft_even_stockham_entry<256u, 32u, 4u>(s, r, f, h, p); }
+extern "C" __global__ __launch_bounds__(128) void irfft_even_w32_512(const Cplx* s, Cplx* r, const Cplx* f, const Cplx* h, RfftWave32Params p) { irfft_even_stockham_entry<512u, 64u, 2u>(s, r, f, h, p); }
+extern "C" __global__ __launch_bounds__(128) void irfft_even_w32_1024(const Cplx* s, Cplx* r, const Cplx* f, const Cplx* h, RfftWave32Params p) { irfft_even_stockham_entry<1024u, 128u, 1u>(s, r, f, h, p); }
+extern "C" __global__ __launch_bounds__(256) void irfft_even_w32_2048(const Cplx* s, Cplx* r, const Cplx* f, const Cplx* h, RfftWave32Params p) { irfft_even_stockham_entry<2048u, 256u, 1u>(s, r, f, h, p); }
 #endif
 
-// ---- 2-Pass Fused 4-Step wave32 FFT for large pow2 (4096..65536, ONLY 2 launches!) ----
+// ---- Zero-shuffle 2-Pass Fused 4-Step (4096..262144) & 3-Pass 3D-Factored (512K..4M) ----
 
-// Pass 1: src[b, N1, N2] -> length-N1 FFT + W_N^{k1*n2} + transposed coalesced store -> dst[b, N2, N1]
-template<unsigned int N1, unsigned int TILE_T, unsigned int BLK_X>
+template<unsigned int N1, unsigned int TILE_T, unsigned int THRS_PER_FFT, unsigned int BLK_X>
 __device__ __forceinline__ void fft_fs_pass1_impl(
     const Cplx* src, Cplx* dst, const Cplx* twiddles, FourStepPassParams p)
 {
     extern __shared__ unsigned char smem_raw[];
-    constexpr unsigned int E1 = N1 / 32u;
-    constexpr unsigned int WAVES = BLK_X >> 5;
+    constexpr unsigned int FFTS_PER_PASS = BLK_X / THRS_PER_FFT;
+    constexpr unsigned int PASSES = TILE_T / FFTS_PER_PASS;
     unsigned int b = blockIdx.y;
     if (b >= p.batch) { return; }
     unsigned int c0 = blockIdx.x * TILE_T;
     unsigned int n2_len = p.n2;
-    unsigned int total_n = N1 * n2_len;
-    unsigned int base = b * total_n;
+    unsigned int base = b * (N1 * n2_len);
     unsigned int tid = threadIdx.x;
     unsigned int p_cap = p.p_cap;
 
+    #pragma unroll
     for (unsigned int idx = tid; idx < N1 * TILE_T; idx += BLK_X) {
         unsigned int r = idx / TILE_T;
         unsigned int c = idx & (TILE_T - 1u);
@@ -1142,48 +2362,46 @@ __device__ __forceinline__ void fft_fs_pass1_impl(
     }
     __syncthreads();
 
-    unsigned int wid = tid >> 5;
-    unsigned int lane = tid & 31u;
+    unsigned int fid = tid / THRS_PER_FFT;
+    unsigned int lt = tid - fid * THRS_PER_FFT;
     bool inv = (p.inverse != 0u);
-    for (unsigned int c = wid; c < TILE_T; c += WAVES) {
+    #pragma unroll
+    for (unsigned int pass = 0u; pass < PASSES; ++pass) {
+        unsigned int c = pass * FFTS_PER_PASS + fid;
+        stockham_lds_dispatch<N1>(smem_raw, p_cap, c * N1, lt, nullptr, inv);
+    }
+
+    // Coalesced transposed write: dst[base + (c0 + c) * N1 + k1]
+    #pragma unroll
+    for (unsigned int idx = tid; idx < N1 * TILE_T; idx += BLK_X) {
+        unsigned int c = idx / N1;
+        unsigned int k1 = idx - c * N1;
         unsigned int col = c0 + c;
         if (col < n2_len) {
-            Cplx v[E1];
-            #pragma unroll
-            for (unsigned int e = 0u; e < E1; ++e) {
-                v[e] = lds_load(smem_raw, p_cap, c * N1 + lane * E1 + e);
-            }
-            wave32_fft_pow2<N1>(v, inv);
-            unsigned int tw_row = col * N1;
-            unsigned int out_row = base + col * N1;
-            #pragma unroll
-            for (unsigned int k_hi = 0u; k_hi < E1; ++k_hi) {
-                unsigned int k1 = k_hi * 32u + lane;
-                Cplx w = twiddles[tw_row + k1];
-                if (inv) { w = c_conj(w); }
-                dst[out_row + k1] = c_mul(v[k_hi], w);
-            }
+            Cplx w = twiddles[col * N1 + k1];
+            if (inv) { w = c_conj(w); }
+            dst[base + col * N1 + k1] = c_mul(lds_load(smem_raw, p_cap, c * N1 + k1), w);
         }
     }
 }
 
-// Pass 2: src[b, N2, N1] -> length-N2 FFT + scale -> coalesced store dst[b, N2, N1] (in-order X!)
-template<unsigned int N2, unsigned int TILE_T, unsigned int BLK_X>
+// Column FFT pass (also supports in-place src == dst for zero-transpose 2D/3D & 3-step Pass 3!)
+template<unsigned int N2, unsigned int TILE_T, unsigned int THRS_PER_FFT, unsigned int BLK_X>
 __device__ __forceinline__ void fft_fs_pass2_impl(
     const Cplx* src, Cplx* dst, FourStepPassParams p)
 {
     extern __shared__ unsigned char smem_raw[];
-    constexpr unsigned int E2 = N2 / 32u;
-    constexpr unsigned int WAVES = BLK_X >> 5;
+    constexpr unsigned int FFTS_PER_PASS = BLK_X / THRS_PER_FFT;
+    constexpr unsigned int PASSES = TILE_T / FFTS_PER_PASS;
     unsigned int b = blockIdx.y;
     if (b >= p.batch) { return; }
     unsigned int k0 = blockIdx.x * TILE_T;
     unsigned int n1_len = p.n1;
-    unsigned int total_n = n1_len * N2;
-    unsigned int base = b * total_n;
+    unsigned int base = b * (n1_len * N2);
     unsigned int tid = threadIdx.x;
     unsigned int p_cap = p.p_cap;
 
+    #pragma unroll
     for (unsigned int idx = tid; idx < N2 * TILE_T; idx += BLK_X) {
         unsigned int r = idx / TILE_T;
         unsigned int c = idx & (TILE_T - 1u);
@@ -1193,79 +2411,285 @@ __device__ __forceinline__ void fft_fs_pass2_impl(
     }
     __syncthreads();
 
-    unsigned int wid = tid >> 5;
-    unsigned int lane = tid & 31u;
+    unsigned int fid = tid / THRS_PER_FFT;
+    unsigned int lt = tid - fid * THRS_PER_FFT;
     bool inv = (p.inverse != 0u);
+    #pragma unroll
+    for (unsigned int pass = 0u; pass < PASSES; ++pass) {
+        unsigned int c = pass * FFTS_PER_PASS + fid;
+        stockham_lds_dispatch<N2>(smem_raw, p_cap, c * N2, lt, nullptr, inv);
+    }
+
     bool do_scale = (p.need_scale != 0u);
     RealT s = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
-
-    for (unsigned int c = wid; c < TILE_T; c += WAVES) {
-        unsigned int col = k0 + c;
-        if (col < n1_len) {
-            Cplx v[E2];
-            #pragma unroll
-            for (unsigned int e = 0u; e < E2; ++e) {
-                v[e] = lds_load(smem_raw, p_cap, c * N2 + lane * E2 + e);
-            }
-            wave32_fft_pow2<N2>(v, inv);
-            #pragma unroll
-            for (unsigned int k_hi = 0u; k_hi < E2; ++k_hi) {
-                unsigned int k2 = k_hi * 32u + lane;
-                Cplx val = do_scale ? c_scale(v[k_hi], s) : v[k_hi];
-                lds_store(smem_raw, p_cap, c * N2 + k2, val);
-            }
-        }
-    }
-    __syncthreads();
-
+    #pragma unroll
     for (unsigned int idx = tid; idx < N2 * TILE_T; idx += BLK_X) {
         unsigned int r = idx / TILE_T;
         unsigned int c = idx & (TILE_T - 1u);
         unsigned int col = k0 + c;
         if (col < n1_len) {
-            dst[base + r * n1_len + col] = lds_load(smem_raw, p_cap, c * N2 + r);
+            Cplx v = lds_load(smem_raw, p_cap, c * N2 + r);
+            dst[base + r * n1_len + col] = do_scale ? c_scale(v, s) : v;
+        }
+    }
+}
+
+// 3-Step Pass 1: src[b, N1, N2*N3] -> FFT(N1) * tw_a[i2*N1 + k1] * tw_b[i3*N1 + k1] -> dst[b, N2*N3, N1]
+template<unsigned int N1, unsigned int TILE_T, unsigned int THRS_PER_FFT, unsigned int BLK_X>
+__device__ __forceinline__ void fft_3step_p1_impl(
+    const Cplx* src, Cplx* dst, const Cplx* tw_a, const Cplx* tw_b, ThreeStepP1Params p)
+{
+    extern __shared__ unsigned char smem_raw[];
+    constexpr unsigned int FFTS_PER_PASS = BLK_X / THRS_PER_FFT;
+    constexpr unsigned int PASSES = TILE_T / FFTS_PER_PASS;
+    unsigned int b = blockIdx.y;
+    if (b >= p.batch) { return; }
+    unsigned int n23 = p.n2 * p.n3;
+    unsigned int c0 = blockIdx.x * TILE_T;
+    unsigned int base = b * (N1 * n23);
+    unsigned int tid = threadIdx.x;
+    unsigned int p_cap = p.p_cap;
+
+    #pragma unroll
+    for (unsigned int idx = tid; idx < N1 * TILE_T; idx += BLK_X) {
+        unsigned int r = idx / TILE_T;
+        unsigned int c = idx & (TILE_T - 1u);
+        unsigned int col = c0 + c;
+        Cplx val = (col < n23) ? src[base + r * n23 + col] : c_zero();
+        lds_store(smem_raw, p_cap, c * N1 + r, val);
+    }
+    __syncthreads();
+
+    unsigned int fid = tid / THRS_PER_FFT;
+    unsigned int lt = tid - fid * THRS_PER_FFT;
+    bool inv = (p.inverse != 0u);
+    #pragma unroll
+    for (unsigned int pass = 0u; pass < PASSES; ++pass) {
+        unsigned int c = pass * FFTS_PER_PASS + fid;
+        stockham_lds_dispatch<N1>(smem_raw, p_cap, c * N1, lt, nullptr, inv);
+    }
+
+    #pragma unroll
+    for (unsigned int idx = tid; idx < N1 * TILE_T; idx += BLK_X) {
+        unsigned int c = idx / N1;
+        unsigned int k1 = idx - c * N1;
+        unsigned int col = c0 + c;
+        if (col < n23) {
+            unsigned int i2 = col / p.n3;
+            unsigned int i3 = col - i2 * p.n3;
+            Cplx w = c_mul(tw_a[i2 * N1 + k1], tw_b[i3 * N1 + k1]);
+            if (inv) { w = c_conj(w); }
+            dst[base + col * N1 + k1] = c_mul(lds_load(smem_raw, p_cap, c * N1 + k1), w);
+        }
+    }
+}
+
+// 3-Step Pass 2: src[b, N2, N3*N1] -> FFT(N2) * tw_c[i3*N2 + k2] -> dst[b, N3, N2, N1] (100% coalesced!)
+template<unsigned int N2, unsigned int TILE_T, unsigned int THRS_PER_FFT, unsigned int BLK_X>
+__device__ __forceinline__ void fft_3step_p2_impl(
+    const Cplx* src, Cplx* dst, const Cplx* tw_c, ThreeStepP2Params p)
+{
+    extern __shared__ unsigned char smem_raw[];
+    constexpr unsigned int FFTS_PER_PASS = BLK_X / THRS_PER_FFT;
+    constexpr unsigned int PASSES = TILE_T / FFTS_PER_PASS;
+    unsigned int b = blockIdx.y;
+    if (b >= p.batch) { return; }
+    unsigned int n31 = p.n3 * p.n1;
+    unsigned int c0 = blockIdx.x * TILE_T;
+    unsigned int base = b * (N2 * n31);
+    unsigned int tid = threadIdx.x;
+    unsigned int p_cap = p.p_cap;
+
+    #pragma unroll
+    for (unsigned int idx = tid; idx < N2 * TILE_T; idx += BLK_X) {
+        unsigned int r = idx / TILE_T;
+        unsigned int c = idx & (TILE_T - 1u);
+        unsigned int col = c0 + c;
+        Cplx val = (col < n31) ? src[base + r * n31 + col] : c_zero();
+        lds_store(smem_raw, p_cap, c * N2 + r, val);
+    }
+    __syncthreads();
+
+    unsigned int fid = tid / THRS_PER_FFT;
+    unsigned int lt = tid - fid * THRS_PER_FFT;
+    bool inv = (p.inverse != 0u);
+    #pragma unroll
+    for (unsigned int pass = 0u; pass < PASSES; ++pass) {
+        unsigned int c = pass * FFTS_PER_PASS + fid;
+        stockham_lds_dispatch<N2>(smem_raw, p_cap, c * N2, lt, nullptr, inv);
+    }
+
+    #pragma unroll
+    for (unsigned int idx = tid; idx < N2 * TILE_T; idx += BLK_X) {
+        unsigned int k2 = idx / TILE_T;
+        unsigned int c = idx & (TILE_T - 1u);
+        unsigned int col = c0 + c;
+        if (col < n31) {
+            unsigned int i3 = col / p.n1;
+            unsigned int k1 = col - i3 * p.n1;
+            Cplx w = tw_c[i3 * N2 + k2];
+            if (inv) { w = c_conj(w); }
+            dst[base + (i3 * N2 + k2) * p.n1 + k1] = c_mul(lds_load(smem_raw, p_cap, c * N2 + k2), w);
         }
     }
 }
 
 #ifdef FURRIER_IS_F32
-extern "C" __global__ void fft_fs_p1_64(const Cplx* src, Cplx* dst, const Cplx* tw, FourStepPassParams p) {
-    fft_fs_pass1_impl<64u, 32u, 256u>(src, dst, tw, p);
-}
-extern "C" __global__ void fft_fs_p1_128(const Cplx* src, Cplx* dst, const Cplx* tw, FourStepPassParams p) {
-    fft_fs_pass1_impl<128u, 16u, 256u>(src, dst, tw, p);
-}
-extern "C" __global__ void fft_fs_p1_256(const Cplx* src, Cplx* dst, const Cplx* tw, FourStepPassParams p) {
-    fft_fs_pass1_impl<256u, 8u, 256u>(src, dst, tw, p);
-}
-extern "C" __global__ void fft_fs_p2_64(const Cplx* src, Cplx* dst, FourStepPassParams p) {
-    fft_fs_pass2_impl<64u, 32u, 256u>(src, dst, p);
-}
-extern "C" __global__ void fft_fs_p2_128(const Cplx* src, Cplx* dst, FourStepPassParams p) {
-    fft_fs_pass2_impl<128u, 16u, 256u>(src, dst, p);
-}
-extern "C" __global__ void fft_fs_p2_256(const Cplx* src, Cplx* dst, FourStepPassParams p) {
-    fft_fs_pass2_impl<256u, 8u, 256u>(src, dst, p);
-}
+extern "C" __global__ __launch_bounds__(256) void fft_fs_p1_64(const Cplx* s, Cplx* d, const Cplx* tw, FourStepPassParams p)  { fft_fs_pass1_impl<64u, 32u, 8u, 256u>(s, d, tw, p); }
+extern "C" __global__ __launch_bounds__(128) void fft_fs_p1_128(const Cplx* s, Cplx* d, const Cplx* tw, FourStepPassParams p) { fft_fs_pass1_impl<128u, 16u, 8u, 128u>(s, d, tw, p); }
+extern "C" __global__ __launch_bounds__(128) void fft_fs_p1_256(const Cplx* s, Cplx* d, const Cplx* tw, FourStepPassParams p) { fft_fs_pass1_impl<256u, 8u, 16u, 128u>(s, d, tw, p); }
+extern "C" __global__ __launch_bounds__(256) void fft_fs_p1_512(const Cplx* s, Cplx* d, const Cplx* tw, FourStepPassParams p) { fft_fs_pass1_impl<512u, 4u, 64u, 256u>(s, d, tw, p); }
+extern "C" __global__ __launch_bounds__(256) void fft_fs_p2_32(const Cplx* s, Cplx* d, FourStepPassParams p)  { fft_fs_pass2_impl<32u, 32u, 8u, 256u>(s, d, p); }
+extern "C" __global__ __launch_bounds__(256) void fft_fs_p2_64(const Cplx* s, Cplx* d, FourStepPassParams p)  { fft_fs_pass2_impl<64u, 32u, 8u, 256u>(s, d, p); }
+extern "C" __global__ __launch_bounds__(128) void fft_fs_p2_128(const Cplx* s, Cplx* d, FourStepPassParams p) { fft_fs_pass2_impl<128u, 16u, 8u, 128u>(s, d, p); }
+extern "C" __global__ __launch_bounds__(128) void fft_fs_p2_256(const Cplx* s, Cplx* d, FourStepPassParams p) { fft_fs_pass2_impl<256u, 8u, 16u, 128u>(s, d, p); }
+extern "C" __global__ __launch_bounds__(256) void fft_fs_p2_512(const Cplx* s, Cplx* d, FourStepPassParams p) { fft_fs_pass2_impl<512u, 4u, 64u, 256u>(s, d, p); }
+extern "C" __global__ __launch_bounds__(256) void fft_3step_p1_64(const Cplx* s, Cplx* d, const Cplx* ta, const Cplx* tb, ThreeStepP1Params p)  { fft_3step_p1_impl<64u, 32u, 8u, 256u>(s, d, ta, tb, p); }
+extern "C" __global__ __launch_bounds__(128) void fft_3step_p1_128(const Cplx* s, Cplx* d, const Cplx* ta, const Cplx* tb, ThreeStepP1Params p) { fft_3step_p1_impl<128u, 16u, 8u, 128u>(s, d, ta, tb, p); }
+extern "C" __global__ __launch_bounds__(128) void fft_3step_p1_256(const Cplx* s, Cplx* d, const Cplx* ta, const Cplx* tb, ThreeStepP1Params p) { fft_3step_p1_impl<256u, 8u, 16u, 128u>(s, d, ta, tb, p); }
+extern "C" __global__ __launch_bounds__(256) void fft_3step_p2_64(const Cplx* s, Cplx* d, const Cplx* tc, ThreeStepP2Params p)  { fft_3step_p2_impl<64u, 32u, 8u, 256u>(s, d, tc, p); }
+extern "C" __global__ __launch_bounds__(128) void fft_3step_p2_128(const Cplx* s, Cplx* d, const Cplx* tc, ThreeStepP2Params p) { fft_3step_p2_impl<128u, 16u, 8u, 128u>(s, d, tc, p); }
 #else
-// 16.9 KiB LDS per block (3 WGs/CU = 3x occupancy on RDNA 4 64 KiB LDS for 16B ds/f64!)
-extern "C" __global__ void fft_fs_p1_64(const Cplx* src, Cplx* dst, const Cplx* tw, FourStepPassParams p) {
-    fft_fs_pass1_impl<64u, 16u, 256u>(src, dst, tw, p);
+extern "C" __global__ __launch_bounds__(128) void fft_fs_p1_64(const Cplx* s, Cplx* d, const Cplx* tw, FourStepPassParams p)  { fft_fs_pass1_impl<64u, 16u, 8u, 128u>(s, d, tw, p); }
+extern "C" __global__ __launch_bounds__(128) void fft_fs_p1_128(const Cplx* s, Cplx* d, const Cplx* tw, FourStepPassParams p) { fft_fs_pass1_impl<128u, 8u, 16u, 128u>(s, d, tw, p); }
+extern "C" __global__ __launch_bounds__(128) void fft_fs_p1_256(const Cplx* s, Cplx* d, const Cplx* tw, FourStepPassParams p) { fft_fs_pass1_impl<256u, 4u, 32u, 128u>(s, d, tw, p); }
+extern "C" __global__ __launch_bounds__(256) void fft_fs_p1_512(const Cplx* s, Cplx* d, const Cplx* tw, FourStepPassParams p) { fft_fs_pass1_impl<512u, 4u, 64u, 256u>(s, d, tw, p); }
+extern "C" __global__ __launch_bounds__(128) void fft_fs_p2_32(const Cplx* s, Cplx* d, FourStepPassParams p)  { fft_fs_pass2_impl<32u, 16u, 8u, 128u>(s, d, p); }
+extern "C" __global__ __launch_bounds__(128) void fft_fs_p2_64(const Cplx* s, Cplx* d, FourStepPassParams p)  { fft_fs_pass2_impl<64u, 16u, 8u, 128u>(s, d, p); }
+extern "C" __global__ __launch_bounds__(128) void fft_fs_p2_128(const Cplx* s, Cplx* d, FourStepPassParams p) { fft_fs_pass2_impl<128u, 8u, 16u, 128u>(s, d, p); }
+extern "C" __global__ __launch_bounds__(128) void fft_fs_p2_256(const Cplx* s, Cplx* d, FourStepPassParams p) { fft_fs_pass2_impl<256u, 4u, 32u, 128u>(s, d, p); }
+extern "C" __global__ __launch_bounds__(256) void fft_fs_p2_512(const Cplx* s, Cplx* d, FourStepPassParams p) { fft_fs_pass2_impl<512u, 4u, 64u, 256u>(s, d, p); }
+extern "C" __global__ __launch_bounds__(128) void fft_3step_p1_64(const Cplx* s, Cplx* d, const Cplx* ta, const Cplx* tb, ThreeStepP1Params p)  { fft_3step_p1_impl<64u, 16u, 8u, 128u>(s, d, ta, tb, p); }
+extern "C" __global__ __launch_bounds__(128) void fft_3step_p1_128(const Cplx* s, Cplx* d, const Cplx* ta, const Cplx* tb, ThreeStepP1Params p) { fft_3step_p1_impl<128u, 8u, 16u, 128u>(s, d, ta, tb, p); }
+extern "C" __global__ __launch_bounds__(128) void fft_3step_p1_256(const Cplx* s, Cplx* d, const Cplx* ta, const Cplx* tb, ThreeStepP1Params p) { fft_3step_p1_impl<256u, 4u, 32u, 128u>(s, d, ta, tb, p); }
+extern "C" __global__ __launch_bounds__(128) void fft_3step_p2_64(const Cplx* s, Cplx* d, const Cplx* tc, ThreeStepP2Params p)  { fft_3step_p2_impl<64u, 16u, 8u, 128u>(s, d, tc, p); }
+extern "C" __global__ __launch_bounds__(128) void fft_3step_p2_128(const Cplx* s, Cplx* d, const Cplx* tc, ThreeStepP2Params p) { fft_3step_p2_impl<128u, 8u, 16u, 128u>(s, d, tc, p); }
+#endif
+
+// ---- Single-pass 2D LDS FFT (32x32 all precisions, 64x64 FP32 -> 1 kernel launch, 0 scratch!) ----
+
+extern "C" __global__ __launch_bounds__(256)
+void fft_2d_lds_32x32(Cplx* data, Fft2dLdsParams p) {
+    extern __shared__ unsigned char smem_raw[];
+    unsigned int bid = blockIdx.x;
+    if (bid >= p.batch) { return; }
+    unsigned int tid = threadIdx.x;
+    unsigned int group = tid >> 3;
+    unsigned int lt = tid & 7u;
+    unsigned int p_cap = p.p_cap;
+    unsigned int base = bid * 1024u;
+    bool inv = (p.inverse != 0u);
+
+    #pragma unroll
+    for (unsigned int i = tid; i < 1024u; i += 256u) {
+        lds_store(smem_raw, p_cap, i, data[base + i]);
+    }
+    __syncthreads();
+
+    // 32 row FFTs of length 32
+    stockham_lds_32(smem_raw, p_cap, group * 32u, lt, inv);
+
+    // 32 col FFTs of length 32 (4 x 8 strided by 32 in LDS -> pad32 bank-conflict-free!)
+    {
+        Cplx v[4];
+        #pragma unroll
+        for (unsigned int e = 0u; e < 4u; ++e) {
+            v[e] = lds_load(smem_raw, p_cap, (e * 8u + lt) * 32u + group);
+        }
+        Cplx o[4];
+        bfly4(v[0], v[1], v[2], v[3], inv, o);
+        __syncthreads();
+        #pragma unroll
+        for (unsigned int e = 0u; e < 4u; ++e) {
+            lds_store(smem_raw, p_cap, (e * 8u + lt) * 32u + group, o[e]);
+        }
+        __syncthreads();
+        Cplx u[8];
+        if (lt < 4u) {
+            u[0] = lds_load(smem_raw, p_cap, (lt * 8u) * 32u + group);
+            #pragma unroll
+            for (unsigned int e = 1u; e < 8u; ++e) {
+                u[e] = c_mul(lds_load(smem_raw, p_cap, (lt * 8u + e) * 32u + group), tw512((e * lt) << 4, inv));
+            }
+            bfly8(u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], inv, u);
+        }
+        __syncthreads();
+        if (lt < 4u) {
+            #pragma unroll
+            for (unsigned int e = 0u; e < 8u; ++e) {
+                lds_store(smem_raw, p_cap, (e * 4u + lt) * 32u + group, u[e]);
+            }
+        }
+        __syncthreads();
+    }
+
+    bool do_scale = (p.need_scale != 0u);
+    RealT s = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
+    #pragma unroll
+    for (unsigned int i = tid; i < 1024u; i += 256u) {
+        Cplx v = lds_load(smem_raw, p_cap, i);
+        data[base + i] = do_scale ? c_scale(v, s) : v;
+    }
 }
-extern "C" __global__ void fft_fs_p1_128(const Cplx* src, Cplx* dst, const Cplx* tw, FourStepPassParams p) {
-    fft_fs_pass1_impl<128u, 8u, 256u>(src, dst, tw, p);
-}
-extern "C" __global__ void fft_fs_p1_256(const Cplx* src, Cplx* dst, const Cplx* tw, FourStepPassParams p) {
-    fft_fs_pass1_impl<256u, 4u, 128u>(src, dst, tw, p);
-}
-extern "C" __global__ void fft_fs_p2_64(const Cplx* src, Cplx* dst, FourStepPassParams p) {
-    fft_fs_pass2_impl<64u, 16u, 256u>(src, dst, p);
-}
-extern "C" __global__ void fft_fs_p2_128(const Cplx* src, Cplx* dst, FourStepPassParams p) {
-    fft_fs_pass2_impl<128u, 8u, 256u>(src, dst, p);
-}
-extern "C" __global__ void fft_fs_p2_256(const Cplx* src, Cplx* dst, FourStepPassParams p) {
-    fft_fs_pass2_impl<256u, 4u, 128u>(src, dst, p);
+
+#ifdef FURRIER_IS_F32
+extern "C" __global__ __launch_bounds__(512)
+void fft_2d_lds_64x64(Cplx* data, Fft2dLdsParams p) {
+    extern __shared__ unsigned char smem_raw[];
+    unsigned int bid = blockIdx.x;
+    if (bid >= p.batch) { return; }
+    unsigned int tid = threadIdx.x;
+    unsigned int group = tid >> 3;
+    unsigned int lt = tid & 7u;
+    unsigned int p_cap = p.p_cap;
+    unsigned int base = bid * 4096u;
+    bool inv = (p.inverse != 0u);
+
+    #pragma unroll
+    for (unsigned int i = tid; i < 4096u; i += 512u) {
+        lds_store(smem_raw, p_cap, i, data[base + i]);
+    }
+    __syncthreads();
+
+    // All 64 row FFTs of length 64 in 1 pass (512 threads = 64 x 8)!
+    stockham_lds_64(smem_raw, p_cap, group * 64u, lt, inv);
+
+    // All 64 col FFTs of length 64 in 1 pass (512 threads = 64 x 8)!
+    {
+        unsigned int c = group;
+        Cplx v[8];
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) {
+            v[e] = lds_load(smem_raw, p_cap, (e * 8u + lt) * 64u + c);
+        }
+        bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+        __syncthreads();
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) {
+            lds_store(smem_raw, p_cap, (e * 8u + lt) * 64u + c, v[e]);
+        }
+        __syncthreads();
+        v[0] = lds_load(smem_raw, p_cap, (lt * 8u) * 64u + c);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            v[e] = c_mul(lds_load(smem_raw, p_cap, (lt * 8u + e) * 64u + c), tw512((e * lt) << 3, inv));
+        }
+        bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+        __syncthreads();
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) {
+            lds_store(smem_raw, p_cap, (e * 8u + lt) * 64u + c, v[e]);
+        }
+        __syncthreads();
+    }
+
+    bool do_scale = (p.need_scale != 0u);
+    RealT s = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
+    #pragma unroll
+    for (unsigned int i = tid; i < 4096u; i += 512u) {
+        Cplx v = lds_load(smem_raw, p_cap, i);
+        data[base + i] = do_scale ? c_scale(v, s) : v;
+    }
 }
 #endif
 
@@ -2798,6 +4222,240 @@ extern "C" __global__ void apft_forward_batch(
         spec_out[gid] = c_make(acc_re, acc_im);
     }
 }
+
+// ---- 32x32 Bank-Conflict-Free Real Matrix Transpose & Batched DCT/DST Types I-IV ----
+
+extern "C" __global__ __launch_bounds__(256)
+void transpose_real_2d(const RealT* src, RealT* dst, TransposeParams p) {
+#ifdef FURRIER_IS_F32
+    __shared__ float tile[32][33];
+#elif defined(FURRIER_IS_DS)
+    __shared__ float tile_hi[32][33];
+    __shared__ float tile_lo[32][33];
+#else
+    __shared__ double tile[32][33];
+#endif
+    unsigned int b = blockIdx.z;
+    if (b >= p.batch) { return; }
+    unsigned int mat_off = b * p.rows * p.cols;
+    unsigned int x = blockIdx.x * 32u + threadIdx.x;
+    unsigned int y0 = blockIdx.y * 32u + threadIdx.y;
+
+    #pragma unroll
+    for (unsigned int j = 0u; j < 32u; j += 8u) {
+        unsigned int y = y0 + j;
+        if (y < p.rows && x < p.cols) {
+            RealT v = src[mat_off + y * p.cols + x];
+#ifdef FURRIER_IS_DS
+            tile_hi[threadIdx.y + j][threadIdx.x] = v.x;
+            tile_lo[threadIdx.y + j][threadIdx.x] = v.y;
+#else
+            tile[threadIdx.y + j][threadIdx.x] = v;
+#endif
+        }
+    }
+    __syncthreads();
+
+    unsigned int ox = blockIdx.y * 32u + threadIdx.x;
+    unsigned int oy0 = blockIdx.x * 32u + threadIdx.y;
+    #pragma unroll
+    for (unsigned int j = 0u; j < 32u; j += 8u) {
+        unsigned int oy = oy0 + j;
+        if (oy < p.cols && ox < p.rows) {
+#ifdef FURRIER_IS_DS
+            RealT v = ds_make(tile_hi[threadIdx.x][threadIdx.y + j], tile_lo[threadIdx.x][threadIdx.y + j]);
+#else
+            RealT v = tile[threadIdx.x][threadIdx.y + j];
+#endif
+            dst[mat_off + oy * p.rows + ox] = v;
+        }
+    }
+}
+
+extern "C" __global__ void dct1_reflect(const RealT* src, RealT* dst, DctParams p) {
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.n) { return; }
+    unsigned int b = gid / p.n;
+    unsigned int i = gid - b * p.n;
+    unsigned int m2 = 2u * (p.n - 1u);
+    unsigned int out_base = b * m2;
+    RealT v = src[gid];
+    if (i == 0u || i == p.n - 1u) {
+        RealT s0 = r_from_params(p.scale0_hi, p.scale0_lo, p.scale0_f64);
+        dst[out_base + i] = r_mul(v, s0);
+    } else {
+        dst[out_base + i] = v;
+        dst[out_base + m2 - i] = v;
+    }
+}
+
+extern "C" __global__ void dct1_extract(const Cplx* spec, RealT* dst, DctParams p) {
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.n) { return; }
+    unsigned int k = gid % p.n;
+    RealT s = (k == 0u || k == p.n - 1u)
+        ? r_from_params(p.scale0_hi, p.scale0_lo, p.scale0_f64)
+        : r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
+    dst[gid] = r_mul(c_re(spec[gid]), s);
+}
+
+extern "C" __global__ void dst1_reflect(const RealT* src, RealT* dst, DctParams p) {
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.n) { return; }
+    unsigned int b = gid / p.n;
+    unsigned int i = gid - b * p.n;
+    unsigned int m2 = 2u * (p.n + 1u);
+    unsigned int out_base = b * m2;
+    if (i == 0u) {
+        dst[out_base] = r_zero();
+        dst[out_base + p.n + 1u] = r_zero();
+    }
+    RealT v = src[gid];
+    dst[out_base + i + 1u] = v;
+    dst[out_base + m2 - (i + 1u)] = r_neg(v);
+}
+
+extern "C" __global__ void dst1_extract(const Cplx* spec, RealT* dst, DctParams p) {
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.n) { return; }
+    unsigned int b = gid / p.n;
+    unsigned int k = gid - b * p.n;
+    RealT s = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
+    dst[gid] = r_mul(c_im(spec[b * p.spec_len + k + 1u]), s);
+}
+
+extern "C" __global__ void dct2_reorder(const RealT* src, RealT* dst, DctParams p) {
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.n) { return; }
+    unsigned int b = gid / p.n;
+    unsigned int i = gid - b * p.n;
+    RealT v = src[gid];
+    if (((p.flags & 1u) != 0u) && ((i & 1u) != 0u)) {
+        v = r_neg(v);
+    }
+    unsigned int dst_idx = ((i & 1u) == 0u) ? (i >> 1) : (p.n - 1u - (i >> 1));
+    dst[b * p.n + dst_idx] = v;
+}
+
+extern "C" __global__ void dct2_post(const Cplx* spec, RealT* dst, const Cplx* twiddles, DctParams p) {
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.spec_len) { return; }
+    unsigned int b = gid / p.spec_len;
+    unsigned int k = gid - b * p.spec_len;
+    unsigned int in_base = b * p.spec_len;
+    unsigned int out_base = b * p.n;
+    bool is_dst = (p.flags & 1u) != 0u;
+    RealT two = r_from_ds_const(2.0f, 0.0f, 2.0);
+
+    if (k == 0u) {
+        RealT s0 = r_from_params(p.scale0_hi, p.scale0_lo, p.scale0_f64);
+        RealT y0 = r_mul(r_mul(two, c_re(spec[in_base])), s0);
+        dst[out_base + (is_dst ? (p.n - 1u) : 0u)] = y0;
+        return;
+    }
+
+    RealT sc = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
+    Cplx prod = c_mul(spec[in_base + k], twiddles[k]);
+    RealT yk = r_mul(r_mul(two, c_re(prod)), sc);
+    dst[out_base + (is_dst ? (p.n - 1u - k) : k)] = yk;
+
+    if (2u * k != p.n) {
+        RealT ynk = r_mul(r_mul(r_neg(two), c_im(prod)), sc);
+        dst[out_base + (is_dst ? (k - 1u) : (p.n - k))] = ynk;
+    }
+}
+
+extern "C" __global__ void dct3_pre(const RealT* src, Cplx* spec, const Cplx* twiddles, DctParams p) {
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.spec_len) { return; }
+    unsigned int b = gid / p.spec_len;
+    unsigned int k = gid - b * p.spec_len;
+    unsigned int in_base = b * p.n;
+    unsigned int out_base = b * p.spec_len;
+    bool is_dst = (p.flags & 1u) != 0u;
+
+    if (k == 0u) {
+        unsigned int i0 = is_dst ? (p.n - 1u) : 0u;
+        RealT s0 = r_from_params(p.scale0_hi, p.scale0_lo, p.scale0_f64);
+        spec[out_base] = c_make(r_mul(src[in_base + i0], s0), r_zero());
+        return;
+    }
+
+    unsigned int ik = is_dst ? (p.n - 1u - k) : k;
+    unsigned int ink = is_dst ? (k - 1u) : (p.n - k);
+    Cplx z = c_make(src[in_base + ik], r_neg(src[in_base + ink]));
+    spec[out_base + k] = c_mul(z, twiddles[k]);
+}
+
+extern "C" __global__ void dct3_unreorder(const RealT* src, RealT* dst, DctParams p) {
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.n) { return; }
+    unsigned int b = gid / p.n;
+    unsigned int i = gid - b * p.n;
+    unsigned int src_idx = ((i & 1u) == 0u) ? (i >> 1) : (p.n - 1u - (i >> 1));
+    RealT sc = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
+    RealT v = r_mul(src[b * p.n + src_idx], sc);
+    if (((p.flags & 1u) != 0u) && ((i & 1u) != 0u)) {
+        v = r_neg(v);
+    }
+    dst[gid] = v;
+}
+
+extern "C" __global__ void dct4_even_pre(const RealT* src, Cplx* dst, const Cplx* pre_tw, DctParams p) {
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.spec_len) { return; }
+    unsigned int b = gid / p.spec_len;
+    unsigned int m = gid - b * p.spec_len;
+    unsigned int in_base = b * p.n;
+    RealT a = src[in_base + 2u * m];
+    RealT bv = src[in_base + (p.n - 1u - 2u * m)];
+    if ((p.flags & 1u) != 0u) { bv = r_neg(bv); }
+    dst[gid] = c_mul(c_make(a, bv), pre_tw[m]);
+}
+
+extern "C" __global__ void dct4_even_post(const Cplx* src, RealT* dst, const Cplx* post_tw, DctParams p) {
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.spec_len) { return; }
+    unsigned int b = gid / p.spec_len;
+    unsigned int r = gid - b * p.spec_len;
+    unsigned int out_base = b * p.n;
+    Cplx w = c_mul(src[gid], post_tw[r]);
+    RealT sc = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
+    RealT y0 = r_mul(c_re(w), sc);
+    RealT y1 = r_neg(r_mul(c_im(w), sc));
+    if ((p.flags & 1u) != 0u) {
+        dst[out_base + (p.n - 1u - 2u * r)] = y0;
+        dst[out_base + 2u * r] = y1;
+    } else {
+        dst[out_base + 2u * r] = y0;
+        dst[out_base + (p.n - 1u - 2u * r)] = y1;
+    }
+}
+
+extern "C" __global__ void dct4_odd_pre(const RealT* src, Cplx* dst, const Cplx* pre_tw, DctParams p) {
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.spec_len) { return; }
+    unsigned int b = gid / p.spec_len;
+    unsigned int i = gid - b * p.spec_len;
+    if (i < p.n) {
+        RealT v = src[b * p.n + i];
+        if (((p.flags & 1u) != 0u) && ((i & 1u) != 0u)) { v = r_neg(v); }
+        dst[gid] = c_scale(pre_tw[i], v);
+    } else {
+        dst[gid] = c_zero();
+    }
+}
+
+extern "C" __global__ void dct4_odd_post(const Cplx* src, RealT* dst, const Cplx* post_tw, DctParams p) {
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.n) { return; }
+    unsigned int b = gid / p.n;
+    unsigned int k = gid - b * p.n;
+    Cplx w = c_mul(src[b * p.spec_len + k], post_tw[k]);
+    RealT sc = r_from_params(p.scale_hi, p.scale_lo, p.scale_f64);
+    unsigned int out_idx = ((p.flags & 1u) != 0u) ? (p.n - 1u - k) : k;
+    dst[b * p.n + out_idx] = r_mul(c_re(w), sc);
+}
 "#;
 
 const KERNELS_F16_HIP: &str = r#"
@@ -2843,10 +4501,13 @@ __device__ __forceinline__ float2 f16_shfl_xor(float2 v, int mask) {
 __device__ __forceinline__ float2 f16_shfl(float2 v, int lane) {
     return make_float2(__shfl(v.x, lane, 32), __shfl(v.y, lane, 32));
 }
-__device__ __forceinline__ float2 f16_tw256(unsigned int k, bool inv) {
-    k &= 255u;
-    float2 z = (k < 128u) ? TW256_TBL[k] : f16_c_neg(TW256_TBL[k - 128u]);
+__device__ __forceinline__ float2 f16_tw512(unsigned int k, bool inv) {
+    float2 z = TW512_TBL[k & 255u];
+    if ((k & 256u) != 0u) { z = f16_c_neg(z); }
     return inv ? f16_c_conj(z) : z;
+}
+__device__ __forceinline__ float2 f16_tw256(unsigned int k, bool inv) {
+    return f16_tw512(k << 1, inv);
 }
 
 __device__ __forceinline__ void f16_bfly2(float2 v0, float2 v1, float2* out) {
@@ -2933,17 +4594,47 @@ __device__ __forceinline__ void f16_bfly8(
     out[3] = f16_c_add(e[3], u3);   out[7] = f16_c_sub(e[3], u3);
 }
 
-__device__ __forceinline__ float2 f16_w32_fft16(float2 x, bool inv) {
-    unsigned int lane = threadIdx.x & 31u;
-    unsigned int l16 = lane & 15u;
-    unsigned int base16 = lane & 16u;
-    { float2 o = f16_shfl_xor(x, 8); bool hi = (l16 & 8u) != 0u; x = f16_c_add(hi ? o : x, hi ? make_float2(-x.x, -x.y) : o); if ((l16 & 12u) == 12u) { x = inv ? f16_c_mul_i(x) : f16_c_mul_neg_i(x); } }
-    { float2 o = f16_shfl_xor(x, 4); bool hi = (l16 & 4u) != 0u; x = f16_c_add(hi ? o : x, hi ? make_float2(-x.x, -x.y) : o); }
-    { unsigned int k1 = ((l16 >> 3) & 1u) | ((l16 >> 1) & 2u); x = f16_c_mul(x, f16_tw256((k1 * (l16 & 3u)) << 4, inv)); }
-    { float2 o = f16_shfl_xor(x, 2); bool hi = (l16 & 2u) != 0u; x = f16_c_add(hi ? o : x, hi ? make_float2(-x.x, -x.y) : o); if ((l16 & 3u) == 3u) { x = inv ? f16_c_mul_i(x) : f16_c_mul_neg_i(x); } }
-    { float2 o = f16_shfl_xor(x, 1); bool hi = (l16 & 1u) != 0u; x = f16_c_add(hi ? o : x, hi ? make_float2(-x.x, -x.y) : o); }
-    unsigned int rev4 = ((l16 & 1u) << 3) | ((l16 & 2u) << 1) | ((l16 & 4u) >> 1) | ((l16 & 8u) >> 3);
-    return f16_shfl(x, (int)(base16 | rev4));
+__device__ __forceinline__ void f16_bfly16(float2* v, bool inv) {
+    float2 t0[4], t1[4], t2[4], t3[4];
+    f16_bfly4(v[0], v[4], v[8],  v[12], inv, t0);
+    f16_bfly4(v[1], v[5], v[9],  v[13], inv, t1);
+    f16_bfly4(v[2], v[6], v[10], v[14], inv, t2);
+    f16_bfly4(v[3], v[7], v[11], v[15], inv, t3);
+
+    const float c8 = 0.9238795325112867f;
+    const float s8 = inv ? 0.3826834323650898f : -0.3826834323650898f;
+    const float c3 = 0.3826834323650898f;
+    const float s3 = inv ? 0.9238795325112867f : -0.9238795325112867f;
+    const float sq = 0.7071067811865475f;
+    const float sq_i = inv ? sq : -sq;
+
+    const float2 w1 = make_float2(c8, s8);
+    const float2 w2 = make_float2(sq, sq_i);
+    const float2 w3 = make_float2(c3, s3);
+    const float2 w6 = make_float2(-sq, sq_i);
+    const float2 w9 = make_float2(-c8, -s8);
+
+    t1[1] = f16_c_mul(t1[1], w1);
+    t2[1] = f16_c_mul(t2[1], w2);
+    t3[1] = f16_c_mul(t3[1], w3);
+
+    t1[2] = f16_c_mul(t1[2], w2);
+    t2[2] = inv ? f16_c_mul_i(t2[2]) : f16_c_mul_neg_i(t2[2]);
+    t3[2] = f16_c_mul(t3[2], w6);
+
+    t1[3] = f16_c_mul(t1[3], w3);
+    t2[3] = f16_c_mul(t2[3], w6);
+    t3[3] = f16_c_mul(t3[3], w9);
+
+    float2 r[4];
+    f16_bfly4(t0[0], t1[0], t2[0], t3[0], inv, r);
+    v[0] = r[0]; v[4] = r[1]; v[8]  = r[2]; v[12] = r[3];
+    f16_bfly4(t0[1], t1[1], t2[1], t3[1], inv, r);
+    v[1] = r[0]; v[5] = r[1]; v[9]  = r[2]; v[13] = r[3];
+    f16_bfly4(t0[2], t1[2], t2[2], t3[2], inv, r);
+    v[2] = r[0]; v[6] = r[1]; v[10] = r[2]; v[14] = r[3];
+    f16_bfly4(t0[3], t1[3], t2[3], t3[3], inv, r);
+    v[3] = r[0]; v[7] = r[1]; v[11] = r[2]; v[15] = r[3];
 }
 
 __device__ __forceinline__ float2 f16_w32_fft32(float2 x, bool inv) {
@@ -2972,48 +4663,8 @@ __device__ __forceinline__ float2 f16_w32_fft32(float2 x, bool inv) {
     return f16_shfl(x, (int)rev5);
 }
 
-template<unsigned int M>
-__device__ __forceinline__ void f16_w32_fft_pow2(float2* v, bool inv);
-
-template<>
-__device__ __forceinline__ void f16_w32_fft_pow2<32u>(float2* v, bool inv) {
-    v[0] = f16_w32_fft32(v[0], inv);
-}
-template<>
-__device__ __forceinline__ void f16_w32_fft_pow2<64u>(float2* v, bool inv) {
-    unsigned int lane = threadIdx.x & 31u;
-    v[0] = f16_w32_fft32(v[0], inv);
-    v[1] = f16_w32_fft32(v[1], inv);
-    v[1] = f16_c_mul(v[1], f16_tw256(lane << 2, inv));
-    float2 o[2]; f16_bfly2(v[0], v[1], o);
-    v[0] = o[0]; v[1] = o[1];
-}
-template<>
-__device__ __forceinline__ void f16_w32_fft_pow2<128u>(float2* v, bool inv) {
-    unsigned int lane = threadIdx.x & 31u;
-    v[0] = f16_w32_fft32(v[0], inv);
-    v[1] = f16_w32_fft32(v[1], inv);
-    v[2] = f16_w32_fft32(v[2], inv);
-    v[3] = f16_w32_fft32(v[3], inv);
-    v[1] = f16_c_mul(v[1], f16_tw256(lane << 1, inv));
-    v[2] = f16_c_mul(v[2], f16_tw256(lane << 2, inv));
-    v[3] = f16_c_mul(v[3], f16_tw256((3u * lane) << 1, inv));
-    float2 o[4]; f16_bfly4(v[0], v[1], v[2], v[3], inv, o);
-    v[0] = o[0]; v[1] = o[1]; v[2] = o[2]; v[3] = o[3];
-}
-template<>
-__device__ __forceinline__ void f16_w32_fft_pow2<256u>(float2* v, bool inv) {
-    unsigned int lane = threadIdx.x & 31u;
-    #pragma unroll
-    for (unsigned int e = 0u; e < 8u; ++e) { v[e] = f16_w32_fft32(v[e], inv); }
-    #pragma unroll
-    for (unsigned int e = 1u; e < 8u; ++e) { v[e] = f16_c_mul(v[e], f16_tw256(e * lane, inv)); }
-    float2 o[8]; f16_bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, o);
-    #pragma unroll
-    for (unsigned int e = 0u; e < 8u; ++e) { v[e] = o[e]; }
-}
-
-extern "C" __global__ void fft_f16_w32_32(unsigned int* data, Wave32FftParams p) {
+extern "C" __global__ __launch_bounds__(256)
+void fft_f16_w32_32(unsigned int* data, Wave32FftParams p) {
     unsigned int wid = threadIdx.x >> 5;
     unsigned int lane = threadIdx.x & 31u;
     unsigned int bid = blockIdx.x * (blockDim.x >> 5) + wid;
@@ -3023,137 +4674,419 @@ extern "C" __global__ void fft_f16_w32_32(unsigned int* data, Wave32FftParams p)
     data[idx] = h2_pack(f16_c_scale(x, p.scale_hi));
 }
 
-template<unsigned int N_LEN>
-__device__ __forceinline__ void fft_f16_small_impl(unsigned int* data, Wave32FftParams p) {
+// N = 64 FP16: 8 x 8 (32 FFTs / 256-thr blk, 1 barrier, 0 shuffles!)
+extern "C" __global__ __launch_bounds__(256)
+void fft_f16_w32_64(unsigned int* data, Wave32FftParams p) {
     extern __shared__ unsigned int smem[];
-    constexpr unsigned int E = N_LEN / 32u;
-    unsigned int wid = threadIdx.x >> 5;
-    unsigned int lane = threadIdx.x & 31u;
-    unsigned int bid = blockIdx.x * (blockDim.x >> 5) + wid;
-    unsigned int w_off = wid * N_LEN;
-
+    unsigned int tid = threadIdx.x;
+    unsigned int fid = tid >> 3;
+    unsigned int lt = tid & 7u;
+    unsigned int bid = blockIdx.x * 32u + fid;
+    unsigned int w_off = fid * 64u;
+    bool inv = (p.inverse != 0u);
+    float2 v[8];
     if (bid < p.batch) {
-        unsigned int base = bid * N_LEN;
+        unsigned int base = bid * 64u;
         #pragma unroll
-        for (unsigned int e = 0u; e < E; ++e) {
-            unsigned int pos = e * 32u + lane;
-            smem[pad32(w_off + pos)] = data[base + pos];
-        }
+        for (unsigned int e = 0u; e < 8u; ++e) { v[e] = h2_unpack(data[base + e * 8u + lt]); }
+        f16_bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { f16_lds_store(smem, w_off + e * 8u + lt, v[e]); }
     }
     __syncthreads();
-
     if (bid < p.batch) {
-        float2 v[E];
+        unsigned int base = bid * 64u;
+        float s = p.scale_hi;
+        v[0] = f16_lds_load(smem, w_off + lt * 8u);
         #pragma unroll
-        for (unsigned int e = 0u; e < E; ++e) {
-            v[e] = f16_lds_load(smem, w_off + lane * E + e);
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            v[e] = f16_c_mul(f16_lds_load(smem, w_off + lt * 8u + e), f16_tw512((e * lt) << 3, inv));
         }
-        f16_w32_fft_pow2<N_LEN>(v, p.inverse != 0u);
-        unsigned int base = bid * N_LEN;
+        f16_bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
         #pragma unroll
-        for (unsigned int k_hi = 0u; k_hi < E; ++k_hi) {
-            data[base + k_hi * 32u + lane] = h2_pack(f16_c_scale(v[k_hi], p.scale_hi));
+        for (unsigned int e = 0u; e < 8u; ++e) { data[base + e * 8u + lt] = h2_pack(f16_c_scale(v[e], s)); }
+    }
+}
+
+// N = 128 FP16: 16 x 8 (32 FFTs / 256-thr blk, 1 barrier, 0 shuffles!)
+extern "C" __global__ __launch_bounds__(256)
+void fft_f16_w32_128(unsigned int* data, Wave32FftParams p) {
+    extern __shared__ unsigned int smem[];
+    unsigned int tid = threadIdx.x;
+    unsigned int fid = tid >> 3;
+    unsigned int lt = tid & 7u;
+    unsigned int bid = blockIdx.x * 32u + fid;
+    unsigned int w_off = fid * 128u;
+    bool inv = (p.inverse != 0u);
+    float2 v[16];
+    if (bid < p.batch) {
+        unsigned int base = bid * 128u;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 16u; ++e) { v[e] = h2_unpack(data[base + e * 8u + lt]); }
+        f16_bfly16(v, inv);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 16u; ++e) { f16_lds_store(smem, w_off + e * 8u + lt, v[e]); }
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        unsigned int base = bid * 128u;
+        float s = p.scale_hi;
+        #pragma unroll
+        for (unsigned int u = 0u; u < 2u; ++u) {
+            unsigned int j = u * 8u + lt;
+            float2* vp = &v[u * 8u];
+            vp[0] = f16_lds_load(smem, w_off + j * 8u);
+            #pragma unroll
+            for (unsigned int e = 1u; e < 8u; ++e) {
+                vp[e] = f16_c_mul(f16_lds_load(smem, w_off + j * 8u + e), f16_tw512((e * j) << 2, inv));
+            }
+            f16_bfly8(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5], vp[6], vp[7], inv, vp);
+            #pragma unroll
+            for (unsigned int e = 0u; e < 8u; ++e) { data[base + e * 16u + j] = h2_pack(f16_c_scale(vp[e], s)); }
         }
     }
 }
 
-extern "C" __global__ void fft_f16_w32_64(unsigned int* data, Wave32FftParams p) { fft_f16_small_impl<64u>(data, p); }
-extern "C" __global__ void fft_f16_w32_128(unsigned int* data, Wave32FftParams p) { fft_f16_small_impl<128u>(data, p); }
-extern "C" __global__ void fft_f16_w32_256(unsigned int* data, Wave32FftParams p) { fft_f16_small_impl<256u>(data, p); }
-
-// Single-pass 1x pad32 LDS FP16 FFT up to N = 8192 (128 x 64 = 33 KiB LDS!), FP32 compute!
-template<unsigned int N1, unsigned int N2>
-__device__ __forceinline__ void fft_f16_lds_impl(
-    unsigned int* data, const float2* twiddles, Wave32FftParams p)
-{
+// N = 256 FP16: 16 x 16 (16 FFTs / 256-thr blk, 1 barrier, 0 shuffles!)
+extern "C" __global__ __launch_bounds__(256)
+void fft_f16_w32_256(unsigned int* data, Wave32FftParams p) {
     extern __shared__ unsigned int smem[];
-    constexpr unsigned int N_LEN = N1 * N2;
-    constexpr unsigned int E2 = N2 / 32u;
-    constexpr unsigned int ROWS_PER_WAVE = N1 / 8u;
+    unsigned int tid = threadIdx.x;
+    unsigned int fid = tid >> 4;
+    unsigned int lt = tid & 15u;
+    unsigned int bid = blockIdx.x * 16u + fid;
+    unsigned int w_off = fid * 256u;
+    bool inv = (p.inverse != 0u);
+    float2 v[16];
+    if (bid < p.batch) {
+        unsigned int base = bid * 256u;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 16u; ++e) { v[e] = h2_unpack(data[base + e * 16u + lt]); }
+        f16_bfly16(v, inv);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 16u; ++e) { f16_lds_store(smem, w_off + e * 16u + lt, v[e]); }
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        unsigned int base = bid * 256u;
+        float s = p.scale_hi;
+        v[0] = f16_lds_load(smem, w_off + lt * 16u);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 16u; ++e) {
+            v[e] = f16_c_mul(f16_lds_load(smem, w_off + lt * 16u + e), f16_tw512((e * lt) << 1, inv));
+        }
+        f16_bfly16(v, inv);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 16u; ++e) { data[base + e * 16u + lt] = h2_pack(f16_c_scale(v[e], s)); }
+    }
+}
+
+// N = 512 FP16: 8 x 8 x 8 (4 FFTs / 256-thr blk, 3 barriers, 0 shuffles!)
+extern "C" __global__ __launch_bounds__(256)
+void fft_f16_w32_512(unsigned int* data, Wave32FftParams p) {
+    extern __shared__ unsigned int smem[];
+    unsigned int tid = threadIdx.x;
+    unsigned int fid = tid >> 6;
+    unsigned int lt = tid & 63u;
+    unsigned int bid = blockIdx.x * 4u + fid;
+    unsigned int w_off = fid * 512u;
+    bool inv = (p.inverse != 0u);
+    float2 v[8];
+    if (bid < p.batch) {
+        unsigned int base = bid * 512u;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { v[e] = h2_unpack(data[base + e * 64u + lt]); }
+        f16_bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { f16_lds_store(smem, w_off + e * 64u + lt, v[e]); }
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        unsigned int j = lt >> 3;
+        unsigned int lane = lt & 7u;
+        unsigned int sb = w_off + j * 64u + lane;
+        v[0] = f16_lds_load(smem, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            v[e] = f16_c_mul(f16_lds_load(smem, sb + e * 8u), f16_tw512((e * j) << 3, inv));
+        }
+        f16_bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { f16_lds_store(smem, w_off + e * 64u + lt, v[e]); }
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        unsigned int base = bid * 512u;
+        float s = p.scale_hi;
+        unsigned int sb = w_off + lt * 8u;
+        v[0] = f16_lds_load(smem, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            v[e] = f16_c_mul(f16_lds_load(smem, sb + e), f16_tw512(e * lt, inv));
+        }
+        f16_bfly8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], inv, v);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { data[base + e * 64u + lt] = h2_pack(f16_c_scale(v[e], s)); }
+    }
+}
+
+// N = 1024 FP16: 16 x 8 x 8 (4 FFTs / 256-thr blk, 3 barriers, 0 shuffles!)
+extern "C" __global__ __launch_bounds__(256)
+void fft_f16_w32_1024(unsigned int* data, const float2* tw_final, Wave32FftParams p) {
+    extern __shared__ unsigned int smem[];
+    unsigned int tid = threadIdx.x;
+    unsigned int fid = tid >> 6;
+    unsigned int lt = tid & 63u;
+    unsigned int bid = blockIdx.x * 4u + fid;
+    unsigned int w_off = fid * 1024u;
+    bool inv = (p.inverse != 0u);
+    float2 v[16];
+    if (bid < p.batch) {
+        unsigned int base = bid * 1024u;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 16u; ++e) { v[e] = h2_unpack(data[base + e * 64u + lt]); }
+        f16_bfly16(v, inv);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 16u; ++e) { f16_lds_store(smem, w_off + e * 64u + lt, v[e]); }
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        #pragma unroll
+        for (unsigned int u = 0u; u < 2u; ++u) {
+            unsigned int idx = u * 64u + lt;
+            unsigned int j = idx >> 3;
+            unsigned int lane = idx & 7u;
+            unsigned int sb = w_off + j * 64u + lane;
+            float2* vp = &v[u * 8u];
+            vp[0] = f16_lds_load(smem, sb);
+            #pragma unroll
+            for (unsigned int e = 1u; e < 8u; ++e) {
+                vp[e] = f16_c_mul(f16_lds_load(smem, sb + e * 8u), f16_tw512((e * j) << 2, inv));
+            }
+            f16_bfly8(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5], vp[6], vp[7], inv, vp);
+        }
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        #pragma unroll
+        for (unsigned int u = 0u; u < 2u; ++u) {
+            unsigned int idx = u * 64u + lt;
+            #pragma unroll
+            for (unsigned int e = 0u; e < 8u; ++e) { f16_lds_store(smem, w_off + e * 128u + idx, v[u * 8u + e]); }
+        }
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        unsigned int base = bid * 1024u;
+        float s = p.scale_hi;
+        #pragma unroll
+        for (unsigned int u = 0u; u < 2u; ++u) {
+            unsigned int j = u * 64u + lt;
+            unsigned int sb = w_off + j * 8u;
+            float2* vp = &v[u * 8u];
+            vp[0] = f16_lds_load(smem, sb);
+            #pragma unroll
+            for (unsigned int e = 1u; e < 8u; ++e) {
+                float2 w = tw_final[(e - 1u) * 128u + j];
+                if (inv) { w = f16_c_conj(w); }
+                vp[e] = f16_c_mul(f16_lds_load(smem, sb + e), w);
+            }
+            f16_bfly8(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5], vp[6], vp[7], inv, vp);
+            #pragma unroll
+            for (unsigned int e = 0u; e < 8u; ++e) { data[base + e * 128u + j] = h2_pack(f16_c_scale(vp[e], s)); }
+        }
+    }
+}
+
+// N = 2048 FP16: 16 x 16 x 8 (2 FFTs / 256-thr blk, 3 barriers, 0 shuffles!)
+extern "C" __global__ __launch_bounds__(256)
+void fft_f16_w32_2048(unsigned int* data, const float2* tw_final, Wave32FftParams p) {
+    extern __shared__ unsigned int smem[];
+    unsigned int tid = threadIdx.x;
+    unsigned int fid = tid >> 7;
+    unsigned int lt = tid & 127u;
+    unsigned int bid = blockIdx.x * 2u + fid;
+    unsigned int w_off = fid * 2048u;
+    bool inv = (p.inverse != 0u);
+    float2 v[16];
+    if (bid < p.batch) {
+        unsigned int base = bid * 2048u;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 16u; ++e) { v[e] = h2_unpack(data[base + e * 128u + lt]); }
+        f16_bfly16(v, inv);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 16u; ++e) { f16_lds_store(smem, w_off + e * 128u + lt, v[e]); }
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        unsigned int j = lt >> 3;
+        unsigned int lane = lt & 7u;
+        unsigned int sb = w_off + j * 128u + lane;
+        v[0] = f16_lds_load(smem, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 16u; ++e) {
+            v[e] = f16_c_mul(f16_lds_load(smem, sb + e * 8u), f16_tw512((e * j) << 1, inv));
+        }
+        f16_bfly16(v, inv);
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        #pragma unroll
+        for (unsigned int e = 0u; e < 16u; ++e) { f16_lds_store(smem, w_off + e * 128u + lt, v[e]); }
+    }
+    __syncthreads();
+    if (bid < p.batch) {
+        unsigned int base = bid * 2048u;
+        float s = p.scale_hi;
+        #pragma unroll
+        for (unsigned int u = 0u; u < 2u; ++u) {
+            unsigned int j = u * 128u + lt;
+            unsigned int sb = w_off + j * 8u;
+            float2* vp = &v[u * 8u];
+            vp[0] = f16_lds_load(smem, sb);
+            #pragma unroll
+            for (unsigned int e = 1u; e < 8u; ++e) {
+                float2 w = tw_final[(e - 1u) * 256u + j];
+                if (inv) { w = f16_c_conj(w); }
+                vp[e] = f16_c_mul(f16_lds_load(smem, sb + e), w);
+            }
+            f16_bfly8(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5], vp[6], vp[7], inv, vp);
+            #pragma unroll
+            for (unsigned int e = 0u; e < 8u; ++e) { data[base + e * 256u + j] = h2_pack(f16_c_scale(vp[e], s)); }
+        }
+    }
+}
+
+// N = 4096 FP16: 16 x 16 x 16 (1 FFT / 256-thr blk, 3 barriers, 0 shuffles!)
+extern "C" __global__ __launch_bounds__(256)
+void fft_f16_w32_4096(unsigned int* data, const float2* tw_final, Wave32FftParams p) {
+    extern __shared__ unsigned int smem[];
     unsigned int bid = blockIdx.x;
     if (bid >= p.batch) { return; }
     unsigned int tid = threadIdx.x;
-    unsigned int wid = tid >> 5;
-    unsigned int lane = tid & 31u;
-    unsigned int base = bid * N_LEN;
+    unsigned int base = bid * 4096u;
     bool inv = (p.inverse != 0u);
+    float s = p.scale_hi;
 
-    for (unsigned int i = tid; i < N_LEN; i += 256u) {
-        smem[pad32(i)] = data[base + i];
+    float2 v[16];
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { v[e] = h2_unpack(data[base + e * 256u + tid]); }
+    f16_bfly16(v, inv);
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { f16_lds_store(smem, e * 256u + tid, v[e]); }
+    __syncthreads();
+    {
+        unsigned int j = tid >> 4;
+        unsigned int lane = tid & 15u;
+        unsigned int sb = j * 256u + lane;
+        v[0] = f16_lds_load(smem, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 16u; ++e) {
+            v[e] = f16_c_mul(f16_lds_load(smem, sb + e * 16u), f16_tw512((e * j) << 1, inv));
+        }
+        f16_bfly16(v, inv);
     }
     __syncthreads();
-
-    // Pass 1: N2 column FFTs of length N1 in FP32 + FP32 twiddle multiply
-    if constexpr (N1 == 16u) {
-        unsigned int hid = tid >> 4;
-        unsigned int l16 = tid & 15u;
-        for (unsigned int n2 = hid; n2 < N2; n2 += 16u) {
-            float2 x = f16_lds_load(smem, l16 * N2 + n2);
-            x = f16_w32_fft16(x, inv);
-            float2 w = twiddles[l16 * N2 + n2];
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { f16_lds_store(smem, e * 256u + tid, v[e]); }
+    __syncthreads();
+    {
+        unsigned int sb = tid * 16u;
+        v[0] = f16_lds_load(smem, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 16u; ++e) {
+            float2 w = tw_final[(e - 1u) * 256u + tid];
             if (inv) { w = f16_c_conj(w); }
-            f16_lds_store(smem, l16 * N2 + n2, f16_c_mul(x, w));
+            v[e] = f16_c_mul(f16_lds_load(smem, sb + e), w);
         }
-    } else {
-        constexpr unsigned int E1 = N1 / 32u;
-        for (unsigned int n2 = wid; n2 < N2; n2 += 8u) {
-            float2 v[E1];
-            #pragma unroll
-            for (unsigned int e = 0u; e < E1; ++e) {
-                v[e] = f16_lds_load(smem, (lane * E1 + e) * N2 + n2);
-            }
-            f16_w32_fft_pow2<N1>(v, inv);
-            #pragma unroll
-            for (unsigned int k_hi = 0u; k_hi < E1; ++k_hi) {
-                unsigned int k1 = k_hi * 32u + lane;
-                float2 w = twiddles[k1 * N2 + n2];
-                if (inv) { w = f16_c_conj(w); }
-                f16_lds_store(smem, k1 * N2 + n2, f16_c_mul(v[k_hi], w));
-            }
-        }
+        f16_bfly16(v, inv);
     }
-    __syncthreads();
-
-    // Pass 2: N1 row FFTs of length N2 in FP32, packed to half2 in VGPRs across barrier
-    unsigned int packed_regs[ROWS_PER_WAVE * E2];
-    float scale = p.scale_hi;
     #pragma unroll
-    for (unsigned int r_idx = 0u; r_idx < ROWS_PER_WAVE; ++r_idx) {
-        unsigned int k1 = wid + r_idx * 8u;
-        float2 v[E2];
-        #pragma unroll
-        for (unsigned int e = 0u; e < E2; ++e) {
-            v[e] = f16_lds_load(smem, k1 * N2 + lane * E2 + e);
-        }
-        f16_w32_fft_pow2<N2>(v, inv);
-        #pragma unroll
-        for (unsigned int k_hi = 0u; k_hi < E2; ++k_hi) {
-            packed_regs[r_idx * E2 + k_hi] = h2_pack(f16_c_scale(v[k_hi], scale));
-        }
-    }
-    __syncthreads();
-
-    #pragma unroll
-    for (unsigned int r_idx = 0u; r_idx < ROWS_PER_WAVE; ++r_idx) {
-        unsigned int k1 = wid + r_idx * 8u;
-        #pragma unroll
-        for (unsigned int k_hi = 0u; k_hi < E2; ++k_hi) {
-            unsigned int k2 = k_hi * 32u + lane;
-            smem[pad32(k2 * N1 + k1)] = packed_regs[r_idx * E2 + k_hi];
-        }
-    }
-    __syncthreads();
-
-    for (unsigned int i = tid; i < N_LEN; i += 256u) {
-        data[base + i] = smem[pad32(i)];
-    }
+    for (unsigned int e = 0u; e < 16u; ++e) { data[base + e * 256u + tid] = h2_pack(f16_c_scale(v[e], s)); }
 }
 
-extern "C" __global__ void fft_f16_w32_512(unsigned int* d, const float2* tw, Wave32FftParams p) { fft_f16_lds_impl<16u, 32u>(d, tw, p); }
-extern "C" __global__ void fft_f16_w32_1024(unsigned int* d, const float2* tw, Wave32FftParams p) { fft_f16_lds_impl<32u, 32u>(d, tw, p); }
-extern "C" __global__ void fft_f16_w32_2048(unsigned int* d, const float2* tw, Wave32FftParams p) { fft_f16_lds_impl<64u, 32u>(d, tw, p); }
-extern "C" __global__ void fft_f16_w32_4096(unsigned int* d, const float2* tw, Wave32FftParams p) { fft_f16_lds_impl<64u, 64u>(d, tw, p); }
-extern "C" __global__ void fft_f16_w32_8192(unsigned int* d, const float2* tw, Wave32FftParams p) { fft_f16_lds_impl<128u, 64u>(d, tw, p); }
+// N = 8192 FP16: 16 x 16 x 8 x 4 (1 FFT / 512-thr blk, 5 barriers, 0 shuffles!)
+// tw_final packs Stage 2 [0..7*256) and Stage 3 [1792..1792 + 3*2048).
+extern "C" __global__ __launch_bounds__(512)
+void fft_f16_w32_8192(unsigned int* data, const float2* tw_final, Wave32FftParams p) {
+    extern __shared__ unsigned int smem[];
+    unsigned int bid = blockIdx.x;
+    if (bid >= p.batch) { return; }
+    unsigned int tid = threadIdx.x;
+    unsigned int base = bid * 8192u;
+    bool inv = (p.inverse != 0u);
+    float s = p.scale_hi;
+
+    float2 v[16];
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { v[e] = h2_unpack(data[base + e * 512u + tid]); }
+    f16_bfly16(v, inv);
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { f16_lds_store(smem, e * 512u + tid, v[e]); }
+    __syncthreads();
+    // Stage 1: r = 16, m = 16, q = 32
+    {
+        unsigned int j = tid >> 5;
+        unsigned int lane = tid & 31u;
+        unsigned int sb = j * 512u + lane;
+        v[0] = f16_lds_load(smem, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 16u; ++e) {
+            v[e] = f16_c_mul(f16_lds_load(smem, sb + e * 32u), f16_tw512((e * j) << 1, inv));
+        }
+        f16_bfly16(v, inv);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int e = 0u; e < 16u; ++e) { f16_lds_store(smem, e * 512u + tid, v[e]); }
+    __syncthreads();
+    // Stage 2: r = 8, m = 256, q = 4 (1024 butterflies -> 2 per thread)
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int idx = u * 512u + tid;
+        unsigned int j = idx >> 2;
+        unsigned int lane = idx & 3u;
+        unsigned int sb = j * 32u + lane;
+        float2* vp = &v[u * 8u];
+        vp[0] = f16_lds_load(smem, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 8u; ++e) {
+            float2 w = tw_final[(e - 1u) * 256u + j];
+            if (inv) { w = f16_c_conj(w); }
+            vp[e] = f16_c_mul(f16_lds_load(smem, sb + e * 4u), w);
+        }
+        f16_bfly8(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5], vp[6], vp[7], inv, vp);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int u = 0u; u < 2u; ++u) {
+        unsigned int idx = u * 512u + tid;
+        #pragma unroll
+        for (unsigned int e = 0u; e < 8u; ++e) { f16_lds_store(smem, e * 1024u + idx, v[u * 8u + e]); }
+    }
+    __syncthreads();
+    // Stage 3: r = 4, m = 2048, q = 1 (2048 butterflies -> 4 per thread)
+    const float2* tw_s3 = tw_final + 1792u;
+    #pragma unroll
+    for (unsigned int u = 0u; u < 4u; ++u) {
+        unsigned int j = u * 512u + tid;
+        unsigned int sb = j * 4u;
+        float2* vp = &v[u * 4u];
+        vp[0] = f16_lds_load(smem, sb);
+        #pragma unroll
+        for (unsigned int e = 1u; e < 4u; ++e) {
+            float2 w = tw_s3[(e - 1u) * 2048u + j];
+            if (inv) { w = f16_c_conj(w); }
+            vp[e] = f16_c_mul(f16_lds_load(smem, sb + e), w);
+        }
+        f16_bfly4(vp[0], vp[1], vp[2], vp[3], inv, vp);
+        #pragma unroll
+        for (unsigned int e = 0u; e < 4u; ++e) { data[base + e * 2048u + j] = h2_pack(f16_c_scale(vp[e], s)); }
+    }
+}
 
 // General 7-smooth FP16 single-pass LDS mixed-radix (N <= 4096, FP32 compute, half2 LDS)
 extern "C" __global__ void fft_f16_lds_mixed(
@@ -3284,24 +5217,24 @@ extern "C" __global__ void scale_copy_f16(const unsigned int* src, unsigned int*
 
 /// Full HIP C++ source module for native `FP32` FFT and DSP kernels.
 pub(crate) fn source_f32() -> String {
-    let tw = gen_tw256_table_f32();
+    let tw = gen_tw512_table_f32();
     format!("{COMMON_PARAMS_HIP}\n{tw}\n{PREAMBLE_F32}\n{KERNELS_BODY_HIP}")
 }
 
 /// Full HIP C++ source module for ~48-bit `ds_float2` (`-ffp-contract=off`) FFT and DSP kernels.
 pub(crate) fn source_ds() -> String {
-    let tw = gen_tw256_table_ds();
+    let tw = gen_tw512_table_ds();
     format!("{DS_FLOAT2_HIP_HEADER}\n{COMMON_PARAMS_HIP}\n{tw}\n{PREAMBLE_DS}\n{KERNELS_BODY_HIP}")
 }
 
 /// Full HIP C++ source module for native IEEE-754 `FP64` (CDNA) FFT and DSP kernels.
 pub(crate) fn source_f64() -> String {
-    let tw = gen_tw256_table_f64();
+    let tw = gen_tw512_table_f64();
     format!("{COMMON_PARAMS_HIP}\n{tw}\n{PREAMBLE_F64}\n{KERNELS_BODY_HIP}")
 }
 
 /// Full HIP C++ source module for `FP16` (`_Float16` packed `half2`) FFT kernels with `FP32` compute.
 pub(crate) fn source_f16() -> String {
-    let tw = gen_tw256_table_f32();
+    let tw = gen_tw512_table_f32();
     format!("{COMMON_PARAMS_HIP}\n{tw}\n{KERNELS_F16_HIP}")
 }

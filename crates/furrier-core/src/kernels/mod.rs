@@ -85,8 +85,60 @@ forward_stage_dispatch!(stage_radix5, try_stage_radix5);
 forward_stage_dispatch!(stage_radix7, try_stage_radix7);
 forward_stage_dispatch!(stage_radix8, try_stage_radix8);
 forward_stage_dispatch!(stage_radix16, try_stage_radix16);
-forward_stage_dispatch!(dif_split_radix4, try_dif_split_radix4);
-forward_stage_dispatch!(dif_split_radix8, try_dif_split_radix8);
+
+#[doc(hidden)]
+#[inline]
+pub fn dif_split_radix4<F: Float>(
+    src: &[Complex<F>],
+    dst: &mut [MaybeUninit<Complex<F>>],
+    m: usize,
+    stride: usize,
+    twiddles: &[Complex<F>],
+    inverse: bool,
+) {
+    #[cfg(all(
+        feature = "simd",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        )
+    ))]
+    {
+        if simd::try_dif_split_radix4(src, dst, m, stride, twiddles, inverse) {
+            return;
+        }
+    }
+
+    portable::dif_split_radix4(src, dst, m, stride, twiddles, inverse);
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn dif_split_radix8<F: Float>(
+    src: &[Complex<F>],
+    dst: &mut [MaybeUninit<Complex<F>>],
+    m: usize,
+    stride: usize,
+    twiddles: &[Complex<F>],
+    inverse: bool,
+) {
+    #[cfg(all(
+        feature = "simd",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        )
+    ))]
+    {
+        if simd::try_dif_split_radix8(src, dst, m, stride, twiddles, inverse) {
+            return;
+        }
+    }
+
+    portable::dif_split_radix8(src, dst, m, stride, twiddles, inverse);
+}
 
 #[inline]
 pub(crate) fn rfft_unpack_even_in_place<F: Float>(

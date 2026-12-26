@@ -18,13 +18,24 @@ use cauldrun_hip::{
 use furrier_core::{FftError, Normalization};
 
 use crate::HipFftError;
-use crate::graph::{DispatchTarget, GraphCacheKey, HipCapturedPlan, PlanGraphCache};
+use crate::graph::{
+    DispatchTarget, GraphCacheKey, HipCapturedPlan, HipFftGraph, HipGraphBuffer, HipGraphScratch,
+    PlanGraphCache,
+};
 use crate::kernels::{
-    GpuPrecision, PrecisionKernels, RfftParams, RfftWave32Params, ScaleCopyParams,
+    GpuPrecision, PrecisionKernels, RfftParams, RfftWave32Params, ScaleCopyParams, lds_padded_cap,
 };
 use crate::plan1d::{HipFftPlan, SUB_BUFFER_ALIGN, checked_align_up, to_u32};
 use crate::scalar::{HipFftPrecision, HipScalar};
 use crate::workspace::HipWorkspace;
+
+struct FusedRfftSpec {
+    pipeline: Arc<HipPipeline>,
+    ffts_per_blk: u32,
+    block_x: u32,
+    p_cap: u32,
+    smem_bytes: usize,
+}
 
 enum HipRfftInner<S: HipScalar> {
     Trivial,
@@ -32,8 +43,8 @@ enum HipRfftInner<S: HipScalar> {
         half: usize,
         half_plan: HipFftPlan<S>,
         half_twiddles: HipBuffer,
-        fused_fwd: Option<(Arc<HipPipeline>, u32, usize)>,
-        fused_inv: Option<(Arc<HipPipeline>, u32, usize)>,
+        fused_fwd: Option<FusedRfftSpec>,
+        fused_inv: Option<FusedRfftSpec>,
     },
     Odd {
         full_plan: HipFftPlan<S>,
@@ -128,33 +139,127 @@ impl<S: HipScalar> HipRfftPlan<S> {
                 .collect();
             let half_twiddles = S::upload_complex_table(ctx, prec, &host_tw)?;
 
-            // Wire single-pass fused RFFT/IRFFT wave32 LDS kernels when `half` uses Wave32Lds.
+            // Wire single-pass zero-shuffle Stockham LDS fused RFFT/IRFFT for N = 64..8192 (FP32) / 64..4096 (DS/FP64).
+            let max_smem = ctx.info().shared_mem_per_block;
+            let fused_pair = match (half, prec) {
+                (32, GpuPrecision::Fp32) => Some((
+                    Arc::clone(&kernels.rfft_even_w32_32),
+                    Arc::clone(&kernels.irfft_even_w32_32),
+                    32u32,
+                    256u32,
+                )),
+                (32, _) => Some((
+                    Arc::clone(&kernels.rfft_even_w32_32),
+                    Arc::clone(&kernels.irfft_even_w32_32),
+                    16,
+                    128,
+                )),
+                (64, GpuPrecision::Fp32) => Some((
+                    Arc::clone(&kernels.rfft_even_w32_64),
+                    Arc::clone(&kernels.irfft_even_w32_64),
+                    32,
+                    256,
+                )),
+                (64, _) => Some((
+                    Arc::clone(&kernels.rfft_even_w32_64),
+                    Arc::clone(&kernels.irfft_even_w32_64),
+                    16,
+                    128,
+                )),
+                (128, GpuPrecision::Fp32) => Some((
+                    Arc::clone(&kernels.rfft_even_w32_128),
+                    Arc::clone(&kernels.irfft_even_w32_128),
+                    16,
+                    128,
+                )),
+                (128, _) => Some((
+                    Arc::clone(&kernels.rfft_even_w32_128),
+                    Arc::clone(&kernels.irfft_even_w32_128),
+                    8,
+                    128,
+                )),
+                (256, GpuPrecision::Fp32) => Some((
+                    Arc::clone(&kernels.rfft_even_w32_256),
+                    Arc::clone(&kernels.irfft_even_w32_256),
+                    8,
+                    128,
+                )),
+                (256, _) => Some((
+                    Arc::clone(&kernels.rfft_even_w32_256),
+                    Arc::clone(&kernels.irfft_even_w32_256),
+                    4,
+                    128,
+                )),
+                (512, GpuPrecision::Fp32) => Some((
+                    Arc::clone(&kernels.rfft_even_w32_512),
+                    Arc::clone(&kernels.irfft_even_w32_512),
+                    4,
+                    256,
+                )),
+                (512, _) => Some((
+                    Arc::clone(&kernels.rfft_even_w32_512),
+                    Arc::clone(&kernels.irfft_even_w32_512),
+                    2,
+                    128,
+                )),
+                (1024, GpuPrecision::Fp32) if half_plan.wave32_lds_twiddles().is_some() => Some((
+                    Arc::clone(&kernels.rfft_even_w32_1024),
+                    Arc::clone(&kernels.irfft_even_w32_1024),
+                    2,
+                    128,
+                )),
+                (1024, _) if half_plan.wave32_lds_twiddles().is_some() => Some((
+                    Arc::clone(&kernels.rfft_even_w32_1024),
+                    Arc::clone(&kernels.irfft_even_w32_1024),
+                    1,
+                    128,
+                )),
+                (2048, GpuPrecision::Fp32) if half_plan.wave32_lds_twiddles().is_some() => Some((
+                    Arc::clone(&kernels.rfft_even_w32_2048),
+                    Arc::clone(&kernels.irfft_even_w32_2048),
+                    1,
+                    128,
+                )),
+                (2048, _) if half_plan.wave32_lds_twiddles().is_some() => Some((
+                    Arc::clone(&kernels.rfft_even_w32_2048),
+                    Arc::clone(&kernels.irfft_even_w32_2048),
+                    1,
+                    256,
+                )),
+                (4096, GpuPrecision::Fp32) if half_plan.wave32_lds_twiddles().is_some() => match (
+                    kernels.rfft_even_w32_4096.as_ref(),
+                    kernels.irfft_even_w32_4096.as_ref(),
+                ) {
+                    (Some(f), Some(i)) => Some((Arc::clone(f), Arc::clone(i), 1, 256)),
+                    _ => None,
+                },
+                _ => None,
+            };
+
             let (fused_fwd, fused_inv) =
-                if let Some((_, p_cap, smem_bytes)) = half_plan.wave32_lds_twiddles() {
-                    match (half, prec) {
-                        (512, _) => (
-                            Some((Arc::clone(&kernels.rfft_even_w32_512), p_cap, smem_bytes)),
-                            Some((Arc::clone(&kernels.irfft_even_w32_512), p_cap, smem_bytes)),
-                        ),
-                        (1024, _) => (
-                            Some((Arc::clone(&kernels.rfft_even_w32_1024), p_cap, smem_bytes)),
-                            Some((Arc::clone(&kernels.irfft_even_w32_1024), p_cap, smem_bytes)),
-                        ),
-                        (2048, _) => (
-                            Some((Arc::clone(&kernels.rfft_even_w32_2048), p_cap, smem_bytes)),
-                            Some((Arc::clone(&kernels.irfft_even_w32_2048), p_cap, smem_bytes)),
-                        ),
-                        (4096, GpuPrecision::Fp32) => match (
-                            kernels.rfft_even_w32_4096.as_ref(),
-                            kernels.irfft_even_w32_4096.as_ref(),
-                        ) {
-                            (Some(f), Some(i)) => (
-                                Some((Arc::clone(f), p_cap, smem_bytes)),
-                                Some((Arc::clone(i), p_cap, smem_bytes)),
-                            ),
-                            _ => (None, None),
-                        },
-                        _ => (None, None),
+                if let Some((fwd_p, inv_p, ffts_per_blk, block_x)) = fused_pair {
+                    let p_cap = lds_padded_cap((ffts_per_blk as usize) * half);
+                    let smem_bytes = p_cap * prec.complex_bytes();
+                    if max_smem == 0 || smem_bytes <= max_smem {
+                        let p_cap_u32 = to_u32(p_cap)?;
+                        (
+                            Some(FusedRfftSpec {
+                                pipeline: fwd_p,
+                                ffts_per_blk,
+                                block_x,
+                                p_cap: p_cap_u32,
+                                smem_bytes,
+                            }),
+                            Some(FusedRfftSpec {
+                                pipeline: inv_p,
+                                ffts_per_blk,
+                                block_x,
+                                p_cap: p_cap_u32,
+                                smem_bytes,
+                            }),
+                        )
+                    } else {
+                        (None, None)
                     }
                 } else {
                     (None, None)
@@ -361,22 +466,22 @@ impl<S: HipScalar> HipRfftPlan<S> {
                 fused_fwd,
                 ..
             } => {
-                if let Some((fused_pipe, p_cap, smem_bytes)) = fused_fwd
-                    && let Some((fft_tw, _, _)) = half_plan.wave32_lds_twiddles()
-                {
+                if let Some(spec) = fused_fwd {
+                    let fft_tw = half_plan.wave32_lds_twiddles().unwrap_or(half_twiddles);
                     let w_params = RfftWave32Params {
                         half_n: to_u32(*half)?,
                         spec_len: spec_u32,
                         batch: batch_u32,
-                        p_cap: *p_cap,
+                        p_cap: spec.p_cap,
                         scale_hi: 1.0,
                         scale_lo: 0.0,
                         scale_f64: 1.0,
                     };
+                    let grid_x = batch_u32.div_ceil(spec.ffts_per_blk);
                     // SAFETY: Single fused kernel reads `dev_real` read-only and writes `dev_spec`.
                     unsafe {
                         target.launch_explicit(
-                            fused_pipe,
+                            &spec.pipeline,
                             &[
                                 (dev_real, real_offset),
                                 (dev_spec, spec_offset),
@@ -384,9 +489,9 @@ impl<S: HipScalar> HipRfftPlan<S> {
                                 (half_twiddles, 0),
                             ],
                             &w_params,
-                            Dim3::new_1d(batch_u32),
-                            Dim3::new_1d(256),
-                            *smem_bytes,
+                            Dim3::new_1d(grid_x),
+                            Dim3::new_1d(spec.block_x),
+                            spec.smem_bytes,
                         )?;
                     }
                     return Ok(());
@@ -581,22 +686,22 @@ impl<S: HipScalar> HipRfftPlan<S> {
                 fused_inv,
                 ..
             } => {
-                if let Some((fused_pipe, p_cap, smem_bytes)) = fused_inv
-                    && let Some((fft_tw, _, _)) = half_plan.wave32_lds_twiddles()
-                {
+                if let Some(spec) = fused_inv {
+                    let fft_tw = half_plan.wave32_lds_twiddles().unwrap_or(half_twiddles);
                     let w_params = RfftWave32Params {
                         half_n: to_u32(*half)?,
                         spec_len: spec_u32,
                         batch: batch_u32,
-                        p_cap: *p_cap,
+                        p_cap: spec.p_cap,
                         scale_hi,
                         scale_lo,
                         scale_f64,
                     };
+                    let grid_x = batch_u32.div_ceil(spec.ffts_per_blk);
                     // SAFETY: Single fused kernel reads `dev_spec` and writes `dev_real` with scale.
                     unsafe {
                         target.launch_explicit(
-                            fused_pipe,
+                            &spec.pipeline,
                             &[
                                 (dev_spec, spec_offset),
                                 (dev_real, real_offset),
@@ -604,9 +709,9 @@ impl<S: HipScalar> HipRfftPlan<S> {
                                 (half_twiddles, 0),
                             ],
                             &w_params,
-                            Dim3::new_1d(batch_u32),
-                            Dim3::new_1d(256),
-                            *smem_bytes,
+                            Dim3::new_1d(grid_x),
+                            Dim3::new_1d(spec.block_x),
+                            spec.smem_bytes,
                         )?;
                     }
                     return Ok(());
@@ -766,6 +871,96 @@ impl<S: HipScalar> HipRfftPlan<S> {
         Ok(())
     }
 
+    /// Asynchronously enqueue `batch` forward RFFTs (`dev_real` -> `dev_spec`) onto `flight`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if buffer capacities are insufficient or launch fails.
+    ///
+    /// # Safety
+    /// Caller must keep `self`, `dev_real`, `dev_spec`, and `scratch` alive and race-free until
+    /// `flight` completes.
+    pub unsafe fn enqueue_forward_device(
+        &self,
+        dev_real: &HipBuffer,
+        dev_spec: &mut HipBuffer,
+        scratch: Option<&mut HipBuffer>,
+        batch: usize,
+        flight: &HipFlight,
+    ) -> Result<(), HipFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+        self.validate_device_io(
+            dev_real,
+            dev_spec,
+            scratch.as_deref(),
+            batch,
+            "enqueue_forward_device",
+        )?;
+        // SAFETY: Caller guarantees buffer lifetimes through `flight` completion.
+        unsafe {
+            self.encode_forward(
+                flight,
+                dev_real,
+                0,
+                dev_spec,
+                0,
+                scratch.as_deref(),
+                0,
+                batch,
+            )
+        }
+    }
+
+    /// Asynchronously enqueue `batch` inverse IRFFTs (`dev_spec` -> `dev_real`) onto `flight`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if buffer capacities are insufficient or launch fails.
+    ///
+    /// # Safety
+    /// Caller must keep `self`, `dev_spec`, `dev_real`, and `scratch` alive and race-free until
+    /// `flight` completes.
+    pub unsafe fn enqueue_inverse_device(
+        &self,
+        dev_spec: &HipBuffer,
+        dev_real: &mut HipBuffer,
+        scratch: Option<&mut HipBuffer>,
+        batch: usize,
+        norm: Normalization,
+        flight: &HipFlight,
+    ) -> Result<(), HipFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+        self.validate_device_io(
+            dev_real,
+            dev_spec,
+            scratch.as_deref(),
+            batch,
+            "enqueue_inverse_device",
+        )?;
+        let scale = match norm {
+            Normalization::Unnormalized => 1.0,
+            Normalization::Normalized => 1.0 / (self.len as f64),
+        };
+        // SAFETY: Caller guarantees buffer lifetimes through `flight` completion.
+        unsafe {
+            self.encode_inverse_scaled(
+                flight,
+                dev_spec,
+                0,
+                dev_real,
+                0,
+                scratch.as_deref(),
+                0,
+                batch,
+                scale,
+            )
+        }
+    }
+
     /// Execute `batch` forward RFFTs directly on VRAM-resident buffers (zero PCIe DMA),
     /// auto-caching multi-pass dispatches in `HipGraphExec` when supported.
     ///
@@ -906,6 +1101,159 @@ impl<S: HipScalar> HipRfftPlan<S> {
         flight.record_end()?;
         flight.synchronize()?;
         Ok(flight.elapsed_ms().ok())
+    }
+
+    /// Record `batch` forward RFFTs (`dev_real` -> `dev_spec`) into a composable [`HipFftGraph`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`] on size mismatch or aliasing errors.
+    pub fn encode_forward_device<'b>(
+        &'b self,
+        dev_real: impl Into<HipGraphBuffer<'b>>,
+        dev_spec: impl Into<HipGraphBuffer<'b>>,
+        scratch: impl Into<HipGraphScratch<'b>>,
+        batch: usize,
+        graph: &mut HipFftGraph<'b>,
+    ) -> Result<(), HipFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let real_buf = dev_real.into();
+        let spec_buf = dev_spec.into();
+        graph.validate_buffer(real_buf)?;
+        graph.validate_buffer(spec_buf)?;
+        if real_buf.same_backing(spec_buf) {
+            return Err(HipError::InvalidArgument {
+                message: "HipRfftPlan::encode_forward_device requires disjoint input/output".into(),
+            }
+            .into());
+        }
+        let need_real = batch
+            .checked_mul(self.len)
+            .and_then(|v| v.checked_mul(self.prec.real_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+        let need_spec = batch
+            .checked_mul(self.spectrum_len())
+            .and_then(|v| v.checked_mul(self.prec.complex_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+        if real_buf.logical_bytes() < need_real || spec_buf.logical_bytes() < need_spec {
+            return Err(HipError::InvalidArgument {
+                message: "HipRfftPlan::encode_forward_device buffer too small".into(),
+            }
+            .into());
+        }
+        let need_scratch = self.checked_scratch_bytes(batch)?;
+        let scratch_buf = graph.resolve_scratch(
+            scratch.into(),
+            need_scratch,
+            &[real_buf, spec_buf],
+            "HipRfftPlan",
+        )?;
+        let mut ops = [real_buf, spec_buf, spec_buf];
+        let ops_slice = if let Some(sb) = scratch_buf {
+            ops[2] = sb;
+            &ops[..3]
+        } else {
+            &ops[..2]
+        };
+        graph.push_step(ops_slice, move |target, arena, offsets| {
+            let (r_buf, r_off) = real_buf.resolve(arena, offsets)?;
+            let (sp_buf, sp_off) = spec_buf.resolve(arena, offsets)?;
+            let (sc_buf, sc_off) = match scratch_buf {
+                Some(sb) => {
+                    let (b, o) = sb.resolve(arena, offsets)?;
+                    (Some(b), o)
+                }
+                None => (None, 0),
+            };
+            // SAFETY: Graph lifetime `'b` guarantees plan and buffers stay alive across replay.
+            unsafe {
+                self.encode_forward_target(
+                    target, r_buf, r_off, sp_buf, sp_off, sc_buf, sc_off, batch,
+                )
+            }
+        });
+        Ok(())
+    }
+
+    /// Record `batch` inverse IRFFTs (`dev_spec` -> `dev_real`) into a composable [`HipFftGraph`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`] on size mismatch or aliasing errors.
+    pub fn encode_inverse_device<'b>(
+        &'b self,
+        dev_spec: impl Into<HipGraphBuffer<'b>>,
+        dev_real: impl Into<HipGraphBuffer<'b>>,
+        scratch: impl Into<HipGraphScratch<'b>>,
+        batch: usize,
+        norm: Normalization,
+        graph: &mut HipFftGraph<'b>,
+    ) -> Result<(), HipFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let spec_buf = dev_spec.into();
+        let real_buf = dev_real.into();
+        graph.validate_buffer(spec_buf)?;
+        graph.validate_buffer(real_buf)?;
+        if spec_buf.same_backing(real_buf) {
+            return Err(HipError::InvalidArgument {
+                message: "HipRfftPlan::encode_inverse_device requires disjoint input/output".into(),
+            }
+            .into());
+        }
+        let need_real = batch
+            .checked_mul(self.len)
+            .and_then(|v| v.checked_mul(self.prec.real_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+        let need_spec = batch
+            .checked_mul(self.spectrum_len())
+            .and_then(|v| v.checked_mul(self.prec.complex_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+        if real_buf.logical_bytes() < need_real || spec_buf.logical_bytes() < need_spec {
+            return Err(HipError::InvalidArgument {
+                message: "HipRfftPlan::encode_inverse_device buffer too small".into(),
+            }
+            .into());
+        }
+        let need_scratch = self.checked_scratch_bytes(batch)?;
+        let scratch_buf = graph.resolve_scratch(
+            scratch.into(),
+            need_scratch,
+            &[spec_buf, real_buf],
+            "HipRfftPlan",
+        )?;
+        let scale = match norm {
+            Normalization::Unnormalized => 1.0,
+            Normalization::Normalized => 1.0 / (self.len as f64),
+        };
+        let mut ops = [spec_buf, real_buf, real_buf];
+        let ops_slice = if let Some(sb) = scratch_buf {
+            ops[2] = sb;
+            &ops[..3]
+        } else {
+            &ops[..2]
+        };
+        graph.push_step(ops_slice, move |target, arena, offsets| {
+            let (sp_buf, sp_off) = spec_buf.resolve(arena, offsets)?;
+            let (r_buf, r_off) = real_buf.resolve(arena, offsets)?;
+            let (sc_buf, sc_off) = match scratch_buf {
+                Some(sb) => {
+                    let (b, o) = sb.resolve(arena, offsets)?;
+                    (Some(b), o)
+                }
+                None => (None, 0),
+            };
+            // SAFETY: Graph lifetime `'b` guarantees plan and buffers stay alive across replay.
+            unsafe {
+                self.encode_inverse_scaled_target(
+                    target, sp_buf, sp_off, r_buf, r_off, sc_buf, sc_off, batch, scale,
+                )
+            }
+        });
+        Ok(())
     }
 
     /// Capture forward RFFT (`dev_real` -> `dev_spec`) into a replayable [`HipCapturedPlan`].

@@ -227,6 +227,35 @@ impl HipWorkspace {
         Ok(slot.as_deref_mut().expect("allocated above"))
     }
 
+    /// Ensure the workspace's reusable VRAM scratch buffer holds at least `bytes` bytes and
+    /// return a shared reference alongside the workspace's dedicated [`HipFlight`].
+    pub(crate) fn acquire_graph_arena(
+        &mut self,
+        bytes: usize,
+    ) -> Result<(&HipFlight, Option<&HipBuffer>), HipFftError> {
+        let arena = if bytes > 0 {
+            Some(&*Self::ensure_dev(
+                self.ctx,
+                self.arena,
+                &mut self.dev_scratch,
+                bytes,
+            )?)
+        } else {
+            None
+        };
+        Ok((&self.flight, arena))
+    }
+
+    /// Ensure the workspace's reusable VRAM scratch buffer holds at least `bytes` bytes.
+    pub(crate) fn ensure_scratch(&mut self, bytes: usize) -> Result<&HipBuffer, HipFftError> {
+        Ok(&*Self::ensure_dev(
+            self.ctx,
+            self.arena,
+            &mut self.dev_scratch,
+            bytes,
+        )?)
+    }
+
     /// Acquire `(flight, pin_in, dev_primary, Option<dev_scratch>)` for in-place host transforms.
     pub(crate) fn acquire_inplace(
         &mut self,

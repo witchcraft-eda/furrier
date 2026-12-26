@@ -19,11 +19,14 @@ use cauldrun_hip::{
 use furrier_core::{Direction, FftError, Normalization, next_fast_len};
 
 use crate::HipFftError;
-use crate::graph::{DispatchTarget, GraphCacheKey, HipCapturedPlan, PlanGraphCache};
+use crate::graph::{
+    DispatchTarget, GraphCacheKey, HipCapturedPlan, HipFftGraph, HipGraphBuffer, HipGraphScratch,
+    PlanGraphCache,
+};
 use crate::kernels::{
     BluesteinParams, FourStepPassParams, FourStepTwiddleParams, GpuPrecision, LdsMixedParams,
-    MAX_LDS_MIXED_STAGES, PrecisionKernels, ScaleCopyParams, StockhamParams, TransposeParams,
-    Wave32FftParams, lds_padded_cap,
+    MAX_LDS_MIXED_STAGES, PrecisionKernels, ScaleCopyParams, StockhamParams, ThreeStepP1Params,
+    ThreeStepP2Params, TransposeParams, Wave32FftParams, lds_padded_cap,
 };
 use crate::scalar::{HipFftPrecision, HipScalar};
 use crate::workspace::HipWorkspace;
@@ -88,6 +91,58 @@ pub(crate) unsafe fn encode_transpose_target(
     unsafe {
         target.launch_explicit(
             &kernels.transpose_2d,
+            &[(src, src_offset), (dst, dst_offset)],
+            &params,
+            Dim3::new_3d(gx, gy, b_u32),
+            Dim3::new_3d(32, 8, 1),
+            0,
+        )?;
+    }
+    Ok(())
+}
+
+/// Encode a bank-conflict-free 32x32 SoA LDS batched 2D real transpose onto `target`.
+///
+/// # Safety
+/// Caller must ensure `src` (at `src_offset`) and `dst` (at `dst_offset`) do not alias,
+/// cover `batch * rows * cols` real elements, and remain alive until execution completes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn encode_transpose_real_target(
+    target: &mut DispatchTarget<'_>,
+    kernels: &PrecisionKernels,
+    src: &HipBuffer,
+    src_offset: usize,
+    dst: &HipBuffer,
+    dst_offset: usize,
+    rows: usize,
+    cols: usize,
+    batch: usize,
+) -> Result<(), HipFftError> {
+    if rows == 0 || cols == 0 || batch == 0 {
+        return Ok(());
+    }
+    let r_u32 = to_u32(rows)?;
+    let c_u32 = to_u32(cols)?;
+    let b_u32 = to_u32(batch)?;
+    let total = batch
+        .checked_mul(rows)
+        .and_then(|v| v.checked_mul(cols))
+        .ok_or(FftError::SizeOverflow)?;
+    let _ = to_u32(total)?;
+
+    let gx = to_u32(cols.div_ceil(32))?;
+    let gy = to_u32(rows.div_ceil(32))?;
+    let params = TransposeParams {
+        rows: r_u32,
+        cols: c_u32,
+        batch: b_u32,
+        _pad: 0,
+    };
+
+    // SAFETY: Caller guarantees non-overlapping, in-bounds buffers alive across execution.
+    unsafe {
+        target.launch_explicit(
+            &kernels.transpose_real_2d,
             &[(src, src_offset), (dst, dst_offset)],
             &params,
             Dim3::new_3d(gx, gy, b_u32),
@@ -245,15 +300,30 @@ fn bluestein_chirp_f64(n: usize, len: usize) -> (f64, f64) {
     (c, -s)
 }
 
-fn fs_tile_and_block(r: usize, prec: GpuPrecision) -> (usize, u32) {
+pub(crate) fn fs_tile_and_block(r: usize, prec: GpuPrecision) -> (usize, u32) {
     match (r, prec) {
+        (32, GpuPrecision::Fp32) => (32, 256),
         (64, GpuPrecision::Fp32) => (32, 256),
-        (128, GpuPrecision::Fp32) => (16, 256),
-        (256, GpuPrecision::Fp32) => (8, 256),
-        (64, _) => (16, 256),
-        (128, _) => (8, 256),
+        (128, GpuPrecision::Fp32) => (16, 128),
+        (256, GpuPrecision::Fp32) => (8, 128),
+        (512, GpuPrecision::Fp32) => (4, 256),
+        (32, _) => (16, 128),
+        (64, _) => (16, 128),
+        (128, _) => (8, 128),
         (256, _) => (4, 128),
+        (512, _) => (4, 256),
         _ => unreachable!(),
+    }
+}
+
+pub(crate) fn fs_pass2_pipeline(kernels: &PrecisionKernels, r: usize) -> Option<Arc<HipPipeline>> {
+    match r {
+        32 => Some(Arc::clone(&kernels.fft_fs_p2_32)),
+        64 => Some(Arc::clone(&kernels.fft_fs_p2_64)),
+        128 => Some(Arc::clone(&kernels.fft_fs_p2_128)),
+        256 => Some(Arc::clone(&kernels.fft_fs_p2_256)),
+        512 => Some(Arc::clone(&kernels.fft_fs_p2_512)),
+        _ => None,
     }
 }
 
@@ -273,21 +343,49 @@ struct FourStepWave32Data {
     twiddles: HipBuffer,
 }
 
+struct ThreeStepData {
+    n1: usize,
+    n2: usize,
+    n3: usize,
+    pass1: Arc<HipPipeline>,
+    pass2: Arc<HipPipeline>,
+    pass3: Arc<HipPipeline>,
+    tile1: usize,
+    tile2: usize,
+    tile3: usize,
+    block1: u32,
+    block2: u32,
+    block3: u32,
+    p_cap1: u32,
+    p_cap2: u32,
+    p_cap3: u32,
+    smem1: usize,
+    smem2: usize,
+    smem3: usize,
+    tw_a: HipBuffer,
+    tw_b: HipBuffer,
+    tw_c: HipBuffer,
+}
+
 enum PlanKind<S: HipScalar> {
     Trivial,
     Wave32Small {
         pipeline: Arc<HipPipeline>,
-        waves_per_blk: u32,
+        ffts_per_blk: u32,
+        block_x: u32,
         p_cap: u32,
         smem_bytes: usize,
     },
     Wave32Lds {
         pipeline: Arc<HipPipeline>,
         twiddles: HipBuffer,
+        ffts_per_blk: u32,
+        block_x: u32,
         p_cap: u32,
         smem_bytes: usize,
     },
     FourStepWave32(Box<FourStepWave32Data>),
+    ThreeStep(Box<ThreeStepData>),
     LdsMixed {
         stages: Vec<GpuStage>,
         twiddles: HipBuffer,
@@ -350,6 +448,7 @@ impl<S: HipScalar> fmt::Debug for HipFftPlan<S> {
             PlanKind::Wave32Small { .. } => "Wave32Small",
             PlanKind::Wave32Lds { .. } => "Wave32Lds",
             PlanKind::FourStepWave32(_) => "FourStepWave32",
+            PlanKind::ThreeStep(_) => "ThreeStep",
             PlanKind::LdsMixed { .. } => "LdsMixed",
             PlanKind::Stockham { .. } => "Stockham",
             PlanKind::FourStep { .. } => "FourStep",
@@ -416,26 +515,25 @@ impl<S: HipScalar> HipFftPlan<S> {
             });
         }
 
-        // 1. Multi-FFT-per-block wave32 kernels for N = 32, 64, 128, 256.
-        if matches!(len, 32 | 64 | 128 | 256) {
-            let (pipeline, waves_per_blk) = match len {
-                32 => (Arc::clone(&kernels.fft_w32_32), 8u32),
-                64 => (Arc::clone(&kernels.fft_w32_64), 8u32),
-                128 => (Arc::clone(&kernels.fft_w32_128), 8u32),
-                256 => (
-                    Arc::clone(&kernels.fft_w32_256),
-                    if prec == GpuPrecision::Fp32 {
-                        8u32
-                    } else {
-                        4u32
-                    },
-                ),
+        // 1. Multi-FFT-per-block zero-shuffle Stockham / wave32 kernels for N = 32..512
+        //    (uses __constant__ TW512_TBL -> ZERO global twiddle loads, ZERO scratch!).
+        if matches!(len, 32 | 64 | 128 | 256 | 512) {
+            let (pipeline, ffts_per_blk, block_x) = match (len, prec) {
+                (32, _) => (Arc::clone(&kernels.fft_w32_32), 8u32, 256u32),
+                (64, GpuPrecision::Fp32) => (Arc::clone(&kernels.fft_w32_64), 32, 256),
+                (64, _) => (Arc::clone(&kernels.fft_w32_64), 16, 128),
+                (128, GpuPrecision::Fp32) => (Arc::clone(&kernels.fft_w32_128), 16, 128),
+                (128, _) => (Arc::clone(&kernels.fft_w32_128), 8, 128),
+                (256, GpuPrecision::Fp32) => (Arc::clone(&kernels.fft_w32_256), 8, 128),
+                (256, _) => (Arc::clone(&kernels.fft_w32_256), 4, 128),
+                (512, GpuPrecision::Fp32) => (Arc::clone(&kernels.fft_w32_512), 4, 256),
+                (512, _) => (Arc::clone(&kernels.fft_w32_512), 2, 128),
                 _ => unreachable!(),
             };
             let p_cap = if len == 32 {
                 0
             } else {
-                lds_padded_cap((waves_per_blk as usize) * len)
+                lds_padded_cap((ffts_per_blk as usize) * len)
             };
             let smem_bytes = p_cap * prec.complex_bytes();
             if max_smem == 0 || smem_bytes <= max_smem {
@@ -446,7 +544,8 @@ impl<S: HipScalar> HipFftPlan<S> {
                     kernels,
                     kind: PlanKind::Wave32Small {
                         pipeline,
-                        waves_per_blk,
+                        ffts_per_blk,
+                        block_x,
                         p_cap: to_u32(p_cap)?,
                         smem_bytes,
                     },
@@ -456,26 +555,33 @@ impl<S: HipScalar> HipFftPlan<S> {
             }
         }
 
-        // 2. Single-pass 1x SoA pad32 64 KiB LDS + wave32 kernels:
-        //    N = 512, 1024, 2048 (all precisions) and N = 4096 (FP32).
+        // 2. Single-pass 1x SoA pad32 64 KiB LDS zero-shuffle Stockham kernels:
+        //    N = 1024, 2048 (all precisions) and N = 4096 (FP32).
         let w32_lds_spec = match (len, prec) {
-            (512, _) => Some((16usize, 32usize, Arc::clone(&kernels.fft_w32_512))),
-            (1024, _) => Some((32, 32, Arc::clone(&kernels.fft_w32_1024))),
-            (2048, _) => Some((64, 32, Arc::clone(&kernels.fft_w32_2048))),
+            (1024, GpuPrecision::Fp32) => Some((
+                8usize,
+                128usize,
+                2u32,
+                128u32,
+                Arc::clone(&kernels.fft_w32_1024),
+            )),
+            (1024, _) => Some((4, 256, 1, 128, Arc::clone(&kernels.fft_w32_1024))),
+            (2048, GpuPrecision::Fp32) => Some((8, 256, 1, 128, Arc::clone(&kernels.fft_w32_2048))),
+            (2048, _) => Some((4, 512, 1, 256, Arc::clone(&kernels.fft_w32_2048))),
             (4096, GpuPrecision::Fp32) => kernels
                 .fft_w32_4096
                 .as_ref()
-                .map(|p| (64, 64, Arc::clone(p))),
+                .map(|p| (16, 256, 1, 256, Arc::clone(p))),
             _ => None,
         };
-        if let Some((n1, n2, pipeline)) = w32_lds_spec {
-            let p_cap = lds_padded_cap(len);
+        if let Some((r_last, m_last, ffts_per_blk, block_x, pipeline)) = w32_lds_spec {
+            let p_cap = lds_padded_cap((ffts_per_blk as usize) * len);
             let smem_bytes = p_cap * prec.complex_bytes();
             if max_smem == 0 || smem_bytes <= max_smem {
-                let mut host_tw = Vec::with_capacity(len);
-                for k1 in 0..n1 {
-                    for n2_i in 0..n2 {
-                        host_tw.push(twiddle_f64(k1 * n2_i, len));
+                let mut host_tw = Vec::with_capacity((r_last - 1) * m_last);
+                for e in 1..r_last {
+                    for j in 0..m_last {
+                        host_tw.push(twiddle_f64(e * j, len));
                     }
                 }
                 let twiddles = S::upload_complex_table(ctx, prec, &host_tw)?;
@@ -487,6 +593,8 @@ impl<S: HipScalar> HipFftPlan<S> {
                     kind: PlanKind::Wave32Lds {
                         pipeline,
                         twiddles,
+                        ffts_per_blk,
+                        block_x,
                         p_cap: to_u32(p_cap)?,
                         smem_bytes,
                     },
@@ -496,14 +604,58 @@ impl<S: HipScalar> HipFftPlan<S> {
             }
         }
 
-        // 3. Fused 2-pass 4-step wave32 FFT for large powers of 2:
-        //    4096 (DS/FP64), 8192, 16384, 32768, 65536 (all precisions).
-        let fs_spec = match len {
-            4096 => Some((64usize, 64usize)),
-            8192 => Some((128, 64)),
-            16384 => Some((128, 128)),
-            32768 => Some((256, 128)),
-            65536 => Some((256, 256)),
+        // 2b. Single-pass exact-64 KiB XOR-swizzled SoA LDS Stockham kernel for N = 8192 FP32
+        //     (ZERO global scratch, half the VRAM traffic vs 2-pass 4-step!).
+        if len == 8192
+            && prec == GpuPrecision::Fp32
+            && let Some(pipeline) = kernels.fft_w32_8192.as_ref()
+        {
+            let smem_bytes = 8192 * prec.complex_bytes();
+            if max_smem == 0 || smem_bytes <= max_smem {
+                let mut host_tw = Vec::with_capacity(7 * 256 + 3 * 2048);
+                for e in 1..8usize {
+                    for j in 0..256usize {
+                        host_tw.push(twiddle_f64(e * j, 2048));
+                    }
+                }
+                for e in 1..4usize {
+                    for j in 0..2048usize {
+                        host_tw.push(twiddle_f64(e * j, 8192));
+                    }
+                }
+                let twiddles = S::upload_complex_table(ctx, prec, &host_tw)?;
+                return Ok(Self {
+                    len,
+                    ctx,
+                    prec,
+                    kernels,
+                    kind: PlanKind::Wave32Lds {
+                        pipeline: Arc::clone(pipeline),
+                        twiddles,
+                        ffts_per_blk: 1,
+                        block_x: 512,
+                        p_cap: 8192,
+                        smem_bytes,
+                    },
+                    graph_cache: PlanGraphCache::new(),
+                    _scalar: PhantomData,
+                });
+            }
+        }
+
+        // 3. Fused 2-pass 4-step Stockham LDS FFT for large powers of 2:
+        //    4096 (DS/FP64), 8192 (DS/FP64), 16384..262144 (all precisions).
+        //    FP32 prefers 512x64 (32K) and 512x128 (64K) for 78-VGPR 8-wave occupancy + 128B coalescing.
+        let fs_spec = match (len, prec) {
+            (4096, _) => Some((64usize, 64usize)),
+            (8192, _) => Some((128, 64)),
+            (16384, _) => Some((128, 128)),
+            (32768, GpuPrecision::Fp32) => Some((512, 64)),
+            (32768, _) => Some((256, 128)),
+            (65536, GpuPrecision::Fp32) => Some((512, 128)),
+            (65536, _) => Some((256, 256)),
+            (131072, _) => Some((512, 256)),
+            (262144, _) => Some((512, 512)),
             _ => None,
         };
         if let Some((n1, n2)) = fs_spec {
@@ -518,14 +670,10 @@ impl<S: HipScalar> HipFftPlan<S> {
                     64 => Arc::clone(&kernels.fft_fs_p1_64),
                     128 => Arc::clone(&kernels.fft_fs_p1_128),
                     256 => Arc::clone(&kernels.fft_fs_p1_256),
+                    512 => Arc::clone(&kernels.fft_fs_p1_512),
                     _ => unreachable!(),
                 };
-                let pass2 = match n2 {
-                    64 => Arc::clone(&kernels.fft_fs_p2_64),
-                    128 => Arc::clone(&kernels.fft_fs_p2_128),
-                    256 => Arc::clone(&kernels.fft_fs_p2_256),
-                    _ => unreachable!(),
-                };
+                let pass2 = fs_pass2_pipeline(kernels, n2).expect("supported fs_p2 radix");
                 let mut host_tw = Vec::with_capacity(len);
                 for n2_i in 0..n2 {
                     for k1 in 0..n1 {
@@ -552,6 +700,92 @@ impl<S: HipScalar> HipFftPlan<S> {
                         smem1,
                         smem2,
                         twiddles,
+                    })),
+                    graph_cache: PlanGraphCache::new(),
+                    _scalar: PhantomData,
+                });
+            }
+        }
+
+        // 3b. 3-pass 3D-factored Stockham LDS FFT for huge powers of 2 (512K..4M -> 3 global passes!).
+        let ts_spec = match len {
+            524_288 => Some((128usize, 64usize, 64usize)),
+            1_048_576 => Some((128, 128, 64)),
+            2_097_152 => Some((128, 128, 128)),
+            4_194_304 => Some((256, 128, 128)),
+            _ => None,
+        };
+        if let Some((n1, n2, n3)) = ts_spec {
+            let (tile1, block1) = fs_tile_and_block(n1, prec);
+            let (tile2, block2) = fs_tile_and_block(n2, prec);
+            let (tile3, block3) = fs_tile_and_block(n3, prec);
+            let p_cap1 = lds_padded_cap(tile1 * n1);
+            let p_cap2 = lds_padded_cap(tile2 * n2);
+            let p_cap3 = lds_padded_cap(tile3 * n3);
+            let smem1 = p_cap1 * prec.complex_bytes();
+            let smem2 = p_cap2 * prec.complex_bytes();
+            let smem3 = p_cap3 * prec.complex_bytes();
+            if max_smem == 0 || (smem1 <= max_smem && smem2 <= max_smem && smem3 <= max_smem) {
+                let pass1 = match n1 {
+                    64 => Arc::clone(&kernels.fft_3step_p1_64),
+                    128 => Arc::clone(&kernels.fft_3step_p1_128),
+                    256 => Arc::clone(&kernels.fft_3step_p1_256),
+                    _ => unreachable!(),
+                };
+                let pass2 = match n2 {
+                    64 => Arc::clone(&kernels.fft_3step_p2_64),
+                    128 => Arc::clone(&kernels.fft_3step_p2_128),
+                    _ => unreachable!(),
+                };
+                let pass3 = fs_pass2_pipeline(kernels, n3).expect("supported 3-step p3 radix");
+                let mut host_a = Vec::with_capacity(n2 * n1);
+                for i2 in 0..n2 {
+                    for k1 in 0..n1 {
+                        host_a.push(twiddle_f64(i2 * k1, n1 * n2));
+                    }
+                }
+                let mut host_b = Vec::with_capacity(n3 * n1);
+                for i3 in 0..n3 {
+                    for k1 in 0..n1 {
+                        host_b.push(twiddle_f64(i3 * k1, len));
+                    }
+                }
+                let mut host_c = Vec::with_capacity(n3 * n2);
+                for i3 in 0..n3 {
+                    for k2 in 0..n2 {
+                        host_c.push(twiddle_f64(i3 * k2, n2 * n3));
+                    }
+                }
+                let tw_a = S::upload_complex_table(ctx, prec, &host_a)?;
+                let tw_b = S::upload_complex_table(ctx, prec, &host_b)?;
+                let tw_c = S::upload_complex_table(ctx, prec, &host_c)?;
+                return Ok(Self {
+                    len,
+                    ctx,
+                    prec,
+                    kernels,
+                    kind: PlanKind::ThreeStep(Box::new(ThreeStepData {
+                        n1,
+                        n2,
+                        n3,
+                        pass1,
+                        pass2,
+                        pass3,
+                        tile1,
+                        tile2,
+                        tile3,
+                        block1,
+                        block2,
+                        block3,
+                        p_cap1: to_u32(p_cap1)?,
+                        p_cap2: to_u32(p_cap2)?,
+                        p_cap3: to_u32(p_cap3)?,
+                        smem1,
+                        smem2,
+                        smem3,
+                        tw_a,
+                        tw_b,
+                        tw_c,
                     })),
                     graph_cache: PlanGraphCache::new(),
                     _scalar: PhantomData,
@@ -739,6 +973,7 @@ impl<S: HipScalar> HipFftPlan<S> {
         matches!(
             self.kind,
             PlanKind::FourStepWave32(_)
+                | PlanKind::ThreeStep(_)
                 | PlanKind::Stockham { .. }
                 | PlanKind::FourStep { .. }
                 | PlanKind::Bluestein { .. }
@@ -755,16 +990,11 @@ impl<S: HipScalar> HipFftPlan<S> {
         self.kernels
     }
 
-    /// If this plan uses `Wave32Lds` (`512`, `1024`, `2048`, or `4096` FP32), return its
-    /// precomputed 2D Cooley-Tukey twiddle buffer and `p_cap`/`smem_bytes` for fused RFFT/IRFFT.
-    pub(crate) fn wave32_lds_twiddles(&self) -> Option<(&HipBuffer, u32, usize)> {
+    /// If this plan uses `Wave32Lds` (`1024`, `2048`, or `4096` FP32), return its
+    /// precomputed final-stage twiddle buffer for fused RFFT/IRFFT.
+    pub(crate) fn wave32_lds_twiddles(&self) -> Option<&HipBuffer> {
         match &self.kind {
-            PlanKind::Wave32Lds {
-                twiddles,
-                p_cap,
-                smem_bytes,
-                ..
-            } => Some((twiddles, *p_cap, *smem_bytes)),
+            PlanKind::Wave32Lds { twiddles, .. } => Some(twiddles),
             _ => None,
         }
     }
@@ -779,7 +1009,7 @@ impl<S: HipScalar> HipFftPlan<S> {
             | PlanKind::Wave32Small { .. }
             | PlanKind::Wave32Lds { .. }
             | PlanKind::LdsMixed { .. } => Ok(0),
-            PlanKind::FourStepWave32(_) | PlanKind::Stockham { .. } => {
+            PlanKind::FourStepWave32(_) | PlanKind::ThreeStep(_) | PlanKind::Stockham { .. } => {
                 let raw = batch
                     .checked_mul(self.len)
                     .and_then(|v| v.checked_mul(cbytes))
@@ -883,12 +1113,12 @@ impl<S: HipScalar> HipFftPlan<S> {
 
             PlanKind::Wave32Small {
                 pipeline,
-                waves_per_blk,
+                ffts_per_blk,
+                block_x,
                 p_cap,
                 smem_bytes,
             } => {
-                let grid_x = batch_u32.div_ceil(*waves_per_blk);
-                let block_x = waves_per_blk * 32;
+                let grid_x = batch_u32.div_ceil(*ffts_per_blk);
                 let params = Wave32FftParams {
                     n: n_u32,
                     batch: batch_u32,
@@ -905,7 +1135,7 @@ impl<S: HipScalar> HipFftPlan<S> {
                         &[(data_buf, data_offset)],
                         &params,
                         Dim3::new_1d(grid_x),
-                        Dim3::new_1d(block_x),
+                        Dim3::new_1d(*block_x),
                         *smem_bytes,
                     )?;
                 }
@@ -915,9 +1145,12 @@ impl<S: HipScalar> HipFftPlan<S> {
             PlanKind::Wave32Lds {
                 pipeline,
                 twiddles,
+                ffts_per_blk,
+                block_x,
                 p_cap,
                 smem_bytes,
             } => {
+                let grid_x = batch_u32.div_ceil(*ffts_per_blk);
                 let params = Wave32FftParams {
                     n: n_u32,
                     batch: batch_u32,
@@ -933,8 +1166,8 @@ impl<S: HipScalar> HipFftPlan<S> {
                         pipeline,
                         &[(data_buf, data_offset), (twiddles, 0)],
                         &params,
-                        Dim3::new_1d(batch_u32),
-                        Dim3::new_1d(256),
+                        Dim3::new_1d(grid_x),
+                        Dim3::new_1d(*block_x),
                         *smem_bytes,
                     )?;
                 }
@@ -1007,6 +1240,111 @@ impl<S: HipScalar> HipFftPlan<S> {
                         Dim3::new_2d(gx2, batch_u32),
                         Dim3::new_1d(*block2),
                         *smem2,
+                    )?;
+                }
+                Ok(())
+            }
+
+            PlanKind::ThreeStep(ts) => {
+                let ThreeStepData {
+                    n1,
+                    n2,
+                    n3,
+                    pass1,
+                    pass2,
+                    pass3,
+                    tile1,
+                    tile2,
+                    tile3,
+                    block1,
+                    block2,
+                    block3,
+                    p_cap1,
+                    p_cap2,
+                    p_cap3,
+                    smem1,
+                    smem2,
+                    smem3,
+                    tw_a,
+                    tw_b,
+                    tw_c,
+                } = ts.as_ref();
+                let scratch = scratch_buf.ok_or_else(|| {
+                    HipFftError::Hip(HipError::InvalidArgument {
+                        message: "missing VRAM scratch buffer for 3-step FFT".into(),
+                    })
+                })?;
+                let n1_u32 = to_u32(*n1)?;
+                let n2_u32 = to_u32(*n2)?;
+                let n3_u32 = to_u32(*n3)?;
+                let n23 = n2.checked_mul(*n3).ok_or(FftError::SizeOverflow)?;
+                let n31 = n3.checked_mul(*n1).ok_or(FftError::SizeOverflow)?;
+                let n12 = n1.checked_mul(*n2).ok_or(FftError::SizeOverflow)?;
+                let p1_params = ThreeStepP1Params {
+                    n1: n1_u32,
+                    n2: n2_u32,
+                    n3: n3_u32,
+                    batch: batch_u32,
+                    inverse: inv_u32,
+                    p_cap: *p_cap1,
+                };
+                let p2_params = ThreeStepP2Params {
+                    n1: n1_u32,
+                    n2: n2_u32,
+                    n3: n3_u32,
+                    batch: batch_u32,
+                    inverse: inv_u32,
+                    p_cap: *p_cap2,
+                };
+                let p3_params = FourStepPassParams {
+                    n1: to_u32(n12)?,
+                    n2: n3_u32,
+                    batch: batch_u32,
+                    inverse: inv_u32,
+                    p_cap: *p_cap3,
+                    need_scale: u32::from(need_scale),
+                    scale_hi,
+                    scale_lo,
+                    scale_f64,
+                };
+                let gx1 = to_u32(n23.div_ceil(*tile1))?;
+                let gx2 = to_u32(n31.div_ceil(*tile2))?;
+                let gx3 = to_u32(n12.div_ceil(*tile3))?;
+                // SAFETY: `data_buf` and `scratch` are disjoint, sized for `batch * len` complexes;
+                // Pass 3 (`fft_fs_p2_*`) reads and writes disjoint column tiles safely in-place.
+                unsafe {
+                    target.launch_explicit(
+                        pass1,
+                        &[
+                            (data_buf, data_offset),
+                            (scratch, scratch_offset),
+                            (tw_a, 0),
+                            (tw_b, 0),
+                        ],
+                        &p1_params,
+                        Dim3::new_2d(gx1, batch_u32),
+                        Dim3::new_1d(*block1),
+                        *smem1,
+                    )?;
+                    target.launch_explicit(
+                        pass2,
+                        &[
+                            (scratch, scratch_offset),
+                            (data_buf, data_offset),
+                            (tw_c, 0),
+                        ],
+                        &p2_params,
+                        Dim3::new_2d(gx2, batch_u32),
+                        Dim3::new_1d(*block2),
+                        *smem2,
+                    )?;
+                    target.launch_explicit(
+                        pass3,
+                        &[(data_buf, data_offset), (data_buf, data_offset)],
+                        &p3_params,
+                        Dim3::new_2d(gx3, batch_u32),
+                        Dim3::new_1d(*block3),
+                        *smem3,
                     )?;
                 }
                 Ok(())
@@ -1838,6 +2176,72 @@ impl<S: HipScalar> HipFftPlan<S> {
         }
     }
 
+    /// Record `batch` in-place 1D complex FFTs into a composable [`HipFftGraph`], automatically
+    /// aliasing transient scratch memory across graph steps when [`HipGraphScratch::Auto`] is used.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] on overflow, or [`HipFftError::Hip`] if buffer sizes are
+    /// insufficient or operands belong to a different graph.
+    pub fn encode_device<'b>(
+        &'b self,
+        data: impl Into<HipGraphBuffer<'b>>,
+        scratch: impl Into<HipGraphScratch<'b>>,
+        batch: usize,
+        dir: Direction,
+        norm: Normalization,
+        graph: &mut HipFftGraph<'b>,
+    ) -> Result<(), HipFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let data_buf = data.into();
+        graph.validate_buffer(data_buf)?;
+        let need_data = batch
+            .checked_mul(self.len)
+            .and_then(|v| v.checked_mul(self.prec.complex_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+        if data_buf.logical_bytes() < need_data {
+            return Err(HipError::InvalidArgument {
+                message: format!(
+                    "HipFftPlan::encode_device data buffer too small ({} < {need_data})",
+                    data_buf.logical_bytes()
+                ),
+            }
+            .into());
+        }
+        let need_scratch = self.checked_scratch_bytes(batch)?;
+        let scratch_buf =
+            graph.resolve_scratch(scratch.into(), need_scratch, &[data_buf], "HipFftPlan")?;
+        let inverse = matches!(dir, Direction::Inverse);
+        let scale = match (dir, norm) {
+            (Direction::Inverse, Normalization::Normalized) => 1.0 / (self.len as f64),
+            _ => 1.0,
+        };
+        let mut ops = [data_buf, data_buf];
+        let ops_slice = if let Some(sb) = scratch_buf {
+            ops[1] = sb;
+            &ops[..2]
+        } else {
+            &ops[..1]
+        };
+        graph.push_step(ops_slice, move |target, arena, offsets| {
+            let (d_buf, d_off) = data_buf.resolve(arena, offsets)?;
+            let (s_buf, s_off) = match scratch_buf {
+                Some(sb) => {
+                    let (b, o) = sb.resolve(arena, offsets)?;
+                    (Some(b), o)
+                }
+                None => (None, 0),
+            };
+            // SAFETY: Graph lifetime `'b` guarantees `self`, external buffers, and arena stay alive.
+            unsafe {
+                self.encode_passes_target(target, d_buf, d_off, s_buf, s_off, batch, inverse, scale)
+            }
+        });
+        Ok(())
+    }
+
     /// Capture the full GPU FFT dispatch DAG (single-pass or multi-pass) over persistent VRAM
     /// buffers into a replayable [`HipCapturedPlan`] (`HipGraphExec` with automatic non-graph
     /// fallback).
@@ -1893,7 +2297,13 @@ impl<S: HipScalar> HipFftPlan<S> {
         };
         let scratch_ref = scratch.as_deref();
 
-        if self.is_multi_pass() {
+        // Auto-cache in HipGraphExec only for high-node-count plans (>= 4 launches: Stockham,
+        // non-7-smooth FourStep, Bluestein); 1-3 pass fast paths launch directly on `flight` to
+        // avoid ROCm per-graph AQL barrier overhead on short dispatches.
+        if matches!(
+            self.kind,
+            PlanKind::Stockham { .. } | PlanKind::FourStep { .. } | PlanKind::Bluestein { .. }
+        ) {
             let key = GraphCacheKey {
                 op_tag: 1,
                 batch,

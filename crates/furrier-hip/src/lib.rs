@@ -7,6 +7,7 @@
 
 mod apft;
 mod convolve;
+mod dct;
 mod f16;
 mod graph;
 mod hip_src;
@@ -31,8 +32,12 @@ pub use cauldrun_hip::{
 
 pub use apft::HipApftPlan;
 pub use convolve::HipConvolver;
+pub use dct::{HipDctPlan, HipDctPlan2D, HipDstPlan, HipDstPlan2D};
 pub use f16::HipFftPlanF16;
-pub use graph::HipCapturedPlan;
+pub use graph::{
+    HipCapturedPlan, HipFftGraph, HipGraphBuffer, HipGraphScratch, HipTransientAllocation,
+    HipTransientBuffer, HipTransientMemoryPlan, PreparedHipGraph,
+};
 pub use nufft::{HipNufftPlan1D, HipNufftPlan2D, HipNufftPlan3D};
 pub use plan1d::HipFftPlan;
 pub use plan2d::{HipFftPlan2D, HipRfftPlan2D};

@@ -13,7 +13,7 @@ use cauldrun_hip::{
 use furrier_core::{Direction, FftError, Normalization};
 
 use crate::HipFftError;
-use crate::graph::{DispatchTarget, HipCapturedPlan};
+use crate::graph::{DispatchTarget, HipCapturedPlan, HipFftGraph, HipGraphBuffer};
 use crate::kernels::{
     Fp16Kernels, LdsMixedParams, MAX_LDS_MIXED_STAGES, ScaleCopyParams, Wave32FftParams,
     lds_padded_cap,
@@ -29,13 +29,16 @@ enum F16PlanKind {
     Trivial,
     Wave32Small {
         pipeline: Arc<HipPipeline>,
-        waves_per_blk: u32,
+        ffts_per_blk: u32,
+        block_x: u32,
         p_cap: u32,
         smem_bytes: usize,
     },
     Wave32Lds {
         pipeline: Arc<HipPipeline>,
         twiddles: HipBuffer,
+        ffts_per_blk: u32,
+        block_x: u32,
         p_cap: u32,
         smem_bytes: usize,
     },
@@ -116,19 +119,20 @@ impl HipFftPlanF16 {
             });
         }
 
-        // Fast wave32 small kernels: N = 32, 64, 128, 256
-        if matches!(len, 32 | 64 | 128 | 256) {
-            let (pipeline, waves_per_blk) = match len {
-                32 => (Arc::clone(&kernels.fft_f16_w32_32), 8u32),
-                64 => (Arc::clone(&kernels.fft_f16_w32_64), 8u32),
-                128 => (Arc::clone(&kernels.fft_f16_w32_128), 8u32),
-                256 => (Arc::clone(&kernels.fft_f16_w32_256), 8u32),
+        // Fast zero-shuffle Stockham / wave32 kernels with __constant__ TW512_TBL: N = 32..512
+        if matches!(len, 32 | 64 | 128 | 256 | 512) {
+            let (pipeline, ffts_per_blk, block_x) = match len {
+                32 => (Arc::clone(&kernels.fft_f16_w32_32), 8u32, 256u32),
+                64 => (Arc::clone(&kernels.fft_f16_w32_64), 32, 256),
+                128 => (Arc::clone(&kernels.fft_f16_w32_128), 32, 256),
+                256 => (Arc::clone(&kernels.fft_f16_w32_256), 16, 256),
+                512 => (Arc::clone(&kernels.fft_f16_w32_512), 4, 256),
                 _ => unreachable!(),
             };
             let p_cap = if len == 32 {
                 0
             } else {
-                lds_padded_cap((waves_per_blk as usize) * len)
+                lds_padded_cap((ffts_per_blk as usize) * len)
             };
             let smem_bytes = p_cap * F16_COMPLEX_BYTES;
             return Ok(Self {
@@ -137,31 +141,67 @@ impl HipFftPlanF16 {
                 kernels,
                 kind: F16PlanKind::Wave32Small {
                     pipeline,
-                    waves_per_blk,
+                    ffts_per_blk,
+                    block_x,
                     p_cap: to_u32(p_cap)?,
                     smem_bytes,
                 },
             });
         }
 
-        // Single-pass 1x pad32 LDS + wave32 kernels: N = 512, 1024, 2048, 4096, 8192
-        if let Some((n1, n2, pipeline)) = match len {
-            512 => Some((16usize, 32usize, Arc::clone(&kernels.fft_f16_w32_512))),
-            1024 => Some((32, 32, Arc::clone(&kernels.fft_f16_w32_1024))),
-            2048 => Some((64, 32, Arc::clone(&kernels.fft_f16_w32_2048))),
-            4096 => Some((64, 64, Arc::clone(&kernels.fft_f16_w32_4096))),
-            8192 => Some((128, 64, Arc::clone(&kernels.fft_f16_w32_8192))),
-            _ => None,
-        } {
-            let mut host_tw = Vec::with_capacity(len);
-            for k1 in 0..n1 {
-                for n2_i in 0..n2 {
-                    let (re, im) = twiddle_f64(k1 * n2_i, len);
-                    host_tw.push([re as f32, im as f32]);
+        // Single-pass 1x pad32 LDS zero-shuffle Stockham kernels: N = 1024, 2048, 4096, 8192
+        if matches!(len, 1024 | 2048 | 4096 | 8192) {
+            let (pipeline, ffts_per_blk, block_x, host_tw) = match len {
+                1024 => {
+                    let mut tw = Vec::with_capacity(7 * 128);
+                    for e in 1..8usize {
+                        for j in 0..128usize {
+                            let (re, im) = twiddle_f64(e * j, 1024);
+                            tw.push([re as f32, im as f32]);
+                        }
+                    }
+                    (Arc::clone(&kernels.fft_f16_w32_1024), 4u32, 256u32, tw)
                 }
-            }
+                2048 => {
+                    let mut tw = Vec::with_capacity(7 * 256);
+                    for e in 1..8usize {
+                        for j in 0..256usize {
+                            let (re, im) = twiddle_f64(e * j, 2048);
+                            tw.push([re as f32, im as f32]);
+                        }
+                    }
+                    (Arc::clone(&kernels.fft_f16_w32_2048), 2, 256, tw)
+                }
+                4096 => {
+                    let mut tw = Vec::with_capacity(15 * 256);
+                    for e in 1..16usize {
+                        for j in 0..256usize {
+                            let (re, im) = twiddle_f64(e * j, 4096);
+                            tw.push([re as f32, im as f32]);
+                        }
+                    }
+                    (Arc::clone(&kernels.fft_f16_w32_4096), 1, 256, tw)
+                }
+                8192 => {
+                    let mut tw = Vec::with_capacity(7 * 256 + 3 * 2048);
+                    for e in 1..8usize {
+                        for j in 0..256usize {
+                            let (re, im) = twiddle_f64(e * j, 2048);
+                            tw.push([re as f32, im as f32]);
+                        }
+                    }
+                    for e in 1..4usize {
+                        for j in 0..2048usize {
+                            let (re, im) = twiddle_f64(e * j, 8192);
+                            tw.push([re as f32, im as f32]);
+                        }
+                    }
+                    (Arc::clone(&kernels.fft_f16_w32_8192), 1, 512, tw)
+                }
+                _ => unreachable!(),
+            };
             let twiddles = ctx.upload_device(&host_tw)?;
-            let p_cap = lds_padded_cap(len);
+            let p_cap = lds_padded_cap((ffts_per_blk as usize) * len);
             let smem_bytes = p_cap * F16_COMPLEX_BYTES;
             return Ok(Self {
                 len,
@@ -170,6 +210,8 @@ impl HipFftPlanF16 {
                 kind: F16PlanKind::Wave32Lds {
                     pipeline,
                     twiddles,
+                    ffts_per_blk,
+                    block_x,
                     p_cap: to_u32(p_cap)?,
                     smem_bytes,
                 },
@@ -316,12 +358,12 @@ impl HipFftPlanF16 {
             }
             F16PlanKind::Wave32Small {
                 pipeline,
-                waves_per_blk,
+                ffts_per_blk,
+                block_x,
                 p_cap,
                 smem_bytes,
             } => {
-                let grid_x = batch_u32.div_ceil(*waves_per_blk);
-                let block_x = waves_per_blk * 32;
+                let grid_x = batch_u32.div_ceil(*ffts_per_blk);
                 let params = Wave32FftParams {
                     n: n_u32,
                     batch: batch_u32,
@@ -338,7 +380,7 @@ impl HipFftPlanF16 {
                         &[(data_buf, data_offset)],
                         &params,
                         Dim3::new_1d(grid_x),
-                        Dim3::new_1d(block_x),
+                        Dim3::new_1d(*block_x),
                         *smem_bytes,
                     )?;
                 }
@@ -347,9 +389,12 @@ impl HipFftPlanF16 {
             F16PlanKind::Wave32Lds {
                 pipeline,
                 twiddles,
+                ffts_per_blk,
+                block_x,
                 p_cap,
                 smem_bytes,
             } => {
+                let grid_x = batch_u32.div_ceil(*ffts_per_blk);
                 let params = Wave32FftParams {
                     n: n_u32,
                     batch: batch_u32,
@@ -365,8 +410,8 @@ impl HipFftPlanF16 {
                         pipeline,
                         &[(data_buf, data_offset), (twiddles, 0)],
                         &params,
-                        Dim3::new_1d(batch_u32),
-                        Dim3::new_1d(256),
+                        Dim3::new_1d(grid_x),
+                        Dim3::new_1d(*block_x),
                         *smem_bytes,
                     )?;
                 }
@@ -424,6 +469,48 @@ impl HipFftPlanF16 {
         }
     }
 
+    /// Asynchronously enqueue `batch` in-place `FP16` FFTs onto `flight` without synchronizing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if `data` is too small or launch fails.
+    ///
+    /// # Safety
+    /// Caller must keep `self` and `data` alive and race-free until `flight` completes.
+    pub unsafe fn enqueue_f16_bits_device(
+        &self,
+        data: &mut HipBuffer,
+        batch: usize,
+        dir: Direction,
+        norm: Normalization,
+        flight: &HipFlight,
+    ) -> Result<(), HipFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let need_bytes = batch
+            .checked_mul(self.len)
+            .and_then(|v| v.checked_mul(F16_COMPLEX_BYTES))
+            .ok_or(FftError::SizeOverflow)?;
+        if data.logical_bytes() < need_bytes {
+            return Err(HipError::InvalidArgument {
+                message: format!(
+                    "HipFftPlanF16::enqueue_f16_bits_device buffer too small ({} < {need_bytes})",
+                    data.logical_bytes()
+                ),
+            }
+            .into());
+        }
+        let inverse = matches!(dir, Direction::Inverse);
+        let scale = match (dir, norm) {
+            (Direction::Inverse, Normalization::Normalized) => 1.0 / (self.len as f64),
+            _ => 1.0,
+        };
+        let mut target = DispatchTarget::Flight(flight);
+        // SAFETY: Buffer size validated above; caller keeps `self` and `data` live through sync.
+        unsafe { self.encode_target(&mut target, data, 0, batch, inverse, scale) }
+    }
+
     /// Execute `batch` in-place `FP16` FFTs directly on VRAM-resident packed `half2` data
     /// (`batch * len * 4` bytes, zero PCIe DMA), synchronizing `flight` and returning GPU elapsed ms.
     ///
@@ -468,6 +555,50 @@ impl HipFftPlanF16 {
         flight.record_end()?;
         flight.synchronize()?;
         Ok(flight.elapsed_ms().ok())
+    }
+
+    /// Record `batch` in-place `FP16` FFTs into a composable [`HipFftGraph`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] or [`HipFftError::Hip`] if `data` is too small.
+    pub fn encode_device<'b>(
+        &'b self,
+        data: impl Into<HipGraphBuffer<'b>>,
+        batch: usize,
+        dir: Direction,
+        norm: Normalization,
+        graph: &mut HipFftGraph<'b>,
+    ) -> Result<(), HipFftError> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let data_buf = data.into();
+        graph.validate_buffer(data_buf)?;
+        let need_bytes = batch
+            .checked_mul(self.len)
+            .and_then(|v| v.checked_mul(F16_COMPLEX_BYTES))
+            .ok_or(FftError::SizeOverflow)?;
+        if data_buf.logical_bytes() < need_bytes {
+            return Err(HipError::InvalidArgument {
+                message: format!(
+                    "HipFftPlanF16::encode_device buffer too small ({} < {need_bytes})",
+                    data_buf.logical_bytes()
+                ),
+            }
+            .into());
+        }
+        let inverse = matches!(dir, Direction::Inverse);
+        let scale = match (dir, norm) {
+            (Direction::Inverse, Normalization::Normalized) => 1.0 / (self.len as f64),
+            _ => 1.0,
+        };
+        graph.push_step(&[data_buf], move |target, arena, offsets| {
+            let (d_buf, d_off) = data_buf.resolve(arena, offsets)?;
+            // SAFETY: Graph lifetime `'b` guarantees `self` and buffer stay alive across replay.
+            unsafe { self.encode_target(target, d_buf, d_off, batch, inverse, scale) }
+        });
+        Ok(())
     }
 
     /// Capture an in-place VRAM-resident `FP16` FFT dispatch into a replayable [`HipCapturedPlan`].
