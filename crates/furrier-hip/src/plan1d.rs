@@ -300,18 +300,28 @@ fn bluestein_chirp_f64(n: usize, len: usize) -> (f64, f64) {
     (c, -s)
 }
 
-pub(crate) fn fs_tile_and_block(r: usize, prec: GpuPrecision) -> (usize, u32) {
-    match (r, prec) {
-        (32, GpuPrecision::Fp32) => (32, 256),
-        (64, GpuPrecision::Fp32) => (32, 256),
-        (128, GpuPrecision::Fp32) => (16, 128),
-        (256, GpuPrecision::Fp32) => (8, 128),
-        (512, GpuPrecision::Fp32) => (4, 256),
-        (32, _) => (16, 128),
-        (64, _) => (16, 128),
-        (128, _) => (8, 128),
-        (256, _) => (4, 128),
-        (512, _) => (4, 256),
+pub(crate) fn fs_tile_block_pcap(
+    ctx: &HipContext,
+    r: usize,
+    prec: GpuPrecision,
+) -> (usize, u32, usize) {
+    let is_rdna4 = ctx.info().is_rdna4();
+    match (r, prec, is_rdna4) {
+        (32, GpuPrecision::Fp32, _) => (32, 256, lds_padded_cap(32 * 32)),
+        (64, GpuPrecision::Fp32, true) => (16, 128, lds_padded_cap(16 * 64)),
+        (64, GpuPrecision::Fp32, false) => (32, 256, lds_padded_cap(32 * 64)),
+        (128, GpuPrecision::Fp32, true) => (16, 128, lds_padded_cap(16 * 128)),
+        (128, GpuPrecision::Fp32, false) => (16, 128, lds_padded_cap(16 * 128)),
+        // Exact-32 KiB / exact-64 KiB 0-conflict XOR-swizzled tiles (128B full cache-line coalescing!)
+        (256, GpuPrecision::Fp32, true) => (16, 256, 16 * 256),
+        (512, GpuPrecision::Fp32, true) => (16, 512, 16 * 512),
+        (256, GpuPrecision::Fp32, false) => (8, 128, lds_padded_cap(8 * 256)),
+        (512, GpuPrecision::Fp32, false) => (4, 256, lds_padded_cap(4 * 512)),
+        (32, _, _) => (16, 128, lds_padded_cap(16 * 32)),
+        (64, _, _) => (16, 128, lds_padded_cap(16 * 64)),
+        (128, _, _) => (8, 128, lds_padded_cap(8 * 128)),
+        (256, _, _) => (4, 128, lds_padded_cap(4 * 256)),
+        (512, _, _) => (4, 256, lds_padded_cap(4 * 512)),
         _ => unreachable!(),
     }
 }
@@ -515,22 +525,39 @@ impl<S: HipScalar> HipFftPlan<S> {
             });
         }
 
-        // 1. Multi-FFT-per-block zero-shuffle Stockham / wave32 kernels for N = 32..512
+        // 1. Multi-FFT-per-block zero-LDS wave32 / Row-DPP kernels for N = 32..512
         //    (uses __constant__ TW512_TBL -> ZERO global twiddle loads, ZERO scratch!).
+        let is_rdna4 = ctx.info().is_rdna4();
         if matches!(len, 32 | 64 | 128 | 256 | 512) {
-            let (pipeline, ffts_per_blk, block_x) = match (len, prec) {
-                (32, _) => (Arc::clone(&kernels.fft_w32_32), 8u32, 256u32),
-                (64, GpuPrecision::Fp32) => (Arc::clone(&kernels.fft_w32_64), 32, 256),
-                (64, _) => (Arc::clone(&kernels.fft_w32_64), 16, 128),
-                (128, GpuPrecision::Fp32) => (Arc::clone(&kernels.fft_w32_128), 16, 128),
-                (128, _) => (Arc::clone(&kernels.fft_w32_128), 8, 128),
-                (256, GpuPrecision::Fp32) => (Arc::clone(&kernels.fft_w32_256), 8, 128),
-                (256, _) => (Arc::clone(&kernels.fft_w32_256), 4, 128),
-                (512, GpuPrecision::Fp32) => (Arc::clone(&kernels.fft_w32_512), 4, 256),
-                (512, _) => (Arc::clone(&kernels.fft_w32_512), 2, 128),
+            let (pipeline, ffts_per_blk, block_x, zero_lds) = match (len, prec, is_rdna4) {
+                (32, _, _) => (Arc::clone(&kernels.fft_w32_32), 8u32, 256u32, true),
+                (64, GpuPrecision::Fp32, true) => (Arc::clone(&kernels.fft_w32_64), 32, 256, true),
+                (64, GpuPrecision::Fp32, false) => {
+                    (Arc::clone(&kernels.fft_w32_64), 32, 256, false)
+                }
+                (64, _, _) => (Arc::clone(&kernels.fft_w32_64), 16, 128, false),
+                (128, GpuPrecision::Fp32, true) => {
+                    (Arc::clone(&kernels.fft_w32_128), 32, 256, true)
+                }
+                (128, GpuPrecision::Fp32, false) => {
+                    (Arc::clone(&kernels.fft_w32_128), 16, 128, false)
+                }
+                (128, _, _) => (Arc::clone(&kernels.fft_w32_128), 8, 128, false),
+                (256, GpuPrecision::Fp32, true) => {
+                    (Arc::clone(&kernels.fft_w32_256), 16, 256, true)
+                }
+                (256, GpuPrecision::Fp32, false) => {
+                    (Arc::clone(&kernels.fft_w32_256), 8, 128, false)
+                }
+                (256, _, _) => (Arc::clone(&kernels.fft_w32_256), 4, 128, false),
+                (512, GpuPrecision::Fp32, true) => (Arc::clone(&kernels.fft_w32_512), 8, 256, true),
+                (512, GpuPrecision::Fp32, false) => {
+                    (Arc::clone(&kernels.fft_w32_512), 4, 256, false)
+                }
+                (512, _, _) => (Arc::clone(&kernels.fft_w32_512), 2, 128, false),
                 _ => unreachable!(),
             };
-            let p_cap = if len == 32 {
+            let p_cap = if zero_lds {
                 0
             } else {
                 lds_padded_cap((ffts_per_blk as usize) * len)
@@ -555,27 +582,81 @@ impl<S: HipScalar> HipFftPlan<S> {
             }
         }
 
-        // 2. Single-pass 1x SoA pad32 64 KiB LDS zero-shuffle Stockham kernels:
-        //    N = 1024, 2048 (all precisions) and N = 4096 (FP32).
-        let w32_lds_spec = match (len, prec) {
-            (1024, GpuPrecision::Fp32) => Some((
+        // 2. Single-pass 1x SoA 64 KiB LDS kernels:
+        //    N = 1024, 2048, 4096 (ALL precisions! DS/FP64 4096 uses exact 64 KiB swz4096!).
+        if len == 1024 && prec == GpuPrecision::Fp32 && is_rdna4 {
+            // RDNA 4 FP32 N=1024: 16x64 (bfly16 + fft64_dpp_8x8) via exact 32 KiB 0-conflict swz_16x64
+            // (4 FFTs / 256-thr blk = 2 WGs/CU, 1 twiddle load + register recurrence!).
+            let p_cap = 4 * 1024;
+            let smem_bytes = p_cap * prec.complex_bytes();
+            if max_smem == 0 || smem_bytes <= max_smem {
+                let mut host_tw = Vec::with_capacity(64);
+                for lt in 0..64usize {
+                    host_tw.push(twiddle_f64(lt, 1024));
+                }
+                let twiddles = S::upload_complex_table(ctx, prec, &host_tw)?;
+                return Ok(Self {
+                    len,
+                    ctx,
+                    prec,
+                    kernels,
+                    kind: PlanKind::Wave32Lds {
+                        pipeline: Arc::clone(&kernels.fft_w32_1024),
+                        twiddles,
+                        ffts_per_blk: 4,
+                        block_x: 256,
+                        p_cap: to_u32(p_cap)?,
+                        smem_bytes,
+                    },
+                    graph_cache: PlanGraphCache::new(),
+                    _scalar: PhantomData,
+                });
+            }
+        }
+        let w32_lds_spec = match (len, prec, is_rdna4) {
+            (1024, GpuPrecision::Fp32, _) => Some((
                 8usize,
                 128usize,
                 2u32,
                 128u32,
+                lds_padded_cap(2 * 1024),
                 Arc::clone(&kernels.fft_w32_1024),
             )),
-            (1024, _) => Some((4, 256, 1, 128, Arc::clone(&kernels.fft_w32_1024))),
-            (2048, GpuPrecision::Fp32) => Some((8, 256, 1, 128, Arc::clone(&kernels.fft_w32_2048))),
-            (2048, _) => Some((4, 512, 1, 256, Arc::clone(&kernels.fft_w32_2048))),
-            (4096, GpuPrecision::Fp32) => kernels
+            (1024, _, _) => Some((
+                4,
+                256,
+                1,
+                128,
+                lds_padded_cap(1024),
+                Arc::clone(&kernels.fft_w32_1024),
+            )),
+            (2048, GpuPrecision::Fp32, _) => Some((
+                8,
+                256,
+                1,
+                128,
+                lds_padded_cap(2048),
+                Arc::clone(&kernels.fft_w32_2048),
+            )),
+            (2048, _, _) => Some((
+                4,
+                512,
+                1,
+                256,
+                lds_padded_cap(2048),
+                Arc::clone(&kernels.fft_w32_2048),
+            )),
+            (4096, GpuPrecision::Fp32, _) => kernels
                 .fft_w32_4096
                 .as_ref()
-                .map(|p| (16, 256, 1, 256, Arc::clone(p))),
+                .map(|p| (16, 256, 1, 256, lds_padded_cap(4096), Arc::clone(p))),
+            (4096, _, _) => kernels
+                .fft_w32_4096
+                .as_ref()
+                .map(|p| (8, 512, 1, 512, 4096, Arc::clone(p))),
             _ => None,
         };
-        if let Some((r_last, m_last, ffts_per_blk, block_x, pipeline)) = w32_lds_spec {
-            let p_cap = lds_padded_cap((ffts_per_blk as usize) * len);
+        if let Some((r_last, m_last, ffts_per_blk, block_x, p_cap, pipeline)) = w32_lds_spec {
             let smem_bytes = p_cap * prec.complex_bytes();
             if max_smem == 0 || smem_bytes <= max_smem {
                 let mut host_tw = Vec::with_capacity((r_last - 1) * m_last);
@@ -659,10 +740,8 @@ impl<S: HipScalar> HipFftPlan<S> {
             _ => None,
         };
         if let Some((n1, n2)) = fs_spec {
-            let (tile1, block1) = fs_tile_and_block(n1, prec);
-            let (tile2, block2) = fs_tile_and_block(n2, prec);
-            let p_cap1 = lds_padded_cap(tile1 * n1);
-            let p_cap2 = lds_padded_cap(tile2 * n2);
+            let (tile1, block1, p_cap1) = fs_tile_block_pcap(ctx, n1, prec);
+            let (tile2, block2, p_cap2) = fs_tile_block_pcap(ctx, n2, prec);
             let smem1 = p_cap1 * prec.complex_bytes();
             let smem2 = p_cap2 * prec.complex_bytes();
             if max_smem == 0 || (smem1 <= max_smem && smem2 <= max_smem) {
@@ -716,12 +795,9 @@ impl<S: HipScalar> HipFftPlan<S> {
             _ => None,
         };
         if let Some((n1, n2, n3)) = ts_spec {
-            let (tile1, block1) = fs_tile_and_block(n1, prec);
-            let (tile2, block2) = fs_tile_and_block(n2, prec);
-            let (tile3, block3) = fs_tile_and_block(n3, prec);
-            let p_cap1 = lds_padded_cap(tile1 * n1);
-            let p_cap2 = lds_padded_cap(tile2 * n2);
-            let p_cap3 = lds_padded_cap(tile3 * n3);
+            let (tile1, block1, p_cap1) = fs_tile_block_pcap(ctx, n1, prec);
+            let (tile2, block2, p_cap2) = fs_tile_block_pcap(ctx, n2, prec);
+            let (tile3, block3, p_cap3) = fs_tile_block_pcap(ctx, n3, prec);
             let smem1 = p_cap1 * prec.complex_bytes();
             let smem2 = p_cap2 * prec.complex_bytes();
             let smem3 = p_cap3 * prec.complex_bytes();

@@ -552,25 +552,34 @@ impl PrecisionKernels {
 
     fn compile(prec: GpuPrecision) -> Result<Self, HipError> {
         let ctx = HipContext::global().ok_or(HipError::Unavailable)?;
-        let (label, src, opts, has_4096) = match prec {
+        let is_rdna4 = ctx.info().is_rdna4();
+        let (label, src, base_opts, has_f32_extra) = match prec {
             GpuPrecision::Fp32 => (
-                "furrier_hip_f32_v5",
+                "furrier_hip_f32_v8",
                 source_f32(),
                 HipCompileOptions::fast_math(),
                 true,
             ),
             GpuPrecision::DoubleSingle => (
-                "furrier_hip_ds_v3",
+                "furrier_hip_ds_v5",
                 source_ds(),
                 HipCompileOptions::strict_ieee(),
                 false,
             ),
             GpuPrecision::Fp64 => (
-                "furrier_hip_f64_v3",
+                "furrier_hip_f64_v5",
                 source_f64(),
                 HipCompileOptions::fast_math(),
                 false,
             ),
+        };
+        let opts = if is_rdna4 {
+            base_opts
+                .with_flag("-DFURRIER_GFX12=1")
+                .with_flag("-mllvm")
+                .with_flag("-amdgpu-enable-vopd=true")
+        } else {
+            base_opts
         };
 
         let mut names = vec![
@@ -666,12 +675,12 @@ impl PrecisionKernels {
             "dct4_even_post",
             "dct4_odd_pre",
             "dct4_odd_post",
+            "fft_w32_4096",
+            "rfft_even_w32_4096",
+            "irfft_even_w32_4096",
         ];
-        if has_4096 {
-            names.push("fft_w32_4096");
+        if has_f32_extra {
             names.push("fft_w32_8192");
-            names.push("rfft_even_w32_4096");
-            names.push("irfft_even_w32_4096");
             names.push("fft_2d_lds_64x64");
         }
 
@@ -771,18 +780,17 @@ impl PrecisionKernels {
         let dct4_even_post = iter.next().expect("dct4_even_post");
         let dct4_odd_pre = iter.next().expect("dct4_odd_pre");
         let dct4_odd_post = iter.next().expect("dct4_odd_post");
-        let (fft_w32_4096, fft_w32_8192, rfft_even_w32_4096, irfft_even_w32_4096, fft_2d_lds_64x64) =
-            if has_4096 {
-                (
-                    Some(iter.next().expect("fft_w32_4096")),
-                    Some(iter.next().expect("fft_w32_8192")),
-                    Some(iter.next().expect("rfft_even_w32_4096")),
-                    Some(iter.next().expect("irfft_even_w32_4096")),
-                    Some(iter.next().expect("fft_2d_lds_64x64")),
-                )
-            } else {
-                (None, None, None, None, None)
-            };
+        let fft_w32_4096 = Some(iter.next().expect("fft_w32_4096"));
+        let rfft_even_w32_4096 = Some(iter.next().expect("rfft_even_w32_4096"));
+        let irfft_even_w32_4096 = Some(iter.next().expect("irfft_even_w32_4096"));
+        let (fft_w32_8192, fft_2d_lds_64x64) = if has_f32_extra {
+            (
+                Some(iter.next().expect("fft_w32_8192")),
+                Some(iter.next().expect("fft_2d_lds_64x64")),
+            )
+        } else {
+            (None, None)
+        };
 
         Ok(Self {
             fft_w32_32,
@@ -909,13 +917,17 @@ impl Fp16Kernels {
             "fft_f16_lds_mixed",
             "scale_copy_f16",
         ];
+        let base_opts = HipCompileOptions::fast_math();
+        let opts = if ctx.info().is_rdna4() {
+            base_opts
+                .with_flag("-DFURRIER_GFX12=1")
+                .with_flag("-mllvm")
+                .with_flag("-amdgpu-enable-vopd=true")
+        } else {
+            base_opts
+        };
         let mut iter = ctx
-            .compile_module_kernels(
-                "furrier_hip_f16_v2",
-                &src,
-                &names,
-                &HipCompileOptions::fast_math(),
-            )?
+            .compile_module_kernels("furrier_hip_f16_v6", &src, &names, &opts)?
             .into_iter();
         Ok(Self {
             fft_f16_w32_32: iter.next().expect("fft_f16_w32_32"),

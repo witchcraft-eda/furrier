@@ -8,11 +8,12 @@ use alloc::vec::Vec;
 
 use broomstick_complex::Complex;
 use broomstick_core::Float;
-use dyn_stack::{MemBuffer, MemStack, StackReq};
+use dyn_stack::{MemStack, StackReq};
 
 use crate::kernels;
 use crate::plan1d::check_stack;
 use crate::twiddle::half_twiddle;
+use crate::workspace::alloc_scratch_buffer;
 use crate::{Direction, FftError, FftPlan, FftWorkspace, Normalization};
 
 /// View `2 * half` contiguous real scalars as `half` complex numbers without copying.
@@ -604,7 +605,7 @@ impl<F: Float> RfftPlan<F> {
         }
 
         let mut out = vec![Complex::new(F::ZERO, F::ZERO); self.spectrum_len()];
-        let mut mem = MemBuffer::new(self.forward_scratch_req());
+        let mut mem = alloc_scratch_buffer(self.forward_scratch_req());
         self.forward_with_stack(input, &mut out, MemStack::new(&mut mem))?;
         Ok(out)
     }
@@ -623,7 +624,7 @@ impl<F: Float> RfftPlan<F> {
         }
 
         let mut out = vec![F::ZERO; self.len];
-        let mut mem = MemBuffer::new(self.inverse_scratch_req());
+        let mut mem = alloc_scratch_buffer(self.inverse_scratch_req());
         self.inverse_with_stack(spectrum, &mut out, MemStack::new(&mut mem))?;
         Ok(out)
     }
@@ -642,7 +643,7 @@ impl<F: Float> RfftPlan<F> {
         }
 
         let mut out = vec![F::ZERO; self.len];
-        let mut mem = MemBuffer::new(self.inverse_scratch_req());
+        let mut mem = alloc_scratch_buffer(self.inverse_scratch_req());
         self.inverse_normalized_with_stack(spectrum, &mut out, MemStack::new(&mut mem))?;
         Ok(out)
     }

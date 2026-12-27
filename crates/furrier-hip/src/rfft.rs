@@ -139,106 +139,170 @@ impl<S: HipScalar> HipRfftPlan<S> {
                 .collect();
             let half_twiddles = S::upload_complex_table(ctx, prec, &host_tw)?;
 
-            // Wire single-pass zero-shuffle Stockham LDS fused RFFT/IRFFT for N = 64..8192 (FP32) / 64..4096 (DS/FP64).
+            // Wire single-pass Stockham/DPP LDS fused RFFT/IRFFT for N = 64..8192 (ALL precisions!).
             let max_smem = ctx.info().shared_mem_per_block;
-            let fused_pair = match (half, prec) {
-                (32, GpuPrecision::Fp32) => Some((
+            let is_rdna4 = ctx.info().is_rdna4();
+            let fused_pair = match (half, prec, is_rdna4) {
+                (32, GpuPrecision::Fp32, true) => Some((
+                    Arc::clone(&kernels.rfft_even_w32_32),
+                    Arc::clone(&kernels.irfft_even_w32_32),
+                    8u32,
+                    256u32,
+                    lds_padded_cap(8 * 32),
+                )),
+                (32, GpuPrecision::Fp32, false) => Some((
                     Arc::clone(&kernels.rfft_even_w32_32),
                     Arc::clone(&kernels.irfft_even_w32_32),
                     32u32,
                     256u32,
+                    lds_padded_cap(32 * 32),
                 )),
-                (32, _) => Some((
+                (32, _, _) => Some((
                     Arc::clone(&kernels.rfft_even_w32_32),
                     Arc::clone(&kernels.irfft_even_w32_32),
                     16,
                     128,
+                    lds_padded_cap(16 * 32),
                 )),
-                (64, GpuPrecision::Fp32) => Some((
+                (64, GpuPrecision::Fp32, true) => Some((
+                    Arc::clone(&kernels.rfft_even_w32_64),
+                    Arc::clone(&kernels.irfft_even_w32_64),
+                    8,
+                    256,
+                    lds_padded_cap(8 * 64),
+                )),
+                (64, GpuPrecision::Fp32, false) => Some((
                     Arc::clone(&kernels.rfft_even_w32_64),
                     Arc::clone(&kernels.irfft_even_w32_64),
                     32,
                     256,
+                    lds_padded_cap(32 * 64),
                 )),
-                (64, _) => Some((
+                (64, _, _) => Some((
                     Arc::clone(&kernels.rfft_even_w32_64),
                     Arc::clone(&kernels.irfft_even_w32_64),
                     16,
                     128,
+                    lds_padded_cap(16 * 64),
                 )),
-                (128, GpuPrecision::Fp32) => Some((
+                (128, GpuPrecision::Fp32, true) => Some((
+                    Arc::clone(&kernels.rfft_even_w32_128),
+                    Arc::clone(&kernels.irfft_even_w32_128),
+                    8,
+                    256,
+                    lds_padded_cap(8 * 128),
+                )),
+                (128, GpuPrecision::Fp32, false) => Some((
                     Arc::clone(&kernels.rfft_even_w32_128),
                     Arc::clone(&kernels.irfft_even_w32_128),
                     16,
                     128,
+                    lds_padded_cap(16 * 128),
                 )),
-                (128, _) => Some((
+                (128, _, _) => Some((
                     Arc::clone(&kernels.rfft_even_w32_128),
                     Arc::clone(&kernels.irfft_even_w32_128),
                     8,
                     128,
+                    lds_padded_cap(8 * 128),
                 )),
-                (256, GpuPrecision::Fp32) => Some((
+                (256, GpuPrecision::Fp32, true) => Some((
+                    Arc::clone(&kernels.rfft_even_w32_256),
+                    Arc::clone(&kernels.irfft_even_w32_256),
+                    8,
+                    256,
+                    lds_padded_cap(8 * 256),
+                )),
+                (256, GpuPrecision::Fp32, false) => Some((
                     Arc::clone(&kernels.rfft_even_w32_256),
                     Arc::clone(&kernels.irfft_even_w32_256),
                     8,
                     128,
+                    lds_padded_cap(8 * 256),
                 )),
-                (256, _) => Some((
+                (256, _, _) => Some((
                     Arc::clone(&kernels.rfft_even_w32_256),
                     Arc::clone(&kernels.irfft_even_w32_256),
                     4,
                     128,
+                    lds_padded_cap(4 * 256),
                 )),
-                (512, GpuPrecision::Fp32) => Some((
+                (512, GpuPrecision::Fp32, true) => Some((
+                    Arc::clone(&kernels.rfft_even_w32_512),
+                    Arc::clone(&kernels.irfft_even_w32_512),
+                    4,
+                    128,
+                    lds_padded_cap(4 * 512),
+                )),
+                (512, GpuPrecision::Fp32, false) => Some((
                     Arc::clone(&kernels.rfft_even_w32_512),
                     Arc::clone(&kernels.irfft_even_w32_512),
                     4,
                     256,
+                    lds_padded_cap(4 * 512),
                 )),
-                (512, _) => Some((
+                (512, _, _) => Some((
                     Arc::clone(&kernels.rfft_even_w32_512),
                     Arc::clone(&kernels.irfft_even_w32_512),
                     2,
                     128,
+                    lds_padded_cap(2 * 512),
                 )),
-                (1024, GpuPrecision::Fp32) if half_plan.wave32_lds_twiddles().is_some() => Some((
-                    Arc::clone(&kernels.rfft_even_w32_1024),
-                    Arc::clone(&kernels.irfft_even_w32_1024),
-                    2,
-                    128,
-                )),
-                (1024, _) if half_plan.wave32_lds_twiddles().is_some() => Some((
+                (1024, GpuPrecision::Fp32, _) if half_plan.wave32_lds_twiddles().is_some() => {
+                    Some((
+                        Arc::clone(&kernels.rfft_even_w32_1024),
+                        Arc::clone(&kernels.irfft_even_w32_1024),
+                        2,
+                        128,
+                        lds_padded_cap(2 * 1024),
+                    ))
+                }
+                (1024, _, _) if half_plan.wave32_lds_twiddles().is_some() => Some((
                     Arc::clone(&kernels.rfft_even_w32_1024),
                     Arc::clone(&kernels.irfft_even_w32_1024),
                     1,
                     128,
+                    lds_padded_cap(1024),
                 )),
-                (2048, GpuPrecision::Fp32) if half_plan.wave32_lds_twiddles().is_some() => Some((
-                    Arc::clone(&kernels.rfft_even_w32_2048),
-                    Arc::clone(&kernels.irfft_even_w32_2048),
-                    1,
-                    128,
-                )),
-                (2048, _) if half_plan.wave32_lds_twiddles().is_some() => Some((
+                (2048, GpuPrecision::Fp32, _) if half_plan.wave32_lds_twiddles().is_some() => {
+                    Some((
+                        Arc::clone(&kernels.rfft_even_w32_2048),
+                        Arc::clone(&kernels.irfft_even_w32_2048),
+                        1,
+                        128,
+                        lds_padded_cap(2048),
+                    ))
+                }
+                (2048, _, _) if half_plan.wave32_lds_twiddles().is_some() => Some((
                     Arc::clone(&kernels.rfft_even_w32_2048),
                     Arc::clone(&kernels.irfft_even_w32_2048),
                     1,
                     256,
+                    lds_padded_cap(2048),
                 )),
-                (4096, GpuPrecision::Fp32) if half_plan.wave32_lds_twiddles().is_some() => match (
+                (4096, GpuPrecision::Fp32, _) if half_plan.wave32_lds_twiddles().is_some() => {
+                    match (
+                        kernels.rfft_even_w32_4096.as_ref(),
+                        kernels.irfft_even_w32_4096.as_ref(),
+                    ) {
+                        (Some(f), Some(i)) => {
+                            Some((Arc::clone(f), Arc::clone(i), 1, 256, lds_padded_cap(4096)))
+                        }
+                        _ => None,
+                    }
+                }
+                (4096, _, _) if half_plan.wave32_lds_twiddles().is_some() => match (
                     kernels.rfft_even_w32_4096.as_ref(),
                     kernels.irfft_even_w32_4096.as_ref(),
                 ) {
-                    (Some(f), Some(i)) => Some((Arc::clone(f), Arc::clone(i), 1, 256)),
+                    (Some(f), Some(i)) => Some((Arc::clone(f), Arc::clone(i), 1, 512, 4096)),
                     _ => None,
                 },
                 _ => None,
             };
 
             let (fused_fwd, fused_inv) =
-                if let Some((fwd_p, inv_p, ffts_per_blk, block_x)) = fused_pair {
-                    let p_cap = lds_padded_cap((ffts_per_blk as usize) * half);
+                if let Some((fwd_p, inv_p, ffts_per_blk, block_x, p_cap)) = fused_pair {
                     let smem_bytes = p_cap * prec.complex_bytes();
                     if max_smem == 0 || smem_bytes <= max_smem {
                         let p_cap_u32 = to_u32(p_cap)?;

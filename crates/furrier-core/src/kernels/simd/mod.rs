@@ -159,6 +159,21 @@ pub(crate) fn avx512f_available() -> bool {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn avx512vl_available() -> bool {
+    #[cfg(feature = "std")]
+    {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+    }
+
+    #[cfg(not(feature = "std"))]
+    {
+        cfg!(all(target_feature = "avx512f", target_feature = "avx512vl"))
+    }
+}
+
 #[inline(always)]
 pub(super) fn simd_available() -> bool {
     #[cfg(any(

@@ -4,6 +4,68 @@ use core::fmt;
 
 use dyn_stack::{MemBuffer, MemStack, StackReq};
 
+/// Minimum scratch buffer size (`2 MiB`) eligible for Linux `MADV_HUGEPAGE` advisory hints.
+#[cfg(all(feature = "std", target_os = "linux", not(miri)))]
+const HUGEPAGE_ADVISORY_MIN_BYTES: usize = 2 * 1024 * 1024;
+
+/// Advise the Linux kernel (`MADV_HUGEPAGE`) to back large (`>= 2 MiB`) owned scratch allocations
+/// with 2 MiB transparent huge pages, reducing L2 DTLB misses on `1M..4M` 1D and `2048x2048` 2D
+/// transposes. Best-effort and infallible: errors are silently ignored.
+#[inline]
+pub(crate) fn advise_hugepage_buffer(buf: &mut MemBuffer) {
+    #[cfg(all(feature = "std", target_os = "linux", not(miri)))]
+    {
+        const PAGE_SIZE: usize = 4096;
+        const MADV_HUGEPAGE: core::ffi::c_int = 14;
+
+        unsafe extern "C" {
+            fn madvise(
+                addr: *mut core::ffi::c_void,
+                length: usize,
+                advice: core::ffi::c_int,
+            ) -> core::ffi::c_int;
+        }
+
+        let len = buf.len();
+        if len < HUGEPAGE_ADVISORY_MIN_BYTES {
+            return;
+        }
+
+        let start = buf.as_mut_ptr() as usize;
+        let end = start.saturating_add(len);
+        // Align strictly inward to whole 4 KiB pages so `madvise` only ever hints pages
+        // wholly contained within this owned `MemBuffer` allocation.
+        let aligned_start = start.saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let aligned_end = end & !(PAGE_SIZE - 1);
+        if aligned_end > aligned_start {
+            // SAFETY: `aligned_start..aligned_end` is a page-aligned subrange strictly inside
+            // the live owned `buf` allocation, and `MADV_HUGEPAGE` is a read/write-preserving
+            // advisory placement hint that never invalidates buffer memory or borrows.
+            let _ = unsafe {
+                madvise(
+                    aligned_start as *mut core::ffi::c_void,
+                    aligned_end - aligned_start,
+                    MADV_HUGEPAGE,
+                )
+            };
+        }
+    }
+
+    #[cfg(not(all(feature = "std", target_os = "linux", not(miri))))]
+    {
+        let _ = buf;
+    }
+}
+
+/// Allocate a [`MemBuffer`] for `req`, applying a Linux `MADV_HUGEPAGE` advisory hint when
+/// the buffer is at least `2 MiB`.
+#[inline]
+pub(crate) fn alloc_scratch_buffer(req: StackReq) -> MemBuffer {
+    let mut buf = MemBuffer::new(req);
+    advise_hugepage_buffer(&mut buf);
+    buf
+}
+
 /// Monotonically growing scratch workspace for zero-allocation FFT execution.
 ///
 /// Pass `&mut FftWorkspace` to `*_with` plan methods (or call [`Self::stack_for`] with any
@@ -53,7 +115,7 @@ impl FftWorkspace {
     #[must_use]
     pub fn with_req(req: StackReq) -> Self {
         Self {
-            buf: MemBuffer::new(req),
+            buf: alloc_scratch_buffer(req),
             align: req.align_bytes().max(1),
         }
     }
@@ -82,7 +144,7 @@ impl FftWorkspace {
             let grown = self.buf.len().saturating_mul(2);
             let new_size = req.size_bytes().max(grown);
             let new_align = self.align.max(req.align_bytes());
-            self.buf = MemBuffer::new(StackReq::new_aligned::<u8>(new_size, new_align));
+            self.buf = alloc_scratch_buffer(StackReq::new_aligned::<u8>(new_size, new_align));
             self.align = new_align;
         }
     }

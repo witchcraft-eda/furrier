@@ -15,10 +15,10 @@ use crate::graph::{
     DispatchTarget, GraphCacheKey, HipCapturedPlan, HipFftGraph, HipGraphBuffer, HipGraphScratch,
     PlanGraphCache,
 };
-use crate::kernels::{FourStepPassParams, GpuPrecision, ScaleCopyParams, lds_padded_cap};
+use crate::kernels::{FourStepPassParams, GpuPrecision, ScaleCopyParams};
 use crate::plan1d::{
     HipFftPlan, SUB_BUFFER_ALIGN, checked_align_up, encode_transpose_target, fs_pass2_pipeline,
-    fs_tile_and_block, is_unit_scale, to_u32,
+    fs_tile_block_pcap, is_unit_scale, to_u32,
 };
 use crate::rfft::HipRfftPlan;
 use crate::scalar::{HipFftPrecision, HipScalar};
@@ -33,14 +33,14 @@ struct ZtAxis {
 }
 
 fn try_zt_axis(
+    ctx: &HipContext,
     kernels: &crate::kernels::PrecisionKernels,
     len: usize,
     prec: GpuPrecision,
     max_smem: usize,
 ) -> Result<Option<ZtAxis>, HipFftError> {
     if let Some(pipeline) = fs_pass2_pipeline(kernels, len) {
-        let (tile, block_x) = fs_tile_and_block(len, prec);
-        let p_cap = lds_padded_cap(tile * len);
+        let (tile, block_x, p_cap) = fs_tile_block_pcap(ctx, len, prec);
         let smem_bytes = p_cap * prec.complex_bytes();
         if max_smem == 0 || smem_bytes <= max_smem {
             return Ok(Some(ZtAxis {
@@ -128,8 +128,8 @@ impl<S: HipScalar> HipFftPlan3D<S> {
         let kernels = plan_z.kernels();
         let max_smem = ctx.info().shared_mem_per_block;
         let zt_xy = match (
-            try_zt_axis(kernels, nx, prec, max_smem)?,
-            try_zt_axis(kernels, ny, prec, max_smem)?,
+            try_zt_axis(ctx, kernels, nx, prec, max_smem)?,
+            try_zt_axis(ctx, kernels, ny, prec, max_smem)?,
         ) {
             (Some(ax), Some(ay)) => Some((ax, ay)),
             _ => None,
@@ -1113,8 +1113,8 @@ impl<S: HipScalar> HipRfftPlan3D<S> {
         let kernels = rfft_z.kernels();
         let max_smem = ctx.info().shared_mem_per_block;
         let zt_xy = match (
-            try_zt_axis(kernels, nx, prec, max_smem)?,
-            try_zt_axis(kernels, ny, prec, max_smem)?,
+            try_zt_axis(ctx, kernels, nx, prec, max_smem)?,
+            try_zt_axis(ctx, kernels, ny, prec, max_smem)?,
         ) {
             (Some(ax), Some(ay)) => Some((ax, ay)),
             _ => None,

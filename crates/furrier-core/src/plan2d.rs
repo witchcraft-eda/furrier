@@ -10,10 +10,11 @@ use core::mem::MaybeUninit;
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use broomstick_views::{MatrixView, MatrixViewMut};
-use dyn_stack::{MemBuffer, MemStack, StackReq};
+use dyn_stack::{MemStack, StackReq};
 
 use crate::kernels::assume_init_slice_mut;
 use crate::plan1d::check_stack;
+use crate::workspace::alloc_scratch_buffer;
 use crate::{Direction, FftError, FftPlan, FftWorkspace, Normalization, RfftPlan};
 
 /// Padded transposed row stride avoiding power-of-two L1 cache-set aliasing.
@@ -1729,12 +1730,43 @@ mod avx512_transpose {
     #![deny(unsafe_op_in_unsafe_fn)]
 
     use core::arch::x86_64::{
-        _mm_loadu_ps, _mm_movehl_ps, _mm_movelh_ps, _mm_storeu_ps, _mm_unpackhi_ps,
-        _mm_unpacklo_ps, _mm256_castpd_ps, _mm256_castps_pd, _mm256_loadu_pd, _mm256_loadu_ps,
-        _mm256_permute2f128_pd, _mm256_permute2f128_ps, _mm256_shuffle_ps, _mm256_storeu_pd,
-        _mm256_storeu_ps, _mm256_unpackhi_pd, _mm256_unpackhi_ps, _mm256_unpacklo_pd,
-        _mm256_unpacklo_ps, _mm512_loadu_pd, _mm512_loadu_ps, _mm512_storeu_pd, _mm512_storeu_ps,
+        __m512, __m512d, _mm_loadu_ps, _mm_movehl_ps, _mm_movelh_ps, _mm_sfence, _mm_storeu_ps,
+        _mm_unpackhi_ps, _mm_unpacklo_ps, _mm256_castpd_ps, _mm256_castps_pd, _mm256_loadu_pd,
+        _mm256_loadu_ps, _mm256_permute2f128_pd, _mm256_permute2f128_ps, _mm256_shuffle_ps,
+        _mm256_storeu_pd, _mm256_storeu_ps, _mm256_unpackhi_pd, _mm256_unpackhi_ps,
+        _mm256_unpacklo_pd, _mm256_unpacklo_ps, _mm512_loadu_pd, _mm512_loadu_ps, _mm512_storeu_pd,
+        _mm512_storeu_ps, _mm512_stream_pd, _mm512_stream_ps,
     };
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn store_512d_nt_or_u(ptr: *mut f64, v: __m512d) {
+        if (ptr as usize).is_multiple_of(64) {
+            // SAFETY: caller guarantees `ptr` is valid to write 8 `f64`s and 64-byte alignment is checked.
+            unsafe { _mm512_stream_pd(ptr, v) };
+        } else {
+            // SAFETY: caller guarantees `ptr` is valid to write 8 `f64`s.
+            unsafe { _mm512_storeu_pd(ptr, v) };
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn store_512s_nt_or_u(ptr: *mut f32, v: __m512) {
+        if (ptr as usize).is_multiple_of(64) {
+            // SAFETY: caller guarantees `ptr` is valid to write 16 `f32`s and 64-byte alignment is checked.
+            unsafe { _mm512_stream_ps(ptr, v) };
+        } else {
+            // SAFETY: caller guarantees `ptr` is valid to write 16 `f32`s.
+            unsafe { _mm512_storeu_ps(ptr, v) };
+        }
+    }
+
+    #[inline]
+    pub(super) fn sfence() {
+        // SAFETY: `_mm_sfence` (`SFENCE`, SSE) is architecturally guaranteed on all x86_64 CPUs.
+        unsafe { _mm_sfence() };
+    }
 
     use broomstick_complex::Complex;
 
@@ -2586,6 +2618,256 @@ mod avx512_transpose {
         }
     }
 
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn transpose_4x4_complex_f64_tile_streaming(
+        src: *const f64,
+        src_stride: usize,
+        dst: *mut f64,
+        dst_stride: usize,
+    ) {
+        // SAFETY: caller guarantees 4x4 `Complex<f64>` tile (8 `f64` per row) in bounds.
+        unsafe {
+            let t = transpose_4x4_c64([
+                _mm512_loadu_pd(src),
+                _mm512_loadu_pd(src.add(src_stride)),
+                _mm512_loadu_pd(src.add(2 * src_stride)),
+                _mm512_loadu_pd(src.add(3 * src_stride)),
+            ]);
+            store_512d_nt_or_u(dst, t[0]);
+            store_512d_nt_or_u(dst.add(dst_stride), t[1]);
+            store_512d_nt_or_u(dst.add(2 * dst_stride), t[2]);
+            store_512d_nt_or_u(dst.add(3 * dst_stride), t[3]);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn transpose_8x8_complex_f32_tile_streaming(
+        src: *const f32,
+        src_stride: usize,
+        dst: *mut f32,
+        dst_stride: usize,
+    ) {
+        // SAFETY: caller guarantees 8x8 `Complex<f32>` tile (16 `f32` per row) in bounds.
+        unsafe {
+            let t = transpose_8x8_c32([
+                _mm512_loadu_ps(src),
+                _mm512_loadu_ps(src.add(src_stride)),
+                _mm512_loadu_ps(src.add(2 * src_stride)),
+                _mm512_loadu_ps(src.add(3 * src_stride)),
+                _mm512_loadu_ps(src.add(4 * src_stride)),
+                _mm512_loadu_ps(src.add(5 * src_stride)),
+                _mm512_loadu_ps(src.add(6 * src_stride)),
+                _mm512_loadu_ps(src.add(7 * src_stride)),
+            ]);
+            for (k, &row) in t.iter().enumerate() {
+                store_512s_nt_or_u(dst.add(k * dst_stride), row);
+            }
+        }
+    }
+
+    /// Streaming non-temporal variant of [`transpose_strided_complex_f64`]: emits
+    /// `_mm512_stream_pd` for 64-byte-aligned output lines (falling back safely to unaligned
+    /// stores otherwise) to avoid DDR5 RFO traffic on large out-of-place sweeps (`N >= 2M`).
+    /// Caller must issue [`sfence`] after all streaming panels complete.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn transpose_strided_complex_f64_streaming(
+        src: *const Complex<f64>,
+        src_stride: usize,
+        dst: *mut Complex<f64>,
+        dst_stride: usize,
+        rows: usize,
+        cols: usize,
+    ) {
+        let r_block: usize = if src_stride >= 256 && src_stride.is_multiple_of(64) {
+            8
+        } else {
+            32
+        };
+        let c_block: usize = if dst_stride >= 256 && dst_stride.is_multiple_of(64) {
+            8
+        } else {
+            32
+        };
+        let sp = src.cast::<f64>();
+        let dp = dst.cast::<f64>();
+        let s_stride = 2 * src_stride;
+        let d_stride = 2 * dst_stride;
+
+        let mut rb = 0usize;
+        while rb < rows {
+            let r_end = (rb + r_block).min(rows);
+            let mut cb = 0usize;
+            while cb < cols {
+                let c_end = (cb + c_block).min(cols);
+
+                let mut r0 = rb;
+                while r0 + 4 <= r_end {
+                    let mut c0 = cb;
+                    while c0 + 4 <= c_end {
+                        // SAFETY: `r0 + 4 <= rows`, `c0 + 4 <= cols`, caller upholds stride bounds.
+                        unsafe {
+                            transpose_4x4_complex_f64_tile_streaming(
+                                sp.add(r0 * s_stride + 2 * c0),
+                                s_stride,
+                                dp.add(c0 * d_stride + 2 * r0),
+                                d_stride,
+                            );
+                        }
+                        c0 += 4;
+                    }
+                    if c0 < c_end {
+                        for r in r0..r0 + 4 {
+                            for c in c0..c_end {
+                                // SAFETY: `r < rows`, `c < cols`, non-overlapping `src` / `dst`.
+                                unsafe {
+                                    dst.add(c * dst_stride + r)
+                                        .write(*src.add(r * src_stride + c));
+                                }
+                            }
+                        }
+                    }
+                    r0 += 4;
+                }
+                for r in r0..r_end {
+                    for c in cb..c_end {
+                        // SAFETY: `r < rows`, `c < cols`, non-overlapping `src` / `dst`.
+                        unsafe {
+                            dst.add(c * dst_stride + r)
+                                .write(*src.add(r * src_stride + c));
+                        }
+                    }
+                }
+                cb = c_end;
+            }
+            rb = r_end;
+        }
+    }
+
+    /// Streaming non-temporal variant of [`transpose_strided_complex_f32`]: emits
+    /// `_mm512_stream_ps` for 64-byte-aligned output lines (falling back safely to unaligned
+    /// stores otherwise) to avoid DDR5 RFO traffic on large out-of-place sweeps (`N >= 4M`).
+    /// Caller must issue [`sfence`] after all streaming panels complete.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn transpose_strided_complex_f32_streaming(
+        src: *const Complex<f32>,
+        src_stride: usize,
+        dst: *mut Complex<f32>,
+        dst_stride: usize,
+        rows: usize,
+        cols: usize,
+    ) {
+        let r_block: usize = if src_stride >= 512 && src_stride.is_multiple_of(128) {
+            8
+        } else {
+            32
+        };
+        let c_block: usize = if dst_stride >= 512 && dst_stride.is_multiple_of(128) {
+            8
+        } else {
+            32
+        };
+        let sp = src.cast::<f32>();
+        let dp = dst.cast::<f32>();
+        let s_stride = 2 * src_stride;
+        let d_stride = 2 * dst_stride;
+
+        let mut rb = 0usize;
+        while rb < rows {
+            let r_end = (rb + r_block).min(rows);
+            let mut cb = 0usize;
+            while cb < cols {
+                let c_end = (cb + c_block).min(cols);
+
+                let mut r0 = rb;
+                while r0 + 8 <= r_end {
+                    let mut c0 = cb;
+                    while c0 + 8 <= c_end {
+                        // SAFETY: `r0 + 8 <= rows`, `c0 + 8 <= cols`, caller upholds stride bounds.
+                        unsafe {
+                            transpose_8x8_complex_f32_tile_streaming(
+                                sp.add(r0 * s_stride + 2 * c0),
+                                s_stride,
+                                dp.add(c0 * d_stride + 2 * r0),
+                                d_stride,
+                            );
+                        }
+                        c0 += 8;
+                    }
+                    if c0 + 4 <= c_end {
+                        // SAFETY: `r0 + 8 <= rows`, `c0 + 4 <= cols`.
+                        unsafe {
+                            transpose_4x4_complex_f32_tile(
+                                sp.add(r0 * s_stride + 2 * c0),
+                                s_stride,
+                                dp.add(c0 * d_stride + 2 * r0),
+                                d_stride,
+                            );
+                            transpose_4x4_complex_f32_tile(
+                                sp.add((r0 + 4) * s_stride + 2 * c0),
+                                s_stride,
+                                dp.add(c0 * d_stride + 2 * (r0 + 4)),
+                                d_stride,
+                            );
+                        }
+                        c0 += 4;
+                    }
+                    if c0 < c_end {
+                        for r in r0..r0 + 8 {
+                            for c in c0..c_end {
+                                // SAFETY: `r < rows`, `c < cols`, non-overlapping `src` / `dst`.
+                                unsafe {
+                                    dst.add(c * dst_stride + r)
+                                        .write(*src.add(r * src_stride + c));
+                                }
+                            }
+                        }
+                    }
+                    r0 += 8;
+                }
+                while r0 + 4 <= r_end {
+                    let mut c0 = cb;
+                    while c0 + 4 <= c_end {
+                        // SAFETY: `r0 + 4 <= rows`, `c0 + 4 <= cols`.
+                        unsafe {
+                            transpose_4x4_complex_f32_tile(
+                                sp.add(r0 * s_stride + 2 * c0),
+                                s_stride,
+                                dp.add(c0 * d_stride + 2 * r0),
+                                d_stride,
+                            );
+                        }
+                        c0 += 4;
+                    }
+                    if c0 < c_end {
+                        for r in r0..r0 + 4 {
+                            for c in c0..c_end {
+                                // SAFETY: `r < rows`, `c < cols`, non-overlapping `src` / `dst`.
+                                unsafe {
+                                    dst.add(c * dst_stride + r)
+                                        .write(*src.add(r * src_stride + c));
+                                }
+                            }
+                        }
+                    }
+                    r0 += 4;
+                }
+                for r in r0..r_end {
+                    for c in cb..c_end {
+                        // SAFETY: `r < rows`, `c < cols`, non-overlapping `src` / `dst`.
+                        unsafe {
+                            dst.add(c * dst_stride + r)
+                                .write(*src.add(r * src_stride + c));
+                        }
+                    }
+                }
+                cb = c_end;
+            }
+            rb = r_end;
+        }
+    }
+
     /// Cache-blocked AVX-512F in-place transpose of a contiguous square `n x n` `Complex<f64>` matrix.
     #[cfg_attr(not(test), allow(dead_code))]
     #[target_feature(enable = "avx512f")]
@@ -3370,6 +3652,81 @@ pub(crate) unsafe fn transpose_complex_strided_from_uninit<F: Float>(
     }
 }
 
+/// Store fence ordering all prior AVX-512F non-temporal streaming stores globally on x86_64.
+#[inline]
+pub(crate) fn streaming_store_fence() {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    avx512_transpose::sfence();
+}
+
+/// Streaming non-temporal variant of [`transpose_complex_strided_from_uninit`] for large
+/// out-of-place output sweeps exceeding `L3 / 2`. Emits `_mm512_stream_pd`/`ps` on AVX-512F
+/// CPUs for 64-byte-aligned rows (falling back to normal SIMD/scalar stores elsewhere).
+/// Caller must call [`streaming_store_fence`] once after all streaming panels complete.
+///
+/// # Safety
+/// Every element `src[r * src_stride + c]` for `r in 0..rows`, `c in 0..cols` must be initialized.
+pub(crate) unsafe fn transpose_complex_strided_from_uninit_streaming<F: Float>(
+    src: &[MaybeUninit<Complex<F>>],
+    src_stride: usize,
+    dst: &mut [Complex<F>],
+    dst_stride: usize,
+    rows: usize,
+    cols: usize,
+) {
+    if rows == 0 || cols == 0 {
+        return;
+    }
+
+    assert!(src.len() >= (rows - 1) * src_stride + cols);
+    assert!(dst.len() >= (cols - 1) * dst_stride + rows);
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if crate::kernels::simd::avx512f_available() {
+        if TypeId::of::<F>() == TypeId::of::<f64>() {
+            // SAFETY: `TypeId` proves `F == f64`, `avx512f_available()` verified AVX-512F, bounds checked above.
+            unsafe {
+                avx512_transpose::transpose_strided_complex_f64_streaming(
+                    src.as_ptr().cast::<Complex<f64>>(),
+                    src_stride,
+                    dst.as_mut_ptr().cast::<Complex<f64>>(),
+                    dst_stride,
+                    rows,
+                    cols,
+                );
+            }
+            return;
+        }
+
+        if TypeId::of::<F>() == TypeId::of::<f32>() {
+            // SAFETY: `TypeId` proves `F == f32`, `avx512f_available()` verified AVX-512F, bounds checked above.
+            unsafe {
+                avx512_transpose::transpose_strided_complex_f32_streaming(
+                    src.as_ptr().cast::<Complex<f32>>(),
+                    src_stride,
+                    dst.as_mut_ptr().cast::<Complex<f32>>(),
+                    dst_stride,
+                    rows,
+                    cols,
+                );
+            }
+            return;
+        }
+    }
+
+    // SAFETY: caller guarantees `src[..rows, ..cols]` is initialized; bounds checked above.
+    unsafe {
+        transpose_complex_strided_raw(
+            src.as_ptr().cast::<Complex<F>>(),
+            src_stride,
+            dst.as_mut_ptr(),
+            dst_stride,
+            rows,
+            cols,
+        );
+    }
+}
+
 /// Cache-blocked transpose of initialized prefix `rows x cols` inside `&[MaybeUninit<Complex<F>>]`
 /// into `&mut [MaybeUninit<Complex<F>>]`, using NEON 4x4 register tiles on AArch64.
 ///
@@ -3959,7 +4316,7 @@ impl<F: Float> FftPlan2D<F> {
         data: &mut [Complex<F>],
         direction: Direction,
     ) -> Result<(), FftError> {
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
         self.process_with_stack(data, direction, MemStack::new(&mut mem))
     }
 
@@ -3969,7 +4326,7 @@ impl<F: Float> FftPlan2D<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn forward_in_place(&self, data: &mut [Complex<F>]) -> Result<(), FftError> {
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
         self.forward_with_stack(data, MemStack::new(&mut mem))
     }
 
@@ -3979,7 +4336,7 @@ impl<F: Float> FftPlan2D<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn inverse_in_place(&self, data: &mut [Complex<F>]) -> Result<(), FftError> {
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
         self.inverse_with_stack(data, MemStack::new(&mut mem))
     }
 
@@ -3989,7 +4346,7 @@ impl<F: Float> FftPlan2D<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn inverse_normalized_in_place(&self, data: &mut [Complex<F>]) -> Result<(), FftError> {
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
         self.inverse_normalized_with_stack(data, MemStack::new(&mut mem))
     }
 
@@ -4746,7 +5103,7 @@ impl<F: Float> RfftPlan2D<F> {
         }
 
         let mut out = vec![Complex::new(F::ZERO, F::ZERO); self.spectrum_len()];
-        let mut mem = MemBuffer::new(self.forward_scratch_req());
+        let mut mem = alloc_scratch_buffer(self.forward_scratch_req());
         self.forward_with_stack(input, &mut out, MemStack::new(&mut mem))?;
         Ok(out)
     }
@@ -4766,7 +5123,7 @@ impl<F: Float> RfftPlan2D<F> {
         }
 
         let mut out = vec![F::ZERO; self.rows * self.cols];
-        let mut mem = MemBuffer::new(self.inverse_scratch_req());
+        let mut mem = alloc_scratch_buffer(self.inverse_scratch_req());
         self.inverse_with_stack(spectrum, &mut out, MemStack::new(&mut mem))?;
         Ok(out)
     }
@@ -4786,7 +5143,7 @@ impl<F: Float> RfftPlan2D<F> {
         }
 
         let mut out = vec![F::ZERO; self.rows * self.cols];
-        let mut mem = MemBuffer::new(self.inverse_scratch_req());
+        let mut mem = alloc_scratch_buffer(self.inverse_scratch_req());
         self.inverse_normalized_with_stack(spectrum, &mut out, MemStack::new(&mut mem))?;
         Ok(out)
     }

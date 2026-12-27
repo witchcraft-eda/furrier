@@ -19,7 +19,7 @@ use crate::graph::{
 use crate::kernels::{Fft2dLdsParams, FourStepPassParams, GpuPrecision, lds_padded_cap};
 use crate::plan1d::{
     HipFftPlan, SUB_BUFFER_ALIGN, checked_align_up, encode_transpose_target, fs_pass2_pipeline,
-    fs_tile_and_block, is_unit_scale, to_u32,
+    fs_tile_block_pcap, is_unit_scale, to_u32,
 };
 use crate::rfft::HipRfftPlan;
 use crate::scalar::{HipFftPrecision, HipScalar};
@@ -111,7 +111,11 @@ impl<S: HipScalar> HipFftPlan2D<S> {
 
         let col_mode = match (rows, cols, prec) {
             (32, 32, _) => {
-                let p_cap = lds_padded_cap(1024);
+                let p_cap = if ctx.info().is_rdna4() {
+                    1024
+                } else {
+                    lds_padded_cap(1024)
+                };
                 let smem_bytes = p_cap * prec.complex_bytes();
                 if max_smem == 0 || smem_bytes <= max_smem {
                     ColPass2D::SinglePassLds {
@@ -140,8 +144,7 @@ impl<S: HipScalar> HipFftPlan2D<S> {
             }
             _ => {
                 if let Some(pipeline) = fs_pass2_pipeline(kernels, rows) {
-                    let (tile, block_x) = fs_tile_and_block(rows, prec);
-                    let p_cap = lds_padded_cap(tile * rows);
+                    let (tile, block_x, p_cap) = fs_tile_block_pcap(ctx, rows, prec);
                     let smem_bytes = p_cap * prec.complex_bytes();
                     if max_smem == 0 || smem_bytes <= max_smem {
                         ColPass2D::ZeroTranspose {
@@ -1049,8 +1052,7 @@ impl<S: HipScalar> HipRfftPlan2D<S> {
         let kernels = row_rfft.kernels();
         let max_smem = ctx.info().shared_mem_per_block;
         let col_zt = if let Some(pipeline) = fs_pass2_pipeline(kernels, rows) {
-            let (tile, block_x) = fs_tile_and_block(rows, prec);
-            let p_cap = lds_padded_cap(tile * rows);
+            let (tile, block_x, p_cap) = fs_tile_block_pcap(ctx, rows, prec);
             let smem_bytes = p_cap * prec.complex_bytes();
             if max_smem == 0 || smem_bytes <= max_smem {
                 Some((pipeline, tile, block_x, to_u32(p_cap)?, smem_bytes))

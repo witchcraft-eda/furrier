@@ -119,17 +119,20 @@ impl HipFftPlanF16 {
             });
         }
 
-        // Fast zero-shuffle Stockham / wave32 kernels with __constant__ TW512_TBL: N = 32..512
+        // Fast zero-LDS wave32 / Row-DPP kernels with __constant__ TW512_TBL: N = 32..512
+        let is_rdna4 = ctx.info().is_rdna4();
         if matches!(len, 32 | 64 | 128 | 256 | 512) {
-            let (pipeline, ffts_per_blk, block_x) = match len {
-                32 => (Arc::clone(&kernels.fft_f16_w32_32), 8u32, 256u32),
-                64 => (Arc::clone(&kernels.fft_f16_w32_64), 32, 256),
-                128 => (Arc::clone(&kernels.fft_f16_w32_128), 32, 256),
-                256 => (Arc::clone(&kernels.fft_f16_w32_256), 16, 256),
-                512 => (Arc::clone(&kernels.fft_f16_w32_512), 4, 256),
+            let (pipeline, ffts_per_blk, block_x, zero_lds) = match (len, is_rdna4) {
+                (32, true) => (Arc::clone(&kernels.fft_f16_w32_32), 16u32, 256u32, true),
+                (32, false) => (Arc::clone(&kernels.fft_f16_w32_32), 8u32, 256u32, true),
+                (64, _) => (Arc::clone(&kernels.fft_f16_w32_64), 32, 256, false),
+                (128, _) => (Arc::clone(&kernels.fft_f16_w32_128), 32, 256, false),
+                (256, _) => (Arc::clone(&kernels.fft_f16_w32_256), 16, 256, false),
+                (512, true) => (Arc::clone(&kernels.fft_f16_w32_512), 8, 256, true),
+                (512, false) => (Arc::clone(&kernels.fft_f16_w32_512), 4, 256, false),
                 _ => unreachable!(),
             };
-            let p_cap = if len == 32 {
+            let p_cap = if zero_lds {
                 0
             } else {
                 lds_padded_cap((ffts_per_blk as usize) * len)
@@ -149,9 +152,9 @@ impl HipFftPlanF16 {
             });
         }
 
-        // Single-pass 1x pad32 LDS zero-shuffle Stockham kernels: N = 1024, 2048, 4096, 8192
+        // Single-pass 1x LDS Stockham / DPP kernels: N = 1024, 2048, 4096, 8192
         if matches!(len, 1024 | 2048 | 4096 | 8192) {
-            let (pipeline, ffts_per_blk, block_x, host_tw) = match len {
+            let (pipeline, ffts_per_blk, block_x, p_cap, host_tw) = match len {
                 1024 => {
                     let mut tw = Vec::with_capacity(7 * 128);
                     for e in 1..8usize {
@@ -160,7 +163,13 @@ impl HipFftPlanF16 {
                             tw.push([re as f32, im as f32]);
                         }
                     }
-                    (Arc::clone(&kernels.fft_f16_w32_1024), 4u32, 256u32, tw)
+                    (
+                        Arc::clone(&kernels.fft_f16_w32_1024),
+                        4u32,
+                        256u32,
+                        lds_padded_cap(4 * 1024),
+                        tw,
+                    )
                 }
                 2048 => {
                     let mut tw = Vec::with_capacity(7 * 256);
@@ -170,7 +179,13 @@ impl HipFftPlanF16 {
                             tw.push([re as f32, im as f32]);
                         }
                     }
-                    (Arc::clone(&kernels.fft_f16_w32_2048), 2, 256, tw)
+                    (
+                        Arc::clone(&kernels.fft_f16_w32_2048),
+                        2,
+                        256,
+                        lds_padded_cap(2 * 2048),
+                        tw,
+                    )
                 }
                 4096 => {
                     let mut tw = Vec::with_capacity(15 * 256);
@@ -180,7 +195,13 @@ impl HipFftPlanF16 {
                             tw.push([re as f32, im as f32]);
                         }
                     }
-                    (Arc::clone(&kernels.fft_f16_w32_4096), 1, 256, tw)
+                    (
+                        Arc::clone(&kernels.fft_f16_w32_4096),
+                        1,
+                        256,
+                        lds_padded_cap(4096),
+                        tw,
+                    )
                 }
                 8192 => {
                     let mut tw = Vec::with_capacity(7 * 256 + 3 * 2048);
@@ -196,12 +217,17 @@ impl HipFftPlanF16 {
                             tw.push([re as f32, im as f32]);
                         }
                     }
-                    (Arc::clone(&kernels.fft_f16_w32_8192), 1, 512, tw)
+                    (
+                        Arc::clone(&kernels.fft_f16_w32_8192),
+                        1,
+                        512,
+                        lds_padded_cap(8192),
+                        tw,
+                    )
                 }
                 _ => unreachable!(),
             };
             let twiddles = ctx.upload_device(&host_tw)?;
-            let p_cap = lds_padded_cap((ffts_per_blk as usize) * len);
             let smem_bytes = p_cap * F16_COMPLEX_BYTES;
             return Ok(Self {
                 len,

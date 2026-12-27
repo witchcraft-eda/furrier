@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use broomstick_complex::Complex;
 use broomstick_core::Float;
-use dyn_stack::{MemBuffer, MemStack, StackReq};
+use dyn_stack::{MemStack, StackReq};
 
 use crate::kernels::assume_init_slice_mut;
 use crate::kernels::portable::cmul;
@@ -19,6 +19,7 @@ use crate::plan1d::check_stack;
 use crate::plan2d::{
     padded_trans_stride, transpose_real_strided_from_uninit, transpose_real_strided_uninit,
 };
+use crate::workspace::alloc_scratch_buffer;
 use crate::{Direction, FftError, FftPlan, FftWorkspace, RfftPlan};
 
 /// Normalization mode for Discrete Cosine and Sine Transforms (`DctPlan` / `DstPlan`).
@@ -455,7 +456,7 @@ impl<F: Float> DctPlan<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`.
     pub fn process_in_place(&self, buffer: &mut [F]) -> Result<(), FftError> {
-        let mut mem = MemBuffer::new(self.in_place_scratch_req());
+        let mut mem = alloc_scratch_buffer(self.in_place_scratch_req());
         self.process_in_place_with_stack(buffer, MemStack::new(&mut mem))
     }
 
@@ -466,7 +467,7 @@ impl<F: Float> DctPlan<F> {
     /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn process(&self, input: &[F]) -> Result<Vec<F>, FftError> {
         let mut out = vec![F::ZERO; self.len];
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
         self.process_with_stack(input, &mut out, MemStack::new(&mut mem))?;
 
         Ok(out)
@@ -1032,7 +1033,7 @@ impl<F: Float> DstPlan<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`.
     pub fn process_in_place(&self, buffer: &mut [F]) -> Result<(), FftError> {
-        let mut mem = MemBuffer::new(self.in_place_scratch_req());
+        let mut mem = alloc_scratch_buffer(self.in_place_scratch_req());
         self.process_in_place_with_stack(buffer, MemStack::new(&mut mem))
     }
 
@@ -1043,7 +1044,7 @@ impl<F: Float> DstPlan<F> {
     /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn process(&self, input: &[F]) -> Result<Vec<F>, FftError> {
         let mut out = vec![F::ZERO; self.len];
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
         self.process_with_stack(input, &mut out, MemStack::new(&mut mem))?;
 
         Ok(out)
@@ -1334,7 +1335,7 @@ impl<F: Float> DctPlan2D<F> {
     /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn process(&self, input: &[F]) -> Result<Vec<F>, FftError> {
         let mut out = vec![F::ZERO; self.len()];
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
         self.process_with_stack(input, &mut out, MemStack::new(&mut mem))?;
 
         Ok(out)
@@ -1346,7 +1347,7 @@ impl<F: Float> DctPlan2D<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn process_in_place(&self, data: &mut [F]) -> Result<(), FftError> {
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
         self.process_in_place_with_stack(data, MemStack::new(&mut mem))
     }
 }
@@ -1634,7 +1635,7 @@ impl<F: Float> DstPlan2D<F> {
     /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn process(&self, input: &[F]) -> Result<Vec<F>, FftError> {
         let mut out = vec![F::ZERO; self.len()];
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
         self.process_with_stack(input, &mut out, MemStack::new(&mut mem))?;
 
         Ok(out)
@@ -1646,7 +1647,7 @@ impl<F: Float> DstPlan2D<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn process_in_place(&self, data: &mut [F]) -> Result<(), FftError> {
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
         self.process_in_place_with_stack(data, MemStack::new(&mut mem))
     }
 }
@@ -2068,7 +2069,7 @@ impl<F: Float> DctPlanNd<F> {
     /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn process(&self, input: &[F]) -> Result<Vec<F>, FftError> {
         let mut out = vec![F::ZERO; self.total_len];
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
         self.process_with_stack(input, &mut out, MemStack::new(&mut mem))?;
 
         Ok(out)
@@ -2080,7 +2081,7 @@ impl<F: Float> DctPlanNd<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn process_in_place(&self, data: &mut [F]) -> Result<(), FftError> {
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
         self.process_in_place_with_stack(data, MemStack::new(&mut mem))
     }
 }
@@ -2384,7 +2385,7 @@ impl<F: Float> DstPlanNd<F> {
     /// Returns [`FftError::LengthMismatch`] if `input.len() != self.len()`.
     pub fn process(&self, input: &[F]) -> Result<Vec<F>, FftError> {
         let mut out = vec![F::ZERO; self.total_len];
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
         self.process_with_stack(input, &mut out, MemStack::new(&mut mem))?;
 
         Ok(out)
@@ -2396,7 +2397,7 @@ impl<F: Float> DstPlanNd<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn process_in_place(&self, data: &mut [F]) -> Result<(), FftError> {
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
         self.process_in_place_with_stack(data, MemStack::new(&mut mem))
     }
 }

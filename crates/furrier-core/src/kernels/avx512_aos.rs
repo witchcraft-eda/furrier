@@ -14,19 +14,21 @@
 
 use core::any::TypeId;
 use core::arch::x86_64::{
-    __m256, __m512, __m512d, _mm256_add_ps, _mm256_castpd_ps, _mm256_castps_pd, _mm256_fmaddsub_ps,
-    _mm256_fmsubadd_ps, _mm256_loadu_ps, _mm256_movehdup_ps, _mm256_moveldup_ps, _mm256_mul_ps,
-    _mm256_permute_ps, _mm256_permute2f128_pd, _mm256_set1_pd, _mm256_set1_ps, _mm256_setr_ps,
-    _mm256_storeu_pd, _mm256_storeu_ps, _mm256_sub_ps, _mm256_unpackhi_pd, _mm256_unpacklo_pd,
-    _mm256_xor_pd, _mm256_xor_ps, _mm512_add_pd, _mm512_add_ps, _mm512_castpd_ps,
-    _mm512_castpd512_pd256, _mm512_castps_pd, _mm512_castps512_ps256, _mm512_extractf32x8_ps,
-    _mm512_extractf64x4_pd, _mm512_fmadd_pd, _mm512_fmadd_ps, _mm512_fmaddsub_pd,
-    _mm512_fmaddsub_ps, _mm512_fmsubadd_pd, _mm512_fmsubadd_ps, _mm512_loadu_pd, _mm512_loadu_ps,
-    _mm512_movedup_pd, _mm512_movehdup_ps, _mm512_moveldup_ps, _mm512_mul_pd, _mm512_mul_ps,
-    _mm512_permute_pd, _mm512_permute_ps, _mm512_permutex2var_pd, _mm512_permutexvar_pd,
-    _mm512_permutexvar_ps, _mm512_set1_pd, _mm512_set1_ps, _mm512_setr_epi32, _mm512_setr_epi64,
-    _mm512_setr_pd, _mm512_setr_ps, _mm512_shuffle_f64x2, _mm512_storeu_pd, _mm512_storeu_ps,
-    _mm512_sub_pd, _mm512_sub_ps,
+    __m256, __m512, __m512d, __mmask8, __mmask16, _mm256_add_ps, _mm256_castpd_ps,
+    _mm256_castps_pd, _mm256_fmaddsub_ps, _mm256_fmsubadd_ps, _mm256_loadu_ps,
+    _mm256_mask_storeu_pd, _mm256_mask_storeu_ps, _mm256_movehdup_ps, _mm256_moveldup_ps,
+    _mm256_mul_ps, _mm256_permute_ps, _mm256_permute2f128_pd, _mm256_set1_pd, _mm256_set1_ps,
+    _mm256_setr_ps, _mm256_storeu_pd, _mm256_storeu_ps, _mm256_sub_ps, _mm256_unpackhi_pd,
+    _mm256_unpacklo_pd, _mm256_xor_pd, _mm256_xor_ps, _mm512_add_pd, _mm512_add_ps,
+    _mm512_castpd_ps, _mm512_castpd512_pd256, _mm512_castps_pd, _mm512_castps512_ps256,
+    _mm512_extractf32x8_ps, _mm512_extractf64x4_pd, _mm512_fmadd_pd, _mm512_fmadd_ps,
+    _mm512_fmaddsub_pd, _mm512_fmaddsub_ps, _mm512_fmsubadd_pd, _mm512_fmsubadd_ps,
+    _mm512_loadu_pd, _mm512_loadu_ps, _mm512_mask_storeu_pd, _mm512_mask_storeu_ps,
+    _mm512_maskz_loadu_pd, _mm512_maskz_loadu_ps, _mm512_movedup_pd, _mm512_movehdup_ps,
+    _mm512_moveldup_ps, _mm512_mul_pd, _mm512_mul_ps, _mm512_permute_pd, _mm512_permute_ps,
+    _mm512_permutex2var_pd, _mm512_permutexvar_pd, _mm512_permutexvar_ps, _mm512_set1_pd,
+    _mm512_set1_ps, _mm512_setr_epi32, _mm512_setr_epi64, _mm512_setr_pd, _mm512_setr_ps,
+    _mm512_shuffle_f64x2, _mm512_storeu_pd, _mm512_storeu_ps, _mm512_sub_pd, _mm512_sub_ps,
 };
 use core::mem::MaybeUninit;
 
@@ -34,7 +36,7 @@ use broomstick_complex::Complex;
 use broomstick_core::Float;
 
 use super::portable::{self, cmul_dir, radix7_butterfly, radix8_butterfly, radix16_butterfly};
-use super::simd::{arch_avx512::transpose_8x8_f64, avx512f_available};
+use super::simd::{arch_avx512::transpose_8x8_f64, avx512f_available, avx512vl_available};
 
 // ============================================================================
 // Interleaved Complex ZMM Abstraction (`Avx512C64x4` & `Avx512C32x8`)
@@ -42,10 +44,16 @@ use super::simd::{arch_avx512::transpose_8x8_f64, avx512f_available};
 
 trait Avx512ComplexVec: Copy {
     type Scalar: Float;
+    type Mask: Copy;
     const CLANES: usize;
+
+    /// Build a write/load opmask covering the first `rem` complex lanes (`0 <= rem < CLANES`).
+    fn tail_mask(rem: usize) -> Self::Mask;
 
     unsafe fn load(ptr: *const Complex<Self::Scalar>) -> Self;
     unsafe fn store(ptr: *mut MaybeUninit<Complex<Self::Scalar>>, v: Self);
+    unsafe fn load_masked(ptr: *const Complex<Self::Scalar>, mask: Self::Mask) -> Self;
+    unsafe fn store_masked(ptr: *mut MaybeUninit<Complex<Self::Scalar>>, v: Self, mask: Self::Mask);
     unsafe fn load_rev(ptr: *const Complex<Self::Scalar>) -> Self;
     unsafe fn store_rev(ptr: *mut MaybeUninit<Complex<Self::Scalar>>, v: Self);
 
@@ -231,7 +239,14 @@ struct Avx512C64x4(__m512d);
 
 impl Avx512ComplexVec for Avx512C64x4 {
     type Scalar = f64;
+    type Mask = __mmask8;
     const CLANES: usize = 4;
+
+    #[inline]
+    fn tail_mask(rem: usize) -> __mmask8 {
+        debug_assert!(rem < Self::CLANES);
+        ((1u16 << (2 * rem)) - 1) as __mmask8
+    }
 
     #[inline]
     #[target_feature(enable = "avx512f")]
@@ -245,6 +260,20 @@ impl Avx512ComplexVec for Avx512C64x4 {
     unsafe fn store(ptr: *mut MaybeUninit<Complex<f64>>, v: Self) {
         // SAFETY: caller guarantees `ptr` is valid to write 4 `Complex<f64>` (8 `f64`s).
         unsafe { _mm512_storeu_pd(ptr.cast::<f64>(), v.0) };
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn load_masked(ptr: *const Complex<f64>, mask: __mmask8) -> Self {
+        // SAFETY: caller guarantees `ptr` is valid for all lanes enabled in `mask`; AVX-512 suppresses faults on masked-off lanes.
+        Self(unsafe { _mm512_maskz_loadu_pd(mask, ptr.cast::<f64>()) })
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn store_masked(ptr: *mut MaybeUninit<Complex<f64>>, v: Self, mask: __mmask8) {
+        // SAFETY: caller guarantees `ptr` is valid to write all lanes enabled in `mask`; masked-off lanes are not touched.
+        unsafe { _mm512_mask_storeu_pd(ptr.cast::<f64>(), mask, v.0) };
     }
 
     #[inline]
@@ -539,7 +568,14 @@ struct Avx512C32x8(__m512);
 
 impl Avx512ComplexVec for Avx512C32x8 {
     type Scalar = f32;
+    type Mask = __mmask16;
     const CLANES: usize = 8;
+
+    #[inline]
+    fn tail_mask(rem: usize) -> __mmask16 {
+        debug_assert!(rem < Self::CLANES);
+        ((1u32 << (2 * rem)) - 1) as __mmask16
+    }
 
     #[inline]
     #[target_feature(enable = "avx512f")]
@@ -553,6 +589,20 @@ impl Avx512ComplexVec for Avx512C32x8 {
     unsafe fn store(ptr: *mut MaybeUninit<Complex<f32>>, v: Self) {
         // SAFETY: caller guarantees `ptr` is valid to write 8 `Complex<f32>` (16 `f32`s).
         unsafe { _mm512_storeu_ps(ptr.cast::<f32>(), v.0) };
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn load_masked(ptr: *const Complex<f32>, mask: __mmask16) -> Self {
+        // SAFETY: caller guarantees `ptr` is valid for all lanes enabled in `mask`; AVX-512 suppresses faults on masked-off lanes.
+        Self(unsafe { _mm512_maskz_loadu_ps(mask, ptr.cast::<f32>()) })
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn store_masked(ptr: *mut MaybeUninit<Complex<f32>>, v: Self, mask: __mmask16) {
+        // SAFETY: caller guarantees `ptr` is valid to write all lanes enabled in `mask`; masked-off lanes are not touched.
+        unsafe { _mm512_mask_storeu_ps(ptr.cast::<f32>(), mask, v.0) };
     }
 
     #[inline]
@@ -1185,12 +1235,12 @@ macro_rules! define_avx512_aos_backend {
                             V::store(dp.add(q + p), a.sub(b));
                             p += l;
                         }
-                        while p < q {
-                            let a = src[p];
-                            let b = src[q + p];
-                            dst[p].write(a + b);
-                            dst[q + p].write(a - b);
-                            p += 1;
+                        if p < q {
+                            let mask = V::tail_mask(q - p);
+                            let a = V::load_masked(sp.add(p), mask);
+                            let b = V::load_masked(sp.add(q + p), mask);
+                            V::store_masked(dp.add(p), a.add(b), mask);
+                            V::store_masked(dp.add(q + p), a.sub(b), mask);
                         }
                         return;
                     }
@@ -1217,6 +1267,8 @@ macro_rules! define_avx512_aos_backend {
 
                     let qm = m * q;
                     let stride = 2 * q;
+                    let tail_rem = q % l;
+                    let tail_mask = V::tail_mask(tail_rem);
 
                     if inverse {
                         for (j, &w) in twiddles.iter().enumerate().take(m) {
@@ -1235,12 +1287,12 @@ macro_rules! define_avx512_aos_backend {
                                 V::store(dp.add(d1 + p), a.sub(t));
                                 p += l;
                             }
-                            while p < q {
-                                let a = src[sb + p];
-                                let b = cmul_dir(src[sb + q + p], w, true);
-                                dst[d0 + p].write(a + b);
-                                dst[d1 + p].write(a - b);
-                                p += 1;
+                            if tail_rem != 0 {
+                                let a = V::load_masked(sp.add(sb + p), tail_mask);
+                                let b = V::load_masked(sp.add(sb + q + p), tail_mask);
+                                let t = cmul_const_inv(b, wr, wi);
+                                V::store_masked(dp.add(d0 + p), a.add(t), tail_mask);
+                                V::store_masked(dp.add(d1 + p), a.sub(t), tail_mask);
                             }
                         }
                     } else {
@@ -1260,12 +1312,12 @@ macro_rules! define_avx512_aos_backend {
                                 V::store(dp.add(d1 + p), a.sub(t));
                                 p += l;
                             }
-                            while p < q {
-                                let a = src[sb + p];
-                                let b = cmul_dir(src[sb + q + p], w, false);
-                                dst[d0 + p].write(a + b);
-                                dst[d1 + p].write(a - b);
-                                p += 1;
+                            if tail_rem != 0 {
+                                let a = V::load_masked(sp.add(sb + p), tail_mask);
+                                let b = V::load_masked(sp.add(sb + q + p), tail_mask);
+                                let t = cmul_const_fwd(b, wv, ws);
+                                V::store_masked(dp.add(d0 + p), a.add(t), tail_mask);
+                                V::store_masked(dp.add(d1 + p), a.sub(t), tail_mask);
                             }
                         }
                     }
@@ -1310,21 +1362,15 @@ macro_rules! define_avx512_aos_backend {
                             V::store(dp.add(2 * q + p), y[2]);
                             p += l;
                         }
-                        while p < q {
-                            let v0 = src[p];
-                            let v1 = src[q + p];
-                            let v2 = src[2 * q + p];
-                            let t1 = v1 + v2;
-                            let t2 = v1 - v2;
-                            let m1 = Complex::new(
-                                neg_half_s.mul_add(t1.re, v0.re),
-                                neg_half_s.mul_add(t1.im, v0.im),
-                            );
-                            let m2 = Complex::new((-s_sc) * t2.im, s_sc * t2.re);
-                            dst[p].write(v0 + t1);
-                            dst[q + p].write(m1 + m2);
-                            dst[2 * q + p].write(m1 - m2);
-                            p += 1;
+                        if p < q {
+                            let mask = V::tail_mask(q - p);
+                            let v0 = V::load_masked(sp.add(p), mask);
+                            let v1 = V::load_masked(sp.add(q + p), mask);
+                            let v2 = V::load_masked(sp.add(2 * q + p), mask);
+                            let y = bfly3_c(v0, v1, v2, neg_half, s_alt);
+                            V::store_masked(dp.add(p), y[0], mask);
+                            V::store_masked(dp.add(q + p), y[1], mask);
+                            V::store_masked(dp.add(2 * q + p), y[2], mask);
                         }
                         return;
                     }
@@ -1364,6 +1410,8 @@ macro_rules! define_avx512_aos_backend {
 
                     let qm = m * q;
                     let stride = 3 * q;
+                    let tail_rem = q % l;
+                    let tail_mask = V::tail_mask(tail_rem);
 
                     for j in 0..m {
                         let w1 = twiddles[2 * j];
@@ -1401,21 +1449,19 @@ macro_rules! define_avx512_aos_backend {
                             p += l;
                         }
 
-                        while p < q {
-                            let v0 = src[sb + p];
-                            let v1 = cmul_dir(src[sb + q + p], w1, inverse);
-                            let v2 = cmul_dir(src[sb + 2 * q + p], w2, inverse);
-                            let t1 = v1 + v2;
-                            let t2 = v1 - v2;
-                            let m1 = Complex::new(
-                                neg_half_s.mul_add(t1.re, v0.re),
-                                neg_half_s.mul_add(t1.im, v0.im),
-                            );
-                            let m2 = Complex::new((-s_sc) * t2.im, s_sc * t2.re);
-                            dst[d0 + p].write(v0 + t1);
-                            dst[qm + d0 + p].write(m1 + m2);
-                            dst[2 * qm + d0 + p].write(m1 - m2);
-                            p += 1;
+                        if tail_rem != 0 {
+                            let v0 = V::load_masked(sp.add(sb + p), tail_mask);
+                            let x1 = V::load_masked(sp.add(sb + q + p), tail_mask);
+                            let x2 = V::load_masked(sp.add(sb + 2 * q + p), tail_mask);
+                            let (v1, v2) = if inverse {
+                                (cmul_const_inv(x1, w1a, w1b), cmul_const_inv(x2, w2a, w2b))
+                            } else {
+                                (cmul_const_fwd(x1, w1a, w1b), cmul_const_fwd(x2, w2a, w2b))
+                            };
+                            let y = bfly3_c(v0, v1, v2, neg_half, s_alt);
+                            V::store_masked(dp.add(d0 + p), y[0], tail_mask);
+                            V::store_masked(dp.add(qm + d0 + p), y[1], tail_mask);
+                            V::store_masked(dp.add(2 * qm + d0 + p), y[2], tail_mask);
                         }
                     }
                 }
@@ -1459,20 +1505,20 @@ macro_rules! define_avx512_aos_backend {
                             V::store(dp.add(3 * q + p), y[3]);
                             p += l;
                         }
-                        while p < q {
-                            let (v0, v1, v2, v3) =
-                                (src[p], src[q + p], src[2 * q + p], src[3 * q + p]);
-                            let (t0, t1, t2, t3) = (v0 + v2, v0 - v2, v1 + v3, v1 - v3);
-                            let rot = if inverse {
-                                Complex::new(-t3.im, t3.re)
-                            } else {
-                                Complex::new(t3.im, -t3.re)
-                            };
-                            dst[p].write(t0 + t2);
-                            dst[q + p].write(t1 + rot);
-                            dst[2 * q + p].write(t0 - t2);
-                            dst[3 * q + p].write(t1 - rot);
-                            p += 1;
+                        if p < q {
+                            let mask = V::tail_mask(q - p);
+                            let y = bfly4_c(
+                                V::load_masked(sp.add(p), mask),
+                                V::load_masked(sp.add(q + p), mask),
+                                V::load_masked(sp.add(2 * q + p), mask),
+                                V::load_masked(sp.add(3 * q + p), mask),
+                                one,
+                                inverse,
+                            );
+                            V::store_masked(dp.add(p), y[0], mask);
+                            V::store_masked(dp.add(q + p), y[1], mask);
+                            V::store_masked(dp.add(2 * q + p), y[2], mask);
+                            V::store_masked(dp.add(3 * q + p), y[3], mask);
                         }
                         return;
                     }
@@ -1517,6 +1563,8 @@ macro_rules! define_avx512_aos_backend {
 
                     let qm = m * q;
                     let stride = 4 * q;
+                    let tail_rem = q % l;
+                    let tail_mask = V::tail_mask(tail_rem);
 
                     for j in 0..m {
                         let (w1, w2, w3) =
@@ -1574,22 +1622,29 @@ macro_rules! define_avx512_aos_backend {
                             p += l;
                         }
 
-                        while p < q {
-                            let v0 = src[sb + p];
-                            let v1 = cmul_dir(src[sb + q + p], w1, inverse);
-                            let v2 = cmul_dir(src[sb + 2 * q + p], w2, inverse);
-                            let v3 = cmul_dir(src[sb + 3 * q + p], w3, inverse);
-                            let (t0, t1, t2, t3) = (v0 + v2, v0 - v2, v1 + v3, v1 - v3);
-                            let rot = if inverse {
-                                Complex::new(-t3.im, t3.re)
+                        if tail_rem != 0 {
+                            let v0 = V::load_masked(sp.add(sb + p), tail_mask);
+                            let x1 = V::load_masked(sp.add(sb + q + p), tail_mask);
+                            let x2 = V::load_masked(sp.add(sb + 2 * q + p), tail_mask);
+                            let x3 = V::load_masked(sp.add(sb + 3 * q + p), tail_mask);
+                            let (v1, v2, v3) = if inverse {
+                                (
+                                    cmul_const_inv(x1, w1a, w1b),
+                                    cmul_const_inv(x2, w2a, w2b),
+                                    cmul_const_inv(x3, w3a, w3b),
+                                )
                             } else {
-                                Complex::new(t3.im, -t3.re)
+                                (
+                                    cmul_const_fwd(x1, w1a, w1b),
+                                    cmul_const_fwd(x2, w2a, w2b),
+                                    cmul_const_fwd(x3, w3a, w3b),
+                                )
                             };
-                            dst[d0 + p].write(t0 + t2);
-                            dst[qm + d0 + p].write(t1 + rot);
-                            dst[2 * qm + d0 + p].write(t0 - t2);
-                            dst[3 * qm + d0 + p].write(t1 - rot);
-                            p += 1;
+                            let y = bfly4_c(v0, v1, v2, v3, one, inverse);
+                            V::store_masked(dp.add(d0 + p), y[0], tail_mask);
+                            V::store_masked(dp.add(qm + d0 + p), y[1], tail_mask);
+                            V::store_masked(dp.add(2 * qm + d0 + p), y[2], tail_mask);
+                            V::store_masked(dp.add(3 * qm + d0 + p), y[3], tail_mask);
                         }
                     }
                 }
@@ -1649,22 +1704,19 @@ macro_rules! define_avx512_aos_backend {
                             }
                             p += l;
                         }
-                        while p < q {
-                            let y = portable::radix5_butterfly(
-                                src[p],
-                                src[q + p],
-                                src[2 * q + p],
-                                src[3 * q + p],
-                                src[4 * q + p],
-                                c1_s,
-                                c2_s,
-                                s1_s,
-                                s2_s,
-                            );
+                        if p < q {
+                            let mask = V::tail_mask(q - p);
+                            let v = [
+                                V::load_masked(sp.add(p), mask),
+                                V::load_masked(sp.add(q + p), mask),
+                                V::load_masked(sp.add(2 * q + p), mask),
+                                V::load_masked(sp.add(3 * q + p), mask),
+                                V::load_masked(sp.add(4 * q + p), mask),
+                            ];
+                            let y = bfly5_c(v, c1, c2, s1, s2, neg_s1, one);
                             for (t, &yt) in y.iter().enumerate() {
-                                dst[t * q + p].write(yt);
+                                V::store_masked(dp.add(t * q + p), yt, mask);
                             }
-                            p += 1;
                         }
                         return;
                     }
@@ -1706,6 +1758,8 @@ macro_rules! define_avx512_aos_backend {
 
                     let qm = m * q;
                     let stride = 5 * q;
+                    let tail_rem = q % l;
+                    let tail_mask = V::tail_mask(tail_rem);
 
                     for j in 0..m {
                         let tb = 4 * j;
@@ -1757,22 +1811,21 @@ macro_rules! define_avx512_aos_backend {
                             p += l;
                         }
 
-                        while p < q {
-                            let y = portable::radix5_butterfly(
-                                src[sb + p],
-                                cmul_dir(src[sb + q + p], ws[0], inverse),
-                                cmul_dir(src[sb + 2 * q + p], ws[1], inverse),
-                                cmul_dir(src[sb + 3 * q + p], ws[2], inverse),
-                                cmul_dir(src[sb + 4 * q + p], ws[3], inverse),
-                                c1_s,
-                                c2_s,
-                                s1_s,
-                                s2_s,
-                            );
-                            for (t, &yt) in y.iter().enumerate() {
-                                dst[t * qm + d0 + p].write(yt);
+                        if tail_rem != 0 {
+                            let v0 = V::load_masked(sp.add(sb + p), tail_mask);
+                            let mut v = [v0; 5];
+                            for t in 1..5 {
+                                let x = V::load_masked(sp.add(sb + t * q + p), tail_mask);
+                                v[t] = if inverse {
+                                    cmul_const_inv(x, wv[t - 1].0, wv[t - 1].1)
+                                } else {
+                                    cmul_const_fwd(x, wv[t - 1].0, wv[t - 1].1)
+                                };
                             }
-                            p += 1;
+                            let y = bfly5_c(v, c1, c2, s1, s2, neg_s1, one);
+                            for (t, &yt) in y.iter().enumerate() {
+                                V::store_masked(dp.add(t * qm + d0 + p), yt, tail_mask);
+                            }
                         }
                     }
                 }
@@ -1843,26 +1896,21 @@ macro_rules! define_avx512_aos_backend {
                             }
                             p += l;
                         }
-                        while p < q {
-                            let y = radix7_butterfly(
-                                src[p],
-                                src[q + p],
-                                src[2 * q + p],
-                                src[3 * q + p],
-                                src[4 * q + p],
-                                src[5 * q + p],
-                                src[6 * q + p],
-                                c1_s,
-                                c2_s,
-                                c3_s,
-                                s1_s,
-                                s2_s,
-                                s3_s,
-                            );
+                        if p < q {
+                            let mask = V::tail_mask(q - p);
+                            let v = [
+                                V::load_masked(sp.add(p), mask),
+                                V::load_masked(sp.add(q + p), mask),
+                                V::load_masked(sp.add(2 * q + p), mask),
+                                V::load_masked(sp.add(3 * q + p), mask),
+                                V::load_masked(sp.add(4 * q + p), mask),
+                                V::load_masked(sp.add(5 * q + p), mask),
+                                V::load_masked(sp.add(6 * q + p), mask),
+                            ];
+                            let y = bfly7_c(v, c1, c2, c3, s1, s2, s3, neg_s1, neg_s3, one);
                             for (t, &yt) in y.iter().enumerate() {
-                                dst[t * q + p].write(yt);
+                                V::store_masked(dp.add(t * q + p), yt, mask);
                             }
-                            p += 1;
                         }
                         return;
                     }
@@ -1908,6 +1956,8 @@ macro_rules! define_avx512_aos_backend {
 
                     let qm = m * q;
                     let stride = 7 * q;
+                    let tail_rem = q % l;
+                    let tail_mask = V::tail_mask(tail_rem);
 
                     for j in 0..m {
                         let tb = 6 * j;
@@ -1967,26 +2017,21 @@ macro_rules! define_avx512_aos_backend {
                             p += l;
                         }
 
-                        while p < q {
-                            let y = radix7_butterfly(
-                                src[sb + p],
-                                cmul_dir(src[sb + q + p], ws[0], inverse),
-                                cmul_dir(src[sb + 2 * q + p], ws[1], inverse),
-                                cmul_dir(src[sb + 3 * q + p], ws[2], inverse),
-                                cmul_dir(src[sb + 4 * q + p], ws[3], inverse),
-                                cmul_dir(src[sb + 5 * q + p], ws[4], inverse),
-                                cmul_dir(src[sb + 6 * q + p], ws[5], inverse),
-                                c1_s,
-                                c2_s,
-                                c3_s,
-                                s1_s,
-                                s2_s,
-                                s3_s,
-                            );
-                            for (t, &yt) in y.iter().enumerate() {
-                                dst[t * qm + d0 + p].write(yt);
+                        if tail_rem != 0 {
+                            let v0 = V::load_masked(sp.add(sb + p), tail_mask);
+                            let mut v = [v0; 7];
+                            for t in 1..7 {
+                                let x = V::load_masked(sp.add(sb + t * q + p), tail_mask);
+                                v[t] = if inverse {
+                                    cmul_const_inv(x, wv[t - 1].0, wv[t - 1].1)
+                                } else {
+                                    cmul_const_fwd(x, wv[t - 1].0, wv[t - 1].1)
+                                };
                             }
-                            p += 1;
+                            let y = bfly7_c(v, c1, c2, c3, s1, s2, s3, neg_s1, neg_s3, one);
+                            for (t, &yt) in y.iter().enumerate() {
+                                V::store_masked(dp.add(t * qm + d0 + p), yt, tail_mask);
+                            }
                         }
                     }
                 }
@@ -2041,24 +2086,22 @@ macro_rules! define_avx512_aos_backend {
                             }
                             p += l;
                         }
-                        while p < q {
-                            let y = radix8_butterfly(
-                                src[p],
-                                src[q + p],
-                                src[2 * q + p],
-                                src[3 * q + p],
-                                src[4 * q + p],
-                                src[5 * q + p],
-                                src[6 * q + p],
-                                src[7 * q + p],
-                                c_s,
-                                neg_c_s,
-                                inverse,
-                            );
+                        if p < q {
+                            let mask = V::tail_mask(q - p);
+                            let v = [
+                                V::load_masked(sp.add(p), mask),
+                                V::load_masked(sp.add(q + p), mask),
+                                V::load_masked(sp.add(2 * q + p), mask),
+                                V::load_masked(sp.add(3 * q + p), mask),
+                                V::load_masked(sp.add(4 * q + p), mask),
+                                V::load_masked(sp.add(5 * q + p), mask),
+                                V::load_masked(sp.add(6 * q + p), mask),
+                                V::load_masked(sp.add(7 * q + p), mask),
+                            ];
+                            let y = bfly8_c(v, cv, c_alt, one, inverse);
                             for (t, &yt) in y.iter().enumerate() {
-                                dst[t * q + p].write(yt);
+                                V::store_masked(dp.add(t * q + p), yt, mask);
                             }
-                            p += 1;
                         }
                         return;
                     }
@@ -2102,6 +2145,8 @@ macro_rules! define_avx512_aos_backend {
 
                     let qm = m * q;
                     let stride = 8 * q;
+                    let tail_rem = q % l;
+                    let tail_mask = V::tail_mask(tail_rem);
 
                     for j in 0..m {
                         let tb = 7 * j;
@@ -2165,24 +2210,21 @@ macro_rules! define_avx512_aos_backend {
                             p += l;
                         }
 
-                        while p < q {
-                            let y = radix8_butterfly(
-                                src[sb + p],
-                                cmul_dir(src[sb + q + p], ws[0], inverse),
-                                cmul_dir(src[sb + 2 * q + p], ws[1], inverse),
-                                cmul_dir(src[sb + 3 * q + p], ws[2], inverse),
-                                cmul_dir(src[sb + 4 * q + p], ws[3], inverse),
-                                cmul_dir(src[sb + 5 * q + p], ws[4], inverse),
-                                cmul_dir(src[sb + 6 * q + p], ws[5], inverse),
-                                cmul_dir(src[sb + 7 * q + p], ws[6], inverse),
-                                c_s,
-                                neg_c_s,
-                                inverse,
-                            );
-                            for (t, &yt) in y.iter().enumerate() {
-                                dst[t * qm + d0 + p].write(yt);
+                        if tail_rem != 0 {
+                            let v0 = V::load_masked(sp.add(sb + p), tail_mask);
+                            let mut v = [v0; 8];
+                            for t in 1..8 {
+                                let x = V::load_masked(sp.add(sb + t * q + p), tail_mask);
+                                v[t] = if inverse {
+                                    cmul_const_inv(x, wv[t - 1].0, wv[t - 1].1)
+                                } else {
+                                    cmul_const_fwd(x, wv[t - 1].0, wv[t - 1].1)
+                                };
                             }
-                            p += 1;
+                            let y = bfly8_c(v, cv, c_alt, one, inverse);
+                            for (t, &yt) in y.iter().enumerate() {
+                                V::store_masked(dp.add(t * qm + d0 + p), yt, tail_mask);
+                            }
                         }
                     }
                 }
@@ -2223,16 +2265,17 @@ macro_rules! define_avx512_aos_backend {
                             }
                             p += l;
                         }
-                        while p < q {
-                            let mut v = [Complex::new(S::ZERO, S::ZERO); 16];
-                            for (t, slot) in v.iter_mut().enumerate() {
-                                *slot = src[t * q + p];
+                        if p < q {
+                            let mask = V::tail_mask(q - p);
+                            let v0 = V::load_masked(sp.add(p), mask);
+                            let mut v = [v0; 16];
+                            for (t, slot) in v.iter_mut().enumerate().skip(1) {
+                                *slot = V::load_masked(sp.add(t * q + p), mask);
                             }
-                            let y = radix16_butterfly(v, inverse);
+                            let y = bfly16_c(v, one, inverse);
                             for (t, &yt) in y.iter().enumerate() {
-                                dst[t * q + p].write(yt);
+                                V::store_masked(dp.add(t * q + p), yt, mask);
                             }
-                            p += 1;
                         }
                         return;
                     }
@@ -2269,6 +2312,8 @@ macro_rules! define_avx512_aos_backend {
 
                     let qm = m * q;
                     let stride = 16 * q;
+                    let tail_rem = q % l;
+                    let tail_mask = V::tail_mask(tail_rem);
 
                     for j in 0..m {
                         let tb = 15 * j;
@@ -2296,18 +2341,23 @@ macro_rules! define_avx512_aos_backend {
                             p += l;
                         }
 
-                        while p < q {
-                            let mut v = [Complex::new(S::ZERO, S::ZERO); 16];
-                            v[0] = src[sb + p];
+                        if tail_rem != 0 {
+                            let v0 = V::load_masked(sp.add(sb + p), tail_mask);
+                            let mut v = [v0; 16];
                             for (t, slot) in v.iter_mut().enumerate().skip(1) {
-                                *slot =
-                                    cmul_dir(src[sb + t * q + p], twiddles[tb + t - 1], inverse);
+                                let w = twiddles[tb + t - 1];
+                                let x = V::load_masked(sp.add(sb + t * q + p), tail_mask);
+                                *slot = if inverse {
+                                    cmul_const_inv(x, V::splat_real(w.re), V::splat_real(w.im))
+                                } else {
+                                    let wv = V::splat_complex(w);
+                                    cmul_const_fwd(x, wv, wv.swap_re_im())
+                                };
                             }
-                            let y = radix16_butterfly(v, inverse);
+                            let y = bfly16_c(v, one, inverse);
                             for (t, &yt) in y.iter().enumerate() {
-                                dst[t * qm + d0 + p].write(yt);
+                                V::store_masked(dp.add(t * qm + d0 + p), yt, tail_mask);
                             }
-                            p += 1;
                         }
                     }
                 }
@@ -2602,9 +2652,15 @@ macro_rules! define_avx512_aos_backend {
                         );
                         i += l;
                     }
-                    while i < n {
-                        data[i] = cmul_dir(data[i], twiddles[i], INVERSE);
-                        i += 1;
+                    if i < n {
+                        let mask = V::tail_mask(n - i);
+                        let a = V::load_masked(dp.add(i), mask);
+                        let w = V::load_masked(tp.add(i), mask);
+                        V::store_masked(
+                            dp.add(i).cast::<MaybeUninit<Complex<S>>>(),
+                            cmul_c(a, w, INVERSE),
+                            mask,
+                        );
                     }
                 }
             }
@@ -2647,9 +2703,14 @@ macro_rules! define_avx512_aos_backend {
                         V::store(dp.add(i).cast::<MaybeUninit<Complex<S>>>(), a.mul(sv));
                         i += l;
                     }
-                    while i < n {
-                        data[i] = Complex::new(data[i].re * scale, data[i].im * scale);
-                        i += 1;
+                    if i < n {
+                        let mask = V::tail_mask(n - i);
+                        let a = V::load_masked(dp.add(i), mask);
+                        V::store_masked(
+                            dp.add(i).cast::<MaybeUninit<Complex<S>>>(),
+                            a.mul(sv),
+                            mask,
+                        );
                     }
                 }
             }
@@ -2699,26 +2760,32 @@ macro_rules! define_avx512_aos_backend {
                         j += l;
                     }
 
-                    while j < m {
-                        let v0 = src[j];
-                        let v1 = src[m + j];
-                        let v2 = src[2 * m + j];
-                        let v3 = src[3 * m + j];
-                        let (t0, t1, t2, t3) = (v0 + v2, v0 - v2, v1 + v3, v1 - v3);
-                        let rot = if INVERSE {
-                            Complex::new(-t3.im, t3.re)
-                        } else {
-                            Complex::new(t3.im, -t3.re)
-                        };
-                        dst[j].write(t0 + t2);
-                        dst[dst_stride + j].write(cmul_dir(t1 + rot, twiddles[j], INVERSE));
-                        dst[2 * dst_stride + j].write(cmul_dir(t0 - t2, twiddles[m + j], INVERSE));
-                        dst[3 * dst_stride + j].write(cmul_dir(
-                            t1 - rot,
-                            twiddles[2 * m + j],
+                    if j < m {
+                        let mask = V::tail_mask(m - j);
+                        let y = bfly4_c(
+                            V::load_masked(sp.add(j), mask),
+                            V::load_masked(sp.add(m + j), mask),
+                            V::load_masked(sp.add(2 * m + j), mask),
+                            V::load_masked(sp.add(3 * m + j), mask),
+                            one,
                             INVERSE,
-                        ));
-                        j += 1;
+                        );
+                        let w1 = V::load_masked(tp.add(j), mask);
+                        let w2 = V::load_masked(tp.add(m + j), mask);
+                        let w3 = V::load_masked(tp.add(2 * m + j), mask);
+
+                        V::store_masked(dp.add(j), y[0], mask);
+                        V::store_masked(dp.add(dst_stride + j), cmul_c(y[1], w1, INVERSE), mask);
+                        V::store_masked(
+                            dp.add(2 * dst_stride + j),
+                            cmul_c(y[2], w2, INVERSE),
+                            mask,
+                        );
+                        V::store_masked(
+                            dp.add(3 * dst_stride + j),
+                            cmul_c(y[3], w3, INVERSE),
+                            mask,
+                        );
                     }
                 }
             }
@@ -2795,29 +2862,28 @@ macro_rules! define_avx512_aos_backend {
                         j += l;
                     }
 
-                    while j < m {
-                        let y = radix8_butterfly(
-                            src[j],
-                            src[m + j],
-                            src[2 * m + j],
-                            src[3 * m + j],
-                            src[4 * m + j],
-                            src[5 * m + j],
-                            src[6 * m + j],
-                            src[7 * m + j],
-                            c_s,
-                            neg_c_s,
-                            INVERSE,
-                        );
-                        dst[j].write(y[0]);
+                    if j < m {
+                        let mask = V::tail_mask(m - j);
+                        let v = [
+                            V::load_masked(sp.add(j), mask),
+                            V::load_masked(sp.add(m + j), mask),
+                            V::load_masked(sp.add(2 * m + j), mask),
+                            V::load_masked(sp.add(3 * m + j), mask),
+                            V::load_masked(sp.add(4 * m + j), mask),
+                            V::load_masked(sp.add(5 * m + j), mask),
+                            V::load_masked(sp.add(6 * m + j), mask),
+                            V::load_masked(sp.add(7 * m + j), mask),
+                        ];
+                        let y = bfly8_c(v, cv, c_alt, one, INVERSE);
+                        V::store_masked(dp.add(j), y[0], mask);
                         for (p, &yp) in y.iter().enumerate().skip(1) {
-                            dst[p * dst_stride + j].write(cmul_dir(
-                                yp,
-                                twiddles[(p - 1) * m + j],
-                                INVERSE,
-                            ));
+                            let w = V::load_masked(tp.add((p - 1) * m + j), mask);
+                            V::store_masked(
+                                dp.add(p * dst_stride + j),
+                                cmul_c(yp, w, INVERSE),
+                                mask,
+                            );
                         }
-                        j += 1;
                     }
                 }
             }
@@ -4658,34 +4724,317 @@ unsafe fn dct2_post_f32_avx512(
     }
 }
 
+#[target_feature(enable = "avx512f,avx512vl")]
+unsafe fn dct2_reorder_f64_avx512vl(input: &[f64], out: &mut [MaybeUninit<f64>]) {
+    let n = input.len();
+    let half = n / 2;
+    let inp = input.as_ptr();
+    let outp = out.as_mut_ptr().cast::<f64>();
+    let idx = _mm512_setr_epi64(0, 2, 4, 6, 7, 5, 3, 1);
+
+    let mut m = 0usize;
+    while m + 4 <= half {
+        // SAFETY: `2 * m + 8 <= 2 * half <= n`, `m + 4 <= half`, `n - m - 4 >= half`.
+        unsafe {
+            let v = _mm512_loadu_pd(inp.add(2 * m));
+            let p = _mm512_permutexvar_pd(idx, v);
+            _mm256_storeu_pd(outp.add(m), _mm512_castpd512_pd256(p));
+            _mm256_storeu_pd(outp.add(n - m - 4), _mm512_extractf64x4_pd::<1>(p));
+        }
+        m += 4;
+    }
+    if m < half && n >= m + 4 {
+        let rem = half - m;
+        let load_mask = ((1u16 << (2 * rem)) - 1) as __mmask8;
+        let lo_mask = ((1u16 << rem) - 1) as __mmask8;
+        let hi_mask = ((0x0Fu16 << (4 - rem)) & 0x0F) as __mmask8;
+        // SAFETY: `2 * m + 2 * rem == 2 * half <= n`, `m + rem == half`, `n - m >= 4`, and
+        // `hi_mask` only enables lanes `(4 - rem)..4` mapping to `(n - m - rem)..(n - m)`.
+        unsafe {
+            let v = _mm512_maskz_loadu_pd(load_mask, inp.add(2 * m));
+            let p = _mm512_permutexvar_pd(idx, v);
+            _mm256_mask_storeu_pd(outp.add(m), lo_mask, _mm512_castpd512_pd256(p));
+            _mm256_mask_storeu_pd(outp.add(n - m - 4), hi_mask, _mm512_extractf64x4_pd::<1>(p));
+        }
+        m = half;
+    }
+    while m < half {
+        // SAFETY: `2 * m + 1 < n`, `m < half`, `n - 1 - m >= half`.
+        unsafe {
+            outp.add(m).write(*inp.add(2 * m));
+            outp.add(n - 1 - m).write(*inp.add(2 * m + 1));
+        }
+        m += 1;
+    }
+    if !n.is_multiple_of(2) {
+        // SAFETY: `n` is odd, so `half == (n - 1) / 2` and `2 * half == n - 1`.
+        unsafe {
+            outp.add(half).write(*inp.add(n - 1));
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512vl")]
+unsafe fn dct2_reorder_f32_avx512vl(input: &[f32], out: &mut [MaybeUninit<f32>]) {
+    let n = input.len();
+    let half = n / 2;
+    let inp = input.as_ptr();
+    let outp = out.as_mut_ptr().cast::<f32>();
+    let idx = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 15, 13, 11, 9, 7, 5, 3, 1);
+
+    let mut m = 0usize;
+    while m + 8 <= half {
+        // SAFETY: `2 * m + 16 <= 2 * half <= n`, `m + 8 <= half`, `n - m - 8 >= half`.
+        unsafe {
+            let v = _mm512_loadu_ps(inp.add(2 * m));
+            let p = _mm512_permutexvar_ps(idx, v);
+            _mm256_storeu_ps(outp.add(m), _mm512_castps512_ps256(p));
+            _mm256_storeu_ps(outp.add(n - m - 8), _mm512_extractf32x8_ps::<1>(p));
+        }
+        m += 8;
+    }
+    if m < half && n >= m + 8 {
+        let rem = half - m;
+        let load_mask = ((1u32 << (2 * rem)) - 1) as __mmask16;
+        let lo_mask = ((1u16 << rem) - 1) as __mmask8;
+        let hi_mask = ((0xFFu16 << (8 - rem)) & 0xFF) as __mmask8;
+        // SAFETY: `2 * m + 2 * rem == 2 * half <= n`, `m + rem == half`, `n - m >= 8`, and
+        // `hi_mask` only enables lanes `(8 - rem)..8` mapping to `(n - m - rem)..(n - m)`.
+        unsafe {
+            let v = _mm512_maskz_loadu_ps(load_mask, inp.add(2 * m));
+            let p = _mm512_permutexvar_ps(idx, v);
+            _mm256_mask_storeu_ps(outp.add(m), lo_mask, _mm512_castps512_ps256(p));
+            _mm256_mask_storeu_ps(outp.add(n - m - 8), hi_mask, _mm512_extractf32x8_ps::<1>(p));
+        }
+        m = half;
+    }
+    while m < half {
+        // SAFETY: `2 * m + 1 < n`, `m < half`, `n - 1 - m >= half`.
+        unsafe {
+            outp.add(m).write(*inp.add(2 * m));
+            outp.add(n - 1 - m).write(*inp.add(2 * m + 1));
+        }
+        m += 1;
+    }
+    if !n.is_multiple_of(2) {
+        // SAFETY: `n` is odd, so `half == (n - 1) / 2` and `2 * half == n - 1`.
+        unsafe {
+            outp.add(half).write(*inp.add(n - 1));
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512vl")]
+unsafe fn dct2_post_f64_avx512vl(
+    spec: &[Complex<f64>],
+    twiddles_scaled: &[Complex<f64>],
+    output: &mut [f64],
+    scale0: f64,
+) {
+    let n = output.len();
+    let pairs = (n - 1) / 2;
+    let sp = spec.as_ptr().cast::<f64>();
+    let tp = twiddles_scaled.as_ptr().cast::<f64>();
+    let op = output.as_mut_ptr();
+
+    // SAFETY: `n >= 2` so `spec[0]` and `output[0]` are valid.
+    unsafe {
+        *op = scale0 * (*sp);
+    }
+
+    let deint = _mm512_setr_epi64(0, 2, 4, 6, 7, 5, 3, 1);
+    let sign_mask = _mm256_set1_pd(-0.0_f64);
+
+    let mut k = 1usize;
+    while k + 3 <= pairs {
+        // SAFETY: `k + 3 <= pairs <= spec.len() - 1`, `n - k - 3 >= n - pairs >= pairs + 1`.
+        unsafe {
+            let s = _mm512_loadu_pd(sp.add(2 * k));
+            let t = _mm512_loadu_pd(tp.add(2 * k));
+            let t_re = _mm512_movedup_pd(t);
+            let t_im = _mm512_permute_pd::<0xFF>(t);
+            let s_sw = _mm512_permute_pd::<0x55>(s);
+            let prod = _mm512_fmaddsub_pd(s, t_re, _mm512_mul_pd(s_sw, t_im));
+            let p = _mm512_permutexvar_pd(deint, prod);
+            let re = _mm512_castpd512_pd256(p);
+            let neg_im_rev = _mm256_xor_pd(_mm512_extractf64x4_pd::<1>(p), sign_mask);
+            _mm256_storeu_pd(op.add(k), re);
+            _mm256_storeu_pd(op.add(n - k - 3), neg_im_rev);
+        }
+        k += 4;
+    }
+
+    if k <= pairs && n >= k + 3 {
+        let rem = pairs - k + 1;
+        let load_mask = ((1u16 << (2 * rem)) - 1) as __mmask8;
+        let lo_mask = ((1u16 << rem) - 1) as __mmask8;
+        let hi_mask = ((0x0Fu16 << (4 - rem)) & 0x0F) as __mmask8;
+        // SAFETY: `k + rem - 1 == pairs < spec.len()`, `n - k >= 3`, and `hi_mask` writes
+        // exclusively into `(n - k - rem + 1)..=(n - k)`.
+        unsafe {
+            let s = _mm512_maskz_loadu_pd(load_mask, sp.add(2 * k));
+            let t = _mm512_maskz_loadu_pd(load_mask, tp.add(2 * k));
+            let t_re = _mm512_movedup_pd(t);
+            let t_im = _mm512_permute_pd::<0xFF>(t);
+            let s_sw = _mm512_permute_pd::<0x55>(s);
+            let prod = _mm512_fmaddsub_pd(s, t_re, _mm512_mul_pd(s_sw, t_im));
+            let p = _mm512_permutexvar_pd(deint, prod);
+            let re = _mm512_castpd512_pd256(p);
+            let neg_im_rev = _mm256_xor_pd(_mm512_extractf64x4_pd::<1>(p), sign_mask);
+            _mm256_mask_storeu_pd(op.add(k), lo_mask, re);
+            _mm256_mask_storeu_pd(op.add(n - k - 3), hi_mask, neg_im_rev);
+        }
+        k = pairs + 1;
+    }
+
+    while k <= pairs {
+        // SAFETY: `k <= pairs < spec.len()`, `n - k < n`.
+        unsafe {
+            let z = *spec.get_unchecked(k);
+            let w = *twiddles_scaled.get_unchecked(k);
+            let re = z.re.mul_add(w.re, -(z.im * w.im));
+            let im = z.re.mul_add(w.im, z.im * w.re);
+            *op.add(k) = re;
+            *op.add(n - k) = -im;
+        }
+        k += 1;
+    }
+
+    if n.is_multiple_of(2) {
+        let mid = n / 2;
+        // SAFETY: `mid == n / 2 < spec.len()` and `mid < n`.
+        unsafe {
+            let z = *spec.get_unchecked(mid);
+            let w = *twiddles_scaled.get_unchecked(mid);
+            *op.add(mid) = z.re.mul_add(w.re, -(z.im * w.im));
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512vl")]
+unsafe fn dct2_post_f32_avx512vl(
+    spec: &[Complex<f32>],
+    twiddles_scaled: &[Complex<f32>],
+    output: &mut [f32],
+    scale0: f32,
+) {
+    let n = output.len();
+    let pairs = (n - 1) / 2;
+    let sp = spec.as_ptr().cast::<f32>();
+    let tp = twiddles_scaled.as_ptr().cast::<f32>();
+    let op = output.as_mut_ptr();
+
+    // SAFETY: `n >= 2` so `spec[0]` and `output[0]` are valid.
+    unsafe {
+        *op = scale0 * (*sp);
+    }
+
+    let deint = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 15, 13, 11, 9, 7, 5, 3, 1);
+    let sign_mask = _mm256_set1_ps(-0.0_f32);
+
+    let mut k = 1usize;
+    while k + 7 <= pairs {
+        // SAFETY: `k + 7 <= pairs <= spec.len() - 1`, `n - k - 7 >= pairs + 1`.
+        unsafe {
+            let s = _mm512_loadu_ps(sp.add(2 * k));
+            let t = _mm512_loadu_ps(tp.add(2 * k));
+            let t_re = _mm512_moveldup_ps(t);
+            let t_im = _mm512_movehdup_ps(t);
+            let s_sw = _mm512_permute_ps::<0xB1>(s);
+            let prod = _mm512_fmaddsub_ps(s, t_re, _mm512_mul_ps(s_sw, t_im));
+            let p = _mm512_permutexvar_ps(deint, prod);
+            let re = _mm512_castps512_ps256(p);
+            let neg_im_rev = _mm256_xor_ps(_mm512_extractf32x8_ps::<1>(p), sign_mask);
+            _mm256_storeu_ps(op.add(k), re);
+            _mm256_storeu_ps(op.add(n - k - 7), neg_im_rev);
+        }
+        k += 8;
+    }
+
+    if k <= pairs && n >= k + 7 {
+        let rem = pairs - k + 1;
+        let load_mask = ((1u32 << (2 * rem)) - 1) as __mmask16;
+        let lo_mask = ((1u16 << rem) - 1) as __mmask8;
+        let hi_mask = ((0xFFu16 << (8 - rem)) & 0xFF) as __mmask8;
+        // SAFETY: `k + rem - 1 == pairs < spec.len()`, `n - k >= 7`, and `hi_mask` writes
+        // exclusively into `(n - k - rem + 1)..=(n - k)`.
+        unsafe {
+            let s = _mm512_maskz_loadu_ps(load_mask, sp.add(2 * k));
+            let t = _mm512_maskz_loadu_ps(load_mask, tp.add(2 * k));
+            let t_re = _mm512_moveldup_ps(t);
+            let t_im = _mm512_movehdup_ps(t);
+            let s_sw = _mm512_permute_ps::<0xB1>(s);
+            let prod = _mm512_fmaddsub_ps(s, t_re, _mm512_mul_ps(s_sw, t_im));
+            let p = _mm512_permutexvar_ps(deint, prod);
+            let re = _mm512_castps512_ps256(p);
+            let neg_im_rev = _mm256_xor_ps(_mm512_extractf32x8_ps::<1>(p), sign_mask);
+            _mm256_mask_storeu_ps(op.add(k), lo_mask, re);
+            _mm256_mask_storeu_ps(op.add(n - k - 7), hi_mask, neg_im_rev);
+        }
+        k = pairs + 1;
+    }
+
+    while k <= pairs {
+        // SAFETY: `k <= pairs < spec.len()`, `n - k < n`.
+        unsafe {
+            let z = *spec.get_unchecked(k);
+            let w = *twiddles_scaled.get_unchecked(k);
+            let re = z.re.mul_add(w.re, -(z.im * w.im));
+            let im = z.re.mul_add(w.im, z.im * w.re);
+            *op.add(k) = re;
+            *op.add(n - k) = -im;
+        }
+        k += 1;
+    }
+
+    if n.is_multiple_of(2) {
+        let mid = n / 2;
+        // SAFETY: `mid == n / 2 < spec.len()` and `mid < n`.
+        unsafe {
+            let z = *spec.get_unchecked(mid);
+            let w = *twiddles_scaled.get_unchecked(mid);
+            *op.add(mid) = z.re.mul_add(w.re, -(z.im * w.im));
+        }
+    }
+}
+
 #[inline]
 pub(crate) fn try_dct2_reorder<F: Float>(input: &[F], out: &mut [MaybeUninit<F>]) -> bool {
     if !avx512f_available() {
         return false;
     }
     assert_eq!(input.len(), out.len());
+    let use_vl = avx512vl_available();
 
     if TypeId::of::<F>() == TypeId::of::<f64>() {
-        // SAFETY: `TypeId` proves `F == f64`, `avx512f` verified, lengths match.
+        // SAFETY: `TypeId` proves `F == f64`, `avx512f` (and `avx512vl` when `use_vl`) verified, lengths match.
         unsafe {
             let inp = core::slice::from_raw_parts(input.as_ptr().cast::<f64>(), input.len());
             let outp = core::slice::from_raw_parts_mut(
                 out.as_mut_ptr().cast::<MaybeUninit<f64>>(),
                 out.len(),
             );
-            dct2_reorder_f64_avx512(inp, outp);
+            if use_vl {
+                dct2_reorder_f64_avx512vl(inp, outp);
+            } else {
+                dct2_reorder_f64_avx512(inp, outp);
+            }
         }
         return true;
     }
     if TypeId::of::<F>() == TypeId::of::<f32>() {
-        // SAFETY: `TypeId` proves `F == f32`, `avx512f` verified, lengths match.
+        // SAFETY: `TypeId` proves `F == f32`, `avx512f` (and `avx512vl` when `use_vl`) verified, lengths match.
         unsafe {
             let inp = core::slice::from_raw_parts(input.as_ptr().cast::<f32>(), input.len());
             let outp = core::slice::from_raw_parts_mut(
                 out.as_mut_ptr().cast::<MaybeUninit<f32>>(),
                 out.len(),
             );
-            dct2_reorder_f32_avx512(inp, outp);
+            if use_vl {
+                dct2_reorder_f32_avx512vl(inp, outp);
+            } else {
+                dct2_reorder_f32_avx512(inp, outp);
+            }
         }
         return true;
     }
@@ -4704,9 +5053,10 @@ pub(crate) fn try_dct2_post<F: Float>(
     }
     let spec_len = output.len() / 2 + 1;
     assert!(spec.len() >= spec_len && twiddles_scaled.len() >= spec_len);
+    let use_vl = avx512vl_available();
 
     if TypeId::of::<F>() == TypeId::of::<f64>() {
-        // SAFETY: `TypeId` proves `F == f64`, `avx512f` verified, lengths asserted above.
+        // SAFETY: `TypeId` proves `F == f64`, `avx512f` (and `avx512vl` when `use_vl`) verified, lengths asserted above.
         unsafe {
             let sp = core::slice::from_raw_parts(spec.as_ptr().cast::<Complex<f64>>(), spec_len);
             let tp = core::slice::from_raw_parts(
@@ -4715,12 +5065,16 @@ pub(crate) fn try_dct2_post<F: Float>(
             );
             let op =
                 core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<f64>(), output.len());
-            dct2_post_f64_avx512(sp, tp, op, scale0.to_f64());
+            if use_vl {
+                dct2_post_f64_avx512vl(sp, tp, op, scale0.to_f64());
+            } else {
+                dct2_post_f64_avx512(sp, tp, op, scale0.to_f64());
+            }
         }
         return true;
     }
     if TypeId::of::<F>() == TypeId::of::<f32>() {
-        // SAFETY: `TypeId` proves `F == f32`, `avx512f` verified, lengths asserted above.
+        // SAFETY: `TypeId` proves `F == f32`, `avx512f` (and `avx512vl` when `use_vl`) verified, lengths asserted above.
         unsafe {
             let sp = core::slice::from_raw_parts(spec.as_ptr().cast::<Complex<f32>>(), spec_len);
             let tp = core::slice::from_raw_parts(
@@ -4729,7 +5083,11 @@ pub(crate) fn try_dct2_post<F: Float>(
             );
             let op =
                 core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<f32>(), output.len());
-            dct2_post_f32_avx512(sp, tp, op, scale0.to_f64() as f32);
+            if use_vl {
+                dct2_post_f32_avx512vl(sp, tp, op, scale0.to_f64() as f32);
+            } else {
+                dct2_post_f32_avx512(sp, tp, op, scale0.to_f64() as f32);
+            }
         }
         return true;
     }

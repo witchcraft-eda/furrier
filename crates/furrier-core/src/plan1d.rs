@@ -8,11 +8,12 @@ use core::mem::{MaybeUninit, size_of};
 
 use broomstick_complex::Complex;
 use broomstick_core::Float;
-use dyn_stack::{MemBuffer, MemStack, StackReq};
+use dyn_stack::{MemStack, StackReq};
 
 use crate::kernels::{self, as_uninit_slice_mut, assume_init_slice_mut};
 use crate::plan2d::{
-    padded_trans_stride, transpose_complex_strided_from_uninit, transpose_complex_strided_uninit,
+    padded_trans_stride, streaming_store_fence, transpose_complex_strided_from_uninit,
+    transpose_complex_strided_from_uninit_streaming, transpose_complex_strided_uninit,
     transpose_complex_strided_uninit_to_uninit, transpose_real_strided_from_uninit,
     transpose_real_strided_uninit, transpose_real_strided_uninit_to_uninit,
 };
@@ -21,12 +22,190 @@ use crate::twiddle::{bluestein_chirp, twiddle};
 use crate::wisdom::{FftWisdom, PlanStrategy};
 #[cfg(feature = "std")]
 use crate::wisdom::{PlanEffort, WisdomEntry, WisdomPrecision};
+use crate::workspace::alloc_scratch_buffer;
 use crate::{Direction, FftError, FftWorkspace};
 
-/// Minimum 7-smooth 1D FFT length that switches from cache-blocked recursive DIF-split to full
-/// Bailey 4-step decomposition (`N = n1 * n2`). Below `524_288`, recursive radix-8/4 DIF-split
-/// keeps every sub-FFT inside Zen 5's 1 MiB L2 / 48 KiB L1d without 4 KiB-strided 2D transposes.
+/// Default minimum 7-smooth 1D FFT length for `<= 48 MiB` L3 CPUs (including standard 32 MiB Zen 5)
+/// that switches from cache-blocked recursive DIF-split to full Bailey 4-step decomposition.
 const FOUR_STEP_SMOOTH_THRESHOLD: usize = 524_288;
+
+/// Default L3 cache size assumed in `#![no_std]` builds or when host cache probing is unavailable.
+const DEFAULT_L3_BYTES: usize = 32 * 1024 * 1024;
+
+#[cfg(all(feature = "std", target_os = "linux"))]
+fn parse_linux_cache_size(raw: &str) -> Option<usize> {
+    let trimmed = raw.trim();
+    if let Some(num) = trimmed
+        .strip_suffix('K')
+        .or_else(|| trimmed.strip_suffix('k'))
+    {
+        num.trim().parse::<usize>().ok()?.checked_mul(1024)
+    } else if let Some(num) = trimmed
+        .strip_suffix('M')
+        .or_else(|| trimmed.strip_suffix('m'))
+    {
+        num.trim().parse::<usize>().ok()?.checked_mul(1024 * 1024)
+    } else if let Some(num) = trimmed
+        .strip_suffix('G')
+        .or_else(|| trimmed.strip_suffix('g'))
+    {
+        num.trim()
+            .parse::<usize>()
+            .ok()?
+            .checked_mul(1024 * 1024 * 1024)
+    } else {
+        trimmed.parse::<usize>().ok()
+    }
+}
+
+#[cfg(all(feature = "std", target_os = "linux"))]
+fn probe_l3_bytes_linux_sysfs() -> Option<usize> {
+    let mut max_l3 = 0usize;
+    for idx in 0..16usize {
+        let level_path = alloc::format!("/sys/devices/system/cpu/cpu0/cache/index{idx}/level");
+        let Ok(level_str) = std::fs::read_to_string(&level_path) else {
+            continue;
+        };
+        if level_str.trim() != "3" {
+            continue;
+        }
+        let size_path = alloc::format!("/sys/devices/system/cpu/cpu0/cache/index{idx}/size");
+        if let Ok(size_str) = std::fs::read_to_string(&size_path)
+            && let Some(bytes) = parse_linux_cache_size(&size_str)
+        {
+            max_l3 = max_l3.max(bytes);
+        }
+    }
+    (max_l3 > 0).then_some(max_l3)
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64", not(miri)))]
+fn probe_l3_bytes_x86_cpuid() -> Option<usize> {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+
+    let mut max_l3 = 0usize;
+
+    let max_ext = __cpuid(0x8000_0000).eax;
+    if max_ext >= 0x8000_001D {
+        // AMD Cache Properties (Leaf 0x8000_001D) — reports full 3D V-Cache L3 (e.g. 96 MiB on 9800X3D).
+        for subleaf in 0..16u32 {
+            let res = __cpuid_count(0x8000_001D, subleaf);
+            let cache_type = res.eax & 0x1F;
+            if cache_type == 0 {
+                break;
+            }
+            let level = (res.eax >> 5) & 0x7;
+            if level == 3 {
+                let line_size = ((res.ebx & 0xFFF) as usize) + 1;
+                let partitions = (((res.ebx >> 12) & 0x3FF) as usize) + 1;
+                let ways = (((res.ebx >> 22) & 0x3FF) as usize) + 1;
+                let sets = (res.ecx as usize) + 1;
+                if let Some(bytes) = line_size
+                    .checked_mul(partitions)
+                    .and_then(|v| v.checked_mul(ways))
+                    .and_then(|v| v.checked_mul(sets))
+                {
+                    max_l3 = max_l3.max(bytes);
+                }
+            }
+        }
+    }
+
+    if max_l3 > 0 {
+        return Some(max_l3);
+    }
+
+    let max_basic = __cpuid(0).eax;
+    if max_basic >= 4 {
+        // Intel Deterministic Cache Parameters (Leaf 0x04).
+        for subleaf in 0..16u32 {
+            let res = __cpuid_count(4, subleaf);
+            let cache_type = res.eax & 0x1F;
+            if cache_type == 0 {
+                break;
+            }
+            let level = (res.eax >> 5) & 0x7;
+            if level == 3 {
+                let line_size = ((res.ebx & 0xFFF) as usize) + 1;
+                let partitions = (((res.ebx >> 12) & 0x3FF) as usize) + 1;
+                let ways = (((res.ebx >> 22) & 0x3FF) as usize) + 1;
+                let sets = (res.ecx as usize) + 1;
+                if let Some(bytes) = line_size
+                    .checked_mul(partitions)
+                    .and_then(|v| v.checked_mul(ways))
+                    .and_then(|v| v.checked_mul(sets))
+                {
+                    max_l3 = max_l3.max(bytes);
+                }
+            }
+        }
+    }
+
+    (max_l3 > 0).then_some(max_l3)
+}
+
+/// Detect the host CPU's per-CCD L3 cache size in bytes (cached once per process).
+#[inline]
+pub(crate) fn detected_l3_bytes() -> usize {
+    #[cfg(feature = "std")]
+    {
+        static L3_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *L3_BYTES.get_or_init(|| {
+            #[cfg(target_os = "linux")]
+            if let Some(bytes) = probe_l3_bytes_linux_sysfs() {
+                return bytes;
+            }
+
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            if let Some(bytes) = probe_l3_bytes_x86_cpuid() {
+                return bytes;
+            }
+
+            DEFAULT_L3_BYTES
+        })
+    }
+
+    #[cfg(not(feature = "std"))]
+    {
+        DEFAULT_L3_BYTES
+    }
+}
+
+/// L3-cache-aware 7-smooth length threshold at which 1D plans switch from cache-blocked recursive
+/// DIF-split to full 2-sweep Bailey 4-step decomposition.
+///
+/// - On standard `<= 48 MiB` L3 CPUs (including 32 MiB Zen 5), stays at `524_288`.
+/// - On large-L3 CPUs (`>= 64 MiB`, e.g., Ryzen 7 9800X3D's 96 MiB 3D V-Cache), keeps `512K..4M`
+///   (`f64` & `f32`) transforms L3-resident via recursive DIF-split (each `1M` subproblem fits
+///   wholly inside 3D V-Cache) with non-temporal streaming stores on large out-of-place sweeps,
+///   switching to 4-step at `>= 8M`.
+#[inline]
+fn four_step_smooth_threshold<F: Float>() -> usize {
+    let l3 = detected_l3_bytes();
+    if l3 >= 64 * 1024 * 1024 {
+        let elems = (l3 / size_of::<Complex<F>>()).next_power_of_two();
+        elems.clamp(FOUR_STEP_SMOOTH_THRESHOLD, 8_388_608)
+    } else {
+        FOUR_STEP_SMOOTH_THRESHOLD
+    }
+}
+
+/// Decide whether an out-of-place final transpose sweep should emit non-temporal AVX-512F
+/// streaming stores (`_mm512_stream_pd`/`_mm512_stream_ps` + `_mm_sfence()`) to avoid DDR5 RFO
+/// cache-line fills when the output buffer is large and working set exceeds `L3 / 2`.
+#[inline]
+fn should_use_streaming_stores<F: Float>(len: usize) -> bool {
+    let min_len = if size_of::<F>() == 4 {
+        4_194_304
+    } else {
+        2_097_152
+    };
+    if len < min_len {
+        return false;
+    }
+    let working_bytes = len.saturating_mul(2 * size_of::<Complex<F>>());
+    working_bytes > detected_l3_bytes() / 2
+}
 
 /// Maximum working-set size for zero-global-transpose `VerticalFourStep`:
 /// keeps column-strided passes strictly within Zen 5's 32 ZMM registers and 48 KiB L1d
@@ -722,7 +901,7 @@ const fn dif_padded_stride_real<F: Float>(m: usize) -> usize {
 /// lengths below [`FOUR_STEP_SMOOTH_THRESHOLD`] so each contiguous sub-FFT stays hot inside
 /// Zen 5's 48 KiB L1d / 1 MiB L2 with zero power-of-two conflict misses.
 fn try_build_dif_split<F: Float>(len: usize) -> Result<Option<DifSplitData<F>>, FftError> {
-    if !(4_096..FOUR_STEP_SMOOTH_THRESHOLD).contains(&len) {
+    if !(4_096..four_step_smooth_threshold::<F>()).contains(&len) {
         return Ok(None);
     }
 
@@ -840,7 +1019,7 @@ impl<F: Float> FftPlan<F> {
             });
         }
 
-        if len >= FOUR_STEP_SMOOTH_THRESHOLD
+        if len >= four_step_smooth_threshold::<F>()
             && let Some((n1, n2)) = split_four_step_smooth(len)
         {
             return Ok(Self {
@@ -1969,7 +2148,7 @@ impl<F: Float> FftPlan<F> {
         buffer: &mut [Complex<F>],
         direction: Direction,
     ) -> Result<(), FftError> {
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
         self.process_with_stack(buffer, direction, MemStack::new(&mut mem))
     }
 
@@ -2033,7 +2212,7 @@ impl<F: Float> FftPlan<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`.
     pub fn forward_in_place(&self, buffer: &mut [Complex<F>]) -> Result<(), FftError> {
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
         self.forward_with_stack(buffer, MemStack::new(&mut mem))
     }
 
@@ -2043,7 +2222,7 @@ impl<F: Float> FftPlan<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`.
     pub fn inverse_in_place(&self, buffer: &mut [Complex<F>]) -> Result<(), FftError> {
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
         self.inverse_with_stack(buffer, MemStack::new(&mut mem))
     }
 
@@ -2053,7 +2232,7 @@ impl<F: Float> FftPlan<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `buffer.len() != self.len()`.
     pub fn inverse_normalized_in_place(&self, buffer: &mut [Complex<F>]) -> Result<(), FftError> {
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
         self.inverse_normalized_with_stack(buffer, MemStack::new(&mut mem))
     }
 
@@ -2590,7 +2769,7 @@ impl<F: Float> FftPlan<F> {
         im: &mut [F],
         direction: Direction,
     ) -> Result<(), FftError> {
-        let mut mem = MemBuffer::new(self.split_scratch_req());
+        let mut mem = alloc_scratch_buffer(self.split_scratch_req());
         self.process_split_with_stack(re, im, direction, MemStack::new(&mut mem))
     }
 
@@ -2600,7 +2779,7 @@ impl<F: Float> FftPlan<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `re.len() != self.len()` or `im.len() != self.len()`.
     pub fn forward_split_in_place(&self, re: &mut [F], im: &mut [F]) -> Result<(), FftError> {
-        let mut mem = MemBuffer::new(self.split_scratch_req());
+        let mut mem = alloc_scratch_buffer(self.split_scratch_req());
         self.forward_split_with_stack(re, im, MemStack::new(&mut mem))
     }
 
@@ -2610,7 +2789,7 @@ impl<F: Float> FftPlan<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `re.len() != self.len()` or `im.len() != self.len()`.
     pub fn inverse_split_in_place(&self, re: &mut [F], im: &mut [F]) -> Result<(), FftError> {
-        let mut mem = MemBuffer::new(self.split_scratch_req());
+        let mut mem = alloc_scratch_buffer(self.split_scratch_req());
         self.inverse_split_with_stack(re, im, MemStack::new(&mut mem))
     }
 
@@ -2624,7 +2803,7 @@ impl<F: Float> FftPlan<F> {
         re: &mut [F],
         im: &mut [F],
     ) -> Result<(), FftError> {
-        let mut mem = MemBuffer::new(self.split_scratch_req());
+        let mut mem = alloc_scratch_buffer(self.split_scratch_req());
         self.inverse_normalized_split_with_stack(re, im, MemStack::new(&mut mem))
     }
 }
@@ -2816,7 +2995,16 @@ fn run_dif_split_in_place<F: Float>(
         _ => unreachable!(),
     }
 
-    run_dif_split_sub_and_interleave(d, scratch_uninit, stride, buffer, direction, scale, rest);
+    run_dif_split_sub_and_interleave(
+        d,
+        scratch_uninit,
+        stride,
+        buffer,
+        direction,
+        scale,
+        false,
+        rest,
+    );
 }
 
 /// Execute a cache-blocked DIF radix-4/radix-8 split out of place (`input -> scratch -> output`).
@@ -2839,9 +3027,20 @@ fn run_dif_split_out_of_place<F: Float>(
         _ => unreachable!(),
     }
 
-    run_dif_split_sub_and_interleave(d, scratch_uninit, stride, output, direction, scale, rest);
+    let streaming = should_use_streaming_stores::<F>(d.radix * m);
+    run_dif_split_sub_and_interleave(
+        d,
+        scratch_uninit,
+        stride,
+        output,
+        direction,
+        scale,
+        streaming,
+        rest,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_dif_split_sub_and_interleave<F: Float>(
     d: &DifSplitData<F>,
     scratch_uninit: &mut [MaybeUninit<Complex<F>>],
@@ -2849,6 +3048,7 @@ fn run_dif_split_sub_and_interleave<F: Float>(
     output: &mut [Complex<F>],
     direction: Direction,
     scale: Option<F>,
+    streaming: bool,
     rest: &mut MemStack,
 ) {
     let m = d.m;
@@ -2861,7 +3061,26 @@ fn run_dif_split_sub_and_interleave<F: Float>(
 
     // SAFETY: `scratch_uninit[p * stride + q]` for `p in 0..d.radix, q < m` was initialized above.
     unsafe {
-        transpose_complex_strided_from_uninit(scratch_uninit, stride, output, d.radix, d.radix, m);
+        if streaming {
+            transpose_complex_strided_from_uninit_streaming(
+                scratch_uninit,
+                stride,
+                output,
+                d.radix,
+                d.radix,
+                m,
+            );
+            streaming_store_fence();
+        } else {
+            transpose_complex_strided_from_uninit(
+                scratch_uninit,
+                stride,
+                output,
+                d.radix,
+                d.radix,
+                m,
+            );
+        }
     }
 }
 
@@ -3186,6 +3405,9 @@ fn run_four_step_aos<F: Float>(
     }
 
     // Sweep 2: L1d-hot row panels (`mid -> plan2 (+ scale) -> direct transposed store into dst`).
+    // For large out-of-place transforms whose working set exceeds `L3 / 2`, emit non-temporal
+    // streaming stores (`_mm512_stream_pd`/`ps`) + trailing `_mm_sfence()` to eliminate DDR5 RFO traffic.
+    let use_streaming = input.is_some() && should_use_streaming_stores::<F>(n1 * n2);
     let mut r0 = 0usize;
     while r0 < n1 {
         let bh = bh_max.min(n1 - r0);
@@ -3200,10 +3422,32 @@ fn run_four_step_aos<F: Float>(
 
         // SAFETY: `mid[(r0 + dr) * s2 + k2]` for `dr < bh, k2 < n2` is initialized.
         unsafe {
-            transpose_complex_strided_from_uninit(&mid[r0 * s2..], s2, &mut dst[r0..], n1, bh, n2);
+            if use_streaming {
+                transpose_complex_strided_from_uninit_streaming(
+                    &mid[r0 * s2..],
+                    s2,
+                    &mut dst[r0..],
+                    n1,
+                    bh,
+                    n2,
+                );
+            } else {
+                transpose_complex_strided_from_uninit(
+                    &mid[r0 * s2..],
+                    s2,
+                    &mut dst[r0..],
+                    n1,
+                    bh,
+                    n2,
+                );
+            }
         }
 
         r0 += bh;
+    }
+
+    if use_streaming {
+        streaming_store_fence();
     }
 }
 
@@ -3697,7 +3941,7 @@ fn benchmark_plan_aos<F: Float>(plan: &FftPlan<F>, target_ns: u128) -> u64 {
             Complex::new(F::from_f64(x), F::from_f64(y))
         })
         .collect();
-    let mut mem = MemBuffer::new(plan.scratch_req());
+    let mut mem = alloc_scratch_buffer(plan.scratch_req());
 
     // Warmup
     let _ = plan.forward_with_stack(&mut buf, MemStack::new(&mut mem));
@@ -3741,7 +3985,7 @@ fn benchmark_plan_soa<F: Float>(plan: &FftPlan<F>, target_ns: u128) -> u64 {
     let mut im: Vec<F> = (0..n)
         .map(|i| F::from_f64(((i as f64) * 0.293).cos()))
         .collect();
-    let mut mem = MemBuffer::new(plan.split_scratch_req());
+    let mut mem = alloc_scratch_buffer(plan.split_scratch_req());
 
     // Warmup
     let _ = plan.forward_split_with_stack(&mut re, &mut im, MemStack::new(&mut mem));
@@ -3779,4 +4023,271 @@ fn benchmark_plan_soa<F: Float>(plan: &FftPlan<F>, target_ns: u128) -> u64 {
 
     samples.sort_unstable();
     samples[2]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dct::{DctNorm, DctPlan, DctType};
+
+    #[test]
+    fn detected_l3_and_threshold_are_sane() {
+        let l3 = detected_l3_bytes();
+        assert!(l3 >= 1024 * 1024, "expected L3 >= 1 MiB, got {l3}");
+        let t64 = four_step_smooth_threshold::<f64>();
+        let t32 = four_step_smooth_threshold::<f32>();
+        assert!(t64 >= FOUR_STEP_SMOOTH_THRESHOLD);
+        assert!(t32 >= FOUR_STEP_SMOOTH_THRESHOLD);
+        assert!(should_use_streaming_stores::<f64>(4_194_304));
+        assert!(should_use_streaming_stores::<f32>(4_194_304));
+        assert!(!should_use_streaming_stores::<f64>(65_536));
+        assert!(!should_use_streaming_stores::<f32>(65_536));
+    }
+
+    #[test]
+    fn streaming_transpose_matches_standard_for_all_alignments() {
+        for &(rows, cols) in &[(4, 16), (8, 32), (16, 16), (17, 29), (4, 65), (8, 65)] {
+            let src_stride = padded_trans_stride(cols);
+            let mut src_uninit: Vec<MaybeUninit<Complex<f64>>> =
+                vec![MaybeUninit::uninit(); rows * src_stride];
+            for r in 0..rows {
+                for c in 0..cols {
+                    src_uninit[r * src_stride + c]
+                        .write(Complex::new((r * 100 + c) as f64, (c as f64) * -0.5));
+                }
+            }
+
+            let mut expected = vec![Complex::new(0.0_f64, 0.0); cols * rows];
+            // SAFETY: all `[r * src_stride + c]` initialized above.
+            unsafe {
+                transpose_complex_strided_from_uninit(
+                    &src_uninit,
+                    src_stride,
+                    &mut expected,
+                    rows,
+                    rows,
+                    cols,
+                );
+            }
+
+            for offset in 0..8usize {
+                let mut storage = vec![Complex::new(-999.0_f64, -999.0); cols * rows + offset + 4];
+                let dst = &mut storage[offset..offset + cols * rows];
+                // SAFETY: all `[r * src_stride + c]` initialized above.
+                unsafe {
+                    transpose_complex_strided_from_uninit_streaming(
+                        &src_uninit,
+                        src_stride,
+                        dst,
+                        rows,
+                        rows,
+                        cols,
+                    );
+                }
+                streaming_store_fence();
+                assert_eq!(dst, expected.as_slice(), "f64 mismatch at offset {offset}");
+            }
+        }
+
+        for &(rows, cols) in &[(8, 32), (16, 32), (17, 37), (8, 65)] {
+            let src_stride = padded_trans_stride(cols);
+            let mut src_uninit: Vec<MaybeUninit<Complex<f32>>> =
+                vec![MaybeUninit::uninit(); rows * src_stride];
+            for r in 0..rows {
+                for c in 0..cols {
+                    src_uninit[r * src_stride + c]
+                        .write(Complex::new((r * 100 + c) as f32, (c as f32) * -0.25));
+                }
+            }
+
+            let mut expected = vec![Complex::new(0.0_f32, 0.0); cols * rows];
+            // SAFETY: all `[r * src_stride + c]` initialized above.
+            unsafe {
+                transpose_complex_strided_from_uninit(
+                    &src_uninit,
+                    src_stride,
+                    &mut expected,
+                    rows,
+                    rows,
+                    cols,
+                );
+            }
+
+            for offset in 0..16usize {
+                let mut storage = vec![Complex::new(-999.0_f32, -999.0); cols * rows + offset + 4];
+                let dst = &mut storage[offset..offset + cols * rows];
+                // SAFETY: all `[r * src_stride + c]` initialized above.
+                unsafe {
+                    transpose_complex_strided_from_uninit_streaming(
+                        &src_uninit,
+                        src_stride,
+                        dst,
+                        rows,
+                        rows,
+                        cols,
+                    );
+                }
+                streaming_store_fence();
+                assert_eq!(dst, expected.as_slice(), "f32 mismatch at offset {offset}");
+            }
+        }
+    }
+
+    #[test]
+    fn masked_tails_non_pow2_and_dct2_exact_roundtrip() {
+        let lens = [
+            3, 5, 6, 7, 9, 10, 11, 12, 14, 15, 18, 20, 25, 30, 45, 60, 100, 120, 127, 135, 360,
+            509, 1000, 1500, 4800, 12000,
+        ];
+        let mut ws = FftWorkspace::new();
+
+        for &n in &lens {
+            let plan64 = FftPlan::<f64>::new(n).unwrap();
+            let orig64: Vec<Complex<f64>> = (0..n)
+                .map(|i| {
+                    let x = i as f64;
+                    Complex::new((x * 0.173).sin(), (x * 0.311).cos())
+                })
+                .collect();
+            let mut buf64 = orig64.clone();
+            plan64.forward_with(&mut buf64, &mut ws).unwrap();
+            plan64.inverse_normalized_with(&mut buf64, &mut ws).unwrap();
+            let err64 = orig64
+                .iter()
+                .zip(buf64.iter())
+                .map(|(a, b)| (a.re - b.re).hypot(a.im - b.im))
+                .fold(0.0_f64, f64::max);
+            assert!(err64 < 1e-12, "f64 roundtrip failed for n={n}: err={err64}");
+
+            let plan32 = FftPlan::<f32>::new(n).unwrap();
+            let orig32: Vec<Complex<f32>> = (0..n)
+                .map(|i| {
+                    let x = i as f32;
+                    Complex::new((x * 0.173).sin(), (x * 0.311).cos())
+                })
+                .collect();
+            let mut buf32 = orig32.clone();
+            plan32.forward_with(&mut buf32, &mut ws).unwrap();
+            plan32.inverse_normalized_with(&mut buf32, &mut ws).unwrap();
+            let err32 = orig32
+                .iter()
+                .zip(buf32.iter())
+                .map(|(a, b)| (a.re - b.re).hypot(a.im - b.im))
+                .fold(0.0_f32, f32::max);
+            assert!(err32 < 2e-5, "f32 roundtrip failed for n={n}: err={err32}");
+        }
+
+        // Verify AVX-512VL masked DCT-II reorder + post across every small/odd/tail length.
+        for n in (2..=65).chain([100, 127, 255, 1500]) {
+            let d2_64 = DctPlan::<f64>::new(n, DctType::Type2, DctNorm::Ortho).unwrap();
+            let d3_64 = DctPlan::<f64>::new(n, DctType::Type3, DctNorm::Ortho).unwrap();
+            let inp64: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.271).sin()).collect();
+            let mut mid64 = vec![0.0_f64; n];
+            let mut out64 = vec![0.0_f64; n];
+            d2_64.process_with(&inp64, &mut mid64, &mut ws).unwrap();
+            d3_64.process_with(&mid64, &mut out64, &mut ws).unwrap();
+            let err64 = inp64
+                .iter()
+                .zip(out64.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                err64 < 1e-12,
+                "f64 DCT-II/III failed for n={n}: err={err64}"
+            );
+
+            let d2_32 = DctPlan::<f32>::new(n, DctType::Type2, DctNorm::Ortho).unwrap();
+            let d3_32 = DctPlan::<f32>::new(n, DctType::Type3, DctNorm::Ortho).unwrap();
+            let inp32: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.271).sin()).collect();
+            let mut mid32 = vec![0.0_f32; n];
+            let mut out32 = vec![0.0_f32; n];
+            d2_32.process_with(&inp32, &mut mid32, &mut ws).unwrap();
+            d3_32.process_with(&mid32, &mut out32, &mut ws).unwrap();
+            let err32 = inp32
+                .iter()
+                .zip(out32.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(err32 < 2e-5, "f32 DCT-II/III failed for n={n}: err={err32}");
+        }
+    }
+
+    #[test]
+    fn large_streaming_out_of_place_aligned_and_unaligned() {
+        let mut ws = FftWorkspace::new();
+
+        // 2M f64 triggers streaming stores on out-of-place execution.
+        let n64 = 2_097_152usize;
+        let plan64 = FftPlan::<f64>::new(n64).unwrap();
+        let mut input64 = vec![Complex::new(0.0_f64, 0.0); n64];
+        input64[0] = Complex::new(1.5, -0.5);
+        input64[7] = Complex::new(-2.25, 3.0);
+        input64[n64 - 11] = Complex::new(0.75, 1.25);
+
+        let mut ip64 = input64.clone();
+        plan64.forward_with(&mut ip64, &mut ws).unwrap();
+
+        let mut oop64_storage = vec![Complex::new(0.0_f64, 0.0); n64 + 3];
+        // Aligned slice (offset 0)
+        plan64
+            .forward_out_of_place(
+                &input64,
+                &mut oop64_storage[..n64],
+                ws.stack_for(plan64.scratch_req()),
+            )
+            .unwrap();
+        let err_aligned = ip64
+            .iter()
+            .zip(oop64_storage[..n64].iter())
+            .map(|(a, b)| (a.re - b.re).hypot(a.im - b.im))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            err_aligned < 1e-13,
+            "2M f64 aligned streaming OOP err={err_aligned}"
+        );
+
+        // Intentionally unaligned slice (offset 1 -> +16 bytes, not 64B aligned)
+        plan64
+            .forward_out_of_place(
+                &input64,
+                &mut oop64_storage[1..n64 + 1],
+                ws.stack_for(plan64.scratch_req()),
+            )
+            .unwrap();
+        let err_unaligned = ip64
+            .iter()
+            .zip(oop64_storage[1..n64 + 1].iter())
+            .map(|(a, b)| (a.re - b.re).hypot(a.im - b.im))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            err_unaligned < 1e-13,
+            "2M f64 unaligned streaming OOP err={err_unaligned}"
+        );
+
+        // 4M f32 triggers streaming stores on out-of-place FourStep Sweep 2.
+        let n32 = 4_194_304usize;
+        let plan32 = FftPlan::<f32>::new(n32).unwrap();
+        let mut input32 = vec![Complex::new(0.0_f32, 0.0); n32];
+        input32[0] = Complex::new(1.5, -0.5);
+        input32[13] = Complex::new(-2.25, 3.0);
+        input32[n32 - 19] = Complex::new(0.75, 1.25);
+
+        let mut ip32 = input32.clone();
+        plan32.forward_with(&mut ip32, &mut ws).unwrap();
+
+        let mut oop32_storage = vec![Complex::new(0.0_f32, 0.0); n32 + 3];
+        plan32
+            .forward_out_of_place(
+                &input32,
+                &mut oop32_storage[1..n32 + 1],
+                ws.stack_for(plan32.scratch_req()),
+            )
+            .unwrap();
+        let err32 = ip32
+            .iter()
+            .zip(oop32_storage[1..n32 + 1].iter())
+            .map(|(a, b)| (a.re - b.re).hypot(a.im - b.im))
+            .fold(0.0_f32, f32::max);
+        assert!(err32 < 1e-5, "4M f32 unaligned streaming OOP err={err32}");
+    }
 }

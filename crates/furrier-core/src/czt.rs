@@ -16,11 +16,12 @@ use alloc::vec::Vec;
 
 use broomstick_complex::Complex;
 use broomstick_core::Float;
-use dyn_stack::{MemBuffer, MemStack, StackReq};
+use dyn_stack::{MemStack, StackReq};
 
 use crate::kernels;
 use crate::plan1d::check_stack;
 use crate::planner::next_fast_len;
+use crate::workspace::alloc_scratch_buffer;
 use crate::{Direction, FftError, FftPlan, FftWorkspace};
 
 /// Precomputed Chirp-Z Transform / Zoom-FFT plan evaluating `M` z-plane points
@@ -521,7 +522,7 @@ impl<F: Float> CztPlan<F> {
     /// Returns [`FftError::LengthMismatch`] if `input.len() != self.input_len()`.
     pub fn process(&self, input: &[Complex<F>]) -> Result<Vec<Complex<F>>, FftError> {
         let mut out = vec![Complex::new(F::ZERO, F::ZERO); self.output_len];
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
 
         self.process_with_stack(input, &mut out, MemStack::new(&mut mem))?;
 
@@ -535,7 +536,7 @@ impl<F: Float> CztPlan<F> {
     /// Returns [`FftError::LengthMismatch`] if `input.len() != self.input_len()`.
     pub fn process_real(&self, input: &[F]) -> Result<Vec<Complex<F>>, FftError> {
         let mut out = vec![Complex::new(F::ZERO, F::ZERO); self.output_len];
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
 
         self.process_real_with_stack(input, &mut out, MemStack::new(&mut mem))?;
 

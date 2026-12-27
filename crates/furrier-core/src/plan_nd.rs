@@ -7,12 +7,13 @@ use alloc::vec::Vec;
 
 use broomstick_complex::Complex;
 use broomstick_core::Float;
-use dyn_stack::{MemBuffer, MemStack, StackReq};
+use dyn_stack::{MemStack, StackReq};
 
 use crate::kernels;
 use crate::plan1d::check_stack;
 use crate::plan2d::padded_trans_stride;
 use crate::plan3d::process_axis0_blocked;
+use crate::workspace::alloc_scratch_buffer;
 use crate::{Direction, FftError, FftPlan, FftWorkspace, Normalization, RfftPlan};
 
 /// Maximum adjacent fiber block size used by [`process_axis0_blocked`].
@@ -476,7 +477,7 @@ impl<F: Float> FftPlanNd<F> {
         data: &mut [Complex<F>],
         direction: Direction,
     ) -> Result<(), FftError> {
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
         self.process_with_stack(data, direction, MemStack::new(&mut mem))
     }
 
@@ -504,7 +505,7 @@ impl<F: Float> FftPlanNd<F> {
     ///
     /// Returns [`FftError::LengthMismatch`] if `data.len() != self.len()`.
     pub fn inverse_normalized_in_place(&self, data: &mut [Complex<F>]) -> Result<(), FftError> {
-        let mut mem = MemBuffer::new(self.scratch_req());
+        let mut mem = alloc_scratch_buffer(self.scratch_req());
         self.inverse_normalized_with_stack(data, MemStack::new(&mut mem))
     }
 
@@ -1005,7 +1006,7 @@ impl<F: Float> RfftPlanNd<F> {
         }
 
         let mut out = vec![Complex::new(F::ZERO, F::ZERO); self.spectrum_len];
-        let mut mem = MemBuffer::new(self.forward_scratch_req());
+        let mut mem = alloc_scratch_buffer(self.forward_scratch_req());
         self.forward_with_stack(input, &mut out, MemStack::new(&mut mem))?;
         Ok(out)
     }
@@ -1024,7 +1025,7 @@ impl<F: Float> RfftPlanNd<F> {
         }
 
         let mut out = vec![F::ZERO; self.input_len];
-        let mut mem = MemBuffer::new(self.inverse_scratch_req());
+        let mut mem = alloc_scratch_buffer(self.inverse_scratch_req());
         self.inverse_with_stack(spectrum, &mut out, MemStack::new(&mut mem))?;
         Ok(out)
     }
@@ -1043,7 +1044,7 @@ impl<F: Float> RfftPlanNd<F> {
         }
 
         let mut out = vec![F::ZERO; self.input_len];
-        let mut mem = MemBuffer::new(self.inverse_scratch_req());
+        let mut mem = alloc_scratch_buffer(self.inverse_scratch_req());
         self.inverse_normalized_with_stack(spectrum, &mut out, MemStack::new(&mut mem))?;
         Ok(out)
     }
