@@ -30,13 +30,13 @@ enum MetalRfftInner<S: MetalScalar> {
         log2_half: u32,
         radices: [u32; MAX_TG_HIGH_RADIX_STAGES],
         num_stages: usize,
-        fft_twiddles: SharedMetalBuffer,
-        half_twiddles: SharedMetalBuffer,
+        fft_twiddles: Box<SharedMetalBuffer>,
+        half_twiddles: Box<SharedMetalBuffer>,
     },
     Even {
         half: usize,
         half_plan: MetalFftPlan<S>,
-        half_twiddles: SharedMetalBuffer,
+        half_twiddles: Box<SharedMetalBuffer>,
     },
     Odd {
         full_plan: MetalFftPlan<S>,
@@ -105,14 +105,14 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                     (c, -s)
                 })
                 .collect();
-            let half_twiddles = S::alloc_complex_table(ctx, &host_tw)?;
+            let half_twiddles = Box::new(S::alloc_complex_table(ctx, &host_tw)?);
 
             if half <= S::TG_HIGH_RADIX_MAX_LEN
                 && let Some((log2_half, radices, num_stages)) = factor_high_radix_pow2(half)
             {
                 let fft_tw_host: Vec<(f64, f64)> =
                     (0..half).map(|k| twiddle_f64(k, half)).collect();
-                let fft_twiddles = S::alloc_complex_table(ctx, &fft_tw_host)?;
+                let fft_twiddles = Box::new(S::alloc_complex_table(ctx, &fft_tw_host)?);
 
                 return Ok(Self {
                     len,
@@ -302,8 +302,8 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                     &[
                         PassBufferBinding::with_offset(0, real_work_buf, real_offset),
                         PassBufferBinding::with_offset(1, spec_buf, spec_offset),
-                        PassBufferBinding::new(2, fft_twiddles),
-                        PassBufferBinding::new(3, half_twiddles),
+                        PassBufferBinding::new(2, fft_twiddles.as_ref()),
+                        PassBufferBinding::new(3, half_twiddles.as_ref()),
                     ],
                     4,
                     ParamBox::TgHighRadix(TgHighRadixParams {
@@ -348,7 +348,7 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                     &[
                         PassBufferBinding::with_offset(0, real_work_buf, real_offset),
                         PassBufferBinding::with_offset(1, spec_buf, spec_offset),
-                        PassBufferBinding::new(2, half_twiddles),
+                        PassBufferBinding::new(2, half_twiddles.as_ref()),
                     ],
                     3,
                     ParamBox::Rfft(RfftParams {
@@ -522,8 +522,8 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                     &[
                         PassBufferBinding::with_offset(0, spec_buf, spec_offset),
                         PassBufferBinding::with_offset(1, real_out_buf, real_offset),
-                        PassBufferBinding::new(2, fft_twiddles),
-                        PassBufferBinding::new(3, half_twiddles),
+                        PassBufferBinding::new(2, fft_twiddles.as_ref()),
+                        PassBufferBinding::new(3, half_twiddles.as_ref()),
                     ],
                     4,
                     ParamBox::TgHighRadix(TgHighRadixParams {
@@ -556,7 +556,7 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                     &[
                         PassBufferBinding::with_offset(0, spec_buf, spec_offset),
                         PassBufferBinding::with_offset(1, real_out_buf, real_offset),
-                        PassBufferBinding::new(2, half_twiddles),
+                        PassBufferBinding::new(2, half_twiddles.as_ref()),
                     ],
                     3,
                     ParamBox::Rfft(RfftParams {

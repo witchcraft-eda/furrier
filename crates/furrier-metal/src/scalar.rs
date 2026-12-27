@@ -91,19 +91,33 @@ mod sealed {
         }
 
         #[inline]
+        fn tg_radix2_batched_sram_bytes(n: usize, ffts_per_tg: usize) -> usize {
+            align_up_16(n * ffts_per_tg * Self::COMPLEX_BYTES)
+        }
+
+        #[inline]
         fn tg_high_radix_sram_bytes(n: usize) -> usize {
             align_up_16(n * Self::COMPLEX_BYTES)
         }
 
         #[inline]
-        fn tg_mixed_sram_bytes(n: usize) -> usize {
+        fn tg_mixed_sram_stride(n: usize) -> usize {
             let total = 2 * n;
-            let padded = if Self::IS_DS {
+            if Self::IS_DS {
                 total + (total >> 3)
             } else {
                 total + (total >> 4)
-            };
-            align_up_16(padded * Self::COMPLEX_BYTES)
+            }
+        }
+
+        #[inline]
+        fn tg_mixed_sram_bytes(n: usize) -> usize {
+            align_up_16(Self::tg_mixed_sram_stride(n) * Self::COMPLEX_BYTES)
+        }
+
+        #[inline]
+        fn tg_mixed_batched_sram_bytes(n: usize, ffts_per_tg: usize) -> usize {
+            align_up_16(Self::tg_mixed_sram_stride(n) * ffts_per_tg * Self::COMPLEX_BYTES)
         }
 
         fn alloc_complex_table(
@@ -399,6 +413,11 @@ pub(crate) trait MetalKernelsExt: MetalScalar {
     }
 
     #[inline]
+    fn pipe_tg_radix2_batched(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::core(k).fft_tg_radix2_batched
+    }
+
+    #[inline]
     fn pipe_tg_high_radix(k: &'static MetalFftKernels) -> &'static MetalPipeline {
         &Self::core(k).fft_tg_high_radix
     }
@@ -439,6 +458,11 @@ pub(crate) trait MetalKernelsExt: MetalScalar {
     #[inline]
     fn pipe_tg_mixed(k: &'static MetalFftKernels) -> &'static MetalPipeline {
         &Self::core(k).fft_tg_mixed
+    }
+
+    #[inline]
+    fn pipe_tg_mixed_batched(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::core(k).fft_tg_mixed_batched
     }
 
     #[inline]
@@ -600,13 +624,8 @@ pub(crate) trait MetalKernelsExt: MetalScalar {
     }
 
     #[inline]
-    fn pipe_zero_complex(k: &'static MetalFftKernels) -> &'static MetalPipeline {
-        &Self::extra(k).zero_complex
-    }
-
-    #[inline]
-    fn pipe_torus_scatter(k: &'static MetalFftKernels) -> &'static MetalPipeline {
-        &Self::extra(k).torus_scatter
+    fn pipe_torus_scatter_dense(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::extra(k).torus_scatter_dense
     }
 
     #[inline]

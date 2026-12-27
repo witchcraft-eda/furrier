@@ -512,10 +512,49 @@ mod neon_transpose {
     }
 
     /// Cache-blocked 8x8 NEON transpose for `Complex<f64>` using 4x4 in-register sub-tiles.
+    /// Cache-blocked 32×32 L1d-tiled NEON transpose for `Complex<f64>` using 8×8 / 4×4 in-register tiles.
     ///
     /// # Safety
     /// Same preconditions as `transpose_strided_raw`.
     pub(super) unsafe fn transpose_strided_complex_f64(
+        src: *const Complex<f64>,
+        src_stride: usize,
+        dst: *mut Complex<f64>,
+        dst_stride: usize,
+        rows: usize,
+        cols: usize,
+    ) {
+        const BLOCK: usize = 32;
+
+        let mut rb = 0usize;
+        while rb < rows {
+            let r_cnt = BLOCK.min(rows - rb);
+            let mut cb = 0usize;
+
+            while cb < cols {
+                let c_cnt = BLOCK.min(cols - cb);
+
+                // SAFETY: `[rb..rb + r_cnt, cb..cb + c_cnt]` lies strictly inside `[0..rows, 0..cols]`.
+                unsafe {
+                    transpose_strided_complex_f64_block(
+                        src.add(rb * src_stride + cb),
+                        src_stride,
+                        dst.add(cb * dst_stride + rb),
+                        dst_stride,
+                        r_cnt,
+                        c_cnt,
+                    );
+                }
+
+                cb += c_cnt;
+            }
+
+            rb += r_cnt;
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn transpose_strided_complex_f64_block(
         src: *const Complex<f64>,
         src_stride: usize,
         dst: *mut Complex<f64>,
@@ -627,11 +666,49 @@ mod neon_transpose {
         }
     }
 
-    /// Cache-blocked 8x8 NEON transpose for `Complex<f32>` using 4x4 in-register sub-tiles.
+    /// Cache-blocked 32×32 L1d-tiled NEON transpose for `Complex<f32>` using 8×8 / 4×4 in-register tiles.
     ///
     /// # Safety
     /// Same preconditions as `transpose_strided_raw`.
     pub(super) unsafe fn transpose_strided_complex_f32(
+        src: *const Complex<f32>,
+        src_stride: usize,
+        dst: *mut Complex<f32>,
+        dst_stride: usize,
+        rows: usize,
+        cols: usize,
+    ) {
+        const BLOCK: usize = 32;
+
+        let mut rb = 0usize;
+        while rb < rows {
+            let r_cnt = BLOCK.min(rows - rb);
+            let mut cb = 0usize;
+
+            while cb < cols {
+                let c_cnt = BLOCK.min(cols - cb);
+
+                // SAFETY: `[rb..rb + r_cnt, cb..cb + c_cnt]` lies strictly inside `[0..rows, 0..cols]`.
+                unsafe {
+                    transpose_strided_complex_f32_block(
+                        src.add(rb * src_stride + cb),
+                        src_stride,
+                        dst.add(cb * dst_stride + rb),
+                        dst_stride,
+                        r_cnt,
+                        c_cnt,
+                    );
+                }
+
+                cb += c_cnt;
+            }
+
+            rb += r_cnt;
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn transpose_strided_complex_f32_block(
         src: *const Complex<f32>,
         src_stride: usize,
         dst: *mut Complex<f32>,
@@ -1072,6 +1149,44 @@ mod neon_transpose {
         rows: usize,
         cols: usize,
     ) {
+        const BLOCK: usize = 32;
+
+        let mut rb = 0usize;
+        while rb < rows {
+            let r_cnt = BLOCK.min(rows - rb);
+            let mut cb = 0usize;
+
+            while cb < cols {
+                let c_cnt = BLOCK.min(cols - cb);
+
+                // SAFETY: `[rb..rb + r_cnt, cb..cb + c_cnt]` lies strictly inside `[0..rows, 0..cols]`.
+                unsafe {
+                    transpose_strided_real_f64_block(
+                        src.add(rb * src_stride + cb),
+                        src_stride,
+                        dst.add(cb * dst_stride + rb),
+                        dst_stride,
+                        r_cnt,
+                        c_cnt,
+                    );
+                }
+
+                cb += c_cnt;
+            }
+
+            rb += r_cnt;
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn transpose_strided_real_f64_block(
+        src: *const f64,
+        src_stride: usize,
+        dst: *mut f64,
+        dst_stride: usize,
+        rows: usize,
+        cols: usize,
+    ) {
         let mut r0 = 0usize;
         while r0 + 8 <= rows {
             let mut c0 = 0usize;
@@ -1176,6 +1291,44 @@ mod neon_transpose {
     }
 
     pub(super) unsafe fn transpose_strided_real_f32(
+        src: *const f32,
+        src_stride: usize,
+        dst: *mut f32,
+        dst_stride: usize,
+        rows: usize,
+        cols: usize,
+    ) {
+        const BLOCK: usize = 32;
+
+        let mut rb = 0usize;
+        while rb < rows {
+            let r_cnt = BLOCK.min(rows - rb);
+            let mut cb = 0usize;
+
+            while cb < cols {
+                let c_cnt = BLOCK.min(cols - cb);
+
+                // SAFETY: `[rb..rb + r_cnt, cb..cb + c_cnt]` lies strictly inside `[0..rows, 0..cols]`.
+                unsafe {
+                    transpose_strided_real_f32_block(
+                        src.add(rb * src_stride + cb),
+                        src_stride,
+                        dst.add(cb * dst_stride + rb),
+                        dst_stride,
+                        r_cnt,
+                        c_cnt,
+                    );
+                }
+
+                cb += c_cnt;
+            }
+
+            rb += r_cnt;
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn transpose_strided_real_f32_block(
         src: *const f32,
         src_stride: usize,
         dst: *mut f32,

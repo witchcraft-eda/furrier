@@ -4,8 +4,11 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use furrier_core::{Direction, Normalization};
-use furrier_metal::{MetalContext, MetalFftGraph, MetalFftPlan};
+use furrier_core::{Complex32, Direction, Normalization};
+use furrier_metal::{
+    MetalContext, MetalFftGraph, MetalFftPlan, MetalFftPlan2D, MetalFftPlan3D, MetalTorusPlan,
+    MetalTorusPlanNd, MetalTorusTruncation,
+};
 
 struct CountingAllocator;
 
@@ -94,6 +97,10 @@ fn metal_graph_replay_and_shared_fft_perform_zero_rust_heap_allocations() {
     }
 
     let prepared = graph.prepare().unwrap();
+    assert!(
+        prepared.uses_indirect_command_buffer(),
+        "PreparedMetalGraph must activate hardware MTLIndirectCommandBuffer on Apple Silicon"
+    );
 
     // Warm up GPU command queue & pipelines before counting allocations.
     // SAFETY: No CPU slice borrows `buf` during GPU execution.
@@ -104,14 +111,14 @@ fn metal_graph_replay_and_shared_fft_perform_zero_rust_heap_allocations() {
         let _ = graph.execute_timed().unwrap();
     }
 
-    assert_zero_allocs("PreparedMetalGraph::execute (8 passes)", || {
+    assert_zero_allocs("PreparedMetalGraph::execute (8-pass ICB)", || {
         for _ in 0..5 {
             // SAFETY: No CPU slice borrows `buf` during GPU execution.
             unsafe { prepared.execute().unwrap() };
         }
     });
 
-    assert_zero_allocs("PreparedMetalGraph::execute_timed (8 passes)", || {
+    assert_zero_allocs("PreparedMetalGraph::execute_timed (8-pass ICB)", || {
         for _ in 0..5 {
             // SAFETY: No CPU slice borrows `buf` during GPU execution.
             let _ = unsafe { prepared.execute_timed().unwrap() };
@@ -131,6 +138,265 @@ fn metal_graph_replay_and_shared_fft_perform_zero_rust_heap_allocations() {
             for _ in 0..5 {
                 // SAFETY: No CPU slice borrows `buf` during GPU execution.
                 let _ = unsafe { graph.execute_timed().unwrap() };
+            }
+        },
+    );
+
+    // Verify PlanIcbCache (host-slice owned ICB), lifetime-checked prepare_*_shared (zero-copy
+    // ICB), and inline process_shared ALL perform ZERO warm-loop heap allocations across
+    // MetalFftPlan{1D,2D,3D} and MetalTorusPlan{,Nd}.
+    let plan1d = MetalFftPlan::<f32>::new(32).unwrap();
+    let mut host1d = vec![Complex32::new(1.0, -0.5); 64 * 32];
+    plan1d
+        .process_batch(&mut host1d, Direction::Forward, Normalization::Unnormalized)
+        .unwrap();
+    assert!(plan1d.uses_indirect_command_buffer());
+
+    assert_zero_allocs(
+        "MetalFftPlan<f32>::process_batch (PlanIcbCache ICB)",
+        || {
+            for _ in 0..5 {
+                plan1d
+                    .process_batch(&mut host1d, Direction::Forward, Normalization::Unnormalized)
+                    .unwrap();
+            }
+        },
+    );
+
+    let mut buf1d = ctx.alloc_shared::<[f32; 2]>(64 * 32).unwrap();
+    let prep1d = plan1d
+        .prepare_shared(
+            &buf1d,
+            None,
+            64,
+            Direction::Forward,
+            Normalization::Unnormalized,
+        )
+        .unwrap();
+    assert!(prep1d.uses_indirect_command_buffer());
+
+    // SAFETY: No CPU slice borrows `buf1d` during GPU execution.
+    unsafe { prep1d.execute().unwrap() };
+
+    assert_zero_allocs("MetalFftPlan<f32>::prepare_shared (ICB replay)", || {
+        for _ in 0..5 {
+            // SAFETY: No CPU slice borrows `buf1d` during GPU execution.
+            unsafe { prep1d.execute().unwrap() };
+        }
+    });
+    drop(prep1d);
+
+    plan1d
+        .process_shared(
+            &mut buf1d,
+            None,
+            64,
+            Direction::Forward,
+            Normalization::Unnormalized,
+        )
+        .unwrap();
+
+    assert_zero_allocs("MetalFftPlan<f32>::process_shared (inline)", || {
+        for _ in 0..5 {
+            plan1d
+                .process_shared(
+                    &mut buf1d,
+                    None,
+                    64,
+                    Direction::Forward,
+                    Normalization::Unnormalized,
+                )
+                .unwrap();
+        }
+    });
+
+    // Move plan after populating PlanIcbCache and stress ephemeral SharedMetalBuffer drop/realloc
+    // (must never trigger ABA use-after-free or move-invalidation under MTL_DEBUG_LAYER=1).
+    let moved_plan1d = Box::new(plan1d);
+    moved_plan1d
+        .process_batch(&mut host1d, Direction::Forward, Normalization::Unnormalized)
+        .unwrap();
+    for _ in 0..8 {
+        let mut ephemeral = ctx.alloc_shared::<[f32; 2]>(64 * 32).unwrap();
+        moved_plan1d
+            .process_shared(
+                &mut ephemeral,
+                None,
+                64,
+                Direction::Forward,
+                Normalization::Unnormalized,
+            )
+            .unwrap();
+    }
+
+    let plan2d = MetalFftPlan2D::<f32>::new(64, 64).unwrap();
+    let mut host2d = vec![Complex32::new(0.25, 0.75); 4 * 64 * 64];
+    plan2d
+        .process_batch(&mut host2d, Direction::Forward, Normalization::Unnormalized)
+        .unwrap();
+    assert!(plan2d.uses_indirect_command_buffer());
+
+    assert_zero_allocs(
+        "MetalFftPlan2D<f32>::process_batch (PlanIcbCache ICB)",
+        || {
+            for _ in 0..5 {
+                plan2d
+                    .process_batch(&mut host2d, Direction::Forward, Normalization::Unnormalized)
+                    .unwrap();
+            }
+        },
+    );
+
+    let buf2d = ctx.alloc_shared::<[f32; 2]>(4 * 64 * 64).unwrap();
+    let scr2d = ctx.alloc_shared_bytes(plan2d.scratch_bytes(4)).unwrap();
+    let prep2d = plan2d
+        .prepare_shared(
+            &buf2d,
+            Some(&scr2d),
+            4,
+            Direction::Forward,
+            Normalization::Unnormalized,
+        )
+        .unwrap();
+    assert!(prep2d.uses_indirect_command_buffer());
+
+    // SAFETY: No CPU slice borrows `buf2d`/`scr2d` during GPU execution.
+    unsafe { prep2d.execute().unwrap() };
+
+    assert_zero_allocs("MetalFftPlan2D<f32>::prepare_shared (ICB replay)", || {
+        for _ in 0..5 {
+            // SAFETY: No CPU slice borrows `buf2d`/`scr2d` during GPU execution.
+            unsafe { prep2d.execute().unwrap() };
+        }
+    });
+
+    let plan3d = MetalFftPlan3D::<f32>::new(16, 16, 16).unwrap();
+    let mut host3d = vec![Complex32::new(-0.5, 0.125); 16 * 16 * 16];
+    plan3d
+        .process_batch(&mut host3d, Direction::Forward, Normalization::Unnormalized)
+        .unwrap();
+    assert!(plan3d.uses_indirect_command_buffer());
+
+    assert_zero_allocs(
+        "MetalFftPlan3D<f32>::process_batch (PlanIcbCache ICB)",
+        || {
+            for _ in 0..5 {
+                plan3d
+                    .process_batch(&mut host3d, Direction::Forward, Normalization::Unnormalized)
+                    .unwrap();
+            }
+        },
+    );
+
+    let buf3d = ctx.alloc_shared::<[f32; 2]>(16 * 16 * 16).unwrap();
+    let scr3d = ctx.alloc_shared_bytes(plan3d.scratch_bytes(1)).unwrap();
+    let prep3d = plan3d
+        .prepare_shared(
+            &buf3d,
+            Some(&scr3d),
+            1,
+            Direction::Forward,
+            Normalization::Unnormalized,
+        )
+        .unwrap();
+    assert!(prep3d.uses_indirect_command_buffer());
+
+    // SAFETY: No CPU slice borrows `buf3d`/`scr3d` during GPU execution.
+    unsafe { prep3d.execute().unwrap() };
+
+    assert_zero_allocs("MetalFftPlan3D<f32>::prepare_shared (ICB replay)", || {
+        for _ in 0..5 {
+            // SAFETY: No CPU slice borrows `buf3d`/`scr3d` during GPU execution.
+            unsafe { prep3d.execute().unwrap() };
+        }
+    });
+
+    let torus =
+        MetalTorusPlan::<f32>::two_tone(1.0e9, 4, 1.1e9, 4, MetalTorusTruncation::Diamond, 2)
+            .unwrap();
+    let host_spec_t = vec![Complex32::new(0.5, 0.0); 8 * torus.num_tones()];
+    let mut host_real_t = vec![0.0_f32; 8 * torus.num_samples()];
+    torus
+        .ifft_real_batch(&host_spec_t, &mut host_real_t)
+        .unwrap();
+    assert!(torus.uses_indirect_command_buffer());
+
+    assert_zero_allocs(
+        "MetalTorusPlan<f32>::ifft_real_batch (PlanIcbCache ICB)",
+        || {
+            for _ in 0..5 {
+                torus
+                    .ifft_real_batch(&host_spec_t, &mut host_real_t)
+                    .unwrap();
+            }
+        },
+    );
+
+    let spec_t = ctx.alloc_shared::<[f32; 2]>(8 * torus.num_tones()).unwrap();
+    let real_t = ctx.alloc_shared::<f32>(8 * torus.num_samples()).unwrap();
+    let scr_t = ctx.alloc_shared_bytes(torus.scratch_bytes(8)).unwrap();
+    let prep_t = torus
+        .prepare_ifft_real_shared(&spec_t, &real_t, &scr_t, 8)
+        .unwrap();
+    assert!(prep_t.uses_indirect_command_buffer());
+
+    // SAFETY: No CPU slice borrows torus buffers during GPU execution.
+    unsafe { prep_t.execute().unwrap() };
+
+    assert_zero_allocs(
+        "MetalTorusPlan<f32>::prepare_ifft_real_shared (ICB replay)",
+        || {
+            for _ in 0..5 {
+                // SAFETY: No CPU slice borrows torus buffers during GPU execution.
+                unsafe { prep_t.execute().unwrap() };
+            }
+        },
+    );
+
+    let torus_nd = MetalTorusPlanNd::<f32>::new(
+        &[1.0e9, 1.1e9, 1.11e9],
+        &[2, 1, 1],
+        MetalTorusTruncation::Diamond,
+        2,
+    )
+    .unwrap();
+    let host_spec_nd = vec![Complex32::new(0.25, 0.0); 4 * torus_nd.num_tones()];
+    let mut host_real_nd = vec![0.0_f32; 4 * torus_nd.num_samples()];
+    torus_nd
+        .ifft_real_batch(&host_spec_nd, &mut host_real_nd)
+        .unwrap();
+    assert!(torus_nd.uses_indirect_command_buffer());
+
+    assert_zero_allocs(
+        "MetalTorusPlanNd<f32>::ifft_real_batch (PlanIcbCache ICB)",
+        || {
+            for _ in 0..5 {
+                torus_nd
+                    .ifft_real_batch(&host_spec_nd, &mut host_real_nd)
+                    .unwrap();
+            }
+        },
+    );
+
+    let spec_nd = ctx
+        .alloc_shared::<[f32; 2]>(4 * torus_nd.num_tones())
+        .unwrap();
+    let real_nd = ctx.alloc_shared::<f32>(4 * torus_nd.num_samples()).unwrap();
+    let scr_nd = ctx.alloc_shared_bytes(torus_nd.scratch_bytes(4)).unwrap();
+    let prep_nd = torus_nd
+        .prepare_ifft_real_shared(&spec_nd, &real_nd, &scr_nd, 4)
+        .unwrap();
+    assert!(prep_nd.uses_indirect_command_buffer());
+
+    // SAFETY: No CPU slice borrows torus_nd buffers during GPU execution.
+    unsafe { prep_nd.execute().unwrap() };
+
+    assert_zero_allocs(
+        "MetalTorusPlanNd<f32>::prepare_ifft_real_shared (ICB replay)",
+        || {
+            for _ in 0..5 {
+                // SAFETY: No CPU slice borrows torus_nd buffers during GPU execution.
+                unsafe { prep_nd.execute().unwrap() };
             }
         },
     );

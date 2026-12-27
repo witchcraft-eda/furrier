@@ -137,10 +137,12 @@ fn type3_1d_centered<F: Float>(
 
     let mut out = plan2.type2(&y_targets, &g, direction)?;
     let quad = EsFourierQuad::new(beta);
+    let xi_max = half_w * span.half_s * sc.s_to_target;
+    let deconv_cheb = EsDeconvCheb::build(&quad, half_w, xi_max);
 
     for (dst, &sk) in out.iter_mut().zip(s.iter()) {
         let y_k = (sk.to_f64() - span.s0) * sc.s_to_target;
-        let deconv = 1.0 / (half_w * quad.eval(half_w * y_k));
+        let deconv = deconv_cheb.eval_deconv(half_w * y_k);
         *dst = Complex::new(
             F::from_f64(dst.re.to_f64() * deconv),
             F::from_f64(dst.im.to_f64() * deconv),
@@ -218,12 +220,15 @@ fn type3_2d_centered<F: Float>(
 
     let mut out = plan2.type2(&y0_targets, &y1_targets, &g, direction)?;
     let quad = EsFourierQuad::new(beta);
+    let xi_max0 = half_w * span0.half_s * sc0.s_to_target;
+    let xi_max1 = half_w * span1.half_s * sc1.s_to_target;
+    let deconv0 = EsDeconvCheb::build(&quad, half_w, xi_max0);
+    let deconv1 = EsDeconvCheb::build(&quad, half_w, xi_max1);
 
     for k in 0..s.len() {
         let y0_k = (s[k].to_f64() - span0.s0) * sc0.s_to_target;
         let y1_k = (t[k].to_f64() - span1.s0) * sc1.s_to_target;
-        let deconv =
-            1.0 / ((half_w * quad.eval(half_w * y0_k)) * (half_w * quad.eval(half_w * y1_k)));
+        let deconv = deconv0.eval_deconv(half_w * y0_k) * deconv1.eval_deconv(half_w * y1_k);
 
         out[k] = Complex::new(
             F::from_f64(out[k].re.to_f64() * deconv),
@@ -703,15 +708,20 @@ pub fn nufft3d3_with_options<F: Float>(
 
             let mut res = plan2.type2(&y0_targets, &y1_targets, &y2_targets, &g, direction)?;
             let quad = EsFourierQuad::new(beta);
+            let deconv0 =
+                EsDeconvCheb::build(&quad, half_w, half_w * span0.half_s * sc0.s_to_target);
+            let deconv1 =
+                EsDeconvCheb::build(&quad, half_w, half_w * span1.half_s * sc1.s_to_target);
+            let deconv2 =
+                EsDeconvCheb::build(&quad, half_w, half_w * span2.half_s * sc2.s_to_target);
 
             for k in 0..s.len() {
                 let y0_k = (s[k].to_f64() - span0.s0) * sc0.s_to_target;
                 let y1_k = (t[k].to_f64() - span1.s0) * sc1.s_to_target;
                 let y2_k = (u[k].to_f64() - span2.s0) * sc2.s_to_target;
-                let deconv = 1.0
-                    / ((half_w * quad.eval(half_w * y0_k))
-                        * (half_w * quad.eval(half_w * y1_k))
-                        * (half_w * quad.eval(half_w * y2_k)));
+                let deconv = deconv0.eval_deconv(half_w * y0_k)
+                    * deconv1.eval_deconv(half_w * y1_k)
+                    * deconv2.eval_deconv(half_w * y2_k);
 
                 res[k] = Complex::new(
                     F::from_f64(res[k].re.to_f64() * deconv),

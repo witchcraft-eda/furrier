@@ -1,18 +1,102 @@
 use broomstick_complex::Complex;
 use broomstick_core::Float;
 use cauldrun_scheduler::{DispatchOptions, WorkScheduler};
-use furrier_core::__internal::scale_slice;
+use furrier_core::__internal::{padded_trans_stride, scale_slice, transpose_strided_raw_dispatch};
 use furrier_core::{
-    Direction, FftError, FftPlan3D, FftWorkspace, MemBuffer, MemStack, Normalization, RfftPlan3D,
-    StackReq,
+    Direction, FftError, FftPlan, FftPlan3D, FftWorkspace, MemBuffer, MemStack, Normalization,
+    RfftPlan3D, StackReq,
 };
 
-use crate::disjoint::DisjointFibersMut;
+use crate::disjoint::SendMutPtr;
 use crate::grid2d::{
     par_fft_2d_scaled_with_stack, par_fft_2d_scratch_req, par_irfft_2d_scratch_req,
     par_irfft_2d_with_stack, par_rfft_2d_scratch_req, par_rfft_2d_with_stack,
 };
 use crate::{PAR_2D_SERIAL_THRESHOLD, ParallelFftError, check_cancelled, check_stack};
+
+/// Number of adjacent axis-0 fibers gathered/scattered together per plane slice for full
+/// cache-line utilization and SIMD strided transpose dispatch.
+const AXIS0_FIBER_TILE: usize = 16;
+
+/// Execute 1D FFTs along axis 0 (`d0` planes, `plane_size` fibers per plane) in parallel tiles
+/// of up to 16 adjacent fibers using SIMD strided gather/scatter transposes into L1d-hot padded
+/// worker-local scratch.
+#[allow(clippy::too_many_arguments)]
+fn par_axis0_tiled_fft<F: Float>(
+    scheduler: &WorkScheduler,
+    axis0: &FftPlan<F>,
+    data: &mut [Complex<F>],
+    d0: usize,
+    plane_size: usize,
+    direction: Direction,
+    scale: Option<F>,
+    opts: DispatchOptions,
+) -> Result<(), ParallelFftError> {
+    if d0 <= 1 || plane_size == 0 {
+        if let Some(s) = scale {
+            scale_slice(data, s);
+        }
+
+        return Ok(());
+    }
+
+    let tile_w = AXIS0_FIBER_TILE.min(plane_size);
+    let stride = padded_trans_stride(d0);
+    let num_tiles = plane_size.div_ceil(tile_w);
+    let tile_req = StackReq::new::<Complex<F>>(tile_w * stride).and(axis0.scratch_req());
+    let data_p = SendMutPtr::new(data.as_mut_ptr());
+
+    scheduler.par_for_each_with_options(
+        num_tiles,
+        opts.with_scratch(tile_req),
+        |tile_idx, ctx| {
+            let k_start = tile_idx * tile_w;
+            let cnt = tile_w.min(plane_size - k_start);
+            let (tile_uninit, rest) = ctx.stack.make_uninit::<Complex<F>>(cnt * stride);
+            let tile_ptr = tile_uninit.as_mut_ptr().cast::<Complex<F>>();
+
+            // SAFETY: each `tile_idx` owns strictly disjoint column strip `k_start..k_start + cnt`
+            // across all `d0` planes; `tile_ptr` is worker-private with capacity `cnt * stride`.
+            unsafe {
+                transpose_strided_raw_dispatch(
+                    data_p.ptr().add(k_start).cast_const(),
+                    plane_size,
+                    tile_ptr,
+                    stride,
+                    d0,
+                    cnt,
+                );
+            }
+
+            for b in 0..cnt {
+                // SAFETY: gather transpose above initialized `tile_ptr[b * stride .. b * stride + d0]`.
+                let fiber = unsafe { std::slice::from_raw_parts_mut(tile_ptr.add(b * stride), d0) };
+
+                axis0
+                    .process_with_stack(fiber, direction, rest)
+                    .expect("scheduler guaranteed scratch and valid length");
+
+                if let Some(s) = scale {
+                    scale_slice(fiber, s);
+                }
+            }
+
+            // SAFETY: exclusive ownership of column strip `k_start..k_start + cnt` across all `d0` planes.
+            unsafe {
+                transpose_strided_raw_dispatch(
+                    tile_ptr.cast_const(),
+                    stride,
+                    data_p.ptr().add(k_start),
+                    plane_size,
+                    cnt,
+                    d0,
+                );
+            }
+        },
+    )?;
+
+    Ok(())
+}
 
 /// Scratch requirement for [`par_fft_3d_with_stack`] and [`par_ifft_3d_normalized_with_stack`].
 #[must_use]
@@ -40,8 +124,6 @@ fn par_fft_3d_scaled_with_stack<F: Float>(
     stack: &mut MemStack,
     opts: DispatchOptions,
 ) -> Result<(), ParallelFftError> {
-    const FIBER_TILE: usize = 16;
-
     let (d0, d1, d2) = plan.shape();
     let plane_size = d1 * d2;
     let total = d0 * plane_size;
@@ -103,39 +185,17 @@ fn par_fft_3d_scaled_with_stack<F: Float>(
         return Ok(());
     }
 
-    // 2. Parallel 1D transforms along axis 0 (all `plane_size` fibers), tiled in strips of 16
-    let axis0 = plan.axis0_plan();
-    let fibers = DisjointFibersMut::new(data, d0, plane_size);
-    let num_tiles = plane_size.div_ceil(FIBER_TILE);
-    let tile_req = StackReq::new::<Complex<F>>(d0).and(axis0.scratch_req());
-
-    scheduler.par_for_each_with_options(
-        num_tiles,
-        opts.with_scratch(tile_req),
-        |tile_idx, ctx| {
-            let k_start = tile_idx * FIBER_TILE;
-            let k_end = (k_start + FIBER_TILE).min(plane_size);
-            let (mut fiber_buf, rest) = ctx.stack.make_with(d0, |_| Complex::new(F::ZERO, F::ZERO));
-
-            for k in k_start..k_end {
-                // SAFETY: each `tile_idx` owns disjoint fiber indices `k_start..k_end`.
-                unsafe { fibers.gather(k, &mut fiber_buf) };
-
-                axis0
-                    .process_with_stack(&mut fiber_buf, direction, rest)
-                    .expect("scheduler guaranteed scratch and valid length");
-
-                if let Some(s) = scale {
-                    scale_slice(&mut fiber_buf, s);
-                }
-
-                // SAFETY: exclusive ownership of fiber `k`.
-                unsafe { fibers.scatter(k, &fiber_buf) };
-            }
-        },
-    )?;
-
-    Ok(())
+    // 2. Parallel 1D transforms along axis 0 gathering 16 adjacent fibers per SIMD tile
+    par_axis0_tiled_fft(
+        scheduler,
+        plan.axis0_plan(),
+        data,
+        d0,
+        plane_size,
+        direction,
+        scale,
+        opts,
+    )
 }
 
 /// Execute a 3D complex FFT in parallel using caller-owned scratch.
@@ -302,8 +362,6 @@ pub fn par_rfft_3d_with_stack<F: Float>(
     stack: &mut MemStack,
     opts: DispatchOptions,
 ) -> Result<(), ParallelFftError> {
-    const FIBER_TILE: usize = 16;
-
     let (d0, d1, d2) = plan.shape();
     let (_, _, spec_d2) = plan.spectrum_shape();
     let real_plane = d1 * d2;
@@ -360,35 +418,17 @@ pub fn par_rfft_3d_with_stack<F: Float>(
         return Ok(());
     }
 
-    // 2. Parallel 1D complex FFTs along axis 0 over `spec_plane` fibers
-    let axis0 = plan.axis0_plan();
-    let fibers = DisjointFibersMut::new(output, d0, spec_plane);
-    let num_tiles = spec_plane.div_ceil(FIBER_TILE);
-    let tile_req = StackReq::new::<Complex<F>>(d0).and(axis0.scratch_req());
-
-    scheduler.par_for_each_with_options(
-        num_tiles,
-        opts.with_scratch(tile_req),
-        |tile_idx, ctx| {
-            let k_start = tile_idx * FIBER_TILE;
-            let k_end = (k_start + FIBER_TILE).min(spec_plane);
-            let (mut fiber_buf, rest) = ctx.stack.make_with(d0, |_| Complex::new(F::ZERO, F::ZERO));
-
-            for k in k_start..k_end {
-                // SAFETY: exclusive ownership of fiber `k`.
-                unsafe { fibers.gather(k, &mut fiber_buf) };
-
-                axis0
-                    .process_with_stack(&mut fiber_buf, Direction::Forward, rest)
-                    .expect("scheduler guaranteed scratch and valid length");
-
-                // SAFETY: exclusive ownership of fiber `k`.
-                unsafe { fibers.scatter(k, &fiber_buf) };
-            }
-        },
-    )?;
-
-    Ok(())
+    // 2. Parallel 1D complex FFTs along axis 0 gathering 16 adjacent fibers per SIMD tile
+    par_axis0_tiled_fft(
+        scheduler,
+        plan.axis0_plan(),
+        output,
+        d0,
+        spec_plane,
+        Direction::Forward,
+        None,
+        opts,
+    )
 }
 
 /// Execute a forward 3D real-to-complex FFT in parallel using a reusable [`FftWorkspace`].
@@ -542,34 +582,15 @@ pub fn par_irfft_3d_with_stack<F: Float>(
     };
 
     if d0 > 1 {
-        const FIBER_TILE: usize = 16;
-
-        let axis0 = plan.axis0_plan();
-        let fibers = DisjointFibersMut::new(work_spec, d0, spec_plane);
-        let num_tiles = spec_plane.div_ceil(FIBER_TILE);
-        let tile_req = StackReq::new::<Complex<F>>(d0).and(axis0.scratch_req());
-
-        scheduler.par_for_each_with_options(
-            num_tiles,
-            opts.clone().with_scratch(tile_req),
-            |tile_idx, ctx| {
-                let k_start = tile_idx * FIBER_TILE;
-                let k_end = (k_start + FIBER_TILE).min(spec_plane);
-                let (mut fiber_buf, rest) =
-                    ctx.stack.make_with(d0, |_| Complex::new(F::ZERO, F::ZERO));
-
-                for k in k_start..k_end {
-                    // SAFETY: exclusive ownership of fiber `k`.
-                    unsafe { fibers.gather(k, &mut fiber_buf) };
-
-                    axis0
-                        .process_with_stack(&mut fiber_buf, Direction::Inverse, rest)
-                        .expect("scheduler guaranteed scratch and valid length");
-
-                    // SAFETY: exclusive ownership of fiber `k`.
-                    unsafe { fibers.scatter(k, &fiber_buf) };
-                }
-            },
+        par_axis0_tiled_fft(
+            scheduler,
+            plan.axis0_plan(),
+            work_spec,
+            d0,
+            spec_plane,
+            Direction::Inverse,
+            None,
+            opts.clone(),
         )?;
     }
 

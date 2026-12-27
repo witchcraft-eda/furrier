@@ -245,6 +245,13 @@ pub(crate) struct TorusToneMapEntry {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
+pub(crate) struct TorusDenseScatterEntry {
+    pub mode: u32,
+    pub tone_idx: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct TorusMapParams {
     pub num_tones: u32,
     pub spec_buf_len: u32,
@@ -403,6 +410,7 @@ unsafe impl HipPod for IstftOverlapParams {}
 unsafe impl HipPod for PsdAccumParams {}
 unsafe impl HipPod for WindowFrameParams {}
 unsafe impl HipPod for TorusToneMapEntry {}
+unsafe impl HipPod for TorusDenseScatterEntry {}
 unsafe impl HipPod for TorusMapParams {}
 unsafe impl HipPod for NufftDeconvParams {}
 unsafe impl HipPod for NufftDeconv2dParams {}
@@ -487,7 +495,7 @@ pub(crate) struct PrecisionKernels {
     pub stft_istft_overlap_add: Arc<HipPipeline>,
     pub psd_accum_real: Arc<HipPipeline>,
     pub window_frame_real: Arc<HipPipeline>,
-    pub torus_scatter_tones: Arc<HipPipeline>,
+    pub torus_scatter_dense: Arc<HipPipeline>,
     pub torus_gather_tones: Arc<HipPipeline>,
     pub nufft_double2_to_ds: Arc<HipPipeline>,
     pub nufft_spread_1d: Arc<HipPipeline>,
@@ -555,19 +563,19 @@ impl PrecisionKernels {
         let is_rdna4 = ctx.info().is_rdna4();
         let (label, src, base_opts, has_f32_extra) = match prec {
             GpuPrecision::Fp32 => (
-                "furrier_hip_f32_v8",
+                "furrier_hip_f32_v9",
                 source_f32(),
                 HipCompileOptions::fast_math(),
                 true,
             ),
             GpuPrecision::DoubleSingle => (
-                "furrier_hip_ds_v5",
+                "furrier_hip_ds_v6",
                 source_ds(),
                 HipCompileOptions::strict_ieee(),
                 false,
             ),
             GpuPrecision::Fp64 => (
-                "furrier_hip_f64_v5",
+                "furrier_hip_f64_v6",
                 source_f64(),
                 HipCompileOptions::fast_math(),
                 false,
@@ -646,7 +654,7 @@ impl PrecisionKernels {
             "stft_istft_overlap_add",
             "psd_accum_real",
             "window_frame_real",
-            "torus_scatter_tones",
+            "torus_scatter_dense",
             "torus_gather_tones",
             "nufft_double2_to_ds",
             "nufft_spread_1d",
@@ -751,7 +759,7 @@ impl PrecisionKernels {
         let stft_istft_overlap_add = iter.next().expect("stft_istft_overlap_add");
         let psd_accum_real = iter.next().expect("psd_accum_real");
         let window_frame_real = iter.next().expect("window_frame_real");
-        let torus_scatter_tones = iter.next().expect("torus_scatter_tones");
+        let torus_scatter_dense = iter.next().expect("torus_scatter_dense");
         let torus_gather_tones = iter.next().expect("torus_gather_tones");
         let nufft_double2_to_ds = iter.next().expect("nufft_double2_to_ds");
         let nufft_spread_1d = iter.next().expect("nufft_spread_1d");
@@ -861,7 +869,7 @@ impl PrecisionKernels {
             stft_istft_overlap_add,
             psd_accum_real,
             window_frame_real,
-            torus_scatter_tones,
+            torus_scatter_dense,
             torus_gather_tones,
             nufft_double2_to_ds,
             nufft_spread_1d,

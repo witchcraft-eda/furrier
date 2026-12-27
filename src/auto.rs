@@ -1741,6 +1741,7 @@ impl<F: AutoScalar> AutoFftPlan<F> {
                 p.process_device(hbuf, scratch, batch, direction, normalization, flight)?;
                 Ok(())
             }
+            #[cfg(any(feature = "metal", feature = "hip"))]
             _ => Err(AutoError::UnsupportedBackend {
                 message: std::format!(
                     "AutoFftPlan::process_device requires matching plan ({:?}) and buffer backend",
@@ -2113,6 +2114,7 @@ impl<F: AutoScalar> AutoRfftPlan<F> {
                 p.forward_device(rbuf, sbuf, scratch, batch, flight)?;
                 Ok(())
             }
+            #[cfg(any(feature = "metal", feature = "hip"))]
             _ => Err(AutoError::UnsupportedBackend {
                 message: std::format!(
                     "AutoRfftPlan::forward_device requires matching plan ({:?}) and buffer backend",
@@ -2219,6 +2221,7 @@ impl<F: AutoScalar> AutoRfftPlan<F> {
                 )?;
                 Ok(())
             }
+            #[cfg(any(feature = "metal", feature = "hip"))]
             _ => Err(AutoError::UnsupportedBackend {
                 message: std::format!(
                     "AutoRfftPlan::inverse_normalized_device requires matching plan ({:?}) and buffer backend",
@@ -2559,6 +2562,7 @@ impl<F: AutoScalar> AutoNufftPlan1D<F> {
                 plan.type1_device(dev_x, sbuf, x.len(), mbuf, scratch, flight)?;
                 Ok(())
             }
+            #[cfg(any(feature = "metal", feature = "hip"))]
             _ => Err(AutoError::UnsupportedBackend {
                 message: std::format!(
                     "AutoNufftPlan1D::type1_device requires matching plan ({:?}) and buffer backend",
@@ -2657,6 +2661,7 @@ impl<F: AutoScalar> AutoNufftPlan1D<F> {
                 plan.type2_device(mbuf, dev_x, x.len(), obuf, scratch, flight)?;
                 Ok(())
             }
+            #[cfg(any(feature = "metal", feature = "hip"))]
             _ => Err(AutoError::UnsupportedBackend {
                 message: std::format!(
                     "AutoNufftPlan1D::type2_device requires matching plan ({:?}) and buffer backend",
@@ -3123,6 +3128,7 @@ impl<F: AutoScalar> AutoTorusPlan<F> {
                 p.ifft_real_batch_device(sbuf, rbuf, scratch, batch, flight)?;
                 Ok(())
             }
+            #[cfg(any(feature = "metal", feature = "hip"))]
             _ => Err(AutoError::UnsupportedBackend {
                 message: std::format!(
                     "AutoTorusPlan::ifft_real_device requires matching plan ({:?}) and buffer backend",
@@ -3225,6 +3231,7 @@ impl<F: AutoScalar> AutoTorusPlan<F> {
                 p.fft_real_batch_device(rbuf, sbuf, scratch, batch, flight)?;
                 Ok(())
             }
+            #[cfg(any(feature = "metal", feature = "hip"))]
             _ => Err(AutoError::UnsupportedBackend {
                 message: std::format!(
                     "AutoTorusPlan::fft_real_device requires matching plan ({:?}) and buffer backend",
@@ -3583,6 +3590,7 @@ impl AutoApftPlan {
                 p.inverse_real_batch_device(sbuf, xbuf, batch, hws.flight())?;
                 Ok(())
             }
+            #[cfg(any(feature = "metal", feature = "hip"))]
             _ => Err(AutoError::UnsupportedBackend {
                 message: std::format!(
                     "AutoApftPlan::freq_to_time_device requires matching plan ({:?}) and buffer backend",
@@ -3661,6 +3669,7 @@ impl AutoApftPlan {
                 p.forward_real_batch_device(xbuf, sbuf, batch, hws.flight())?;
                 Ok(())
             }
+            #[cfg(any(feature = "metal", feature = "hip"))]
             _ => Err(AutoError::UnsupportedBackend {
                 message: std::format!(
                     "AutoApftPlan::time_to_freq_device requires matching plan ({:?}) and buffer backend",
@@ -3900,6 +3909,7 @@ impl<F: AutoScalar> AutoWelchPlan<F> {
                 )?;
                 Ok(mplan.segment_count(signal_len))
             }
+            #[cfg(any(feature = "metal", feature = "hip"))]
             _ => Err(AutoError::UnsupportedBackend {
                 message: std::format!(
                     "AutoWelchPlan::psd_device requires matching plan ({:?}) and buffer backend",
@@ -4320,6 +4330,7 @@ impl<F: AutoScalar> AutoFftPlan2D<F> {
                 p.process_device(hbuf, scratch, batch, direction, normalization, flight)?;
                 Ok(())
             }
+            #[cfg(any(feature = "metal", feature = "hip"))]
             _ => Err(AutoError::UnsupportedBackend {
                 message: std::format!(
                     "AutoFftPlan2D::process_device requires matching plan ({:?}) and buffer backend",
@@ -4657,6 +4668,7 @@ impl<F: AutoScalar> AutoFftPlan3D<F> {
                 p.process_device(hbuf, scratch, batch, direction, normalization, flight)?;
                 Ok(())
             }
+            #[cfg(any(feature = "metal", feature = "hip"))]
             _ => Err(AutoError::UnsupportedBackend {
                 message: std::format!(
                     "AutoFftPlan3D::process_device requires matching plan ({:?}) and buffer backend",
@@ -4977,6 +4989,7 @@ impl<F: AutoScalar> AutoRfftPlan2D<F> {
                 p.forward_device(rbuf, sbuf, scratch, batch, flight)?;
                 Ok(())
             }
+            #[cfg(any(feature = "metal", feature = "hip"))]
             _ => Err(AutoError::UnsupportedBackend {
                 message: std::format!(
                     "AutoRfftPlan2D::forward_device requires matching plan ({:?}) and buffer backend",
@@ -5095,6 +5108,7 @@ impl<F: AutoScalar> AutoRfftPlan2D<F> {
                 )?;
                 Ok(())
             }
+            #[cfg(any(feature = "metal", feature = "hip"))]
             _ => Err(AutoError::UnsupportedBackend {
                 message: std::format!(
                     "AutoRfftPlan2D::inverse_normalized_device requires matching plan ({:?}) and buffer backend",
@@ -5351,6 +5365,7 @@ impl<F: AutoScalar> AutoConvolver<F> {
                 p.convolve_shared(buf, scratch, batch)?;
                 Ok(())
             }
+            #[cfg(any(feature = "metal", feature = "hip"))]
             _ => Err(AutoError::UnsupportedBackend {
                 message: std::format!(
                     "AutoConvolver::convolve_device requires matching plan ({:?}) and buffer backend",

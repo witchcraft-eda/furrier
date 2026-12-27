@@ -14,7 +14,7 @@ use furrier_spectral::{SpectralError, TorusConfig, TorusConfigNd, TorusTruncatio
 use crate::HipFftError;
 use crate::graph::{DispatchTarget, GraphCacheKey, HipCapturedPlan, PlanGraphCache};
 use crate::kernels::{
-    GpuPrecision, PrecisionKernels, TorusMapParams, TorusToneMapEntry, encode_zero_bytes,
+    GpuPrecision, PrecisionKernels, TorusDenseScatterEntry, TorusMapParams, TorusToneMapEntry,
 };
 use crate::plan1d::{
     HipFftPlan, SUB_BUFFER_ALIGN, checked_align_up, encode_transpose_target, to_u32,
@@ -69,6 +69,43 @@ fn upload_tone_map(ctx: &HipContext, mappings: &[ToneMapping]) -> Result<HipBuff
     Ok(ctx.upload_device(&entries)?)
 }
 
+fn upload_dense_scatter_map(
+    ctx: &HipContext,
+    spec_buf_len: usize,
+    mappings: &[ToneMapping],
+) -> Result<HipBuffer, HipFftError> {
+    let mut dense = vec![
+        TorusDenseScatterEntry {
+            mode: 0,
+            tone_idx: 0,
+        };
+        spec_buf_len.max(1)
+    ];
+
+    for (idx, &m) in mappings.iter().enumerate() {
+        let tone_idx = to_u32(idx)?;
+
+        if idx == 0 {
+            dense[0] = TorusDenseScatterEntry { mode: 3, tone_idx };
+        } else {
+            match m {
+                ToneMapping::Direct(pos_idx) => {
+                    dense[pos_idx] = TorusDenseScatterEntry { mode: 1, tone_idx };
+                }
+                ToneMapping::Conjugated(conj_idx) => {
+                    dense[conj_idx] = TorusDenseScatterEntry { mode: 2, tone_idx };
+                }
+                ToneMapping::DcCol { pos_idx, conj_idx } => {
+                    dense[pos_idx] = TorusDenseScatterEntry { mode: 1, tone_idx };
+                    dense[conj_idx] = TorusDenseScatterEntry { mode: 2, tone_idx };
+                }
+            }
+        }
+    }
+
+    Ok(ctx.upload_device(&dense)?)
+}
+
 enum TorusBackend<S: HipScalar> {
     OneTone(HipRfftPlan<S>),
     TwoTone(HipRfftPlan2D<S>),
@@ -86,6 +123,7 @@ pub struct HipTorusPlan<S: HipScalar> {
     freqs_hz: Vec<f64>,
     omegas: Vec<f64>,
     dev_tone_map: HipBuffer,
+    dev_dense_scatter_map: HipBuffer,
     s1: usize,
     s2: usize,
     s_total: usize,
@@ -257,16 +295,19 @@ impl<S: HipScalar> HipTorusPlan<S> {
                     mappings.push(ToneMapping::Conjugated(c1 * sc + ((-k2) as usize)));
                 }
             }
+            let spec_buf_len = sr * sc;
             let dev_tone_map = upload_tone_map(ctx, &mappings)?;
+            let dev_dense_scatter_map = upload_dense_scatter_map(ctx, spec_buf_len, &mappings)?;
             Ok(Self {
                 tones,
                 freqs_hz,
                 omegas,
                 dev_tone_map,
+                dev_dense_scatter_map,
                 s1,
                 s2,
                 s_total,
-                spec_buf_len: sr * sc,
+                spec_buf_len,
                 backend: TorusBackend::TwoTone(rfft2d),
                 graph_cache: PlanGraphCache::new(),
             })
@@ -277,13 +318,15 @@ impl<S: HipScalar> HipTorusPlan<S> {
             for &(k1, _) in &tones[1..] {
                 mappings.push(ToneMapping::Direct(k1 as usize));
             }
-            let dev_tone_map = upload_tone_map(ctx, &mappings)?;
             let spec_buf_len = rfft1d.spectrum_len();
+            let dev_tone_map = upload_tone_map(ctx, &mappings)?;
+            let dev_dense_scatter_map = upload_dense_scatter_map(ctx, spec_buf_len, &mappings)?;
             Ok(Self {
                 tones,
                 freqs_hz,
                 omegas,
                 dev_tone_map,
+                dev_dense_scatter_map,
                 s1,
                 s2: 1,
                 s_total: s1,
@@ -409,13 +452,8 @@ impl<S: HipScalar> HipTorusPlan<S> {
             .checked_add(half_span)
             .ok_or(FftError::SizeOverflow)?;
         let kernels = self.kernels();
-        let prec = self.gpu_precision();
-        let half_bytes = batch
+        let total_spec = batch
             .checked_mul(self.spec_buf_len)
-            .and_then(|v| v.checked_mul(prec.complex_bytes()))
-            .ok_or(FftError::SizeOverflow)?;
-        let total_tones = batch
-            .checked_mul(self.tones.len())
             .ok_or(FftError::SizeOverflow)?;
 
         let map_params = TorusMapParams {
@@ -429,18 +467,18 @@ impl<S: HipScalar> HipTorusPlan<S> {
         };
 
         // SAFETY: `scratch[scratch_offset..inner_off]` holds the half-spectrum; `scratch[inner_off..]`
-        // holds the RFFT inner scratch.
+        // holds the RFFT inner scratch. Fused dense scatter zeros unused bins and writes all tones
+        // in one coalesced pass.
         unsafe {
-            encode_zero_bytes(target, kernels, scratch, scratch_offset, half_bytes)?;
             target.launch_1d(
-                &kernels.torus_scatter_tones,
+                &kernels.torus_scatter_dense,
                 &[
                     (dev_spec, spec_offset),
-                    (&self.dev_tone_map, 0),
+                    (&self.dev_dense_scatter_map, 0),
                     (scratch, scratch_offset),
                 ],
                 &map_params,
-                total_tones,
+                total_spec,
             )?;
             match &self.backend {
                 TorusBackend::OneTone(p) => {
@@ -995,6 +1033,7 @@ pub struct HipTorusPlanNd<S: HipScalar> {
     freqs_hz: Vec<f64>,
     omegas: Vec<f64>,
     dev_tone_map: HipBuffer,
+    dev_dense_scatter_map: HipBuffer,
     grid_shape: Vec<usize>,
     s_total: usize,
     spec_buf_len: usize,
@@ -1216,6 +1255,7 @@ impl<S: HipScalar> HipTorusPlanNd<S> {
             }
         }
         let dev_tone_map = upload_tone_map(ctx, &mappings)?;
+        let dev_dense_scatter_map = upload_dense_scatter_map(ctx, spec_buf_len, &mappings)?;
 
         let backend = match num_dims {
             1 => TorusNdBackend::D1(HipRfftPlan::<S>::with_context_and_precision(
@@ -1261,6 +1301,7 @@ impl<S: HipScalar> HipTorusPlanNd<S> {
             freqs_hz,
             omegas,
             dev_tone_map,
+            dev_dense_scatter_map,
             grid_shape,
             s_total,
             spec_buf_len,
@@ -1414,13 +1455,8 @@ impl<S: HipScalar> HipTorusPlanNd<S> {
             .checked_add(half_span)
             .ok_or(FftError::SizeOverflow)?;
         let kernels = self.kernels();
-        let prec = self.gpu_precision();
-        let half_bytes = batch
+        let total_spec = batch
             .checked_mul(self.spec_buf_len)
-            .and_then(|v| v.checked_mul(prec.complex_bytes()))
-            .ok_or(FftError::SizeOverflow)?;
-        let total_tones = batch
-            .checked_mul(self.num_tones())
             .ok_or(FftError::SizeOverflow)?;
         let map_params = TorusMapParams {
             num_tones: to_u32(self.num_tones())?,
@@ -1434,16 +1470,15 @@ impl<S: HipScalar> HipTorusPlanNd<S> {
 
         // SAFETY: `scratch[scratch_offset..inner_off]` holds the half-spectrum; `inner_off..` holds inner scratch.
         unsafe {
-            encode_zero_bytes(target, kernels, scratch, scratch_offset, half_bytes)?;
             target.launch_1d(
-                &kernels.torus_scatter_tones,
+                &kernels.torus_scatter_dense,
                 &[
                     (dev_spec, spec_offset),
-                    (&self.dev_tone_map, 0),
+                    (&self.dev_dense_scatter_map, 0),
                     (scratch, scratch_offset),
                 ],
                 &map_params,
-                total_tones,
+                total_spec,
             )?;
             match &self.backend {
                 TorusNdBackend::D1(p) => {

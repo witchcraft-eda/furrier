@@ -1566,3 +1566,142 @@ fn graph_transient_aliasing_chains_3d_conv_and_torus_with_reduced_peak_memory() 
         MetalFftError::Metal(MetalError::InvalidArgument { .. })
     ));
 }
+
+#[test]
+fn small_n_batched_kernels_and_fused_torus_scatter_icb_parity() {
+    let Some(ctx) = require_or_skip_metal() else {
+        return;
+    };
+
+    // Exercise power-of-two (`<= 64`) and non-power-of-two 7-smooth (`<= 64`) multi-FFT-per-TG
+    // kernels across both partial-tail and multi-threadgroup batch counts in f32 and f64 (DS).
+    let small_lengths = [
+        2usize, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 24, 30, 32, 48, 60, 63, 64,
+    ];
+    let batches = [1usize, 3, 7, 17, 129, 257];
+
+    for &n in &small_lengths {
+        let cpu32 = furrier_core::FftPlan::<f32>::new(n).unwrap();
+        let gpu32 = MetalFftPlan::<f32>::new(n).unwrap();
+        assert!(gpu32.uses_indirect_command_buffer());
+
+        let cpu64 = furrier_core::FftPlan::<f64>::new(n).unwrap();
+        let gpu64 = MetalFftPlan::<f64>::new(n).unwrap();
+        assert!(gpu64.uses_indirect_command_buffer());
+
+        let mut ws = MetalWorkspace::with_context(ctx);
+
+        for &batch in &batches {
+            let total = batch * n;
+            let input32: Vec<Complex32> = (0..total)
+                .map(|i| {
+                    let x = (i as f64) * 0.17 - 0.3;
+                    Complex32::new(x.sin() as f32, (x * 1.3).cos() as f32)
+                })
+                .collect();
+
+            let mut expected32 = input32.clone();
+            for chunk in expected32.chunks_exact_mut(n) {
+                cpu32.forward_in_place(chunk).unwrap();
+            }
+
+            let mut got32 = input32.clone();
+            gpu32
+                .process_batch_with(
+                    &mut got32,
+                    Direction::Forward,
+                    Normalization::Unnormalized,
+                    &mut ws,
+                )
+                .unwrap();
+
+            assert!(
+                rel_err_c32(&got32, &expected32) < 5e-5,
+                "f32 small-N batched forward mismatch for N={n}, batch={batch}"
+            );
+
+            gpu32
+                .process_batch_with(
+                    &mut got32,
+                    Direction::Inverse,
+                    Normalization::Normalized,
+                    &mut ws,
+                )
+                .unwrap();
+
+            assert!(
+                rel_err_c32(&got32, &input32) < 5e-5,
+                "f32 small-N batched inverse roundtrip mismatch for N={n}, batch={batch}"
+            );
+
+            // Also verify f64 double-single parity for representative batch counts.
+            if batch == 1 || batch == 17 || batch == 129 {
+                let input64: Vec<Complex64> = (0..total)
+                    .map(|i| {
+                        let x = (i as f64) * 0.23 + 0.11;
+                        Complex64::new(x.sin(), (x * 0.9).cos())
+                    })
+                    .collect();
+
+                let mut expected64 = input64.clone();
+                for chunk in expected64.chunks_exact_mut(n) {
+                    cpu64.forward_in_place(chunk).unwrap();
+                }
+
+                let mut got64 = input64.clone();
+                gpu64
+                    .process_batch_with(
+                        &mut got64,
+                        Direction::Forward,
+                        Normalization::Unnormalized,
+                        &mut ws,
+                    )
+                    .unwrap();
+
+                assert!(
+                    rel_err_c64(&got64, &expected64) < 1e-11,
+                    "ds small-N batched forward mismatch for N={n}, batch={batch}"
+                );
+
+                gpu64
+                    .process_batch_with(
+                        &mut got64,
+                        Direction::Inverse,
+                        Normalization::Normalized,
+                        &mut ws,
+                    )
+                    .unwrap();
+
+                assert!(
+                    rel_err_c64(&got64, &input64) < 1e-11,
+                    "ds small-N batched inverse mismatch for N={n}, batch={batch}"
+                );
+            }
+        }
+    }
+
+    // Verify fused `torus_scatter_dense` uses 1 pass before RFFT (total 2 passes for 1-tone pow2
+    // fused-SRAM RFFT!) and activates hardware ICB on both MetalTorusPlan and PreparedMetalGraph.
+    let torus1 = MetalTorusPlan::<f32>::one_tone(1.0e9, 15, 1).unwrap();
+    assert_eq!(torus1.num_samples(), 32);
+    assert!(torus1.uses_indirect_command_buffer());
+
+    let mut g = MetalFftGraph::with_context(ctx);
+    let b_spec = ctx.alloc_shared::<[f32; 2]>(torus1.num_tones()).unwrap();
+    let b_real = ctx.alloc_shared::<f32>(torus1.num_samples()).unwrap();
+    let b_scr = ctx.alloc_shared_bytes(torus1.scratch_bytes(1)).unwrap();
+
+    torus1
+        .encode_ifft_shared(&b_spec, &b_real, &b_scr, 1, &mut g)
+        .unwrap();
+
+    // 1-tone s1 = 32 -> fused TgEven IRFFT (1 pass) + fused torus_scatter_dense (1 pass) = 2 passes!
+    assert_eq!(
+        g.pass_count(),
+        2,
+        "1-tone pow2 torus IFFT must fuse zero+scatter into 1 pass + 1 fused IRFFT pass"
+    );
+
+    let prep = g.prepare().unwrap();
+    assert!(prep.uses_indirect_command_buffer());
+}

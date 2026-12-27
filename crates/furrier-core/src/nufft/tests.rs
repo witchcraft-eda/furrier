@@ -182,3 +182,65 @@ fn es_poly_table_activates_and_matches_exact_kernel() {
         }
     }
 }
+
+#[test]
+fn es_deconv_cheb_matches_quadrature_sub_1e13() {
+    for &os in &[2.0_f64, 1.5, 1.25] {
+        for &w in &[4usize, 8, 12, 16, 20] {
+            let tol = match w {
+                4 => 1e-2,
+                8 => 1e-6,
+                12 => 1e-9,
+                16 => 1e-12,
+                _ => 1e-14,
+            };
+            let (_, beta) = choose_es_params(tol, os);
+            let quad = EsFourierQuad::new(beta);
+            let half_w = 0.5 * (w as f64);
+            let xi_max = PI * (w as f64) / (2.0 * os);
+            let cheb = EsDeconvCheb::build(&quad, half_w, xi_max);
+
+            if os >= 2.0 && w <= 8 {
+                assert!(
+                    matches!(
+                        cheb.mode,
+                        EsDeconvChebMode::DirectInv(_) | EsDeconvChebMode::PhiRecip(_)
+                    ),
+                    "expected trig/exp-free DirectInv or PhiRecip mode for os={os}, w={w}"
+                );
+            }
+
+            let mut max_rel = 0.0_f64;
+
+            for i in 0..=100 {
+                let xi = xi_max * (i as f64) / 100.0;
+                let exact = 1.0 / (half_w * quad.eval(xi));
+                let approx = cheb.eval_deconv(xi);
+                let rel = (approx - exact).abs() / exact.abs();
+                max_rel = max_rel.max(rel);
+            }
+
+            let bound = if cfg!(miri) {
+                1e-11
+            } else if os >= 2.0 {
+                5e-15
+            } else if os >= 1.5 || w <= 16 {
+                1e-13
+            } else {
+                1e-12
+            };
+
+            assert!(
+                max_rel < bound,
+                "EsDeconvCheb mismatch for os={os}, w={w}: max_rel={max_rel:e} >= {bound:e}"
+            );
+        }
+    }
+
+    // Degenerate xi_max == 0 hits Constant mode exactly.
+    let quad0 = EsFourierQuad::new(12.0);
+    let cheb0 = EsDeconvCheb::build(&quad0, 4.0, 0.0);
+    assert!(matches!(cheb0.mode, EsDeconvChebMode::Constant(_)));
+    let expected0 = 1.0 / (4.0 * quad0.eval(0.0));
+    assert!((cheb0.eval_deconv(0.0) - expected0).abs() < 1e-15);
+}

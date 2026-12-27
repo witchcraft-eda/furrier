@@ -66,38 +66,84 @@ fn stripe_for_row(start0: usize, nf0: usize, num_stripes: usize) -> usize {
     b
 }
 
-/// Partition `0..num_points` into `num_stripes` axis-0 stripes via O(M + S) counting sort.
-fn partition_by_stripe(
-    num_points: usize,
-    nf0: usize,
-    num_stripes: usize,
-    start_row_of: impl Fn(usize) -> usize,
-) -> (Vec<usize>, Vec<usize>) {
-    let mut counts = vec![0usize; num_stripes];
-    for j in 0..num_points {
-        let b = stripe_for_row(start_row_of(j), nf0, num_stripes);
-        counts[b] += 1;
+/// Scratch requirement for zero-allocation single-pass stripe counting sort + two-color spread.
+#[inline]
+fn stripe_spread_scratch_req<F: Float>(num_points: usize, num_stripes: usize) -> StackReq {
+    if num_stripes < 4 || num_points == 0 {
+        return StackReq::EMPTY;
     }
 
-    let mut offsets = vec![0usize; num_stripes + 1];
+    let pairs = num_stripes / 2;
+
+    StackReq::new::<usize>(num_stripes + 1)
+        .and(StackReq::new::<u32>(num_points))
+        .and(StackReq::new::<usize>(num_points))
+        .and(StackReq::new::<usize>(num_stripes).or(StackReq::new::<StripeTask<'_, '_, F>>(pairs)))
+}
+
+/// Partition `0..num_points` into `num_stripes` axis-0 stripes inside `stack` (zero heap
+/// allocations, single pass over `start_row_of`) and execute lock-free two-color stripe spreading.
+#[allow(clippy::too_many_arguments)]
+fn partition_and_spread_two_color<F: Float, R, S>(
+    scheduler: &WorkScheduler,
+    grid: &mut [Complex<F>],
+    nf0: usize,
+    plane_len: usize,
+    num_points: usize,
+    num_stripes: usize,
+    stack: &mut MemStack,
+    opts: &DispatchOptions,
+    start_row_of: R,
+    spread_point: S,
+) -> Result<(), ParallelFftError>
+where
+    R: Fn(usize) -> usize,
+    S: Fn(usize, usize, &mut [Complex<F>], &mut [Complex<F>]) + Sync,
+{
+    debug_assert!(num_stripes >= 4 && num_stripes.is_multiple_of(2));
+
+    let (mut offsets, rest) = stack.make_with(num_stripes + 1, |_| 0usize);
+    let (mut stripes, rest) = rest.make_with(num_points, |_| 0u32);
+
+    for (j, slot) in stripes.iter_mut().enumerate() {
+        let b = stripe_for_row(start_row_of(j), nf0, num_stripes);
+        *slot = b as u32;
+        offsets[b] += 1;
+    }
+
     let mut acc = 0usize;
-    for b in 0..num_stripes {
-        offsets[b] = acc;
-        acc += counts[b];
+    for slot in offsets.iter_mut().take(num_stripes) {
+        let count = *slot;
+        *slot = acc;
+        acc += count;
     }
     offsets[num_stripes] = acc;
 
-    let mut cursors = offsets[..num_stripes].to_vec();
-    let mut order = vec![0usize; num_points];
+    let (mut order, rest) = rest.make_with(num_points, |_| 0usize);
 
-    for j in 0..num_points {
-        let b = stripe_for_row(start_row_of(j), nf0, num_stripes);
-        let pos = cursors[b];
-        cursors[b] = pos + 1;
-        order[pos] = j;
+    {
+        let (mut cursors, _) = rest.make_with(num_stripes, |b| offsets[b]);
+
+        for (j, &b_u32) in stripes.iter().enumerate() {
+            let b = b_u32 as usize;
+            let pos = cursors[b];
+            cursors[b] = pos + 1;
+            order[pos] = j;
+        }
     }
 
-    (offsets, order)
+    par_spread_two_color(
+        scheduler,
+        grid,
+        nf0,
+        plane_len,
+        num_stripes,
+        &offsets,
+        &order,
+        rest,
+        opts,
+        spread_point,
+    )
 }
 
 /// Disjoint per-stripe task owning exclusive mutable grid slices for one color pass.
@@ -108,7 +154,8 @@ struct StripeTask<'a, 'b, F: Float> {
     second: &'b mut [Complex<F>],
 }
 
-/// Execute lock-free two-color stripe spreading across `grid` (outer length `nf0`, slab `plane_len`).
+/// Execute lock-free two-color stripe spreading across `grid` (outer length `nf0`, slab `plane_len`)
+/// using `task_stack` for zero heap allocations.
 #[allow(clippy::too_many_arguments)]
 fn par_spread_two_color<F: Float, S>(
     scheduler: &WorkScheduler,
@@ -118,6 +165,7 @@ fn par_spread_two_color<F: Float, S>(
     num_stripes: usize,
     offsets: &[usize],
     order: &[usize],
+    task_stack: &mut MemStack,
     opts: &DispatchOptions,
     spread_point: S,
 ) -> Result<(), ParallelFftError>
@@ -129,22 +177,22 @@ where
 
     // Color 0: even stripes `0, 2, ..., num_stripes - 2` (disjoint contiguous pairs).
     {
-        let mut tasks: Vec<StripeTask<'_, '_, F>> = Vec::with_capacity(pairs);
         let mut rem = &mut grid[..];
-
-        for p in 0..pairs {
+        let (mut tasks, _) = task_stack.make_with(pairs, |p| {
             let b = 2 * p;
             let r_start = stripe_edge(b, nf0, num_stripes);
             let r_end = stripe_edge(b + 2, nf0, num_stripes);
-            let (first, next) = rem.split_at_mut((r_end - r_start) * plane_len);
+            let (first, next) =
+                std::mem::take(&mut rem).split_at_mut((r_end - r_start) * plane_len);
             rem = next;
-            tasks.push(StripeTask {
+
+            StripeTask {
                 pts: &order[offsets[b]..offsets[b + 1]],
                 r_start,
                 first,
                 second: &mut [],
-            });
-        }
+            }
+        });
 
         let sp = &spread_point;
         scheduler
@@ -160,30 +208,36 @@ where
     // Color 1: odd stripes `1, 3, ..., num_stripes - 1` (last stripe wraps safely into `head`).
     {
         let head_rows = stripe_edge(1, nf0, num_stripes);
-        let (head, mut rem) = grid.split_at_mut(head_rows * plane_len);
-        let mut tasks: Vec<StripeTask<'_, '_, F>> = Vec::with_capacity(pairs);
-
-        for p in 0..(pairs - 1) {
-            let b = 2 * p + 1;
-            let r_start = stripe_edge(b, nf0, num_stripes);
-            let r_end = stripe_edge(b + 2, nf0, num_stripes);
-            let (first, next) = rem.split_at_mut((r_end - r_start) * plane_len);
-            rem = next;
-            tasks.push(StripeTask {
-                pts: &order[offsets[b]..offsets[b + 1]],
-                r_start,
-                first,
-                second: &mut [],
-            });
-        }
-
+        let (head, rem_init) = grid.split_at_mut(head_rows * plane_len);
+        let mut rem = rem_init;
+        let mut head_opt = Some(head);
         let last_b = num_stripes - 1;
-        let last_start = stripe_edge(last_b, nf0, num_stripes);
-        tasks.push(StripeTask {
-            pts: &order[offsets[last_b]..offsets[last_b + 1]],
-            r_start: last_start,
-            first: rem,
-            second: head,
+
+        let (mut tasks, _) = task_stack.make_with(pairs, |p| {
+            if p + 1 < pairs {
+                let b = 2 * p + 1;
+                let r_start = stripe_edge(b, nf0, num_stripes);
+                let r_end = stripe_edge(b + 2, nf0, num_stripes);
+                let (first, next) =
+                    std::mem::take(&mut rem).split_at_mut((r_end - r_start) * plane_len);
+                rem = next;
+
+                StripeTask {
+                    pts: &order[offsets[b]..offsets[b + 1]],
+                    r_start,
+                    first,
+                    second: &mut [],
+                }
+            } else {
+                let last_start = stripe_edge(last_b, nf0, num_stripes);
+
+                StripeTask {
+                    pts: &order[offsets[last_b]..offsets[last_b + 1]],
+                    r_start: last_start,
+                    first: std::mem::take(&mut rem),
+                    second: head_opt.take().expect("last odd stripe consumes head"),
+                }
+            }
         });
 
         let sp = &spread_point;
@@ -263,35 +317,28 @@ pub fn par_nufft_1d_type1_with<F: Float>(
 
     validate_finite(x)?;
 
-    let req = StackReq::new::<Complex<F>>(nf).and(par_fft_1d_scratch_req(plan.fft_plan()));
+    let stripe_req = stripe_spread_scratch_req::<F>(x.len(), num_stripes);
+    let req =
+        StackReq::new::<Complex<F>>(nf).and(par_fft_1d_scratch_req(plan.fft_plan()).or(stripe_req));
     let stack = workspace.stack_for(req);
-    let (mut grid, fft_stack) = stack.make_with(nf, |_| Complex::new(F::ZERO, F::ZERO));
+    let (mut grid, rest) = stack.make_with(nf, |_| Complex::new(F::ZERO, F::ZERO));
 
-    let (offsets, order) =
-        partition_by_stripe(x.len(), nf, num_stripes, |j| plan.fold_start_cell(x[j]));
-
-    par_spread_two_color(
+    partition_and_spread_two_color(
         scheduler,
         &mut grid,
         nf,
         1,
+        x.len(),
         num_stripes,
-        &offsets,
-        &order,
+        rest,
         &opts,
+        |j| plan.fold_start_cell(x[j]),
         |j, r_start, first, second| {
             plan.spread_point_into_pair(first, r_start, second, x[j], strengths[j]);
         },
     )?;
 
-    par_fft_1d_with_stack(
-        scheduler,
-        plan.fft_plan(),
-        &mut grid,
-        direction,
-        fft_stack,
-        opts,
-    )?;
+    par_fft_1d_with_stack(scheduler, plan.fft_plan(), &mut grid, direction, rest, opts)?;
 
     plan.extract_deconv_modes(&grid, output);
     Ok(())
@@ -483,24 +530,28 @@ pub fn par_nufft_2d_type1_with<F: Float>(
     validate_finite(x)?;
     validate_finite(y)?;
 
-    let req = StackReq::new::<Complex<F>>(nf0 * nf1).and(par_fft_2d_scratch_req(plan.fft_plan()));
+    let use_stripes = x.len() >= PAR_NUFFT_2D_THRESHOLD && num_stripes >= 4;
+    let stripe_req = if use_stripes {
+        stripe_spread_scratch_req::<F>(x.len(), num_stripes)
+    } else {
+        StackReq::EMPTY
+    };
+    let req = StackReq::new::<Complex<F>>(nf0 * nf1)
+        .and(par_fft_2d_scratch_req(plan.fft_plan()).or(stripe_req));
     let stack = workspace.stack_for(req);
-    let (mut grid, fft_stack) = stack.make_with(nf0 * nf1, |_| Complex::new(F::ZERO, F::ZERO));
+    let (mut grid, rest) = stack.make_with(nf0 * nf1, |_| Complex::new(F::ZERO, F::ZERO));
 
-    if x.len() >= PAR_NUFFT_2D_THRESHOLD && num_stripes >= 4 {
-        let (offsets, order) = partition_by_stripe(x.len(), nf0, num_stripes, |j| {
-            plan.fold_axis0_start_cell(x[j])
-        });
-
-        par_spread_two_color(
+    if use_stripes {
+        partition_and_spread_two_color(
             scheduler,
             &mut grid,
             nf0,
             nf1,
+            x.len(),
             num_stripes,
-            &offsets,
-            &order,
+            rest,
             &opts,
+            |j| plan.fold_axis0_start_cell(x[j]),
             |j, r_start, first, second| {
                 plan.spread_point_into_pair(first, r_start, second, x[j], y[j], strengths[j]);
             },
@@ -516,7 +567,7 @@ pub fn par_nufft_2d_type1_with<F: Float>(
         plan.fft_plan(),
         &mut grid,
         direction,
-        fft_stack,
+        rest,
         opts.clone(),
     )?;
 
@@ -746,24 +797,28 @@ pub fn par_nufft_3d_type1_with<F: Float>(
     validate_finite(y)?;
     validate_finite(z)?;
 
-    let req = StackReq::new::<Complex<F>>(total_grid).and(par_fft_3d_scratch_req(plan.fft_plan()));
+    let use_stripes = x.len() >= PAR_NUFFT_3D_THRESHOLD && num_stripes >= 4;
+    let stripe_req = if use_stripes {
+        stripe_spread_scratch_req::<F>(x.len(), num_stripes)
+    } else {
+        StackReq::EMPTY
+    };
+    let req = StackReq::new::<Complex<F>>(total_grid)
+        .and(par_fft_3d_scratch_req(plan.fft_plan()).or(stripe_req));
     let stack = workspace.stack_for(req);
-    let (mut grid, fft_stack) = stack.make_with(total_grid, |_| Complex::new(F::ZERO, F::ZERO));
+    let (mut grid, rest) = stack.make_with(total_grid, |_| Complex::new(F::ZERO, F::ZERO));
 
-    if x.len() >= PAR_NUFFT_3D_THRESHOLD && num_stripes >= 4 {
-        let (offsets, order) = partition_by_stripe(x.len(), nf0, num_stripes, |j| {
-            plan.fold_axis0_start_cell(x[j])
-        });
-
-        par_spread_two_color(
+    if use_stripes {
+        partition_and_spread_two_color(
             scheduler,
             &mut grid,
             nf0,
             plane_stride,
+            x.len(),
             num_stripes,
-            &offsets,
-            &order,
+            rest,
             &opts,
+            |j| plan.fold_axis0_start_cell(x[j]),
             |j, r_start, first, second| {
                 plan.spread_point_into_pair(first, r_start, second, x[j], y[j], z[j], strengths[j]);
             },
@@ -779,7 +834,7 @@ pub fn par_nufft_3d_type1_with<F: Float>(
         plan.fft_plan(),
         &mut grid,
         direction,
-        fft_stack,
+        rest,
         opts.clone(),
     )?;
 

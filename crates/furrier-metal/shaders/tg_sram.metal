@@ -834,3 +834,521 @@ kernel void fft_tg_mixed_ds(
         data[base + i] = cds_scale(sbuf[tg_pad_ds(src_off + i)], s);
     }
 }
+
+// Multi-FFT-per-threadgroup batched radix-2 SRAM FP32 FFT (`2 <= N <= 64`, 128 threads/TG).
+kernel void fft_tg_radix2_batched_f32(
+    device float2* data [[buffer(0)]],
+    device const float2* twiddles [[buffer(1)]],
+    constant TgRadix2BatchedParams& p [[buffer(2)]],
+    threadgroup float2* sdata [[threadgroup(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint bid [[threadgroup_position_in_grid]])
+{
+    uint n = p.n;
+    uint half_n = n >> 1;
+    uint local_fft = tid >> (p.log2_n - 1u);
+    uint local_tid = tid & (half_n - 1u);
+    uint fft_idx = bid * p.ffts_per_tg + local_fft;
+    bool active = (fft_idx < p.batch);
+    uint base = fft_idx * n;
+    uint shift = 32u - p.log2_n;
+    threadgroup float2* my_sdata = sdata + local_fft * n;
+
+    if (active) {
+        uint idx0 = local_tid;
+        uint idx1 = local_tid + half_n;
+        my_sdata[tg_swizzle_r2_f32(metal::reverse_bits(idx0) >> shift)] = data[base + idx0];
+        my_sdata[tg_swizzle_r2_f32(metal::reverse_bits(idx1) >> shift)] = data[base + idx1];
+    }
+
+    simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    for (uint stage = 0u; stage < p.log2_n; ++stage) {
+        if (active) {
+            uint half_len = 1u << stage;
+            uint step = half_len << 1;
+            uint group = local_tid >> stage;
+            uint j = local_tid & (half_len - 1u);
+            uint i0 = group * step + j;
+            uint i1 = i0 + half_len;
+
+            float2 w = twiddles[half_len + j];
+            if (p.inverse != 0u) {
+                w.y = -w.y;
+            }
+
+            uint p0 = tg_swizzle_r2_f32(i0);
+            uint p1 = tg_swizzle_r2_f32(i1);
+            float2 u = my_sdata[p0];
+            float2 v = c_mul(my_sdata[p1], w);
+
+            my_sdata[p0] = u + v;
+            my_sdata[p1] = u - v;
+        }
+
+        simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+    }
+
+    if (active) {
+        float s = p.scale_hi;
+        uint idx0 = local_tid;
+        uint idx1 = local_tid + half_n;
+        data[base + idx0] = my_sdata[tg_swizzle_r2_f32(idx0)] * s;
+        data[base + idx1] = my_sdata[tg_swizzle_r2_f32(idx1)] * s;
+    }
+}
+
+// Multi-FFT-per-threadgroup batched radix-2 SRAM double-single FFT (`2 <= N <= 64`, 128 threads/TG).
+kernel void fft_tg_radix2_batched_ds(
+    device float4* data [[buffer(0)]],
+    device const float4* twiddles [[buffer(1)]],
+    constant TgRadix2BatchedParams& p [[buffer(2)]],
+    threadgroup float4* sdata [[threadgroup(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint bid [[threadgroup_position_in_grid]])
+{
+    uint n = p.n;
+    uint half_n = n >> 1;
+    uint local_fft = tid >> (p.log2_n - 1u);
+    uint local_tid = tid & (half_n - 1u);
+    uint fft_idx = bid * p.ffts_per_tg + local_fft;
+    bool active = (fft_idx < p.batch);
+    uint base = fft_idx * n;
+    uint shift = 32u - p.log2_n;
+    threadgroup float4* my_sdata = sdata + local_fft * n;
+
+    if (active) {
+        uint idx0 = local_tid;
+        uint idx1 = local_tid + half_n;
+        my_sdata[tg_swizzle_r2_ds(metal::reverse_bits(idx0) >> shift)] = data[base + idx0];
+        my_sdata[tg_swizzle_r2_ds(metal::reverse_bits(idx1) >> shift)] = data[base + idx1];
+    }
+
+    simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    for (uint stage = 0u; stage < p.log2_n; ++stage) {
+        if (active) {
+            uint half_len = 1u << stage;
+            uint step = half_len << 1;
+            uint group = local_tid >> stage;
+            uint j = local_tid & (half_len - 1u);
+            uint i0 = group * step + j;
+            uint i1 = i0 + half_len;
+
+            float4 w = twiddles[half_len + j];
+            if (p.inverse != 0u) {
+                w = cds_conj(w);
+            }
+
+            uint p0 = tg_swizzle_r2_ds(i0);
+            uint p1 = tg_swizzle_r2_ds(i1);
+            float4 u = my_sdata[p0];
+            float4 v = cds_mul(my_sdata[p1], w);
+
+            my_sdata[p0] = cds_add(u, v);
+            my_sdata[p1] = cds_sub(u, v);
+        }
+
+        simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+    }
+
+    if (active) {
+        float2 s = float2(p.scale_hi, p.scale_lo);
+        uint idx0 = local_tid;
+        uint idx1 = local_tid + half_n;
+        data[base + idx0] = cds_scale(my_sdata[tg_swizzle_r2_ds(idx0)], s);
+        data[base + idx1] = cds_scale(my_sdata[tg_swizzle_r2_ds(idx1)], s);
+    }
+}
+
+// Multi-FFT-per-threadgroup batched mixed-radix 7-smooth SRAM FP32 FFT (`3 <= N <= 64`, `>= 128` threads/TG).
+kernel void fft_tg_mixed_batched_f32(
+    device float2* data [[buffer(0)]],
+    device const float2* twiddles [[buffer(1)]],
+    constant TgMixedParams& p [[buffer(2)]],
+    threadgroup float2* sbuf [[threadgroup(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint bid [[threadgroup_position_in_grid]])
+{
+    uint n = p.n;
+    uint local_fft = tid / n;
+    uint local_tid = tid - local_fft * n;
+    uint fft_idx = bid * p.ffts_per_tg + local_fft;
+    bool active = (fft_idx < p.batch);
+    uint base = fft_idx * n;
+    bool inv = (p.inverse != 0u);
+    threadgroup float2* my_sbuf = sbuf + local_fft * p.sram_stride;
+
+    if (active) {
+        my_sbuf[tg_pad_f32(local_tid)] = data[base + local_tid];
+    }
+
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    uint src_off = 0u;
+    uint dst_off = n;
+
+    for (uint st = 0u; st < p.num_stages; ++st) {
+        uint r = p.radices[st];
+        uint m = p.ms[st];
+        uint q = p.qs[st];
+        uint tw_off = p.tw_offsets[st];
+        uint mq = m * q;
+        uint bf = n / r;
+
+        if (active && local_tid < bf) {
+            uint idx = local_tid;
+            uint j = idx / q;
+            uint lane = idx - j * q;
+            uint sbase = src_off + j * (r * q) + lane;
+            uint dbase = dst_off + j * q + lane;
+
+            if (r == 2u) {
+                float2 w1 = twiddles[tw_off + j];
+                if (inv) { w1.y = -w1.y; }
+
+                float2 out[2];
+                bfly2_f32(my_sbuf[tg_pad_f32(sbase)], c_mul(my_sbuf[tg_pad_f32(sbase + q)], w1), out);
+
+                my_sbuf[tg_pad_f32(dbase)] = out[0];
+                my_sbuf[tg_pad_f32(dbase + mq)] = out[1];
+            } else if (r == 3u) {
+                uint tw_i = tw_off + 2u * j;
+                float2 w1 = twiddles[tw_i];
+                float2 w2 = twiddles[tw_i + 1u];
+                if (inv) { w1.y = -w1.y; w2.y = -w2.y; }
+
+                float2 out[3];
+                bfly3_f32(
+                    my_sbuf[tg_pad_f32(sbase)],
+                    c_mul(my_sbuf[tg_pad_f32(sbase + q)], w1),
+                    c_mul(my_sbuf[tg_pad_f32(sbase + 2u * q)], w2),
+                    inv,
+                    out);
+
+                my_sbuf[tg_pad_f32(dbase)] = out[0];
+                my_sbuf[tg_pad_f32(dbase + mq)] = out[1];
+                my_sbuf[tg_pad_f32(dbase + 2u * mq)] = out[2];
+            } else if (r == 4u) {
+                uint tw_i = tw_off + 3u * j;
+                float2 w1 = twiddles[tw_i];
+                float2 w2 = twiddles[tw_i + 1u];
+                float2 w3 = twiddles[tw_i + 2u];
+                if (inv) { w1.y = -w1.y; w2.y = -w2.y; w3.y = -w3.y; }
+
+                float2 out[4];
+                bfly4_f32(
+                    my_sbuf[tg_pad_f32(sbase)],
+                    c_mul(my_sbuf[tg_pad_f32(sbase + q)], w1),
+                    c_mul(my_sbuf[tg_pad_f32(sbase + 2u * q)], w2),
+                    c_mul(my_sbuf[tg_pad_f32(sbase + 3u * q)], w3),
+                    inv,
+                    out);
+
+                my_sbuf[tg_pad_f32(dbase)] = out[0];
+                my_sbuf[tg_pad_f32(dbase + mq)] = out[1];
+                my_sbuf[tg_pad_f32(dbase + 2u * mq)] = out[2];
+                my_sbuf[tg_pad_f32(dbase + 3u * mq)] = out[3];
+            } else if (r == 5u) {
+                uint tw_i = tw_off + 4u * j;
+                float2 w1 = twiddles[tw_i];
+                float2 w2 = twiddles[tw_i + 1u];
+                float2 w3 = twiddles[tw_i + 2u];
+                float2 w4 = twiddles[tw_i + 3u];
+                if (inv) { w1.y = -w1.y; w2.y = -w2.y; w3.y = -w3.y; w4.y = -w4.y; }
+
+                float2 out[5];
+                bfly5_f32(
+                    my_sbuf[tg_pad_f32(sbase)],
+                    c_mul(my_sbuf[tg_pad_f32(sbase + q)], w1),
+                    c_mul(my_sbuf[tg_pad_f32(sbase + 2u * q)], w2),
+                    c_mul(my_sbuf[tg_pad_f32(sbase + 3u * q)], w3),
+                    c_mul(my_sbuf[tg_pad_f32(sbase + 4u * q)], w4),
+                    inv,
+                    out);
+
+                my_sbuf[tg_pad_f32(dbase)] = out[0];
+                my_sbuf[tg_pad_f32(dbase + mq)] = out[1];
+                my_sbuf[tg_pad_f32(dbase + 2u * mq)] = out[2];
+                my_sbuf[tg_pad_f32(dbase + 3u * mq)] = out[3];
+                my_sbuf[tg_pad_f32(dbase + 4u * mq)] = out[4];
+            } else if (r == 7u) {
+                uint tw_i = tw_off + 6u * j;
+                float2 w1 = twiddles[tw_i];
+                float2 w2 = twiddles[tw_i + 1u];
+                float2 w3 = twiddles[tw_i + 2u];
+                float2 w4 = twiddles[tw_i + 3u];
+                float2 w5 = twiddles[tw_i + 4u];
+                float2 w6 = twiddles[tw_i + 5u];
+
+                if (inv) {
+                    w1.y = -w1.y; w2.y = -w2.y; w3.y = -w3.y;
+                    w4.y = -w4.y; w5.y = -w5.y; w6.y = -w6.y;
+                }
+
+                float2 out[7];
+                bfly7_f32(
+                    my_sbuf[tg_pad_f32(sbase)],
+                    c_mul(my_sbuf[tg_pad_f32(sbase + q)], w1),
+                    c_mul(my_sbuf[tg_pad_f32(sbase + 2u * q)], w2),
+                    c_mul(my_sbuf[tg_pad_f32(sbase + 3u * q)], w3),
+                    c_mul(my_sbuf[tg_pad_f32(sbase + 4u * q)], w4),
+                    c_mul(my_sbuf[tg_pad_f32(sbase + 5u * q)], w5),
+                    c_mul(my_sbuf[tg_pad_f32(sbase + 6u * q)], w6),
+                    inv,
+                    out);
+
+                my_sbuf[tg_pad_f32(dbase)] = out[0];
+                my_sbuf[tg_pad_f32(dbase + mq)] = out[1];
+                my_sbuf[tg_pad_f32(dbase + 2u * mq)] = out[2];
+                my_sbuf[tg_pad_f32(dbase + 3u * mq)] = out[3];
+                my_sbuf[tg_pad_f32(dbase + 4u * mq)] = out[4];
+                my_sbuf[tg_pad_f32(dbase + 5u * mq)] = out[5];
+                my_sbuf[tg_pad_f32(dbase + 6u * mq)] = out[6];
+            } else {
+                uint tw_i = tw_off + 7u * j;
+                float2 w1 = twiddles[tw_i];
+                float2 w2 = twiddles[tw_i + 1u];
+                float2 w3 = twiddles[tw_i + 2u];
+                float2 w4 = twiddles[tw_i + 3u];
+                float2 w5 = twiddles[tw_i + 4u];
+                float2 w6 = twiddles[tw_i + 5u];
+                float2 w7 = twiddles[tw_i + 6u];
+
+                if (inv) {
+                    w1.y = -w1.y; w2.y = -w2.y; w3.y = -w3.y;
+                    w4.y = -w4.y; w5.y = -w5.y; w6.y = -w6.y; w7.y = -w7.y;
+                }
+
+                float2 out[8];
+                bfly8_f32(
+                    my_sbuf[tg_pad_f32(sbase)],
+                    c_mul(my_sbuf[tg_pad_f32(sbase + q)], w1),
+                    c_mul(my_sbuf[tg_pad_f32(sbase + 2u * q)], w2),
+                    c_mul(my_sbuf[tg_pad_f32(sbase + 3u * q)], w3),
+                    c_mul(my_sbuf[tg_pad_f32(sbase + 4u * q)], w4),
+                    c_mul(my_sbuf[tg_pad_f32(sbase + 5u * q)], w5),
+                    c_mul(my_sbuf[tg_pad_f32(sbase + 6u * q)], w6),
+                    c_mul(my_sbuf[tg_pad_f32(sbase + 7u * q)], w7),
+                    inv,
+                    out);
+
+                my_sbuf[tg_pad_f32(dbase)] = out[0];
+                my_sbuf[tg_pad_f32(dbase + mq)] = out[1];
+                my_sbuf[tg_pad_f32(dbase + 2u * mq)] = out[2];
+                my_sbuf[tg_pad_f32(dbase + 3u * mq)] = out[3];
+                my_sbuf[tg_pad_f32(dbase + 4u * mq)] = out[4];
+                my_sbuf[tg_pad_f32(dbase + 5u * mq)] = out[5];
+                my_sbuf[tg_pad_f32(dbase + 6u * mq)] = out[6];
+                my_sbuf[tg_pad_f32(dbase + 7u * mq)] = out[7];
+            }
+        }
+
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+        uint tmp = src_off;
+        src_off = dst_off;
+        dst_off = tmp;
+    }
+
+    if (active) {
+        float s = p.scale_hi;
+        data[base + local_tid] = my_sbuf[tg_pad_f32(src_off + local_tid)] * s;
+    }
+}
+
+// Multi-FFT-per-threadgroup batched mixed-radix 7-smooth SRAM double-single FFT (`3 <= N <= 64`, `>= 128` threads/TG).
+kernel void fft_tg_mixed_batched_ds(
+    device float4* data [[buffer(0)]],
+    device const float4* twiddles [[buffer(1)]],
+    constant TgMixedParams& p [[buffer(2)]],
+    threadgroup float4* sbuf [[threadgroup(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint bid [[threadgroup_position_in_grid]])
+{
+    uint n = p.n;
+    uint local_fft = tid / n;
+    uint local_tid = tid - local_fft * n;
+    uint fft_idx = bid * p.ffts_per_tg + local_fft;
+    bool active = (fft_idx < p.batch);
+    uint base = fft_idx * n;
+    bool inv = (p.inverse != 0u);
+    threadgroup float4* my_sbuf = sbuf + local_fft * p.sram_stride;
+
+    if (active) {
+        my_sbuf[tg_pad_ds(local_tid)] = data[base + local_tid];
+    }
+
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    uint src_off = 0u;
+    uint dst_off = n;
+
+    for (uint st = 0u; st < p.num_stages; ++st) {
+        uint r = p.radices[st];
+        uint m = p.ms[st];
+        uint q = p.qs[st];
+        uint tw_off = p.tw_offsets[st];
+        uint mq = m * q;
+        uint bf = n / r;
+
+        if (active && local_tid < bf) {
+            uint idx = local_tid;
+            uint j = idx / q;
+            uint lane = idx - j * q;
+            uint sbase = src_off + j * (r * q) + lane;
+            uint dbase = dst_off + j * q + lane;
+
+            if (r == 2u) {
+                float4 w1 = twiddles[tw_off + j];
+                if (inv) { w1 = cds_conj(w1); }
+
+                float4 out[2];
+                bfly2_ds(my_sbuf[tg_pad_ds(sbase)], cds_mul(my_sbuf[tg_pad_ds(sbase + q)], w1), out);
+
+                my_sbuf[tg_pad_ds(dbase)] = out[0];
+                my_sbuf[tg_pad_ds(dbase + mq)] = out[1];
+            } else if (r == 3u) {
+                uint tw_i = tw_off + 2u * j;
+                float4 w1 = twiddles[tw_i];
+                float4 w2 = twiddles[tw_i + 1u];
+                if (inv) { w1 = cds_conj(w1); w2 = cds_conj(w2); }
+
+                float4 out[3];
+                bfly3_ds(
+                    my_sbuf[tg_pad_ds(sbase)],
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + q)], w1),
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + 2u * q)], w2),
+                    inv,
+                    out);
+
+                my_sbuf[tg_pad_ds(dbase)] = out[0];
+                my_sbuf[tg_pad_ds(dbase + mq)] = out[1];
+                my_sbuf[tg_pad_ds(dbase + 2u * mq)] = out[2];
+            } else if (r == 4u) {
+                uint tw_i = tw_off + 3u * j;
+                float4 w1 = twiddles[tw_i];
+                float4 w2 = twiddles[tw_i + 1u];
+                float4 w3 = twiddles[tw_i + 2u];
+                if (inv) { w1 = cds_conj(w1); w2 = cds_conj(w2); w3 = cds_conj(w3); }
+
+                float4 out[4];
+                bfly4_ds(
+                    my_sbuf[tg_pad_ds(sbase)],
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + q)], w1),
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + 2u * q)], w2),
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + 3u * q)], w3),
+                    inv,
+                    out);
+
+                my_sbuf[tg_pad_ds(dbase)] = out[0];
+                my_sbuf[tg_pad_ds(dbase + mq)] = out[1];
+                my_sbuf[tg_pad_ds(dbase + 2u * mq)] = out[2];
+                my_sbuf[tg_pad_ds(dbase + 3u * mq)] = out[3];
+            } else if (r == 5u) {
+                uint tw_i = tw_off + 4u * j;
+                float4 w1 = twiddles[tw_i];
+                float4 w2 = twiddles[tw_i + 1u];
+                float4 w3 = twiddles[tw_i + 2u];
+                float4 w4 = twiddles[tw_i + 3u];
+                if (inv) { w1 = cds_conj(w1); w2 = cds_conj(w2); w3 = cds_conj(w3); w4 = cds_conj(w4); }
+
+                float4 out[5];
+                bfly5_ds(
+                    my_sbuf[tg_pad_ds(sbase)],
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + q)], w1),
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + 2u * q)], w2),
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + 3u * q)], w3),
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + 4u * q)], w4),
+                    inv,
+                    out);
+
+                my_sbuf[tg_pad_ds(dbase)] = out[0];
+                my_sbuf[tg_pad_ds(dbase + mq)] = out[1];
+                my_sbuf[tg_pad_ds(dbase + 2u * mq)] = out[2];
+                my_sbuf[tg_pad_ds(dbase + 3u * mq)] = out[3];
+                my_sbuf[tg_pad_ds(dbase + 4u * mq)] = out[4];
+            } else if (r == 7u) {
+                uint tw_i = tw_off + 6u * j;
+                float4 w1 = twiddles[tw_i];
+                float4 w2 = twiddles[tw_i + 1u];
+                float4 w3 = twiddles[tw_i + 2u];
+                float4 w4 = twiddles[tw_i + 3u];
+                float4 w5 = twiddles[tw_i + 4u];
+                float4 w6 = twiddles[tw_i + 5u];
+
+                if (inv) {
+                    w1 = cds_conj(w1); w2 = cds_conj(w2); w3 = cds_conj(w3);
+                    w4 = cds_conj(w4); w5 = cds_conj(w5); w6 = cds_conj(w6);
+                }
+
+                float4 out[7];
+                bfly7_ds(
+                    my_sbuf[tg_pad_ds(sbase)],
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + q)], w1),
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + 2u * q)], w2),
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + 3u * q)], w3),
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + 4u * q)], w4),
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + 5u * q)], w5),
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + 6u * q)], w6),
+                    inv,
+                    out);
+
+                my_sbuf[tg_pad_ds(dbase)] = out[0];
+                my_sbuf[tg_pad_ds(dbase + mq)] = out[1];
+                my_sbuf[tg_pad_ds(dbase + 2u * mq)] = out[2];
+                my_sbuf[tg_pad_ds(dbase + 3u * mq)] = out[3];
+                my_sbuf[tg_pad_ds(dbase + 4u * mq)] = out[4];
+                my_sbuf[tg_pad_ds(dbase + 5u * mq)] = out[5];
+                my_sbuf[tg_pad_ds(dbase + 6u * mq)] = out[6];
+            } else {
+                uint tw_i = tw_off + 7u * j;
+                float4 w1 = twiddles[tw_i];
+                float4 w2 = twiddles[tw_i + 1u];
+                float4 w3 = twiddles[tw_i + 2u];
+                float4 w4 = twiddles[tw_i + 3u];
+                float4 w5 = twiddles[tw_i + 4u];
+                float4 w6 = twiddles[tw_i + 5u];
+                float4 w7 = twiddles[tw_i + 6u];
+
+                if (inv) {
+                    w1 = cds_conj(w1); w2 = cds_conj(w2); w3 = cds_conj(w3);
+                    w4 = cds_conj(w4); w5 = cds_conj(w5); w6 = cds_conj(w6); w7 = cds_conj(w7);
+                }
+
+                float4 out[8];
+                bfly8_ds(
+                    my_sbuf[tg_pad_ds(sbase)],
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + q)], w1),
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + 2u * q)], w2),
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + 3u * q)], w3),
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + 4u * q)], w4),
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + 5u * q)], w5),
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + 6u * q)], w6),
+                    cds_mul(my_sbuf[tg_pad_ds(sbase + 7u * q)], w7),
+                    inv,
+                    out);
+
+                my_sbuf[tg_pad_ds(dbase)] = out[0];
+                my_sbuf[tg_pad_ds(dbase + mq)] = out[1];
+                my_sbuf[tg_pad_ds(dbase + 2u * mq)] = out[2];
+                my_sbuf[tg_pad_ds(dbase + 3u * mq)] = out[3];
+                my_sbuf[tg_pad_ds(dbase + 4u * mq)] = out[4];
+                my_sbuf[tg_pad_ds(dbase + 5u * mq)] = out[5];
+                my_sbuf[tg_pad_ds(dbase + 6u * mq)] = out[6];
+                my_sbuf[tg_pad_ds(dbase + 7u * mq)] = out[7];
+            }
+        }
+
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+        uint tmp = src_off;
+        src_off = dst_off;
+        dst_off = tmp;
+    }
+
+    if (active) {
+        float2 s = float2(p.scale_hi, p.scale_lo);
+        data[base + local_tid] = cds_scale(my_sbuf[tg_pad_ds(src_off + local_tid)], s);
+    }
+}

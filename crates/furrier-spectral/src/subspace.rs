@@ -42,11 +42,22 @@ const MAX_REFLECTION: f64 = 1.0 - 1e-12;
 /// Maximum cap for the default covariance subspace dimension `M`.
 const DEFAULT_MAX_SUBSPACE_DIM: usize = 48;
 
-/// Maximum cyclic sweeps for Hermitian Jacobi eigendecomposition.
+/// Subspace dimension threshold at or above which Hermitian Householder
+/// tridiagonalization + Wilkinson-shifted symmetric tridiagonal QR replaces
+/// cyclic complex Jacobi.
+const HERMITIAN_TRIDIAG_THRESHOLD: usize = 12;
+
+/// Maximum cyclic sweeps for small-`M` Hermitian Jacobi eigendecomposition.
 const JACOBI_MAX_SWEEPS: usize = 100;
 
 /// Relative off-diagonal convergence tolerance for Hermitian Jacobi rotations.
 const JACOBI_TOL: f64 = 1e-14;
+
+/// Relative subdiagonal deflation tolerance for real symmetric tridiagonal QR.
+const SYM_QR_DEFLATION_TOL: f64 = 1e-15;
+
+/// Number of analytic Newton polishing steps applied to each detected MUSIC peak.
+const MUSIC_NEWTON_STEPS: usize = 3;
 
 /// Relative subdiagonal deflation tolerance for shifted complex QR iteration.
 const QR_DEFLATION_TOL: f64 = 1e-14;
@@ -477,10 +488,12 @@ pub struct EspritReport<F> {
 ///
 /// Forms the forward–backward smoothed `M x M` covariance matrix (with `M` defaulting to
 /// `min(N / 3, 48).max(num_signals + 2)`), separates the `num_signals`-dimensional signal
-/// subspace from the `(M - num_signals)`-dimensional noise subspace `E_n` via cyclic
-/// complex Jacobi eigendecomposition, and evaluates `P_MUSIC(f) = 1 / ||E_n^H a(f)||_2^2`
-/// at every frequency in `freqs_hz`. Local maxima are refined parabolically on the smooth
-/// denominator `||E_n^H a(f)||_2^2` and returned sorted ascending in `peak_freqs`.
+/// subspace from the `(M - num_signals)`-dimensional noise subspace `E_n` via Hermitian
+/// Householder tridiagonalization + Wilkinson-shifted QR (falling back to cyclic complex Jacobi
+/// for `M < 12`), precomputes the `M` Hermitian-Toeplitz diagonal sums of `I - E_s E_s^H`, and
+/// evaluates `P_MUSIC(f) = 1 / ||E_n^H a(f)||_2^2` in `O(M)` Horner steps per frequency in
+/// `freqs_hz`. Local maxima are refined parabolically and polished with analytic Newton steps on
+/// the exact denominator derivative `D'(omega) = 0`, then returned sorted ascending in `peak_freqs`.
 ///
 /// # Errors
 ///
@@ -505,12 +518,15 @@ pub fn music_pseudospectrum_complex<F: Float>(
     let freqs_f64 = validate_freqs(freqs_hz, "music_pseudospectrum_complex")?;
 
     let decomp = subspace_eigen_decomp(&sig_c64, num_signals, subspace_dim)?;
-    let (pseudospectrum_f64, denom_f64) = evaluate_music_core(&decomp, num_signals, &freqs_f64, fs);
+    let (pseudospectrum_f64, denom_f64, noise_poly) =
+        evaluate_music_core(&decomp, num_signals, &freqs_f64, fs);
 
     let peak_freqs_f64 = extract_music_peaks(
         &freqs_f64,
         &pseudospectrum_f64,
         &denom_f64,
+        &noise_poly,
+        fs,
         num_signals,
         None,
     );
@@ -578,12 +594,15 @@ pub fn music_pseudospectrum<F: Float>(
     let freqs_f64 = validate_freqs(freqs_hz, "music_pseudospectrum")?;
 
     let decomp = subspace_eigen_decomp(&sig_c64, rank, subspace_dim)?;
-    let (pseudospectrum_f64, denom_f64) = evaluate_music_core(&decomp, rank, &freqs_f64, fs);
+    let (pseudospectrum_f64, denom_f64, noise_poly) =
+        evaluate_music_core(&decomp, rank, &freqs_f64, fs);
 
     let peak_freqs_f64 = extract_music_peaks(
         &freqs_f64,
         &pseudospectrum_f64,
         &denom_f64,
+        &noise_poly,
+        fs,
         num_tones,
         Some(0.5 * fs),
     );
@@ -1005,7 +1024,7 @@ fn subspace_eigen_decomp(
 ) -> Result<SubspaceDecomp, SpectralError> {
     let dim = resolve_subspace_dim(signal.len(), rank, subspace_dim)?;
     let cov = forward_backward_covariance(signal, dim);
-    let (mut eigenvalues, eigenvectors) = jacobi_hermitian_eigen(&cov, dim);
+    let (mut eigenvalues, eigenvectors) = hermitian_eigen(&cov, dim);
 
     for ev in &mut eigenvalues {
         *ev = ev.max(0.0);
@@ -1016,6 +1035,357 @@ fn subspace_eigen_decomp(
         eigenvalues,
         eigenvectors,
     })
+}
+
+/// Exact Hermitian eigendecomposition `A = U Lambda U^H` with descending eigenvalues.
+///
+/// Uses Hermitian Householder tridiagonalization + Wilkinson-shifted symmetric tridiagonal QR
+/// for `m >= 12` (`O(m^3)` with low constant) and cyclic complex Jacobi for `m < 12`.
+fn hermitian_eigen(matrix: &[Complex64], m: usize) -> (Vec<f64>, Vec<Complex64>) {
+    if m >= HERMITIAN_TRIDIAG_THRESHOLD {
+        householder_tridiag_qr_hermitian_eigen(matrix, m)
+    } else {
+        jacobi_hermitian_eigen(matrix, m)
+    }
+}
+
+/// Exact Hermitian eigendecomposition `A = U Lambda U^H` via Hermitian Householder
+/// tridiagonalization, diagonal phase realification, and implicit Wilkinson-shifted
+/// symmetric tridiagonal QR iteration.
+fn householder_tridiag_qr_hermitian_eigen(
+    matrix: &[Complex64],
+    m: usize,
+) -> (Vec<f64>, Vec<Complex64>) {
+    if m == 0 {
+        return (Vec::new(), Vec::new());
+    }
+
+    if m == 1 {
+        return (vec![matrix[0].re], vec![Complex64::ONE]);
+    }
+
+    let mut scale = 0.0_f64;
+
+    for &entry in matrix {
+        scale = scale.max(entry.norm());
+    }
+
+    if scale == 0.0 {
+        let mut eye = vec![Complex64::ZERO; m * m];
+
+        for i in 0..m {
+            eye[i * m + i] = Complex64::ONE;
+        }
+
+        return (vec![0.0_f64; m], eye);
+    }
+
+    // Step 1: Hermitian Householder tridiagonalization (`Q^H A Q = T_complex`).
+    let mut a = matrix.to_vec();
+    let mut v_store = vec![Complex64::ZERO; m * m];
+    let mut betas = vec![0.0_f64; m];
+    let mut subdiag = vec![Complex64::ZERO; m - 1];
+    let mut p_vec = vec![Complex64::ZERO; m];
+    let mut w_vec = vec![Complex64::ZERO; m];
+
+    for k in 0..(m - 2) {
+        let len = m - 1 - k;
+        let mut max_abs = 0.0_f64;
+
+        for i in 0..len {
+            let entry = a[(k + 1 + i) * m + k];
+            max_abs = max_abs.max(entry.re.abs().max(entry.im.abs()));
+        }
+
+        if max_abs <= f64::MIN_POSITIVE {
+            subdiag[k] = Complex64::ZERO;
+            betas[k] = 0.0;
+            continue;
+        }
+
+        let v_base = k * m;
+        let mut sigma_sq = 0.0_f64;
+
+        for i in 0..len {
+            let scaled = a[(k + 1 + i) * m + k] / max_abs;
+            v_store[v_base + i] = scaled;
+            sigma_sq += scaled.norm_sqr();
+        }
+
+        let sigma = Elementary::sqrt(sigma_sq);
+        let v0 = v_store[v_base];
+        let r0 = v0.norm();
+
+        let alpha_scaled = if r0 > 0.0 {
+            -(v0 * (sigma / r0))
+        } else {
+            Complex64::new(-sigma, 0.0)
+        };
+
+        subdiag[k] = alpha_scaled * max_abs;
+        v_store[v_base] = v0 - alpha_scaled;
+
+        let mut v_norm_sq = 0.0_f64;
+
+        for vi in &v_store[v_base..v_base + len] {
+            v_norm_sq += vi.norm_sqr();
+        }
+
+        if v_norm_sq <= f64::MIN_POSITIVE {
+            betas[k] = 0.0;
+            continue;
+        }
+
+        let beta = 2.0 / v_norm_sq;
+        betas[k] = beta;
+
+        let v = &v_store[v_base..v_base + len];
+
+        // Compute `p = beta * A_sub * v`.
+        for (i, p_slot) in p_vec.iter_mut().enumerate().take(len) {
+            let row_off = (k + 1 + i) * m + (k + 1);
+            let mut sum_re = 0.0_f64;
+            let mut sum_im = 0.0_f64;
+
+            for (&aij, &vj) in a[row_off..row_off + len].iter().zip(v.iter()) {
+                sum_re += aij.re * vj.re - aij.im * vj.im;
+                sum_im += aij.re * vj.im + aij.im * vj.re;
+            }
+
+            *p_slot = Complex64::new(sum_re * beta, sum_im * beta);
+        }
+
+        // `mu = 0.5 * beta * Re(v^H p)` (exact real since `A_sub` is Hermitian).
+        let mut v_dot_p = 0.0_f64;
+
+        for (&vi, &pi) in v.iter().zip(p_vec[..len].iter()) {
+            v_dot_p += vi.re * pi.re + vi.im * pi.im;
+        }
+
+        let mu = 0.5 * beta * v_dot_p;
+
+        for ((w_slot, &pi), &vi) in w_vec[..len]
+            .iter_mut()
+            .zip(p_vec[..len].iter())
+            .zip(v.iter())
+        {
+            *w_slot = pi - vi * mu;
+        }
+
+        // Symmetric Hermitian rank-2 update `A_sub <- A_sub - v w^H - w v^H`.
+        for i in 0..len {
+            let row = k + 1 + i;
+            let vi = v[i];
+            let wi = w_vec[i];
+            let diag_delta = 2.0 * (vi.re * wi.re + vi.im * wi.im);
+            a[row * m + row] = Complex64::new(a[row * m + row].re - diag_delta, 0.0);
+
+            for j in (i + 1)..len {
+                let col = k + 1 + j;
+                let vj = v[j];
+                let wj = w_vec[j];
+
+                let delta_re = (vi.re * wj.re + vi.im * wj.im) + (wi.re * vj.re + wi.im * vj.im);
+                let delta_im = (vi.im * wj.re - vi.re * wj.im) + (wi.im * vj.re - wi.re * vj.im);
+                let prev = a[row * m + col];
+                let updated = Complex64::new(prev.re - delta_re, prev.im - delta_im);
+
+                a[row * m + col] = updated;
+                a[col * m + row] = updated.conj();
+            }
+        }
+    }
+
+    subdiag[m - 2] = a[(m - 1) * m + (m - 2)];
+
+    let mut d: Vec<f64> = (0..m).map(|i| a[i * m + i].re).collect();
+
+    // Step 2: Accumulate `Q = H_0 ... H_{m-3}` column-major (`q_cols[col * m + row]`)
+    // so both Householder applications and Givens rotations operate on contiguous slices.
+    let mut q_cols = vec![Complex64::ZERO; m * m];
+
+    for i in 0..m {
+        q_cols[i * m + i] = Complex64::ONE;
+    }
+
+    for k in (0..(m - 2)).rev() {
+        let beta = betas[k];
+
+        if beta == 0.0 {
+            continue;
+        }
+
+        let len = m - 1 - k;
+        let v = &v_store[k * m..k * m + len];
+
+        for col in (k + 1)..m {
+            let col_slice = &mut q_cols[col * m + (k + 1)..col * m + m];
+            let mut dot_re = 0.0_f64;
+            let mut dot_im = 0.0_f64;
+
+            for (&vi, &qi) in v.iter().zip(col_slice.iter()) {
+                dot_re += vi.re * qi.re + vi.im * qi.im;
+                dot_im += vi.re * qi.im - vi.im * qi.re;
+            }
+
+            let s = Complex64::new(dot_re * beta, dot_im * beta);
+
+            for (qi, &vi) in col_slice.iter_mut().zip(v.iter()) {
+                *qi -= vi * s;
+            }
+        }
+    }
+
+    // Apply unitary diagonal phase scaling `D` so `(Q D)^H A (Q D) = T_real` has
+    // real nonnegative subdiagonal `e[k] = |subdiag[k]|`.
+    let mut e = vec![0.0_f64; m - 1];
+    let mut phase = Complex64::ONE;
+
+    for k in 0..(m - 1) {
+        let mag = subdiag[k].norm();
+        e[k] = mag;
+
+        if mag > 0.0 {
+            phase *= subdiag[k] / mag;
+            let pn = phase.norm();
+            if pn > 0.0 {
+                phase /= pn;
+            }
+        }
+
+        for z in &mut q_cols[(k + 1) * m..(k + 2) * m] {
+            *z *= phase;
+        }
+    }
+
+    // Step 3: Implicit Wilkinson-shifted symmetric tridiagonal QR iteration.
+    let mut norm_scale = 0.0_f64;
+
+    for &di in &d {
+        norm_scale = norm_scale.max(di.abs());
+    }
+
+    for &ei in &e {
+        norm_scale = norm_scale.max(ei.abs());
+    }
+
+    let max_iters = 60usize.saturating_mul(m);
+    let mut total_iters = 0usize;
+    let mut since_deflation = 0usize;
+    let mut hi = m - 1;
+
+    while hi > 0 {
+        let mut lo = 0usize;
+
+        for l in (1..=hi).rev() {
+            let pair_scale = d[l - 1].abs() + d[l].abs();
+            let threshold = SYM_QR_DEFLATION_TOL
+                * if pair_scale > 0.0 {
+                    pair_scale
+                } else {
+                    norm_scale
+                };
+
+            if e[l - 1].abs() <= threshold {
+                e[l - 1] = 0.0;
+                lo = l;
+                break;
+            }
+        }
+
+        if lo == hi {
+            hi -= 1;
+            since_deflation = 0;
+            continue;
+        }
+
+        if total_iters >= max_iters {
+            break;
+        }
+
+        total_iters += 1;
+        since_deflation += 1;
+
+        let mu = if since_deflation.is_multiple_of(10) {
+            let step = e[hi - 1].abs() * 0.75 + norm_scale * 1e-12;
+            if (since_deflation / 10).is_multiple_of(2) {
+                d[hi] + step
+            } else {
+                d[hi] - step
+            }
+        } else {
+            let delta = 0.5 * (d[hi - 1] - d[hi]);
+            let ek = e[hi - 1];
+            let r = Float::hypot(delta, ek);
+            let denom = if delta >= 0.0 { delta + r } else { delta - r };
+
+            if denom.abs() > 0.0 {
+                d[hi] - (ek * ek) / denom
+            } else {
+                d[hi] - ek.abs()
+            }
+        };
+
+        let mut x = d[lo] - mu;
+        let mut z = e[lo];
+
+        for k in lo..hi {
+            let r = Float::hypot(x, z);
+            let (c, s) = if r > 0.0 { (x / r, z / r) } else { (1.0, 0.0) };
+
+            if k > lo {
+                e[k - 1] = r;
+            }
+
+            let dk = d[k];
+            let dk1 = d[k + 1];
+            let ek = e[k];
+
+            let t1 = c * dk + s * ek;
+            let t2 = c * ek + s * dk1;
+            let t3 = -s * dk + c * ek;
+            let t4 = -s * ek + c * dk1;
+
+            d[k] = t1 * c + t2 * s;
+            e[k] = -t1 * s + t2 * c;
+            d[k + 1] = -t3 * s + t4 * c;
+
+            if k + 1 < hi {
+                let ek1 = e[k + 1];
+                x = e[k];
+                z = s * ek1;
+                e[k + 1] = c * ek1;
+            }
+
+            let (left, right) = q_cols.split_at_mut((k + 1) * m);
+            let col_k = &mut left[k * m..(k + 1) * m];
+            let col_k1 = &mut right[..m];
+
+            for (uk, uk1) in col_k.iter_mut().zip(col_k1.iter_mut()) {
+                let a_val = *uk;
+                let b_val = *uk1;
+                *uk = Complex64::new(c * a_val.re + s * b_val.re, c * a_val.im + s * b_val.im);
+                *uk1 = Complex64::new(-s * a_val.re + c * b_val.re, -s * a_val.im + c * b_val.im);
+            }
+        }
+    }
+
+    // Step 4: Sort descending by eigenvalue and materialize row-major eigenvectors.
+    let mut order: Vec<(f64, usize)> = d.into_iter().enumerate().map(|(i, ev)| (ev, i)).collect();
+    order.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let eigenvalues: Vec<f64> = order.iter().map(|&(ev, _)| ev).collect();
+    let mut sorted_u = vec![Complex64::ZERO; m * m];
+
+    for (new_col, &(_, old_col)) in order.iter().enumerate() {
+        let src_col = &q_cols[old_col * m..(old_col + 1) * m];
+
+        for (row, &val) in src_col.iter().enumerate() {
+            sorted_u[row * m + new_col] = val;
+        }
+    }
+
+    (eigenvalues, sorted_u)
 }
 
 /// Exact Hermitian eigendecomposition `A = U Lambda U^H` via cyclic complex Jacobi rotations.
@@ -1137,77 +1507,225 @@ fn jacobi_hermitian_eigen(matrix: &[Complex64], m: usize) -> (Vec<f64>, Vec<Comp
 // MUSIC Evaluation & Sub-Grid Peak Extraction
 // ---------------------------------------------------------------------------
 
-/// Evaluate `P_MUSIC(f) = 1 / ||E_n^H a(f)||_2^2` and raw denominator `||E_n^H a(f)||_2^2`.
+/// Precomputed Hermitian-Toeplitz diagonal sums `c_d` of the noise-subspace projector
+/// `P_n = E_n E_n^H = I - E_s E_s^H`, enabling `O(M)` Horner evaluation of the MUSIC
+/// denominator `D(omega) = a(omega)^H P_n a(omega) = c_0 + 2 Re(sum_{d=1}^{M-1} c_d e^{i d omega})`
+/// and its exact angular derivatives `D'(omega)` and `D''(omega)`.
+struct MusicNoisePoly {
+    c0: f64,
+    /// Diagonal sums `c[d] = sum_{p=0}^{M-1-d} P_n[p, p + d]` for `d in 0..M`.
+    c: Vec<Complex64>,
+}
+
+impl MusicNoisePoly {
+    fn from_decomp(decomp: &SubspaceDecomp, rank: usize) -> Self {
+        let m = decomp.dim;
+        let noise_dim = m - rank;
+        let mut c = vec![Complex64::ZERO; m];
+
+        // Choose whichever subspace has fewer columns (`O(M^2 * min(rank, M - rank))`).
+        let use_signal = rank <= noise_dim;
+        let (col_start, col_end) = if use_signal { (0, rank) } else { (rank, m) };
+
+        let mut d0_acc = Accumulator::<f64, Neumaier>::new();
+
+        for p in 0..m {
+            let row_off = p * m;
+
+            for col in col_start..col_end {
+                let v = decomp.eigenvectors[row_off + col];
+                d0_acc.add_product(v.re, v.re);
+                d0_acc.add_product(v.im, v.im);
+            }
+        }
+
+        let c0 = if use_signal {
+            (m as f64) - d0_acc.total()
+        } else {
+            d0_acc.total()
+        };
+
+        c[0] = Complex64::new(c0, 0.0);
+
+        for (d, slot) in c.iter_mut().enumerate().skip(1) {
+            let mut re_acc = Accumulator::<f64, Neumaier>::new();
+            let mut im_acc = Accumulator::<f64, Neumaier>::new();
+
+            for p in 0..(m - d) {
+                let row_p = p * m;
+                let row_q = (p + d) * m;
+
+                for col in col_start..col_end {
+                    let vp = decomp.eigenvectors[row_p + col];
+                    let vq = decomp.eigenvectors[row_q + col];
+
+                    // `vp * conj(vq)`
+                    re_acc.add_product(vp.re, vq.re);
+                    re_acc.add_product(vp.im, vq.im);
+                    im_acc.add_product(vp.im, vq.re);
+                    im_acc.add_product(-vp.re, vq.im);
+                }
+            }
+
+            *slot = if use_signal {
+                Complex64::new(-re_acc.total(), -im_acc.total())
+            } else {
+                Complex64::new(re_acc.total(), im_acc.total())
+            };
+        }
+
+        Self { c0, c }
+    }
+
+    /// Evaluate `D(omega) = ||E_n^H a(f)||_2^2` in `O(M)` using 2-way even/odd Horner
+    /// splitting (`z^2`) to halve the loop-carried FMA dependency chain.
+    #[inline]
+    fn eval_denom_hz(&self, freq_hz: f64, fs: f64) -> f64 {
+        let (sin_w, cos_w) = Float::sin_cos_pi(2.0 * freq_hz / fs);
+        let m = self.c.len();
+
+        if m <= 1 {
+            return self.c0.max(0.0);
+        }
+
+        // `z2 = z^2 = (cos^2 - sin^2) + i (2 sin cos)`.
+        let z2_re = cos_w * cos_w - sin_w * sin_w;
+        let z2_im = 2.0 * sin_w * cos_w;
+
+        let mut even_re = 0.0_f64;
+        let mut even_im = 0.0_f64;
+        let mut odd_re = 0.0_f64;
+        let mut odd_im = 0.0_f64;
+
+        let mut d = m - 1;
+
+        if !d.is_multiple_of(2) {
+            let cd = self.c[d];
+            odd_re = cd.re;
+            odd_im = cd.im;
+            d -= 1;
+        }
+
+        while d >= 2 {
+            let ce = self.c[d];
+            let co = self.c[d - 1];
+
+            let ne_re = even_re.mul_add(z2_re, -even_im * z2_im) + ce.re;
+            let ne_im = even_re.mul_add(z2_im, even_im * z2_re) + ce.im;
+            even_re = ne_re;
+            even_im = ne_im;
+
+            let no_re = odd_re.mul_add(z2_re, -odd_im * z2_im) + co.re;
+            let no_im = odd_re.mul_add(z2_im, odd_im * z2_re) + co.im;
+            odd_re = no_re;
+            odd_im = no_im;
+
+            d -= 2;
+        }
+
+        if d == 1 {
+            let co = self.c[1];
+            let no_re = odd_re.mul_add(z2_re, -odd_im * z2_im) + co.re;
+            let no_im = odd_re.mul_add(z2_im, odd_im * z2_re) + co.im;
+            odd_re = no_re;
+            odd_im = no_im;
+        }
+
+        // `sum_{d=1}^{m-1} c_d z^d = z * (odd + z * even)` -> we only need its real part:
+        // `Re(z * odd) + Re(z^2 * even)`.
+        let sum_re =
+            (odd_re.mul_add(cos_w, -odd_im * sin_w)) + (even_re.mul_add(z2_re, -even_im * z2_im));
+
+        (self.c0 + 2.0 * sum_re).max(0.0)
+    }
+
+    /// Evaluate `(D'(omega), D''(omega))` simultaneously in a single `O(M)` Horner sweep.
+    #[inline]
+    fn eval_derivs_hz(&self, freq_hz: f64, fs: f64) -> (f64, f64) {
+        let (sin_w, cos_w) = Float::sin_cos_pi(2.0 * freq_hz / fs);
+        let z = Complex64::new(cos_w, sin_w);
+        let mut s1 = Complex64::ZERO;
+        let mut s2 = Complex64::ZERO;
+
+        for d in (1..self.c.len()).rev() {
+            let cd = self.c[d];
+            let df = d as f64;
+            let d2f = df * df;
+
+            s1 = s1 * z + Complex64::new(cd.re * df, cd.im * df);
+            s2 = s2 * z + Complex64::new(cd.re * d2f, cd.im * d2f);
+        }
+
+        s1 *= z;
+        s2 *= z;
+
+        (-2.0 * s1.im, -2.0 * s2.re)
+    }
+}
+
+/// Evaluate `P_MUSIC(f) = 1 / ||E_n^H a(f)||_2^2` and raw denominator `||E_n^H a(f)||_2^2`
+/// in `O(M)` per query frequency using precomputed Toeplitz diagonal sums `c_d`.
 fn evaluate_music_core(
     decomp: &SubspaceDecomp,
     rank: usize,
     freqs_hz: &[f64],
     fs: f64,
-) -> (Vec<f64>, Vec<f64>) {
-    let m = decomp.dim;
-    let noise_dim = m - rank;
-
-    // Store conjugated noise eigenvectors row-major (`noise_dim x m`) for contiguous dots.
-    let mut noise_conj = Vec::with_capacity(noise_dim * m);
-
-    for col in rank..m {
-        for row in 0..m {
-            noise_conj.push(decomp.eigenvectors[row * m + col].conj());
-        }
-    }
-
-    let mut steering = vec![Complex64::ZERO; m];
+) -> (Vec<f64>, Vec<f64>, MusicNoisePoly) {
+    let poly = MusicNoisePoly::from_decomp(decomp, rank);
     let mut pseudospectrum = Vec::with_capacity(freqs_hz.len());
     let mut denoms = Vec::with_capacity(freqs_hz.len());
 
     for &freq in freqs_hz {
-        let two_f_over_fs = 2.0 * freq / fs;
-        let (sin_w, cos_w) = Float::sin_cos_pi(two_f_over_fs);
-        let step = Complex64::new(cos_w, sin_w);
-        let mut cur = Complex64::ONE;
-
-        for (k, slot) in steering.iter_mut().enumerate() {
-            *slot = cur;
-
-            if m > 64 && (k + 1).is_multiple_of(64) {
-                let (sk, ck) = Float::sin_cos_pi(((k + 1) as f64) * two_f_over_fs);
-                cur = Complex64::new(ck, sk);
-            } else {
-                cur *= step;
-            }
-        }
-
-        let mut proj_sq = 0.0_f64;
-
-        for n_idx in 0..noise_dim {
-            let row = &noise_conj[n_idx * m..(n_idx + 1) * m];
-            let mut dot_re = 0.0_f64;
-            let mut dot_im = 0.0_f64;
-
-            for (&u_conj, &a_k) in row.iter().zip(steering.iter()) {
-                dot_re += u_conj.re * a_k.re - u_conj.im * a_k.im;
-                dot_im += u_conj.re * a_k.im + u_conj.im * a_k.re;
-            }
-
-            proj_sq += dot_re * dot_re + dot_im * dot_im;
-        }
-
+        let proj_sq = poly.eval_denom_hz(freq, fs);
         denoms.push(proj_sq);
         pseudospectrum.push(1.0 / proj_sq.max(MUSIC_DENOM_FLOOR));
     }
 
-    (pseudospectrum, denoms)
+    (pseudospectrum, denoms, poly)
+}
+
+/// Polish a detected MUSIC peak frequency using analytic Newton iterations on `D'(omega) = 0`,
+/// staying strictly inside the bracketing grid interval `(lo_f, hi_f)`.
+fn polish_music_peak(poly: &MusicNoisePoly, f_init: f64, lo_f: f64, hi_f: f64, fs: f64) -> f64 {
+    let mut f = f_init;
+    let inv_tau = 1.0 / TAU;
+
+    for _ in 0..MUSIC_NEWTON_STEPS {
+        let (d1, d2) = poly.eval_derivs_hz(f, fs);
+
+        if !d1.is_finite() || !d2.is_finite() || d2 <= 0.0 {
+            break;
+        }
+
+        let delta_omega = d1 / d2;
+        let f_next = f - delta_omega * fs * inv_tau;
+
+        if !f_next.is_finite() || f_next <= lo_f || f_next >= hi_f {
+            break;
+        }
+
+        f = f_next;
+
+        if delta_omega.abs() <= 1e-15 {
+            break;
+        }
+    }
+
+    f
 }
 
 /// Extract up to `target_peaks` local maxima from the MUSIC pseudospectrum.
 ///
 /// When `positive_nyquist_hz` is `Some(nyq)`, restricts candidates to `(0, nyq)` for
-/// real-valued signals. Uses exact 3-point parabolic refinement on the smooth denominator
-/// `D(f) = ||E_n^H a(f)||_2^2` around strict interior maxima.
+/// real-valued signals. Refines strict interior maxima with 3-point parabolic interpolation
+/// on the smooth denominator `D(f) = ||E_n^H a(f)||_2^2` followed by 3 analytic Newton
+/// polishing steps on `D'(omega) = 0`.
 fn extract_music_peaks(
     freqs: &[f64],
     pseudospectrum: &[f64],
     denoms: &[f64],
+    noise_poly: &MusicNoisePoly,
+    fs: f64,
     target_peaks: usize,
     positive_nyquist_hz: Option<f64>,
 ) -> Vec<f64> {
@@ -1251,7 +1769,10 @@ fn extract_music_peaks(
         let right_lower = j + 1 < m && val > pseudospectrum[order[j + 1]];
 
         if left_lower && right_lower {
-            let peak_f = if i == j {
+            let lo_f = freqs[order[i - 1]];
+            let hi_f = freqs[order[j + 1]];
+
+            let f_init = if i == j {
                 let i0 = order[i - 1];
                 let i1 = order[i];
                 let i2 = order[i + 1];
@@ -1262,6 +1783,7 @@ fn extract_music_peaks(
                 f64::midpoint(freqs[order[i]], freqs[order[j]])
             };
 
+            let peak_f = polish_music_peak(noise_poly, f_init, lo_f, hi_f, fs);
             interior_peaks.push((peak_f, val));
         } else if (i == 0 && right_lower) || (j + 1 == m && left_lower) {
             let peak_f = f64::midpoint(freqs[order[i]], freqs[order[j]]);
@@ -1838,4 +2360,315 @@ fn complex_qr_eigenvalues(matrix: &[Complex64], p: usize) -> Vec<Complex64> {
     }
 
     eigs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Direct `O(N M^2)` reference definition of the forward–backward covariance matrix.
+    fn direct_forward_backward_covariance(signal: &[Complex64], m: usize) -> Vec<Complex64> {
+        let n = signal.len();
+        let num_snapshots = n - m + 1;
+        let inv_l = 1.0 / (num_snapshots as f64);
+        let mut rf = vec![Complex64::ZERO; m * m];
+
+        for i in 0..m {
+            for j in 0..m {
+                let mut acc = Complex64::ZERO;
+
+                for t in 0..num_snapshots {
+                    acc += signal[t + i] * signal[t + j].conj();
+                }
+
+                rf[i * m + j] = acc * inv_l;
+            }
+        }
+
+        let mut r_fb = vec![Complex64::ZERO; m * m];
+
+        for i in 0..m {
+            for j in 0..m {
+                let fwd = rf[i * m + j];
+                let bwd = rf[(m - 1 - i) * m + (m - 1 - j)].conj();
+                r_fb[i * m + j] =
+                    Complex64::new(f64::midpoint(fwd.re, bwd.re), f64::midpoint(fwd.im, bwd.im));
+            }
+        }
+
+        r_fb
+    }
+
+    /// Direct `O(M * (M - rank))` reference definition of `||E_n^H a(f)||_2^2`.
+    fn direct_music_denom(decomp: &SubspaceDecomp, rank: usize, freq_hz: f64, fs: f64) -> f64 {
+        let m = decomp.dim;
+        let (sin_w, cos_w) = Float::sin_cos_pi(2.0 * freq_hz / fs);
+        let step = Complex64::new(cos_w, sin_w);
+        let mut steering = Vec::with_capacity(m);
+        let mut cur = Complex64::ONE;
+
+        for _ in 0..m {
+            steering.push(cur);
+            cur *= step;
+        }
+
+        let mut proj_sq = 0.0_f64;
+
+        for col in rank..m {
+            let mut dot = Complex64::ZERO;
+
+            for (row, &ak) in steering.iter().enumerate() {
+                dot += decomp.eigenvectors[row * m + col].conj() * ak;
+            }
+
+            proj_sq += dot.norm_sqr();
+        }
+
+        proj_sq
+    }
+
+    #[test]
+    fn hankel_covariance_matches_direct_definition() {
+        let n = 160usize;
+        let m = 32usize;
+        let signal: Vec<Complex64> = (0..n)
+            .map(|k| {
+                let t = k as f64;
+                let a = Complex64::cis(0.37 * t + 0.2) * 100.0;
+                let b = Complex64::cis(-1.13 * t - 0.5) * 0.15;
+                a + b
+            })
+            .collect();
+
+        let fast = forward_backward_covariance(&signal, m);
+        let reference = direct_forward_backward_covariance(&signal, m);
+
+        let mut max_err = 0.0_f64;
+        let mut max_norm = 0.0_f64;
+
+        for (&f_val, &r_val) in fast.iter().zip(reference.iter()) {
+            max_err = max_err.max((f_val - r_val).norm());
+            max_norm = max_norm.max(r_val.norm());
+        }
+
+        assert!(
+            max_err <= 1e-12 * max_norm,
+            "Hankel covariance error {max_err:e} exceeds tolerance (norm={max_norm:e})"
+        );
+    }
+
+    #[test]
+    fn householder_tridiag_qr_matches_jacobi_and_unitarity() {
+        for m in [12usize, 13, 24, 48] {
+            let n = m * 3 + 16;
+            let signal: Vec<Complex64> = (0..n)
+                .map(|k| {
+                    let t = k as f64;
+                    Complex64::cis(0.41 * t + 0.1)
+                        + Complex64::cis(1.27 * t - 0.7) * 0.7
+                        + Complex64::cis(-0.83 * t + 0.4) * 0.45
+                })
+                .collect();
+
+            let cov = forward_backward_covariance(&signal, m);
+            let (ev_qr, u_qr) = householder_tridiag_qr_hermitian_eigen(&cov, m);
+            let (ev_jac, _) = jacobi_hermitian_eigen(&cov, m);
+
+            let ev_scale = ev_jac[0].abs().max(1.0);
+
+            for i in 0..m {
+                assert!(
+                    (ev_qr[i] - ev_jac[i]).abs() <= 1e-12 * ev_scale,
+                    "M={m} eigenvalue[{i}] mismatch: qr={} jac={}",
+                    ev_qr[i],
+                    ev_jac[i]
+                );
+            }
+
+            // Verify orthonormality `U^H U = I`.
+            let mut max_ortho = 0.0_f64;
+
+            for i in 0..m {
+                for j in 0..m {
+                    let mut dot = Complex64::ZERO;
+
+                    for r in 0..m {
+                        dot += u_qr[r * m + i].conj() * u_qr[r * m + j];
+                    }
+
+                    let target = if i == j {
+                        Complex64::ONE
+                    } else {
+                        Complex64::ZERO
+                    };
+                    max_ortho = max_ortho.max((dot - target).norm());
+                }
+            }
+
+            assert!(max_ortho < 1e-12, "M={m} U^H U - I error: {max_ortho:e}");
+
+            // Verify spectral reconstruction `U Lambda U^H = A`.
+            let mut max_recon = 0.0_f64;
+
+            for i in 0..m {
+                for j in 0..m {
+                    let mut sum = Complex64::ZERO;
+
+                    for k in 0..m {
+                        sum += u_qr[i * m + k] * ev_qr[k] * u_qr[j * m + k].conj();
+                    }
+
+                    max_recon = max_recon.max((sum - cov[i * m + j]).norm());
+                }
+            }
+
+            assert!(
+                max_recon <= 1e-12 * ev_scale,
+                "M={m} reconstruction error: {max_recon:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn music_toeplitz_horner_and_newton_polishing_sub_1e12_accuracy() {
+        let fs = 1000.0_f64;
+        let n = 192usize;
+        let f1 = 123.456_789_012_34_f64;
+        let f2 = 278.901_234_567_89_f64;
+
+        let real_sig: Vec<f64> = (0..n)
+            .map(|k| {
+                let t = (k as f64) / fs;
+                (TAU * f1 * t + 0.3).cos() + 0.85 * (TAU * f2 * t - 0.7).cos()
+            })
+            .collect();
+
+        let cplx_sig: Vec<Complex64> = (0..n)
+            .map(|k| {
+                let t = (k as f64) / fs;
+                Complex64::cis(TAU * (-187.654_321_098_76) * t + 0.2)
+                    + Complex64::cis(TAU * f2 * t - 0.4) * 0.9
+            })
+            .collect();
+
+        // Verify Toeplitz polynomial denominator matches direct `||E_n^H a(f)||_2^2`.
+        let decomp = subspace_eigen_decomp(&cplx_sig, 2, Some(36)).unwrap();
+        let poly = MusicNoisePoly::from_decomp(&decomp, 2);
+
+        for k in 0..40 {
+            let f = -480.0 + (k as f64) * 23.7;
+            let fast_d = poly.eval_denom_hz(f, fs);
+            let direct_d = direct_music_denom(&decomp, 2, f, fs);
+            assert!(
+                (fast_d - direct_d).abs() < 1e-11,
+                "MUSIC denominator mismatch at f={f}: fast={fast_d:e} direct={direct_d:e}"
+            );
+        }
+
+        // Coarse grid (`df = 0.5 Hz`) polished via 3 analytic Newton steps hits `< 1e-12 Hz`!
+        let real_grid: Vec<f64> = (1..999).map(|k| (k as f64) * 0.5).collect();
+        let rep_real = music_pseudospectrum(&real_sig, 2, Some(40), &real_grid, fs).unwrap();
+
+        assert_eq!(rep_real.peak_freqs.len(), 2);
+        assert!(
+            (rep_real.peak_freqs[0] - f1).abs() < 1e-12,
+            "Real MUSIC peak 0 err: {:e}",
+            (rep_real.peak_freqs[0] - f1).abs()
+        );
+        assert!(
+            (rep_real.peak_freqs[1] - f2).abs() < 1e-12,
+            "Real MUSIC peak 1 err: {:e}",
+            (rep_real.peak_freqs[1] - f2).abs()
+        );
+
+        let cplx_grid: Vec<f64> = (-990..=990).map(|k| (k as f64) * 0.5).collect();
+        let rep_cplx =
+            music_pseudospectrum_complex(&cplx_sig, 2, Some(40), &cplx_grid, fs).unwrap();
+
+        assert_eq!(rep_cplx.peak_freqs.len(), 2);
+        assert!(
+            (rep_cplx.peak_freqs[0] - (-187.654_321_098_76)).abs() < 1e-12,
+            "Complex MUSIC peak 0 err: {:e}",
+            (rep_cplx.peak_freqs[0] - (-187.654_321_098_76)).abs()
+        );
+        assert!(
+            (rep_cplx.peak_freqs[1] - f2).abs() < 1e-12,
+            "Complex MUSIC peak 1 err: {:e}",
+            (rep_cplx.peak_freqs[1] - f2).abs()
+        );
+    }
+
+    #[test]
+    fn householder_tridiag_qr_handles_degenerate_matrices() {
+        let m = 12usize;
+
+        // 1. Zero matrix.
+        let zero = vec![Complex64::ZERO; m * m];
+        let (ev_z, u_z) = householder_tridiag_qr_hermitian_eigen(&zero, m);
+        assert!(ev_z.iter().all(|&e| e == 0.0));
+        for i in 0..m {
+            for j in 0..m {
+                let target = if i == j {
+                    Complex64::ONE
+                } else {
+                    Complex64::ZERO
+                };
+                assert!((u_z[i * m + j] - target).norm() < 1e-14);
+            }
+        }
+
+        // 2. Identity matrix (12-fold repeated eigenvalue).
+        let mut eye = vec![Complex64::ZERO; m * m];
+        for i in 0..m {
+            eye[i * m + i] = Complex64::ONE;
+        }
+        let (ev_i, u_i) = householder_tridiag_qr_hermitian_eigen(&eye, m);
+        for &e in &ev_i {
+            assert!((e - 1.0).abs() < 1e-13);
+        }
+        for i in 0..m {
+            for j in 0..m {
+                let mut dot = Complex64::ZERO;
+                for r in 0..m {
+                    dot += u_i[r * m + i].conj() * u_i[r * m + j];
+                }
+                let target = if i == j {
+                    Complex64::ONE
+                } else {
+                    Complex64::ZERO
+                };
+                assert!((dot - target).norm() < 1e-12);
+            }
+        }
+
+        // 3. Complex rank-1 Hermitian matrix `v v^H` (1 non-zero eigenvalue, 11 zeros).
+        let v: Vec<Complex64> = (0..m)
+            .map(|k| Complex64::cis(0.55 * (k as f64) + 0.1) * ((k + 1) as f64 * 0.25))
+            .collect();
+        let v_norm_sq: f64 = v.iter().map(|z| z.norm_sqr()).sum();
+        let mut rank1 = vec![Complex64::ZERO; m * m];
+
+        for i in 0..m {
+            for j in 0..m {
+                rank1[i * m + j] = v[i] * v[j].conj();
+            }
+        }
+
+        let (ev_r1, u_r1) = householder_tridiag_qr_hermitian_eigen(&rank1, m);
+
+        assert!((ev_r1[0] - v_norm_sq).abs() < 1e-12 * v_norm_sq);
+        for &e in &ev_r1[1..] {
+            assert!(e.abs() < 1e-12 * v_norm_sq);
+        }
+
+        for i in 0..m {
+            for j in 0..m {
+                let mut sum = Complex64::ZERO;
+                for k in 0..m {
+                    sum += u_r1[i * m + k] * ev_r1[k] * u_r1[j * m + k].conj();
+                }
+                assert!((sum - rank1[i * m + j]).norm() < 1e-12 * v_norm_sq);
+            }
+        }
+    }
 }

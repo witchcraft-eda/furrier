@@ -233,7 +233,18 @@ impl fmt::Debug for PreparedMetalGraph<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PreparedMetalGraph")
             .field("pass_count", &self.inner.len())
+            .field(
+                "uses_indirect_command_buffer",
+                &self.inner.uses_indirect_command_buffer(),
+            )
             .finish()
+    }
+}
+
+impl<'a> PreparedMetalGraph<'a> {
+    #[inline]
+    pub(crate) const fn from_passes(inner: PreparedPasses<'a>) -> Self {
+        Self { inner }
     }
 }
 
@@ -250,6 +261,14 @@ impl PreparedMetalGraph<'_> {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
+    }
+
+    /// Returns `true` when this prepared graph replays via a pre-encoded hardware
+    /// `MTLIndirectCommandBuffer`.
+    #[must_use]
+    #[inline]
+    pub fn uses_indirect_command_buffer(&self) -> bool {
+        self.inner.uses_indirect_command_buffer()
     }
 
     /// Submit all prepared compute passes asynchronously in a single `MTLCommandBuffer`, returning

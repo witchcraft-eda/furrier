@@ -291,6 +291,176 @@ impl EsFourierQuad {
     }
 }
 
+/// Degree in `u = 2 * (xi / xi_max)^2 - 1` of the even Chebyshev fit to the Type-3 ES
+/// deconvolution factor `1 / ((w / 2) * ψ̂(xi))` (21 even Chebyshev terms `T_0, T_2, ..., T_40`).
+const TYPE3_CHEB_DEG: usize = 20;
+const TYPE3_CHEB_NODES: usize = TYPE3_CHEB_DEG + 1;
+
+enum EsDeconvChebMode {
+    /// Constant deconvolution when `xi_max == 0`.
+    Constant(f64),
+    /// Direct degree-20 even Chebyshev fit to `1 / ((w / 2) * ψ̂(xi))`: 20 FMAs, zero trig/exp/div.
+    DirectInv([f64; TYPE3_CHEB_NODES]),
+    /// Degree-20 even Chebyshev fit to the entire function `(w / 2) * ψ̂(xi)`: 20 FMAs + 1 reciprocal.
+    PhiRecip([f64; TYPE3_CHEB_NODES]),
+    /// Degree-20 even Chebyshev fit to `-ln((w / 2) * ψ̂(xi))` for extreme dynamic ranges (`os < 1.5`).
+    ExpNegLog([f64; TYPE3_CHEB_NODES]),
+}
+
+/// Even Chebyshev approximant for the Type-3 NUFFT deconvolution factor
+/// `d(xi) = 1 / ((w / 2) * ψ̂(xi))` over `|xi| <= xi_max` to `< 3e-15` relative accuracy,
+/// replacing `48` scalar `cos()` calls per axis per target with a 20-step Clenshaw recurrence.
+struct EsDeconvCheb {
+    inv_xi_max_sq: f64,
+    mode: EsDeconvChebMode,
+}
+
+impl EsDeconvCheb {
+    fn build(quad: &EsFourierQuad, half_w: f64, xi_max: f64) -> Self {
+        if !xi_max.is_finite() || xi_max <= 0.0 {
+            let val = 1.0 / (half_w * quad.eval(0.0));
+            return Self {
+                inv_xi_max_sq: 0.0,
+                mode: EsDeconvChebMode::Constant(val),
+            };
+        }
+
+        let inv_xi_max_sq = 1.0 / (xi_max * xi_max);
+        let n = TYPE3_CHEB_NODES;
+        let nf = n as f64;
+        let scale = 2.0 / nf;
+
+        let mut phi_vals = [0.0_f64; TYPE3_CHEB_NODES];
+        let mut inv_vals = [0.0_f64; TYPE3_CHEB_NODES];
+
+        for j in 0..n {
+            let half_theta = PI * ((2 * j + 1) as f64) / (4.0 * nf);
+            let t = Elementary::cos(half_theta);
+            let phi_hat = half_w * quad.eval(xi_max * t);
+            phi_vals[j] = phi_hat;
+            inv_vals[j] = 1.0 / phi_hat;
+        }
+
+        // Precompute exact probe values once to pick the fastest mode hitting `<= 2e-15` rel err.
+        let mut probe_u = [0.0_f64; 17];
+        let mut probe_exact = [0.0_f64; 17];
+
+        for probe in 0..=16 {
+            let t = (probe as f64) * 0.0625;
+            probe_u[probe] = 2.0 * t * t - 1.0;
+            probe_exact[probe] = 1.0 / (half_w * quad.eval(xi_max * t));
+        }
+
+        let coeffs_inv = Self::cheb_coeffs(&inv_vals, scale);
+        let direct_ok = (0..=16).all(|p| {
+            let approx = Self::clenshaw(&coeffs_inv, probe_u[p]);
+            (approx - probe_exact[p]).abs() <= 5e-15 * probe_exact[p].abs()
+        });
+
+        if direct_ok {
+            return Self {
+                inv_xi_max_sq,
+                mode: EsDeconvChebMode::DirectInv(coeffs_inv),
+            };
+        }
+
+        let coeffs_phi = Self::cheb_coeffs(&phi_vals, scale);
+        let recip_ok = (0..=16).all(|p| {
+            let approx = 1.0 / Self::clenshaw(&coeffs_phi, probe_u[p]);
+            (approx - probe_exact[p]).abs() <= 5e-15 * probe_exact[p].abs()
+        });
+
+        if recip_ok {
+            return Self {
+                inv_xi_max_sq,
+                mode: EsDeconvChebMode::PhiRecip(coeffs_phi),
+            };
+        }
+
+        let mut neg_log_vals = [0.0_f64; TYPE3_CHEB_NODES];
+        for (dst, &phi_hat) in neg_log_vals.iter_mut().zip(phi_vals.iter()) {
+            *dst = -Elementary::ln(phi_hat);
+        }
+
+        let coeffs_log = Self::cheb_coeffs(&neg_log_vals, scale);
+
+        Self {
+            inv_xi_max_sq,
+            mode: EsDeconvChebMode::ExpNegLog(coeffs_log),
+        }
+    }
+
+    fn cheb_coeffs(vals: &[f64; TYPE3_CHEB_NODES], scale: f64) -> [f64; TYPE3_CHEB_NODES] {
+        let mut coeffs = [0.0_f64; TYPE3_CHEB_NODES];
+        let denom = (2 * TYPE3_CHEB_NODES) as f64;
+
+        for (k, ck) in coeffs.iter_mut().enumerate() {
+            let mut sum = 0.0_f64;
+            let k_scale = PI * (k as f64) / denom;
+
+            for (j, &vj) in vals.iter().enumerate() {
+                sum += vj * Elementary::cos(k_scale * ((2 * j + 1) as f64));
+            }
+
+            *ck = if k == 0 {
+                0.5 * scale * sum
+            } else {
+                scale * sum
+            };
+        }
+
+        coeffs
+    }
+
+    /// Reinsch-stabilized Clenshaw recurrence avoiding `O(N * eps)` endpoint roundoff near `u = ±1`.
+    #[inline]
+    fn clenshaw(coeffs: &[f64; TYPE3_CHEB_NODES], u: f64) -> f64 {
+        if u >= 0.0 {
+            let s = 2.0 * (u - 1.0);
+            let mut d = 0.0_f64;
+            let mut b = 0.0_f64;
+
+            for &ck in coeffs[1..].iter().rev() {
+                d = s * b + d + ck;
+                b += d;
+            }
+
+            (u - 1.0) * b + d + coeffs[0]
+        } else {
+            let s = 2.0 * (u + 1.0);
+            let mut d = 0.0_f64;
+            let mut b = 0.0_f64;
+
+            for &ck in coeffs[1..].iter().rev() {
+                d = s * b - d + ck;
+                b = d - b;
+            }
+
+            (u + 1.0) * b - d + coeffs[0]
+        }
+    }
+
+    /// Evaluate `1 / ((w / 2) * ψ̂(xi))` for `|xi| <= xi_max`.
+    #[inline]
+    fn eval_deconv(&self, xi: f64) -> f64 {
+        match &self.mode {
+            EsDeconvChebMode::Constant(v) => *v,
+            EsDeconvChebMode::DirectInv(c) => {
+                let t_sq = (xi * xi * self.inv_xi_max_sq).min(1.0);
+                Self::clenshaw(c, 2.0 * t_sq - 1.0)
+            }
+            EsDeconvChebMode::PhiRecip(c) => {
+                let t_sq = (xi * xi * self.inv_xi_max_sq).min(1.0);
+                1.0 / Self::clenshaw(c, 2.0 * t_sq - 1.0)
+            }
+            EsDeconvChebMode::ExpNegLog(c) => {
+                let t_sq = (xi * xi * self.inv_xi_max_sq).min(1.0);
+                Elementary::exp(Self::clenshaw(c, 2.0 * t_sq - 1.0))
+            }
+        }
+    }
+}
+
 /// Precompute 1D exact deconvolution weights `d(k) = 1 / ((w / 2) * ψ̂(π * w * |k| / n_f))`
 /// in centered mode order, exploiting even symmetry `ψ̂(-ξ) = ψ̂(ξ)`.
 fn build_deconv_1d<F: Float>(

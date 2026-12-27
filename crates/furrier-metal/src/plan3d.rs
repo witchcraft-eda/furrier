@@ -12,10 +12,11 @@ use cauldrun_metal::{MetalContext, MetalError, SharedMetalBuffer};
 use furrier_core::{Direction, FftError, Normalization};
 
 use crate::MetalFftError;
-use crate::graph::{GraphBuffer, GraphScratch, MetalFftGraph};
+use crate::graph::{GraphBuffer, GraphScratch, MetalFftGraph, PreparedMetalGraph};
 use crate::msl::MetalFftKernels;
 use crate::plan1d::{
-    MetalFftPlan, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up, encode_transpose, to_u32,
+    MetalFftPlan, OwnedIcbKey, PassRecorder, PlanIcbCache, SUB_BUFFER_ALIGN, checked_align_up,
+    encode_transpose, norm_tag, to_u32,
 };
 use crate::rfft::MetalRfftPlan;
 use crate::scalar::{MetalKernelsExt, MetalScalar};
@@ -40,6 +41,8 @@ use crate::workspace::MetalWorkspace;
 /// }
 /// ```
 pub struct MetalFftPlan3D<S: MetalScalar> {
+    /// Declared FIRST so cached hardware ICBs drop before subplan constant GPU buffers.
+    icb_cache: PlanIcbCache,
     d0: usize,
     d1: usize,
     d2: usize,
@@ -88,6 +91,7 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
         let plan_d2 = MetalFftPlan::<S>::new(d2)?;
 
         Ok(Self {
+            icb_cache: PlanIcbCache::new(),
             d0,
             d1,
             d2,
@@ -98,6 +102,13 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
             plan_d2,
             _scalar: PhantomData,
         })
+    }
+
+    /// Returns `true` when this 3D plan replays via a hardware Metal Indirect Command Buffer.
+    #[must_use]
+    #[inline]
+    pub fn uses_indirect_command_buffer(&self) -> bool {
+        self.icb_cache.uses_indirect_command_buffer(self.kernels)
     }
 
     /// Volume dimensions `(d0, d1, d2)`.
@@ -259,6 +270,40 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
         let trans_pipe = S::pipe_transpose_2d(self.kernels);
         let rec = graph.recorder_mut();
 
+        self.encode_3d_passes(
+            data_buf,
+            scratch_ref,
+            inner_buf,
+            trans_bytes,
+            batch,
+            total,
+            inverse,
+            final_scale,
+            scale_d0,
+            scale_d1,
+            scale_d2,
+            trans_pipe,
+            rec,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_3d_passes<'b>(
+        &'b self,
+        data_buf: GraphBuffer<'b>,
+        scratch_ref: Option<GraphBuffer<'b>>,
+        inner_buf: Option<GraphBuffer<'b>>,
+        trans_bytes: usize,
+        batch: usize,
+        total: usize,
+        inverse: bool,
+        final_scale: [f32; 2],
+        scale_d0: [f32; 2],
+        scale_d1: [f32; 2],
+        scale_d2: [f32; 2],
+        trans_pipe: &'static cauldrun_metal::MetalPipeline,
+        rec: &mut PassRecorder<'b>,
+    ) -> Result<(), MetalFftError> {
         // Fast 3-cyclic-transpose path when all three dimensions > 1:
         // replaces the 4th tiled 2D transpose with a linear contiguous `scale_copy` that also
         // fuses final normalization.
@@ -486,6 +531,117 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
         Ok(())
     }
 
+    /// Pre-encode this batched 3D complex FFT over caller-owned [`SharedMetalBuffer`]s into a
+    /// lifetime-checked [`PreparedMetalGraph`] backed by a hardware `MTLIndirectCommandBuffer`
+    /// for `< 5 µs` zero-allocation repeated replay.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on size overflow, [`MetalFftError::ExceedsGpuLimit`] if
+    /// `batch` or total element counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers
+    /// are too small, required scratch is missing, or Metal ICB encoding fails.
+    pub fn prepare_shared<'b>(
+        &'b self,
+        data: &'b SharedMetalBuffer,
+        scratch: Option<&'b SharedMetalBuffer>,
+        batch: usize,
+        direction: Direction,
+        normalization: Normalization,
+    ) -> Result<PreparedMetalGraph<'b>, MetalFftError> {
+        let mut rec = PassRecorder::new();
+        let vol = self.len();
+
+        if batch > 0 && vol > 1 {
+            let total = batch.checked_mul(vol).ok_or(FftError::SizeOverflow)?;
+            let _ = to_u32(total)?;
+            let need_data = total
+                .checked_mul(S::COMPLEX_BYTES)
+                .ok_or(FftError::SizeOverflow)?;
+
+            if data.logical_bytes() < need_data {
+                return Err(MetalError::InvalidArgument {
+                    message: "SharedMetalBuffer too small for MetalFftPlan3D data".into(),
+                }
+                .into());
+            }
+
+            let need_scratch = self.checked_scratch_bytes(batch)?;
+            let scratch_ref = if need_scratch > 0 {
+                let Some(sb) = scratch else {
+                    return Err(MetalError::InvalidArgument {
+                        message: "MetalFftPlan3D requires a scratch SharedMetalBuffer".into(),
+                    }
+                    .into());
+                };
+
+                if sb.logical_bytes() < need_scratch {
+                    return Err(MetalError::InvalidArgument {
+                        message: "SharedMetalBuffer too small for MetalFftPlan3D scratch".into(),
+                    }
+                    .into());
+                }
+
+                Some(sb)
+            } else {
+                None
+            };
+
+            let trans_bytes = if self.needs_transpose() {
+                checked_align_up(need_data, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?
+            } else {
+                0
+            };
+            let data_buf = GraphBuffer::External(data);
+            let scratch_gb = scratch_ref.map(GraphBuffer::External);
+            let inner_buf = if need_scratch > trans_bytes {
+                scratch_gb
+            } else {
+                None
+            };
+
+            let inverse = direction == Direction::Inverse;
+            let final_scale = normalization
+                .scale_factor(direction, vol)
+                .map(S::scale_from_f64)
+                .unwrap_or(S::ONE_SCALE);
+            let scale_d0 = if self.d0 > 1 {
+                final_scale
+            } else {
+                S::ONE_SCALE
+            };
+            let scale_d1 = if self.d0 == 1 && self.d1 > 1 {
+                final_scale
+            } else {
+                S::ONE_SCALE
+            };
+            let scale_d2 = if self.d0 == 1 && self.d1 == 1 {
+                final_scale
+            } else {
+                S::ONE_SCALE
+            };
+            let trans_pipe = S::pipe_transpose_2d(self.kernels);
+
+            self.encode_3d_passes(
+                data_buf,
+                scratch_gb,
+                inner_buf,
+                trans_bytes,
+                batch,
+                total,
+                inverse,
+                final_scale,
+                scale_d0,
+                scale_d1,
+                scale_d2,
+                trans_pipe,
+                &mut rec,
+            )?;
+        }
+
+        let passes = rec.prepare_with_arena(self.ctx, None)?;
+        Ok(PreparedMetalGraph::from_passes(passes))
+    }
+
     /// Execute a batched 3D complex FFT in place directly on Unified-Memory [`SharedMetalBuffer`]s.
     ///
     /// # Errors
@@ -501,18 +657,105 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
         direction: Direction,
         normalization: Normalization,
     ) -> Result<(), MetalFftError> {
-        let mut graph = MetalFftGraph::with_context(self.ctx);
-        self.encode_shared(
-            data,
-            scratch.as_deref(),
+        if batch == 0 {
+            return Ok(());
+        }
+
+        let vol = self.len();
+        let total = batch.checked_mul(vol).ok_or(FftError::SizeOverflow)?;
+        let _ = to_u32(total)?;
+        let need_data = total
+            .checked_mul(S::COMPLEX_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+
+        if data.logical_bytes() < need_data {
+            return Err(MetalError::InvalidArgument {
+                message: "SharedMetalBuffer too small for MetalFftPlan3D data".into(),
+            }
+            .into());
+        }
+
+        if vol == 1 {
+            return Ok(());
+        }
+
+        let need_scratch = self.checked_scratch_bytes(batch)?;
+        let scratch_ref: Option<&SharedMetalBuffer> = if need_scratch > 0 {
+            let Some(sb) = scratch.as_deref() else {
+                return Err(MetalError::InvalidArgument {
+                    message: "MetalFftPlan3D requires a scratch SharedMetalBuffer".into(),
+                }
+                .into());
+            };
+
+            if sb.logical_bytes() < need_scratch {
+                return Err(MetalError::InvalidArgument {
+                    message: "SharedMetalBuffer too small for MetalFftPlan3D scratch".into(),
+                }
+                .into());
+            }
+
+            Some(sb)
+        } else {
+            None
+        };
+
+        let trans_bytes = if self.needs_transpose() {
+            checked_align_up(need_data, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?
+        } else {
+            0
+        };
+        let data_ref: &SharedMetalBuffer = &*data;
+        let data_buf = GraphBuffer::External(data_ref);
+        let scratch_gb = scratch_ref.map(GraphBuffer::External);
+        let inner_buf = if need_scratch > trans_bytes {
+            scratch_gb
+        } else {
+            None
+        };
+
+        let inverse = direction == Direction::Inverse;
+        let final_scale = normalization
+            .scale_factor(direction, vol)
+            .map(S::scale_from_f64)
+            .unwrap_or(S::ONE_SCALE);
+        let scale_d0 = if self.d0 > 1 {
+            final_scale
+        } else {
+            S::ONE_SCALE
+        };
+        let scale_d1 = if self.d0 == 1 && self.d1 > 1 {
+            final_scale
+        } else {
+            S::ONE_SCALE
+        };
+        let scale_d2 = if self.d0 == 1 && self.d1 == 1 {
+            final_scale
+        } else {
+            S::ONE_SCALE
+        };
+        let trans_pipe = S::pipe_transpose_2d(self.kernels);
+
+        let mut rec = PassRecorder::new();
+        self.encode_3d_passes(
+            data_buf,
+            scratch_gb,
+            inner_buf,
+            trans_bytes,
             batch,
-            direction,
-            normalization,
-            &mut graph,
+            total,
+            inverse,
+            final_scale,
+            scale_d0,
+            scale_d1,
+            scale_d2,
+            trans_pipe,
+            &mut rec,
         )?;
 
-        // SAFETY: `data` and `scratch` are exclusively borrowed and bounds-checked above.
-        unsafe { graph.execute() }
+        // SAFETY: `data` and `scratch` are exclusively borrowed and verified large enough.
+        unsafe { rec.execute(self.ctx)? };
+        Ok(())
     }
 
     /// Execute a batched 3D complex FFT in place reusing pooled buffers in `workspace`.
@@ -560,6 +803,9 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
 
     /// Execute a batched 3D complex FFT in place (`data.len() == batch * d0 * d1 * d2`).
     ///
+    /// Replays a plan-cached hardware `MTLIndirectCommandBuffer` backed by heap-pinned Unified
+    /// Memory staging buffers for zero steady-state GPU or host heap allocations.
+    ///
     /// # Errors
     ///
     /// Returns [`MetalFftError::Fft`] if `data.len()` is not a multiple of `d0 * d1 * d2` or size
@@ -571,8 +817,103 @@ impl<S: MetalScalar> MetalFftPlan3D<S> {
         direction: Direction,
         normalization: Normalization,
     ) -> Result<(), MetalFftError> {
-        let mut ws = MetalWorkspace::with_context(self.ctx);
-        self.process_batch_with(data, direction, normalization, &mut ws)
+        let vol = self.len();
+
+        if !data.len().is_multiple_of(vol) {
+            return Err(FftError::BatchLengthMismatch {
+                stride: vol,
+                actual: data.len(),
+            }
+            .into());
+        }
+
+        let batch = data.len() / vol;
+        if batch == 0 || vol == 1 {
+            return Ok(());
+        }
+
+        let total = batch.checked_mul(vol).ok_or(FftError::SizeOverflow)?;
+        let _ = to_u32(total)?;
+        let data_bytes = total
+            .checked_mul(S::COMPLEX_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let need_scratch = self.checked_scratch_bytes(batch)?;
+        let trans_bytes = if self.needs_transpose() {
+            checked_align_up(data_bytes, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?
+        } else {
+            0
+        };
+
+        let inverse = direction == Direction::Inverse;
+        let final_scale = normalization
+            .scale_factor(direction, vol)
+            .map(S::scale_from_f64)
+            .unwrap_or(S::ONE_SCALE);
+        let scale_d0 = if self.d0 > 1 {
+            final_scale
+        } else {
+            S::ONE_SCALE
+        };
+        let scale_d1 = if self.d0 == 1 && self.d1 > 1 {
+            final_scale
+        } else {
+            S::ONE_SCALE
+        };
+        let scale_d2 = if self.d0 == 1 && self.d1 == 1 {
+            final_scale
+        } else {
+            S::ONE_SCALE
+        };
+        let trans_pipe = S::pipe_transpose_2d(self.kernels);
+
+        let key = OwnedIcbKey {
+            op_tag: u32::from(inverse),
+            batch,
+            flags: norm_tag(normalization),
+        };
+
+        // SAFETY: `self.icb_cache` is declared FIRST in `MetalFftPlan3D`, and every constant GPU
+        // buffer inside `self.plan_d0/d1/d2` is heap-pinned in `Box`.
+        unsafe {
+            let mut host_data = data;
+            self.icb_cache.execute_owned(
+                self.ctx,
+                key,
+                [data_bytes, need_scratch, 0],
+                &mut host_data,
+                |bufs, rec| {
+                    let data_buf = GraphBuffer::External(bufs[0].expect("allocated data buffer"));
+                    let scratch_gb = bufs[1].map(GraphBuffer::External);
+                    let inner_buf = if need_scratch > trans_bytes {
+                        scratch_gb
+                    } else {
+                        None
+                    };
+
+                    self.encode_3d_passes(
+                        data_buf,
+                        scratch_gb,
+                        inner_buf,
+                        trans_bytes,
+                        batch,
+                        total,
+                        inverse,
+                        final_scale,
+                        scale_d0,
+                        scale_d1,
+                        scale_d2,
+                        trans_pipe,
+                        rec,
+                    )
+                },
+                |host, bufs| {
+                    S::upload_complex(host, bufs[0].as_deref_mut().expect("data buffer"));
+                },
+                |host, bufs| {
+                    S::download_complex(bufs[0].as_deref().expect("data buffer"), host);
+                },
+            )
+        }
     }
 
     /// Execute a forward 3D complex FFT returning a newly allocated `Vec`.

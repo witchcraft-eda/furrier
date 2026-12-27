@@ -4,7 +4,10 @@
 
 use std::sync::{Arc, OnceLock};
 
-use cauldrun_metal::{DS_FLOAT2_MSL_HEADER, MetalContext, MetalError, MetalPipeline, MetalPod};
+use cauldrun_metal::{
+    DS_FLOAT2_MSL_HEADER, MetalBufferBinding, MetalComputeGraph, MetalContext, MetalDispatchSpec,
+    MetalError, MetalPipeline, MetalPod, MtlSize,
+};
 
 const SHADER_COMMON: &str = include_str!("../shaders/common.metal");
 const SHADER_STOCKHAM_F32: &str = include_str!("../shaders/stockham_f32.metal");
@@ -47,6 +50,22 @@ pub(crate) struct TgRadix2DsParams {
 // SAFETY: `#[repr(C)]` struct of `u32` and `f32` with no padding bytes.
 unsafe impl MetalPod for TgRadix2DsParams {}
 
+/// Parameters for multi-FFT-per-threadgroup batched radix-2 SRAM FFT (`2 <= N <= 64`, 128 threads/TG).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TgRadix2BatchedParams {
+    pub n: u32,
+    pub log2_n: u32,
+    pub inverse: u32,
+    pub batch: u32,
+    pub ffts_per_tg: u32,
+    pub _pad0: u32,
+    pub scale_hi: f32,
+    pub scale_lo: f32,
+}
+// SAFETY: `#[repr(C)]` struct of `u32` and `f32` with no padding bytes.
+unsafe impl MetalPod for TgRadix2BatchedParams {}
+
 /// Maximum stages in register-blocked radix-4/8 SRAM FFT (`N <= 4096` uses at most 4 stages).
 pub(crate) const MAX_TG_HIGH_RADIX_STAGES: usize = 6;
 
@@ -79,11 +98,11 @@ pub(crate) struct TgMixedParams {
     pub n: u32,
     pub num_stages: u32,
     pub inverse: u32,
-    pub _pad0: u32,
+    pub batch: u32,
     pub scale_hi: f32,
     pub scale_lo: f32,
-    pub _pad1: u32,
-    pub _pad2: u32,
+    pub ffts_per_tg: u32,
+    pub sram_stride: u32,
     pub radices: [u32; MAX_TG_MIXED_STAGES],
     pub ms: [u32; MAX_TG_MIXED_STAGES],
     pub qs: [u32; MAX_TG_MIXED_STAGES],
@@ -304,8 +323,10 @@ unsafe impl MetalPod for ApftParams {}
 /// Core FFT/RFFT/Bluestein/transpose compute pipelines for one precision (`f32` or `ds`).
 pub(crate) struct CoreKernels {
     pub fft_tg_radix2: Arc<MetalPipeline>,
+    pub fft_tg_radix2_batched: Arc<MetalPipeline>,
     pub fft_tg_high_radix: Arc<MetalPipeline>,
     pub fft_tg_mixed: Arc<MetalPipeline>,
+    pub fft_tg_mixed_batched: Arc<MetalPipeline>,
     pub stockham_r2: Arc<MetalPipeline>,
     pub stockham_r3: Arc<MetalPipeline>,
     pub stockham_r4: Arc<MetalPipeline>,
@@ -347,8 +368,7 @@ pub(crate) struct ExtraKernels {
     pub stft_frame_window: Arc<MetalPipeline>,
     pub welch_frame_window: Arc<MetalPipeline>,
     pub welch_power_accum: Arc<MetalPipeline>,
-    pub zero_complex: Arc<MetalPipeline>,
-    pub torus_scatter: Arc<MetalPipeline>,
+    pub torus_scatter_dense: Arc<MetalPipeline>,
     pub torus_gather: Arc<MetalPipeline>,
     pub nufft_spread_1d: Arc<MetalPipeline>,
     pub nufft_spread_1d_indexed: Arc<MetalPipeline>,
@@ -385,6 +405,7 @@ pub(crate) struct MetalFftKernels {
     extra_f32: OnceLock<Result<ExtraKernels, MetalError>>,
     extra_ds: OnceLock<Result<ExtraKernels, MetalError>>,
     fp16: OnceLock<Result<Fp16Kernels, MetalError>>,
+    icb_supported: OnceLock<bool>,
 }
 
 impl MetalFftKernels {
@@ -402,7 +423,57 @@ impl MetalFftKernels {
             extra_f32: OnceLock::new(),
             extra_ds: OnceLock::new(),
             fp16: OnceLock::new(),
+            icb_supported: OnceLock::new(),
         }))
+    }
+
+    /// Probe once on live Metal hardware whether `MetalComputeGraph` pre-encodes into an
+    /// `MTLIndirectCommandBuffer` using uniform-slab buffer bindings.
+    pub fn supports_icb(&'static self) -> bool {
+        *self.icb_supported.get_or_init(|| {
+            let Ok(core) = self.core(false) else {
+                return false;
+            };
+            let Ok(dummy_io) = self.ctx.alloc_shared::<[f32; 2]>(4) else {
+                return false;
+            };
+            let Ok(mut param_buf) = self.ctx.alloc_shared_bytes(256) else {
+                return false;
+            };
+            let params = ScaleCopyParams {
+                count: 4,
+                scale_hi: 1.0,
+                scale_lo: 0.0,
+                _pad: 0,
+            };
+            let p_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&raw const params).cast::<u8>(),
+                    std::mem::size_of::<ScaleCopyParams>(),
+                )
+            };
+            param_buf.as_mut_slice::<u8>(256)[..p_bytes.len()].copy_from_slice(p_bytes);
+
+            let bufs = [
+                MetalBufferBinding::new(0, &dummy_io),
+                MetalBufferBinding::new(1, &dummy_io),
+                MetalBufferBinding::new(2, &param_buf),
+            ];
+            let spec = MetalDispatchSpec {
+                pipeline: &core.scale_copy,
+                buffers: &bufs,
+                bytes: &[],
+                threadgroup_mem: &[],
+                dispatch_by_threadgroups: false,
+                grid: MtlSize::new_1d(4),
+                threadgroup: MtlSize::new_1d(4),
+                memory_barrier: false,
+            };
+
+            // SAFETY: Valid 1-pass ICB capability probe; graph is dropped immediately without execution.
+            unsafe { MetalComputeGraph::new(self.ctx, &[spec]) }
+                .is_ok_and(|g| g.uses_indirect_command_buffer())
+        })
     }
 
     pub fn core(&'static self, is_ds: bool) -> Result<&'static CoreKernels, MetalError> {
@@ -474,14 +545,16 @@ impl MetalFftKernels {
         src.push_str(SHADER_RFFT);
         src.push_str(SHADER_TRANSPOSE);
 
-        let (lib_name, fast_math, names): (&str, bool, [&str; 24]) = if is_ds {
+        let (lib_name, fast_math, names): (&str, bool, [&str; 26]) = if is_ds {
             (
-                "furrier_metal_core_ds",
+                "furrier_metal_core_ds_v3",
                 false,
                 [
                     "fft_tg_radix2_ds",
+                    "fft_tg_radix2_batched_ds",
                     "fft_tg_high_radix_ds",
                     "fft_tg_mixed_ds",
+                    "fft_tg_mixed_batched_ds",
                     "stockham_r2_ds",
                     "stockham_r3_ds",
                     "stockham_r4_ds",
@@ -507,12 +580,14 @@ impl MetalFftKernels {
             )
         } else {
             (
-                "furrier_metal_core_f32",
+                "furrier_metal_core_f32_v3",
                 true,
                 [
                     "fft_tg_radix2_f32",
+                    "fft_tg_radix2_batched_f32",
                     "fft_tg_high_radix_f32",
                     "fft_tg_mixed_f32",
+                    "fft_tg_mixed_batched_f32",
                     "stockham_r2_f32",
                     "stockham_r3_f32",
                     "stockham_r4_f32",
@@ -543,8 +618,10 @@ impl MetalFftKernels {
 
         Ok(CoreKernels {
             fft_tg_radix2: iter.next().unwrap(),
+            fft_tg_radix2_batched: iter.next().unwrap(),
             fft_tg_high_radix: iter.next().unwrap(),
             fft_tg_mixed: iter.next().unwrap(),
+            fft_tg_mixed_batched: iter.next().unwrap(),
             stockham_r2: iter.next().unwrap(),
             stockham_r3: iter.next().unwrap(),
             stockham_r4: iter.next().unwrap(),
@@ -591,9 +668,9 @@ impl MetalFftKernels {
         src.push_str(SHADER_NUFFT);
         src.push_str(SHADER_FP16_APFT);
 
-        let (lib_name, fast_math, names): (&str, bool, [&str; 34]) = if is_ds {
+        let (lib_name, fast_math, names): (&str, bool, [&str; 33]) = if is_ds {
             (
-                "furrier_metal_extra_ds",
+                "furrier_metal_extra_ds_v2",
                 false,
                 [
                     "dct1_reflect_ds",
@@ -612,8 +689,7 @@ impl MetalFftKernels {
                     "stft_frame_window_ds",
                     "welch_frame_window_ds",
                     "welch_power_accum_ds",
-                    "zero_complex_ds",
-                    "torus_scatter_ds",
+                    "torus_scatter_dense_ds",
                     "torus_gather_ds",
                     "nufft_spread_1d_ds",
                     "nufft_spread_1d_indexed_ds",
@@ -634,7 +710,7 @@ impl MetalFftKernels {
             )
         } else {
             (
-                "furrier_metal_extra_f32",
+                "furrier_metal_extra_f32_v2",
                 true,
                 [
                     "dct1_reflect_f32",
@@ -653,8 +729,7 @@ impl MetalFftKernels {
                     "stft_frame_window_f32",
                     "welch_frame_window_f32",
                     "welch_power_accum_f32",
-                    "zero_complex_f32",
-                    "torus_scatter_f32",
+                    "torus_scatter_dense_f32",
                     "torus_gather_f32",
                     "nufft_spread_1d_f32",
                     "nufft_spread_1d_indexed_f32",
@@ -695,8 +770,7 @@ impl MetalFftKernels {
             stft_frame_window: iter.next().unwrap(),
             welch_frame_window: iter.next().unwrap(),
             welch_power_accum: iter.next().unwrap(),
-            zero_complex: iter.next().unwrap(),
-            torus_scatter: iter.next().unwrap(),
+            torus_scatter_dense: iter.next().unwrap(),
             torus_gather: iter.next().unwrap(),
             nufft_spread_1d: iter.next().unwrap(),
             nufft_spread_1d_indexed: iter.next().unwrap(),

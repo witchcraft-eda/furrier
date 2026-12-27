@@ -209,6 +209,11 @@ struct TorusToneMapEntry {
     unsigned int _pad;
 };
 
+struct TorusDenseScatterEntry {
+    unsigned int mode; // 0 = Zero, 1 = Direct, 2 = Conjugated, 3 = DC0
+    unsigned int tone_idx;
+};
+
 struct TorusMapParams {
     unsigned int num_tones;
     unsigned int spec_buf_len;
@@ -5301,28 +5306,29 @@ extern "C" __global__ __launch_bounds__(256) void window_frame_real(
     }
 }
 
-extern "C" __global__ __launch_bounds__(256) void torus_scatter_tones(
+extern "C" __global__ __launch_bounds__(256) void torus_scatter_dense(
     const Cplx* spec_batch,
-    const TorusToneMapEntry* map,
+    const TorusDenseScatterEntry* dense_map,
     Cplx* half_batch,
     TorusMapParams p)
 {
     unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid >= p.batch * p.num_tones) { return; }
-    unsigned int b = gid / p.num_tones;
-    unsigned int t = gid - b * p.num_tones;
-    unsigned int hbase = b * p.spec_buf_len;
-    Cplx v = spec_batch[gid];
-    TorusToneMapEntry m = map[t];
-    if (m.kind == 0u) {
-        half_batch[hbase] = c_make(c_re(v), r_zero());
-    } else if (m.kind == 1u) {
-        half_batch[hbase + m.pos_idx] = v;
-    } else if (m.kind == 2u) {
-        half_batch[hbase + m.conj_idx] = c_conj(v);
+    unsigned int total = p.batch * p.spec_buf_len;
+    if (gid >= total) { return; }
+    unsigned int b = gid / p.spec_buf_len;
+    unsigned int s = gid - b * p.spec_buf_len;
+    TorusDenseScatterEntry e = dense_map[s];
+    if (e.mode == 0u) {
+        half_batch[gid] = c_make(r_zero(), r_zero());
     } else {
-        half_batch[hbase + m.pos_idx] = v;
-        half_batch[hbase + m.conj_idx] = c_conj(v);
+        Cplx v = spec_batch[b * p.num_tones + e.tone_idx];
+        if (e.mode == 1u) {
+            half_batch[gid] = v;
+        } else if (e.mode == 2u) {
+            half_batch[gid] = c_conj(v);
+        } else {
+            half_batch[gid] = c_make(c_re(v), r_zero());
+        }
     }
 }
 

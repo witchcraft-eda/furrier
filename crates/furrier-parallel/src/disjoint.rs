@@ -52,6 +52,7 @@ impl<T> SendMutPtr<T> {
 }
 
 /// Disjoint fiber access across a 3D volume `[d0, plane_size]` along axis 0.
+#[cfg(test)]
 pub(crate) struct DisjointFibersMut<'a, T> {
     ptr: *mut T,
     d0: usize,
@@ -61,8 +62,10 @@ pub(crate) struct DisjointFibersMut<'a, T> {
 
 // SAFETY: Each fiber index `k in 0..plane_size` touches strictly disjoint elements
 // `i * plane_size + k` (`i in 0..d0`), and `T: Send` permits sharing across workers.
+#[cfg(test)]
 unsafe impl<T: Send> Sync for DisjointFibersMut<'_, T> {}
 
+#[cfg(test)]
 impl<'a, T: Copy> DisjointFibersMut<'a, T> {
     #[inline]
     pub(crate) fn new(slice: &'a mut [T], d0: usize, plane_size: usize) -> Self {
@@ -339,6 +342,7 @@ pub(crate) unsafe fn par_transpose_strided_uninit_to_uninit<T: Copy + Send + Syn
 ///
 /// # Safety
 /// Every element of `src` must be initialized, and `src.len() == dst.len()`.
+#[cfg(test)]
 pub(crate) unsafe fn par_copy_from_uninit<T: Copy + Send + Sync>(
     scheduler: &WorkScheduler,
     src: &[MaybeUninit<T>],

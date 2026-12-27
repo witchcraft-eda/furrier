@@ -3,15 +3,33 @@ use broomstick_core::Float;
 use cauldrun_scheduler::{DispatchOptions, WorkScheduler};
 use furrier_core::__internal::{
     cmul_slice_dir, dif_padded_stride, dif_split_radix4, dif_split_radix8, padded_trans_stride,
-    scale_slice,
+    scale_slice, transpose_strided_raw_dispatch,
 };
 use furrier_core::{Direction, FftError, FftPlan, FftWorkspace, MemBuffer, MemStack, StackReq};
 
-use crate::disjoint::{
-    SendConstPtr, SendMutPtr, par_copy_from_uninit, par_transpose_strided_from_uninit,
-    par_transpose_strided_uninit,
-};
+use crate::disjoint::{SendConstPtr, SendMutPtr, par_transpose_strided_from_uninit};
 use crate::{PAR_1D_SINGLE_THRESHOLD, ParallelFftError, check_cancelled, check_stack};
+
+/// Choose an L1d-hot panel width (multiple of 8 when `>= 8`) for parallel 2-sweep 4-step FFTs
+/// while exposing at least `2 * n_lanes` parallel panels across worker threads.
+#[inline]
+fn par_four_step_panel_width<F: Float>(
+    inner_len: usize,
+    outer_len: usize,
+    n_lanes: usize,
+) -> usize {
+    const L1_PANEL_BYTES: usize = 48 * 1024;
+
+    let row_bytes = padded_trans_stride(inner_len)
+        .saturating_mul(std::mem::size_of::<Complex<F>>())
+        .max(1);
+    let l1_max = (L1_PANEL_BYTES / row_bytes).clamp(8, 64);
+    let par_target = outer_len.div_ceil(n_lanes.saturating_mul(2).max(1));
+    let raw = l1_max.min(par_target.max(8));
+    let rounded = if raw >= 8 { raw & !7 } else { raw };
+
+    rounded.max(1).min(outer_len.max(1))
+}
 
 #[inline]
 fn cmul<F: Float>(a: Complex<F>, b: Complex<F>) -> Complex<F> {
@@ -23,8 +41,8 @@ fn cmul<F: Float>(a: Complex<F>, b: Complex<F>) -> Complex<F> {
 pub fn par_fft_1d_scratch_req<F: Float>(plan: &FftPlan<F>) -> StackReq {
     if plan.len() >= PAR_1D_SINGLE_THRESHOLD {
         if let Some(fs) = plan.four_step_view() {
-            let trans_stride = padded_trans_stride(fs.n1);
-            return StackReq::new::<Complex<F>>(fs.n2 * trans_stride);
+            let s2 = padded_trans_stride(fs.n2);
+            return StackReq::new::<Complex<F>>(fs.n1 * s2);
         }
 
         if let Some(d) = plan.dif_split_view() {
@@ -67,89 +85,121 @@ fn par_fft_1d_scaled_with_stack<F: Float>(
     if n >= PAR_1D_SINGLE_THRESHOLD {
         if let Some(fs) = plan.four_step_view() {
             let (n1, n2) = (fs.n1, fs.n2);
-            let trans_stride = padded_trans_stride(n1);
+            let s1 = padded_trans_stride(n1);
+            let s2 = padded_trans_stride(n2);
+            let n_lanes = scheduler.total_lanes().max(1);
+            let bw_max = par_four_step_panel_width::<F>(n1, n2, n_lanes);
+            let bh_max = par_four_step_panel_width::<F>(n2, n1, n_lanes);
             let inverse = direction == Direction::Inverse;
-            let (scratch, _) = stack.make_uninit::<Complex<F>>(n2 * trans_stride);
-
-            // 1. Parallel transpose `n1 x n2 -> n2 x padded(n1)`
-            par_transpose_strided_uninit(
-                scheduler,
-                data,
-                n2,
-                scratch,
-                trans_stride,
-                n1,
-                n2,
-                opts.clone(),
-            )?;
-
-            // 2. Parallel `n2` length-`n1` FFTs with fused L1 SIMD inter-factor twiddles
             let twiddles = fs.twiddles;
 
-            scheduler
-                .dispatch(opts.clone())
-                .scratch(fs.plan1.scratch_req())
-                .for_each_chunks_mut(scratch, trans_stride, |i2, raw, ctx| {
-                    // SAFETY: Step 1 initialized `raw[..n1]` for every row `i2 < n2`.
-                    let row = unsafe {
-                        std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<Complex<F>>(), n1)
-                    };
+            let (mid, _) = stack.make_uninit::<Complex<F>>(n1 * s2);
+            let data_r = SendConstPtr::new(data.as_ptr());
+            let mid_p = SendMutPtr::new(mid.as_mut_ptr().cast::<Complex<F>>());
 
-                    fs.plan1
-                        .process_with_stack(row, direction, ctx.stack)
-                        .expect("scheduler guaranteed scratch and valid length");
+            // Sweep 1 (1 barrier): parallel L1d-hot column panels
+            // `data -> panel -> plan1 + fused twiddles -> mid`.
+            let num_col_panels = n2.div_ceil(bw_max);
+            let sweep1_req = StackReq::new::<Complex<F>>(bw_max * s1).and(fs.plan1.scratch_req());
 
-                    if i2 > 0 {
-                        let base = i2 * n1;
-                        cmul_slice_dir(&mut row[1..], &twiddles[base + 1..base + n1], inverse);
+            scheduler.par_for_each_with_options(
+                num_col_panels,
+                opts.clone().with_scratch(sweep1_req),
+                |panel_idx, ctx| {
+                    let c0 = panel_idx * bw_max;
+                    let bw = bw_max.min(n2 - c0);
+                    let (panel_uninit, rest) = ctx.stack.make_uninit::<Complex<F>>(bw * s1);
+                    let panel_ptr = panel_uninit.as_mut_ptr().cast::<Complex<F>>();
+
+                    // SAFETY: `data` is read-only during Sweep 1; `panel` is worker-private
+                    // with capacity `bw * s1`.
+                    unsafe {
+                        transpose_strided_raw_dispatch(
+                            data_r.ptr().add(c0),
+                            n2,
+                            panel_ptr,
+                            s1,
+                            n1,
+                            bw,
+                        );
                     }
-                })?;
 
-            // 3. Parallel transpose `n2 x padded(n1) -> n1 x n2` back into `data`
-            // SAFETY: Step 1 initialized `scratch[i2 * trans_stride + k1]` for all `i2 < n2, k1 < n1`.
-            unsafe {
-                par_transpose_strided_from_uninit(
-                    scheduler,
-                    scratch,
-                    trans_stride,
-                    data,
-                    n2,
-                    n2,
-                    n1,
-                    opts.clone(),
-                )?;
-            }
+                    for dc in 0..bw {
+                        let i2 = c0 + dc;
 
-            // 4. Parallel `n1` length-`n2` FFTs with fused L1 SIMD scaling
-            scheduler
-                .dispatch(opts.clone())
-                .scratch(fs.plan2.scratch_req())
-                .for_each_chunks_mut(data, n2, |_, row, ctx| {
-                    fs.plan2
-                        .process_with_stack(row, direction, ctx.stack)
-                        .expect("scheduler guaranteed scratch and valid length");
+                        // SAFETY: transpose above initialized `panel[dc * s1 .. dc * s1 + n1]`.
+                        let row =
+                            unsafe { std::slice::from_raw_parts_mut(panel_ptr.add(dc * s1), n1) };
 
-                    if let Some(s) = scale {
-                        scale_slice(row, s);
+                        fs.plan1
+                            .process_with_stack(row, direction, rest)
+                            .expect("scheduler guaranteed scratch and valid length");
+
+                        if i2 > 0 {
+                            let base = i2 * n1;
+                            cmul_slice_dir(&mut row[1..], &twiddles[base + 1..base + n1], inverse);
+                        }
                     }
-                })?;
 
-            // 5. Final parallel transpose `n1 x n2 -> n2 x n1` via `scratch[..n]`
-            par_transpose_strided_uninit(
-                scheduler,
-                data,
-                n2,
-                &mut scratch[..n],
-                n1,
-                n1,
-                n2,
-                opts.clone(),
+                    // SAFETY: each `panel_idx` writes strictly disjoint columns `c0..c0 + bw`
+                    // across all `n1` rows of `mid`.
+                    unsafe {
+                        transpose_strided_raw_dispatch(
+                            panel_ptr.cast_const(),
+                            s1,
+                            mid_p.ptr().add(c0),
+                            s2,
+                            bw,
+                            n1,
+                        );
+                    }
+                },
             )?;
 
-            // SAFETY: Step 5 initialized every element of `scratch[..n]`.
-            unsafe {
-                par_copy_from_uninit(scheduler, &scratch[..n], data, opts)?;
-            }
+            // Sweep 2 (1 barrier): parallel L1d-hot row panels
+            // `mid -> plan2 (+ fused scale) -> direct transposed store into data`.
+            let num_row_panels = n1.div_ceil(bh_max);
+            let out_p = SendMutPtr::new(data.as_mut_ptr());
+            let sweep2_req = fs.plan2.scratch_req();
+
+            scheduler.par_for_each_with_options(
+                num_row_panels,
+                opts.with_scratch(sweep2_req),
+                |panel_idx, ctx| {
+                    let r0 = panel_idx * bh_max;
+                    let bh = bh_max.min(n1 - r0);
+
+                    for dr in 0..bh {
+                        let k1 = r0 + dr;
+
+                        // SAFETY: Sweep 1 initialized all `n2` entries of row `k1` in `mid`,
+                        // and each `panel_idx` owns strictly disjoint rows `r0..r0 + bh`.
+                        let row =
+                            unsafe { std::slice::from_raw_parts_mut(mid_p.ptr().add(k1 * s2), n2) };
+
+                        fs.plan2
+                            .process_with_stack(row, direction, ctx.stack)
+                            .expect("scheduler guaranteed scratch and valid length");
+
+                        if let Some(s) = scale {
+                            scale_slice(row, s);
+                        }
+                    }
+
+                    // SAFETY: each `panel_idx` reads strictly disjoint rows `r0..r0 + bh` of `mid`
+                    // and writes strictly disjoint columns `r0..r0 + bh` across all `n2` rows of `data`.
+                    unsafe {
+                        transpose_strided_raw_dispatch(
+                            mid_p.ptr().add(r0 * s2).cast_const(),
+                            s2,
+                            out_p.ptr().add(r0),
+                            n1,
+                            bh,
+                            n2,
+                        );
+                    }
+                },
+            )?;
 
             return Ok(());
         }
