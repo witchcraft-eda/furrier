@@ -282,20 +282,19 @@ impl<S: HipScalar> HipStftPlan<S> {
         frames_span.saturating_add(rfft_scr)
     }
 
-    #[allow(clippy::too_many_arguments)]
     unsafe fn encode_stft_target(
         &self,
         target: &mut DispatchTarget<'_>,
-        dev_signal: &HipBuffer,
-        sig_offset: usize,
+        io: [(&HipBuffer, usize); 3],
         signal_len: usize,
-        dev_spec_out: &HipBuffer,
-        spec_offset: usize,
-        scratch: &HipBuffer,
-        scratch_offset: usize,
         pad_left: usize,
         num_frames: usize,
     ) -> Result<(), HipFftError> {
+        let [
+            (dev_signal, sig_offset),
+            (dev_spec_out, spec_offset),
+            (scratch, scratch_offset),
+        ] = io;
         let kernels = self.rfft.kernels();
         let prec = self.rfft.gpu_precision();
         let frames_bytes = num_frames
@@ -353,19 +352,18 @@ impl<S: HipScalar> HipStftPlan<S> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     unsafe fn encode_istft_target(
         &self,
         target: &mut DispatchTarget<'_>,
-        dev_spec: &HipBuffer,
-        spec_offset: usize,
+        io: [(&HipBuffer, usize); 3],
         num_frames: usize,
-        dev_out: &HipBuffer,
-        out_offset: usize,
         target_len: usize,
-        scratch: &HipBuffer,
-        scratch_offset: usize,
     ) -> Result<(), HipFftError> {
+        let [
+            (dev_spec, spec_offset),
+            (dev_out, out_offset),
+            (scratch, scratch_offset),
+        ] = io;
         let kernels = self.rfft.kernels();
         let prec = self.rfft.gpu_precision();
         let frames_bytes = num_frames
@@ -513,13 +511,8 @@ impl<S: HipScalar> HipStftPlan<S> {
                     let mut target = DispatchTarget::Flight(cap_flight);
                     self.encode_stft_target(
                         &mut target,
-                        dev_signal,
-                        0,
+                        [(dev_signal, 0), (dev_spec_out, 0), (scratch, 0)],
                         signal_len,
-                        dev_spec_out,
-                        0,
-                        scratch,
-                        0,
                         pad,
                         num_frames,
                     )
@@ -534,13 +527,8 @@ impl<S: HipScalar> HipStftPlan<S> {
         unsafe {
             self.encode_stft_target(
                 &mut target,
-                dev_signal,
-                0,
+                [(dev_signal, 0), (dev_spec_out, 0), (scratch, 0)],
                 signal_len,
-                dev_spec_out,
-                0,
-                scratch,
-                0,
                 pad,
                 num_frames,
             )?;
@@ -580,13 +568,8 @@ impl<S: HipScalar> HipStftPlan<S> {
             unsafe {
                 self.encode_stft_target(
                     target,
-                    dev_signal,
-                    0,
+                    [(dev_signal, 0), (dev_spec_out, 0), (scratch, 0)],
                     signal_len,
-                    dev_spec_out,
-                    0,
-                    scratch,
-                    0,
                     pad,
                     num_frames,
                 )
@@ -653,14 +636,9 @@ impl<S: HipScalar> HipStftPlan<S> {
                     let mut target = DispatchTarget::Flight(cap_flight);
                     self.encode_istft_target(
                         &mut target,
-                        dev_spec,
-                        0,
+                        [(dev_spec, 0), (dev_out, 0), (scratch, 0)],
                         num_frames,
-                        dev_out,
-                        0,
                         target_len,
-                        scratch,
-                        0,
                     )
                 })?
         } {
@@ -673,14 +651,9 @@ impl<S: HipScalar> HipStftPlan<S> {
         unsafe {
             self.encode_istft_target(
                 &mut target,
-                dev_spec,
-                0,
+                [(dev_spec, 0), (dev_out, 0), (scratch, 0)],
                 num_frames,
-                dev_out,
-                0,
                 target_len,
-                scratch,
-                0,
             )?;
         }
         flight.record_end()?;
@@ -731,7 +704,10 @@ impl<S: HipScalar> HipStftPlan<S> {
             // SAFETY: Caller guarantees `self` and buffers outlive all launches.
             unsafe {
                 self.encode_istft_target(
-                    target, dev_spec, 0, num_frames, dev_out, 0, target_len, scratch, 0,
+                    target,
+                    [(dev_spec, 0), (dev_out, 0), (scratch, 0)],
+                    num_frames,
+                    target_len,
                 )
             }
         })
@@ -792,13 +768,8 @@ impl<S: HipScalar> HipStftPlan<S> {
             let mut target = DispatchTarget::Flight(flight);
             self.encode_stft_target(
                 &mut target,
-                dev_sig,
-                0,
+                [(dev_sig, 0), (dev_spec, 0), (scratch, 0)],
                 signal.len(),
-                dev_spec,
-                0,
-                scratch,
-                0,
                 pad,
                 num_frames,
             )?;
@@ -942,13 +913,8 @@ impl<S: HipScalar> HipStftPlan<S> {
                     let mut target = DispatchTarget::Flight(compute_flight);
                     self.encode_stft_target(
                         &mut target,
-                        dev_in,
-                        0,
+                        [(dev_in, 0), (dev_out, 0), (scratch, 0)],
                         sig_len_local,
-                        dev_out,
-                        0,
-                        scratch,
-                        0,
                         local_pad,
                         cur_f,
                     )
@@ -1070,14 +1036,9 @@ impl<S: HipScalar> HipStftPlan<S> {
             let mut target = DispatchTarget::Flight(flight);
             self.encode_istft_target(
                 &mut target,
-                dev_spec,
-                0,
+                [(dev_spec, 0), (dev_out, 0), (scratch, 0)],
                 report.num_frames,
-                dev_out,
-                0,
                 target_len,
-                scratch,
-                0,
             )?;
             flight.download_async(dev_out, pin_out, out_bytes)?;
         }

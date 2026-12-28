@@ -18,7 +18,7 @@ use crate::plan2d::HipFftPlan2D;
 use crate::scalar::{HipFftPrecision, HipScalar};
 use crate::workspace::HipWorkspace;
 
-use super::{build_inv_phi_table, es_kernel_params};
+use super::{NufftBuf, build_inv_phi_table, es_kernel_params};
 
 /// AMD HIP GPU 2D Non-Uniform FFT plan supporting Type-1 (`NU -> U`) and Type-2 (`U -> NU`)
 /// end-to-end on GPU with GPU ES spreading and interpolation.
@@ -191,22 +191,37 @@ impl<S: HipScalar> HipNufftPlan2D<S> {
             .map_or(usize::MAX, |(_, total)| total)
     }
 
-    #[allow(clippy::too_many_arguments)]
     unsafe fn encode_type1_target(
         &self,
         target: &mut DispatchTarget<'_>,
-        dev_x1: &HipBuffer,
-        x1_off: usize,
-        dev_x2: &HipBuffer,
-        x2_off: usize,
-        dev_c: &HipBuffer,
-        c_off: usize,
+        coords: [NufftBuf<'_>; 2],
+        c: NufftBuf<'_>,
         n_pts: usize,
-        dev_modes_out: &HipBuffer,
-        modes_off: usize,
-        scratch: &HipBuffer,
-        scratch_off: usize,
+        modes_out: NufftBuf<'_>,
+        scratch: NufftBuf<'_>,
     ) -> Result<(), HipFftError> {
+        let [
+            NufftBuf {
+                buf: dev_x1,
+                off: x1_off,
+            },
+            NufftBuf {
+                buf: dev_x2,
+                off: x2_off,
+            },
+        ] = coords;
+        let NufftBuf {
+            buf: dev_c,
+            off: c_off,
+        } = c;
+        let NufftBuf {
+            buf: dev_modes_out,
+            off: modes_off,
+        } = modes_out;
+        let NufftBuf {
+            buf: scratch,
+            off: scratch_off,
+        } = scratch;
         let prec = self.gpu_precision();
         let kernels = PrecisionKernels::for_precision(prec)?;
         let n_grid = self.g1 * self.g2;
@@ -287,22 +302,37 @@ impl<S: HipScalar> HipNufftPlan2D<S> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     unsafe fn encode_type2_target(
         &self,
         target: &mut DispatchTarget<'_>,
-        dev_modes: &HipBuffer,
-        modes_off: usize,
-        dev_x1: &HipBuffer,
-        x1_off: usize,
-        dev_x2: &HipBuffer,
-        x2_off: usize,
+        modes: NufftBuf<'_>,
+        coords: [NufftBuf<'_>; 2],
         n_pts: usize,
-        dev_out: &HipBuffer,
-        out_off: usize,
-        scratch: &HipBuffer,
-        scratch_off: usize,
+        out: NufftBuf<'_>,
+        scratch: NufftBuf<'_>,
     ) -> Result<(), HipFftError> {
+        let NufftBuf {
+            buf: dev_modes,
+            off: modes_off,
+        } = modes;
+        let [
+            NufftBuf {
+                buf: dev_x1,
+                off: x1_off,
+            },
+            NufftBuf {
+                buf: dev_x2,
+                off: x2_off,
+            },
+        ] = coords;
+        let NufftBuf {
+            buf: dev_out,
+            off: out_off,
+        } = out;
+        let NufftBuf {
+            buf: scratch,
+            off: scratch_off,
+        } = scratch;
         let prec = self.gpu_precision();
         let kernels = PrecisionKernels::for_precision(prec)?;
         let n_grid = self.g1 * self.g2;
@@ -432,17 +462,11 @@ impl<S: HipScalar> HipNufftPlan2D<S> {
                     let mut target = DispatchTarget::Flight(cap_flight);
                     self.encode_type1_target(
                         &mut target,
-                        dev_x1,
-                        0,
-                        dev_x2,
-                        0,
-                        dev_c,
-                        0,
+                        [NufftBuf::zero(dev_x1), NufftBuf::zero(dev_x2)],
+                        NufftBuf::zero(dev_c),
                         n_pts,
-                        dev_modes_out,
-                        0,
-                        scratch,
-                        0,
+                        NufftBuf::zero(dev_modes_out),
+                        NufftBuf::zero(scratch),
                     )
                 })?
         } {
@@ -454,17 +478,11 @@ impl<S: HipScalar> HipNufftPlan2D<S> {
         unsafe {
             self.encode_type1_target(
                 &mut target,
-                dev_x1,
-                0,
-                dev_x2,
-                0,
-                dev_c,
-                0,
+                [NufftBuf::zero(dev_x1), NufftBuf::zero(dev_x2)],
+                NufftBuf::zero(dev_c),
                 n_pts,
-                dev_modes_out,
-                0,
-                scratch,
-                0,
+                NufftBuf::zero(dev_modes_out),
+                NufftBuf::zero(scratch),
             )?;
         }
         flight.record_end()?;
@@ -528,17 +546,11 @@ impl<S: HipScalar> HipNufftPlan2D<S> {
                     let mut target = DispatchTarget::Flight(cap_flight);
                     self.encode_type2_target(
                         &mut target,
-                        dev_modes,
-                        0,
-                        dev_x1,
-                        0,
-                        dev_x2,
-                        0,
+                        NufftBuf::zero(dev_modes),
+                        [NufftBuf::zero(dev_x1), NufftBuf::zero(dev_x2)],
                         n_pts,
-                        dev_out,
-                        0,
-                        scratch,
-                        0,
+                        NufftBuf::zero(dev_out),
+                        NufftBuf::zero(scratch),
                     )
                 })?
         } {
@@ -550,17 +562,11 @@ impl<S: HipScalar> HipNufftPlan2D<S> {
         unsafe {
             self.encode_type2_target(
                 &mut target,
-                dev_modes,
-                0,
-                dev_x1,
-                0,
-                dev_x2,
-                0,
+                NufftBuf::zero(dev_modes),
+                [NufftBuf::zero(dev_x1), NufftBuf::zero(dev_x2)],
                 n_pts,
-                dev_out,
-                0,
-                scratch,
-                0,
+                NufftBuf::zero(dev_out),
+                NufftBuf::zero(scratch),
             )?;
         }
         flight.record_end()?;
@@ -573,7 +579,6 @@ impl<S: HipScalar> HipNufftPlan2D<S> {
     /// # Errors
     ///
     /// Returns [`HipFftError::Hip`] on insufficient buffer capacities or capture failure.
-    #[allow(clippy::too_many_arguments)]
     pub fn capture_type1_graph(
         &self,
         dev_x1: &HipBuffer,
@@ -601,17 +606,11 @@ impl<S: HipScalar> HipNufftPlan2D<S> {
             unsafe {
                 self.encode_type1_target(
                     target,
-                    dev_x1,
-                    0,
-                    dev_x2,
-                    0,
-                    dev_c,
-                    0,
+                    [NufftBuf::zero(dev_x1), NufftBuf::zero(dev_x2)],
+                    NufftBuf::zero(dev_c),
                     n_pts,
-                    dev_modes_out,
-                    0,
-                    scratch,
-                    0,
+                    NufftBuf::zero(dev_modes_out),
+                    NufftBuf::zero(scratch),
                 )
             }
         })
@@ -622,7 +621,6 @@ impl<S: HipScalar> HipNufftPlan2D<S> {
     /// # Errors
     ///
     /// Returns [`HipFftError::Hip`] on insufficient buffer capacities or capture failure.
-    #[allow(clippy::too_many_arguments)]
     pub fn capture_type2_graph(
         &self,
         dev_modes: &HipBuffer,
@@ -649,7 +647,12 @@ impl<S: HipScalar> HipNufftPlan2D<S> {
             // SAFETY: Caller guarantees `self` and buffers outlive all launches.
             unsafe {
                 self.encode_type2_target(
-                    target, dev_modes, 0, dev_x1, 0, dev_x2, 0, n_pts, dev_out, 0, scratch, 0,
+                    target,
+                    NufftBuf::zero(dev_modes),
+                    [NufftBuf::zero(dev_x1), NufftBuf::zero(dev_x2)],
+                    n_pts,
+                    NufftBuf::zero(dev_out),
+                    NufftBuf::zero(scratch),
                 )
             }
         })
@@ -736,17 +739,11 @@ impl<S: HipScalar> HipNufftPlan2D<S> {
             let mut target = DispatchTarget::Flight(flight);
             self.encode_type1_target(
                 &mut target,
-                dev_p,
-                x1_off,
-                dev_p,
-                x2_off,
-                dev_p,
-                0,
+                [NufftBuf::at(dev_p, x1_off), NufftBuf::at(dev_p, x2_off)],
+                NufftBuf::zero(dev_p),
                 x1.len(),
-                dev_s,
-                0,
-                scratch,
-                0,
+                NufftBuf::zero(dev_s),
+                NufftBuf::zero(scratch),
             )?;
             flight.download_async(dev_s, pin_out, out_bytes)?;
         }
@@ -855,17 +852,11 @@ impl<S: HipScalar> HipNufftPlan2D<S> {
             let mut target = DispatchTarget::Flight(flight);
             self.encode_type2_target(
                 &mut target,
-                dev_p,
-                0,
-                dev_p,
-                x1_off,
-                dev_p,
-                x2_off,
+                NufftBuf::zero(dev_p),
+                [NufftBuf::at(dev_p, x1_off), NufftBuf::at(dev_p, x2_off)],
                 x1.len(),
-                dev_s,
-                0,
-                scratch,
-                0,
+                NufftBuf::zero(dev_s),
+                NufftBuf::zero(scratch),
             )?;
             flight.download_async(dev_s, pin_out, out_bytes)?;
         }

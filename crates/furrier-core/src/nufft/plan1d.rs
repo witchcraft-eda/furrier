@@ -227,18 +227,16 @@ impl<F: Float> NufftPlan1D<F> {
         let nf = self.grid_len;
         let w = self.kernel_width;
 
+        let spec = EsKernelSpec {
+            w,
+            half_w: self.half_w,
+            inv_half_w: self.inv_half_w,
+            beta: self.beta,
+            poly: self.poly.as_ref(),
+        };
         let mut weights = [F::ZERO; MAX_ES_WIDTH];
         let u = fold_to_grid_finite(x.to_f64(), nf, self.inv_h);
-        let start = eval_axis_support(
-            u,
-            nf,
-            w,
-            self.half_w,
-            self.inv_half_w,
-            self.beta,
-            self.poly.as_ref(),
-            &mut weights,
-        );
+        let start = eval_axis_support(u, nf, spec, &mut weights);
 
         debug_assert!(start >= first_offset);
         let local = start - first_offset;
@@ -259,18 +257,16 @@ impl<F: Float> NufftPlan1D<F> {
         let nf = self.grid_len;
         let w = self.kernel_width;
 
+        let spec = EsKernelSpec {
+            w,
+            half_w: self.half_w,
+            inv_half_w: self.inv_half_w,
+            beta: self.beta,
+            poly: self.poly.as_ref(),
+        };
         let mut weights = [F::ZERO; MAX_ES_WIDTH];
         let u = fold_to_grid_finite(x.to_f64(), nf, self.inv_h);
-        let start = eval_axis_support(
-            u,
-            nf,
-            w,
-            self.half_w,
-            self.inv_half_w,
-            self.beta,
-            self.poly.as_ref(),
-            &mut weights,
-        );
+        let start = eval_axis_support(u, nf, spec, &mut weights);
 
         spread_row_periodic(grid, start, c, &weights[..w]);
     }
@@ -282,18 +278,16 @@ impl<F: Float> NufftPlan1D<F> {
         let nf = self.grid_len;
         let w = self.kernel_width;
 
+        let spec = EsKernelSpec {
+            w,
+            half_w: self.half_w,
+            inv_half_w: self.inv_half_w,
+            beta: self.beta,
+            poly: self.poly.as_ref(),
+        };
         let mut weights = [F::ZERO; MAX_ES_WIDTH];
         let u = fold_to_grid_finite(x.to_f64(), nf, self.inv_h);
-        let start = eval_axis_support(
-            u,
-            nf,
-            w,
-            self.half_w,
-            self.inv_half_w,
-            self.beta,
-            self.poly.as_ref(),
-            &mut weights,
-        );
+        let start = eval_axis_support(u, nf, spec, &mut weights);
 
         interp_row_periodic(grid, start, &weights[..w])
     }
@@ -414,27 +408,33 @@ impl<F: Float> NufftPlan1D<F> {
                 bins[j] = (((u as usize) / BIN_WIDTH_1D).min(num_bins - 1)) as u32;
             }
 
+            let spec = EsKernelSpec {
+                w,
+                half_w,
+                inv_half_w,
+                beta,
+                poly,
+            };
+
             sort_by_bins(&bins, num_bins, b_stack, |order| {
                 for &j in order {
-                    let start = eval_axis_support(
-                        folded[j],
-                        nf,
-                        w,
-                        half_w,
-                        inv_half_w,
-                        beta,
-                        poly,
-                        &mut weights,
-                    );
+                    let start = eval_axis_support(folded[j], nf, spec, &mut weights);
 
                     spread_row_periodic(&mut grid, start, strengths[j], &weights[..w]);
                 }
             });
         } else {
+            let spec = EsKernelSpec {
+                w,
+                half_w,
+                inv_half_w,
+                beta,
+                poly,
+            };
+
             for (&xj, &cj) in x.iter().zip(strengths.iter()) {
                 let u = fold_to_grid_finite(xj.to_f64(), nf, inv_h);
-                let start =
-                    eval_axis_support(u, nf, w, half_w, inv_half_w, beta, poly, &mut weights);
+                let start = eval_axis_support(u, nf, spec, &mut weights);
 
                 spread_row_periodic(&mut grid, start, cj, &weights[..w]);
             }
@@ -568,27 +568,33 @@ impl<F: Float> NufftPlan1D<F> {
                 bins[j] = (((u as usize) / BIN_WIDTH_1D).min(num_bins - 1)) as u32;
             }
 
+            let spec = EsKernelSpec {
+                w,
+                half_w,
+                inv_half_w,
+                beta,
+                poly,
+            };
+
             sort_by_bins(&bins, num_bins, b_stack, |order| {
                 for &j in order {
-                    let start = eval_axis_support(
-                        folded[j],
-                        nf,
-                        w,
-                        half_w,
-                        inv_half_w,
-                        beta,
-                        poly,
-                        &mut weights,
-                    );
+                    let start = eval_axis_support(folded[j], nf, spec, &mut weights);
 
                     output[j] = interp_row_periodic(&grid, start, &weights[..w]);
                 }
             });
         } else {
+            let spec = EsKernelSpec {
+                w,
+                half_w,
+                inv_half_w,
+                beta,
+                poly,
+            };
+
             for (&xj, out) in x.iter().zip(output.iter_mut()) {
                 let u = fold_to_grid_finite(xj.to_f64(), nf, inv_h);
-                let start =
-                    eval_axis_support(u, nf, w, half_w, inv_half_w, beta, poly, &mut weights);
+                let start = eval_axis_support(u, nf, spec, &mut weights);
 
                 *out = interp_row_periodic(&grid, start, &weights[..w]);
             }

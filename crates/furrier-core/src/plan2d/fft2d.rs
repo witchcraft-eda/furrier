@@ -32,18 +32,29 @@ pub(super) const fn col_panel_width<F: Float>(rows: usize, cols: usize) -> usize
     if clamped == 0 { 1 } else { clamped }
 }
 
-/// Execute an in-place 2D FFT on a contiguous row-major `rows x cols` slice with optional fused scaling.
-#[allow(clippy::too_many_arguments)]
-fn run_2d_row_major<F: Float>(
+#[derive(Clone, Copy)]
+struct RowMajorGrid2D<'a, F: Float> {
     rows: usize,
     cols: usize,
-    row_plan: &FftPlan<F>,
-    col_plan: &FftPlan<F>,
+    row_plan: &'a FftPlan<F>,
+    col_plan: &'a FftPlan<F>,
+}
+
+/// Execute an in-place 2D FFT on a contiguous row-major `rows x cols` slice with optional fused scaling.
+fn run_2d_row_major<F: Float>(
+    grid: RowMajorGrid2D<'_, F>,
     data: &mut [Complex<F>],
     direction: Direction,
     scale: Option<F>,
     stack: &mut MemStack,
 ) {
+    let RowMajorGrid2D {
+        rows,
+        cols,
+        row_plan,
+        col_plan,
+    } = grid;
+
     if rows == 1 {
         row_plan.process_scaled_unchecked(data, direction, scale, stack);
         return;
@@ -324,10 +335,12 @@ impl<F: Float> FftPlan2D<F> {
         check_stack(stack, self.scratch_req())?;
 
         run_2d_row_major(
-            self.rows,
-            self.cols,
-            &self.row_plan,
-            &self.col_plan,
+            RowMajorGrid2D {
+                rows: self.rows,
+                cols: self.cols,
+                row_plan: &self.row_plan,
+                col_plan: &self.col_plan,
+            },
             data,
             direction,
             scale,
@@ -431,10 +444,12 @@ impl<F: Float> FftPlan2D<F> {
             check_stack(stack, req)?;
 
             run_2d_row_major(
-                self.cols,
-                self.rows,
-                &self.col_plan,
-                &self.row_plan,
+                RowMajorGrid2D {
+                    rows: self.cols,
+                    cols: self.rows,
+                    row_plan: &self.col_plan,
+                    col_plan: &self.row_plan,
+                },
                 slice,
                 direction,
                 None,

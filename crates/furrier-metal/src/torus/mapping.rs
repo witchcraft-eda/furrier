@@ -128,99 +128,40 @@ impl<S: MetalScalar> TorusRfftBackend<S> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_forward_at<'b>(
         &'b self,
-        real_work: GraphBuffer<'b>,
-        real_offset: usize,
-        spectrum: GraphBuffer<'b>,
-        spec_offset: usize,
-        scratch: Option<GraphBuffer<'b>>,
-        scratch_offset: usize,
+        real_work: (GraphBuffer<'b>, usize),
+        spectrum: (GraphBuffer<'b>, usize),
+        scratch: (Option<GraphBuffer<'b>>, usize),
         batch: usize,
         rec: &mut PassRecorder<'b>,
     ) -> Result<(), MetalFftError> {
         match self {
-            Self::Dim1(p) => p.encode_forward_at(
-                real_work,
-                real_offset,
-                spectrum,
-                spec_offset,
-                scratch,
-                scratch_offset,
-                batch,
-                rec,
-            ),
-            Self::Dim2(p) => p.encode_forward_at(
-                real_work,
-                real_offset,
-                spectrum,
-                spec_offset,
-                scratch,
-                scratch_offset,
-                batch,
-                rec,
-            ),
-            Self::Dim3(p) => p.encode_forward_at(
-                real_work,
-                real_offset,
-                spectrum,
-                spec_offset,
-                scratch,
-                scratch_offset,
-                batch,
-                rec,
-            ),
+            Self::Dim1(p) => p.encode_forward_at(real_work, spectrum, scratch, batch, rec),
+            Self::Dim2(p) => p.encode_forward_at(real_work, spectrum, scratch, batch, rec),
+            Self::Dim3(p) => p.encode_forward_at(real_work, spectrum, scratch, batch, rec),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_inverse_at<'b>(
         &'b self,
-        spectrum_work: GraphBuffer<'b>,
-        spec_offset: usize,
-        real_out: GraphBuffer<'b>,
-        real_offset: usize,
-        scratch: Option<GraphBuffer<'b>>,
-        scratch_offset: usize,
+        spectrum_work: (GraphBuffer<'b>, usize),
+        real_out: (GraphBuffer<'b>, usize),
+        scratch: (Option<GraphBuffer<'b>>, usize),
         batch: usize,
         scale: [f32; 2],
         rec: &mut PassRecorder<'b>,
     ) -> Result<(), MetalFftError> {
         match self {
-            Self::Dim1(p) => p.encode_inverse_at(
-                spectrum_work,
-                spec_offset,
-                real_out,
-                real_offset,
-                scratch,
-                scratch_offset,
-                batch,
-                scale,
-                rec,
-            ),
-            Self::Dim2(p) => p.encode_inverse_at(
-                spectrum_work,
-                spec_offset,
-                real_out,
-                real_offset,
-                scratch,
-                scratch_offset,
-                batch,
-                scale,
-                rec,
-            ),
-            Self::Dim3(p) => p.encode_inverse_at(
-                spectrum_work,
-                spec_offset,
-                real_out,
-                real_offset,
-                scratch,
-                scratch_offset,
-                batch,
-                scale,
-                rec,
-            ),
+            Self::Dim1(p) => {
+                p.encode_inverse_at(spectrum_work, real_out, scratch, batch, scale, rec)
+            }
+            Self::Dim2(p) => {
+                p.encode_inverse_at(spectrum_work, real_out, scratch, batch, scale, rec)
+            }
+            Self::Dim3(p) => {
+                p.encode_inverse_at(spectrum_work, real_out, scratch, batch, scale, rec)
+            }
         }
     }
 }

@@ -254,18 +254,16 @@ impl<F: Float> NufftPlan3D<F> {
     /// Internal single-point 3D SIMD spread onto two disjoint plane-slab halves
     /// (`first` covering planes `[first_plane_offset ..]` and `second` covering wrapped planes `[0 ..]`).
     #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
     #[inline]
     pub fn spread_point_into_pair(
         &self,
         first: &mut [Complex<F>],
         first_plane_offset: usize,
         second: &mut [Complex<F>],
-        x: F,
-        y: F,
-        z: F,
+        coords: [F; 3],
         c: Complex<F>,
     ) {
+        let [x, y, z] = coords;
         let w = self.kernel_width;
         let poly = self.poly.as_ref();
         let plane_stride = self.nf1 * self.nf2;
@@ -278,36 +276,17 @@ impl<F: Float> NufftPlan3D<F> {
         let u1 = fold_to_grid_finite(y.to_f64(), self.nf1, self.inv_h1);
         let u2 = fold_to_grid_finite(z.to_f64(), self.nf2, self.inv_h2);
 
-        let mut d = eval_axis_support(
-            u0,
-            self.nf0,
+        let spec = EsKernelSpec {
             w,
-            self.half_w,
-            self.inv_half_w,
-            self.beta,
+            half_w: self.half_w,
+            inv_half_w: self.inv_half_w,
+            beta: self.beta,
             poly,
-            &mut w0,
-        );
-        let start1 = eval_axis_support(
-            u1,
-            self.nf1,
-            w,
-            self.half_w,
-            self.inv_half_w,
-            self.beta,
-            poly,
-            &mut w1,
-        );
-        let start2 = eval_axis_support(
-            u2,
-            self.nf2,
-            w,
-            self.half_w,
-            self.inv_half_w,
-            self.beta,
-            poly,
-            &mut w2,
-        );
+        };
+
+        let mut d = eval_axis_support(u0, self.nf0, spec, &mut w0);
+        let start1 = eval_axis_support(u1, self.nf1, spec, &mut w1);
+        let start2 = eval_axis_support(u2, self.nf2, spec, &mut w2);
 
         let contiguous2 = start2 + w <= self.nf2;
         let first2 = self.nf2 - start2;
@@ -380,36 +359,17 @@ impl<F: Float> NufftPlan3D<F> {
         let mut w1 = [F::ZERO; MAX_ES_WIDTH];
         let mut w2 = [F::ZERO; MAX_ES_WIDTH];
 
-        let mut d = eval_axis_support(
-            u0,
-            self.nf0,
+        let spec = EsKernelSpec {
             w,
-            self.half_w,
-            self.inv_half_w,
-            self.beta,
+            half_w: self.half_w,
+            inv_half_w: self.inv_half_w,
+            beta: self.beta,
             poly,
-            &mut w0,
-        );
-        let start1 = eval_axis_support(
-            u1,
-            self.nf1,
-            w,
-            self.half_w,
-            self.inv_half_w,
-            self.beta,
-            poly,
-            &mut w1,
-        );
-        let start2 = eval_axis_support(
-            u2,
-            self.nf2,
-            w,
-            self.half_w,
-            self.inv_half_w,
-            self.beta,
-            poly,
-            &mut w2,
-        );
+        };
+
+        let mut d = eval_axis_support(u0, self.nf0, spec, &mut w0);
+        let start1 = eval_axis_support(u1, self.nf1, spec, &mut w1);
+        let start2 = eval_axis_support(u2, self.nf2, spec, &mut w2);
 
         if start2 + w <= self.nf2 {
             for &wt0 in &w0[..w] {
@@ -489,36 +449,17 @@ impl<F: Float> NufftPlan3D<F> {
         let mut w1 = [F::ZERO; MAX_ES_WIDTH];
         let mut w2 = [F::ZERO; MAX_ES_WIDTH];
 
-        let mut d = eval_axis_support(
-            u0,
-            self.nf0,
+        let spec = EsKernelSpec {
             w,
-            self.half_w,
-            self.inv_half_w,
-            self.beta,
+            half_w: self.half_w,
+            inv_half_w: self.inv_half_w,
+            beta: self.beta,
             poly,
-            &mut w0,
-        );
-        let start1 = eval_axis_support(
-            u1,
-            self.nf1,
-            w,
-            self.half_w,
-            self.inv_half_w,
-            self.beta,
-            poly,
-            &mut w1,
-        );
-        let start2 = eval_axis_support(
-            u2,
-            self.nf2,
-            w,
-            self.half_w,
-            self.inv_half_w,
-            self.beta,
-            poly,
-            &mut w2,
-        );
+        };
+
+        let mut d = eval_axis_support(u0, self.nf0, spec, &mut w0);
+        let start1 = eval_axis_support(u1, self.nf1, spec, &mut w1);
+        let start2 = eval_axis_support(u2, self.nf2, spec, &mut w2);
 
         let mut acc_re = F::ZERO;
         let mut acc_im = F::ZERO;

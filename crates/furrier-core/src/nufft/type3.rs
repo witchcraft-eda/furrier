@@ -93,17 +93,35 @@ impl Type3AxisScaling {
     }
 }
 
-/// Evaluate `sum_j c_shifted[j] * exp(i * σ * (s[k] - s0) * (x[j] - x0))` on a single active axis.
-#[allow(clippy::too_many_arguments)]
-fn type3_1d_centered<F: Float>(
-    x: &[F],
-    span: &AxisSpan,
-    c_shifted: &[Complex<F>],
-    s: &[F],
+/// Borrowed source coordinates, bounding box, and target frequencies for one Type-3 axis.
+#[derive(Clone, Copy)]
+struct Type3Axis<'a, F> {
+    x: &'a [F],
+    span: &'a AxisSpan,
+    s: &'a [F],
+}
+
+/// Direction, options, and stage tolerance divisor for a centered Type-3 kernel pass.
+#[derive(Clone, Copy)]
+struct Type3StageCfg {
     direction: Direction,
     options: NufftOptions,
     stage_tol_divisor: f64,
+}
+
+/// Evaluate `sum_j c_shifted[j] * exp(i * σ * (s[k] - s0) * (x[j] - x0))` on a single active axis.
+fn type3_1d_centered<F: Float>(
+    axis: Type3Axis<'_, F>,
+    c_shifted: &[Complex<F>],
+    cfg: Type3StageCfg,
 ) -> Result<Vec<Complex<F>>, FftError> {
+    let Type3Axis { x, span, s } = axis;
+    let Type3StageCfg {
+        direction,
+        options,
+        stage_tol_divisor,
+    } = cfg;
+
     let stage_tol = (options.tol / stage_tol_divisor).max(f64::MIN_POSITIVE);
     let stage_opts = NufftOptions {
         tol: stage_tol,
@@ -153,19 +171,24 @@ fn type3_1d_centered<F: Float>(
 }
 
 /// Evaluate `sum_j c_shifted[j] * exp(i * σ * (s'[k]*x'[j] + t'[k]*y'[j]))` on two active axes.
-#[allow(clippy::too_many_arguments)]
 fn type3_2d_centered<F: Float>(
-    x: &[F],
-    span0: &AxisSpan,
-    y: &[F],
-    span1: &AxisSpan,
+    axis0: Type3Axis<'_, F>,
+    axis1: Type3Axis<'_, F>,
     c_shifted: &[Complex<F>],
-    s: &[F],
-    t: &[F],
-    direction: Direction,
-    options: NufftOptions,
-    stage_tol_divisor: f64,
+    cfg: Type3StageCfg,
 ) -> Result<Vec<Complex<F>>, FftError> {
+    let Type3Axis { x, span: span0, s } = axis0;
+    let Type3Axis {
+        x: y,
+        span: span1,
+        s: t,
+    } = axis1;
+    let Type3StageCfg {
+        direction,
+        options,
+        stage_tol_divisor,
+    } = cfg;
+
     let spread_tol = (options.tol / stage_tol_divisor).max(f64::MIN_POSITIVE);
     let plan_tol = (options.tol * 0.5).max(f64::MIN_POSITIVE);
     let plan_opts = NufftOptions {
@@ -351,7 +374,19 @@ pub fn nufft1d3_with_options<F: Float>(
         c_shifted.push(Complex::new(F::from_f64(z.re), F::from_f64(z.im)));
     }
 
-    let mut out = type3_1d_centered(x, &span, &c_shifted, targets, direction, options, 2.0)?;
+    let mut out = type3_1d_centered(
+        Type3Axis {
+            x,
+            span: &span,
+            s: targets,
+        },
+        &c_shifted,
+        Type3StageCfg {
+            direction,
+            options,
+            stage_tol_divisor: 2.0,
+        },
+    )?;
 
     for (dst, &sk) in out.iter_mut().zip(targets.iter()) {
         let post = cis_f64(sk.to_f64() * span.x0, direction);
@@ -375,7 +410,6 @@ pub fn nufft1d3_with_options<F: Float>(
 /// - [`FftError::LengthMismatch`] if `x`, `y`, and `strengths` differ in length, or `s.len() != t.len()`.
 /// - [`FftError::InvalidParameter`] if `tol` is outside `(0, 1)` or any coordinate/frequency is non-finite.
 /// - [`FftError::SizeOverflow`] if the intermediate grid overflows `usize`.
-#[allow(clippy::too_many_arguments)]
 pub fn nufft2d3<F: Float>(
     x: &[F],
     y: &[F],
@@ -397,7 +431,6 @@ pub fn nufft2d3<F: Float>(
 /// - [`FftError::LengthMismatch`] if `x`, `y`, and `strengths` differ in length, or `s.len() != t.len()`.
 /// - [`FftError::InvalidParameter`] if `options` is invalid or any coordinate/frequency is non-finite.
 /// - [`FftError::SizeOverflow`] if the intermediate grid overflows `usize`.
-#[allow(clippy::too_many_arguments)]
 pub fn nufft2d3_with_options<F: Float>(
     x: &[F],
     y: &[F],
@@ -455,6 +488,23 @@ pub fn nufft2d3_with_options<F: Float>(
         c_shifted.push(Complex::new(F::from_f64(z.re), F::from_f64(z.im)));
     }
 
+    let axis0 = Type3Axis { x, span: &span0, s };
+    let axis1 = Type3Axis {
+        x: y,
+        span: &span1,
+        s: t,
+    };
+    let cfg_1d = Type3StageCfg {
+        direction,
+        options,
+        stage_tol_divisor: 2.0,
+    };
+    let cfg_2d = Type3StageCfg {
+        direction,
+        options,
+        stage_tol_divisor: 4.0,
+    };
+
     let mut out = match (span0.is_active(), span1.is_active()) {
         (false, false) => {
             let mut sum_re = 0.0_f64;
@@ -465,11 +515,9 @@ pub fn nufft2d3_with_options<F: Float>(
             }
             vec![Complex::new(F::from_f64(sum_re), F::from_f64(sum_im)); s.len()]
         }
-        (true, false) => type3_1d_centered(x, &span0, &c_shifted, s, direction, options, 2.0)?,
-        (false, true) => type3_1d_centered(y, &span1, &c_shifted, t, direction, options, 2.0)?,
-        (true, true) => type3_2d_centered(
-            x, &span0, y, &span1, &c_shifted, s, t, direction, options, 4.0,
-        )?,
+        (true, false) => type3_1d_centered(axis0, &c_shifted, cfg_1d)?,
+        (false, true) => type3_1d_centered(axis1, &c_shifted, cfg_1d)?,
+        (true, true) => type3_2d_centered(axis0, axis1, &c_shifted, cfg_2d)?,
     };
 
     // Post-phase-shift by exp(i * σ * (s[k] * x0 + t[k] * y0)).
@@ -608,6 +656,28 @@ pub fn nufft3d3_with_options<F: Float>(
         c_shifted.push(Complex::new(F::from_f64(val.re), F::from_f64(val.im)));
     }
 
+    let axis0 = Type3Axis { x, span: &span0, s };
+    let axis1 = Type3Axis {
+        x: y,
+        span: &span1,
+        s: t,
+    };
+    let axis2 = Type3Axis {
+        x: z,
+        span: &span2,
+        s: u,
+    };
+    let cfg_1d = Type3StageCfg {
+        direction,
+        options,
+        stage_tol_divisor: 2.0,
+    };
+    let cfg_2d = Type3StageCfg {
+        direction,
+        options,
+        stage_tol_divisor: 4.0,
+    };
+
     let mut out = match (span0.is_active(), span1.is_active(), span2.is_active()) {
         (false, false, false) => {
             let mut sum_re = 0.0_f64;
@@ -618,24 +688,12 @@ pub fn nufft3d3_with_options<F: Float>(
             }
             vec![Complex::new(F::from_f64(sum_re), F::from_f64(sum_im)); s.len()]
         }
-        (true, false, false) => {
-            type3_1d_centered(x, &span0, &c_shifted, s, direction, options, 2.0)?
-        }
-        (false, true, false) => {
-            type3_1d_centered(y, &span1, &c_shifted, t, direction, options, 2.0)?
-        }
-        (false, false, true) => {
-            type3_1d_centered(z, &span2, &c_shifted, u, direction, options, 2.0)?
-        }
-        (true, true, false) => type3_2d_centered(
-            x, &span0, y, &span1, &c_shifted, s, t, direction, options, 4.0,
-        )?,
-        (true, false, true) => type3_2d_centered(
-            x, &span0, z, &span2, &c_shifted, s, u, direction, options, 4.0,
-        )?,
-        (false, true, true) => type3_2d_centered(
-            y, &span1, z, &span2, &c_shifted, t, u, direction, options, 4.0,
-        )?,
+        (true, false, false) => type3_1d_centered(axis0, &c_shifted, cfg_1d)?,
+        (false, true, false) => type3_1d_centered(axis1, &c_shifted, cfg_1d)?,
+        (false, false, true) => type3_1d_centered(axis2, &c_shifted, cfg_1d)?,
+        (true, true, false) => type3_2d_centered(axis0, axis1, &c_shifted, cfg_2d)?,
+        (true, false, true) => type3_2d_centered(axis0, axis2, &c_shifted, cfg_2d)?,
+        (false, true, true) => type3_2d_centered(axis1, axis2, &c_shifted, cfg_2d)?,
         (true, true, true) => {
             let spread_tol = (options.tol / 6.0).max(f64::MIN_POSITIVE);
             let plan_tol = (options.tol * 0.5).max(f64::MIN_POSITIVE);

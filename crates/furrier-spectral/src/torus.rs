@@ -623,19 +623,25 @@ pub struct RealTorusPlanNd<F: Float> {
     rfft: RfftPlanNd<F>,
 }
 
-/// Recursively enumerate canonical N-D harmonic index vectors `k` under `Box` or `Diamond` truncation.
-#[allow(clippy::too_many_arguments)]
-fn enumerate_nd_tones(
-    dim: usize,
-    freqs_hz: &[f64],
-    harmonics: &[i32],
+/// Immutable context shared across recursive N-D torus harmonic enumeration.
+#[derive(Clone, Copy)]
+struct NdToneEnumCtx<'a> {
+    freqs_hz: &'a [f64],
+    harmonics: &'a [i32],
     truncation: TorusTruncation,
     eps: f64,
+}
+
+/// Recursively enumerate canonical N-D harmonic index vectors `k` under `Box` or `Diamond` truncation.
+fn enumerate_nd_tones(
+    ctx: NdToneEnumCtx<'_>,
+    dim: usize,
     diamond_acc: f64,
     current: &mut Vec<i32>,
     out: &mut Vec<(f64, Vec<i32>)>,
 ) {
-    let d_total = freqs_hz.len();
+    let d_total = ctx.freqs_hz.len();
+
     if dim == d_total {
         if current.iter().all(|&k| k == 0) {
             return;
@@ -643,13 +649,13 @@ fn enumerate_nd_tones(
 
         let f: f64 = current
             .iter()
-            .zip(freqs_hz.iter())
+            .zip(ctx.freqs_hz.iter())
             .map(|(&k, &f_i)| (k as f64) * f_i)
             .sum();
 
-        let keep = if f > eps {
+        let keep = if f > ctx.eps {
             true
-        } else if f < -eps {
+        } else if f < -ctx.eps {
             false
         } else {
             current.iter().find(|&&k| k != 0).is_some_and(|&k| k > 0)
@@ -662,26 +668,18 @@ fn enumerate_nd_tones(
         return;
     }
 
-    let h = harmonics[dim];
+    let h = ctx.harmonics[dim];
     let inv_h = 1.0 / (h as f64);
 
     for k in -h..=h {
         let next_acc = diamond_acc + (k.abs() as f64) * inv_h;
-        if truncation == TorusTruncation::Diamond && next_acc > 1.0 + 1e-12 {
+
+        if ctx.truncation == TorusTruncation::Diamond && next_acc > 1.0 + 1e-12 {
             continue;
         }
 
         current.push(k);
-        enumerate_nd_tones(
-            dim + 1,
-            freqs_hz,
-            harmonics,
-            truncation,
-            eps,
-            next_acc,
-            current,
-            out,
-        );
+        enumerate_nd_tones(ctx, dim + 1, next_acc, current, out);
         current.pop();
     }
 }
@@ -740,16 +738,14 @@ impl<F: Float> RealTorusPlanNd<F> {
 
         let mut raw_tones = Vec::new();
         let mut scratch_k = Vec::with_capacity(num_dims);
-        enumerate_nd_tones(
-            0,
-            &config.freqs_hz,
-            &harms_i32,
-            config.truncation,
-            1e-12 * f_scale,
-            0.0,
-            &mut scratch_k,
-            &mut raw_tones,
-        );
+        let enum_ctx = NdToneEnumCtx {
+            freqs_hz: &config.freqs_hz,
+            harmonics: &harms_i32,
+            truncation: config.truncation,
+            eps: 1e-12 * f_scale,
+        };
+
+        enumerate_nd_tones(enum_ctx, 0, 0.0, &mut scratch_k, &mut raw_tones);
 
         raw_tones.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 

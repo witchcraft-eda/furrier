@@ -11,8 +11,8 @@ use crate::batch::{
     par_dct_batch, par_dst_batch, par_fft_batch, par_irfft_batch_scaled, par_rfft_batch,
 };
 use crate::disjoint::{
-    par_dct_strided_uninit_rows, par_dst_strided_uninit_rows, par_fft_strided_uninit_rows,
-    par_transpose_strided_from_uninit, par_transpose_strided_uninit,
+    TransposeDims, par_dct_strided_uninit_rows, par_dst_strided_uninit_rows,
+    par_fft_strided_uninit_rows, par_transpose_strided_from_uninit, par_transpose_strided_uninit,
     par_transpose_strided_uninit_to_uninit,
 };
 use crate::{PAR_2D_SERIAL_THRESHOLD, ParallelFftError, check_cancelled, check_stack};
@@ -79,11 +79,13 @@ pub(crate) fn par_fft_2d_scaled_with_stack<F: Float>(
     par_transpose_strided_uninit(
         scheduler,
         data,
-        cols,
         transposed,
-        trans_stride,
-        rows,
-        cols,
+        TransposeDims {
+            src_stride: cols,
+            dst_stride: trans_stride,
+            rows,
+            cols,
+        },
         opts.clone(),
     )?;
 
@@ -102,11 +104,13 @@ pub(crate) fn par_fft_2d_scaled_with_stack<F: Float>(
         par_transpose_strided_from_uninit(
             scheduler,
             transposed,
-            trans_stride,
             data,
-            cols,
-            cols,
-            rows,
+            TransposeDims {
+                src_stride: trans_stride,
+                dst_stride: cols,
+                rows: cols,
+                cols: rows,
+            },
             opts,
         )?;
     }
@@ -324,11 +328,13 @@ pub fn par_rfft_2d_with_stack<F: Float>(
     par_transpose_strided_uninit(
         scheduler,
         output,
-        spec_cols,
         transposed,
-        trans_stride,
-        rows,
-        spec_cols,
+        TransposeDims {
+            src_stride: spec_cols,
+            dst_stride: trans_stride,
+            rows,
+            cols: spec_cols,
+        },
         opts.clone(),
     )?;
 
@@ -347,11 +353,13 @@ pub fn par_rfft_2d_with_stack<F: Float>(
         par_transpose_strided_from_uninit(
             scheduler,
             transposed,
-            trans_stride,
             output,
-            spec_cols,
-            spec_cols,
-            rows,
+            TransposeDims {
+                src_stride: trans_stride,
+                dst_stride: spec_cols,
+                rows: spec_cols,
+                cols: rows,
+            },
             opts,
         )?;
     }
@@ -498,11 +506,13 @@ pub fn par_irfft_2d_with_stack<F: Float>(
     par_transpose_strided_uninit(
         scheduler,
         spectrum,
-        spec_cols,
         transposed,
-        trans_stride,
-        rows,
-        spec_cols,
+        TransposeDims {
+            src_stride: spec_cols,
+            dst_stride: trans_stride,
+            rows,
+            cols: spec_cols,
+        },
         opts.clone(),
     )?;
 
@@ -521,11 +531,13 @@ pub fn par_irfft_2d_with_stack<F: Float>(
         par_transpose_strided_uninit_to_uninit(
             scheduler,
             transposed,
-            trans_stride,
             row_specs_uninit,
-            spec_cols,
-            spec_cols,
-            rows,
+            TransposeDims {
+                src_stride: trans_stride,
+                dst_stride: spec_cols,
+                rows: spec_cols,
+                cols: rows,
+            },
             opts.clone(),
         )?;
     }
@@ -665,11 +677,13 @@ pub fn par_dct_2d_with_stack<F: Float>(
     par_transpose_strided_uninit(
         scheduler,
         output,
-        cols,
         transposed,
-        trans_stride,
-        rows,
-        cols,
+        TransposeDims {
+            src_stride: cols,
+            dst_stride: trans_stride,
+            rows,
+            cols,
+        },
         opts.clone(),
     )?;
 
@@ -686,11 +700,13 @@ pub fn par_dct_2d_with_stack<F: Float>(
         par_transpose_strided_from_uninit(
             scheduler,
             transposed,
-            trans_stride,
             output,
-            cols,
-            cols,
-            rows,
+            TransposeDims {
+                src_stride: trans_stride,
+                dst_stride: cols,
+                rows: cols,
+                cols: rows,
+            },
             opts,
         )?;
     }
@@ -748,11 +764,13 @@ pub fn par_dct_2d_in_place_with_stack<F: Float>(
     par_transpose_strided_uninit(
         scheduler,
         data,
-        cols,
         transposed,
-        trans_stride,
-        rows,
-        cols,
+        TransposeDims {
+            src_stride: cols,
+            dst_stride: trans_stride,
+            rows,
+            cols,
+        },
         opts.clone(),
     )?;
 
@@ -769,11 +787,13 @@ pub fn par_dct_2d_in_place_with_stack<F: Float>(
         par_transpose_strided_from_uninit(
             scheduler,
             transposed,
-            trans_stride,
             data,
-            cols,
-            cols,
-            rows,
+            TransposeDims {
+                src_stride: trans_stride,
+                dst_stride: cols,
+                rows: cols,
+                cols: rows,
+            },
             opts,
         )?;
     }
@@ -934,11 +954,13 @@ pub fn par_dst_2d_with_stack<F: Float>(
     par_transpose_strided_uninit(
         scheduler,
         output,
-        cols,
         transposed,
-        trans_stride,
-        rows,
-        cols,
+        TransposeDims {
+            src_stride: cols,
+            dst_stride: trans_stride,
+            rows,
+            cols,
+        },
         opts.clone(),
     )?;
 
@@ -955,11 +977,13 @@ pub fn par_dst_2d_with_stack<F: Float>(
         par_transpose_strided_from_uninit(
             scheduler,
             transposed,
-            trans_stride,
             output,
-            cols,
-            cols,
-            rows,
+            TransposeDims {
+                src_stride: trans_stride,
+                dst_stride: cols,
+                rows: cols,
+                cols: rows,
+            },
             opts,
         )?;
     }
@@ -1017,11 +1041,13 @@ pub fn par_dst_2d_in_place_with_stack<F: Float>(
     par_transpose_strided_uninit(
         scheduler,
         data,
-        cols,
         transposed,
-        trans_stride,
-        rows,
-        cols,
+        TransposeDims {
+            src_stride: cols,
+            dst_stride: trans_stride,
+            rows,
+            cols,
+        },
         opts.clone(),
     )?;
 
@@ -1038,11 +1064,13 @@ pub fn par_dst_2d_in_place_with_stack<F: Float>(
         par_transpose_strided_from_uninit(
             scheduler,
             transposed,
-            trans_stride,
             data,
-            cols,
-            cols,
-            rows,
+            TransposeDims {
+                src_stride: trans_stride,
+                dst_stride: cols,
+                rows: cols,
+                cols: rows,
+            },
             opts,
         )?;
     }

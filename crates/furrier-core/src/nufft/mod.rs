@@ -698,35 +698,40 @@ impl<F: Float> EsPolyTable<F> {
     }
 }
 
-/// Evaluate `w` ES weights for coordinate `u ∈ [0, nf)` using the precomputed Horner polynomial
-/// table when available (falling back to exact SIMD `sqrt + exp`), returning wrapped start cell `0..nf`.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn eval_axis_support<F: Float>(
-    u: f64,
-    nf: usize,
+/// Precomputed ES-kernel support parameters for [`eval_axis_support`].
+#[derive(Clone, Copy)]
+struct EsKernelSpec<'a, F: Float> {
     w: usize,
     half_w: f64,
     inv_half_w: f64,
     beta: f64,
-    poly: Option<&EsPolyTable<F>>,
+    poly: Option<&'a EsPolyTable<F>>,
+}
+
+/// Evaluate `w` ES weights for coordinate `u ∈ [0, nf)` using the precomputed Horner polynomial
+/// table when available (falling back to exact SIMD `sqrt + exp`), returning wrapped start cell `0..nf`.
+#[inline]
+fn eval_axis_support<F: Float>(
+    u: f64,
+    nf: usize,
+    spec: EsKernelSpec<'_, F>,
     weights_buf: &mut [F; MAX_ES_WIDTH],
 ) -> usize {
-    let i0 = Float::ceil(u - half_w) as isize;
+    let i0 = Float::ceil(u - spec.half_w) as isize;
     let s0 = (i0 as f64) - u;
 
-    if let Some(table) = poly {
-        let x_loc = (2.0 * (s0 + half_w) - 1.0).clamp(-1.0, 1.0);
+    if let Some(table) = spec.poly {
+        let x_loc = (2.0 * (s0 + spec.half_w) - 1.0).clamp(-1.0, 1.0);
         eval_es_poly_weights(
             x_loc,
             &table.coeffs,
             table.degree,
             ES_POLY_STRIDE,
-            w,
+            spec.w,
             weights_buf,
         );
     } else {
-        eval_es_weights(s0, inv_half_w, beta, w, weights_buf);
+        eval_es_weights(s0, spec.inv_half_w, spec.beta, spec.w, weights_buf);
     }
 
     if i0 < 0 {

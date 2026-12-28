@@ -229,7 +229,6 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
 
     /// Encode forward RFFT passes (`real_work_buf` is overwritten in place for non-SRAM even `N`)
     /// writing `batch * spectrum_len` complex values into `spec_buf`.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_forward<'b>(
         &'b self,
         real_work_buf: GraphBuffer<'b>,
@@ -240,30 +239,26 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
         rec: &mut PassRecorder<'b>,
     ) -> Result<(), MetalFftError> {
         self.encode_forward_at(
-            real_work_buf,
-            0,
-            spec_buf,
-            0,
-            scratch_buf,
-            scratch_offset,
+            (real_work_buf, 0),
+            (spec_buf, 0),
+            (scratch_buf, scratch_offset),
             batch,
             rec,
         )
     }
 
-    /// Encode forward RFFT passes with explicit byte offsets on `real_work_buf` and `spec_buf`.
-    #[allow(clippy::too_many_arguments)]
+    /// Encode forward RFFT passes with explicit byte offsets on `real_work` and `spectrum`.
     pub(crate) fn encode_forward_at<'b>(
         &'b self,
-        real_work_buf: GraphBuffer<'b>,
-        real_offset: usize,
-        spec_buf: GraphBuffer<'b>,
-        spec_offset: usize,
-        scratch_buf: Option<GraphBuffer<'b>>,
-        scratch_offset: usize,
+        real_work: (GraphBuffer<'b>, usize),
+        spectrum: (GraphBuffer<'b>, usize),
+        scratch: (Option<GraphBuffer<'b>>, usize),
         batch: usize,
         rec: &mut PassRecorder<'b>,
     ) -> Result<(), MetalFftError> {
+        let (real_work_buf, real_offset) = real_work;
+        let (spec_buf, spec_offset) = spectrum;
+        let (scratch_buf, scratch_offset) = scratch;
         if batch == 0 {
             return Ok(());
         }
@@ -446,44 +441,31 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
 
     /// Encode inverse RFFT passes reading `batch * spectrum_len` complex values from `spec_buf`
     /// and writing `batch * N` real values into `real_out_buf`.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_inverse<'b>(
         &'b self,
         spec_buf: GraphBuffer<'b>,
         real_out_buf: GraphBuffer<'b>,
-        scratch_buf: Option<GraphBuffer<'b>>,
-        scratch_offset: usize,
+        scratch: (Option<GraphBuffer<'b>>, usize),
         batch: usize,
         scale: [f32; 2],
         rec: &mut PassRecorder<'b>,
     ) -> Result<(), MetalFftError> {
-        self.encode_inverse_at(
-            spec_buf,
-            0,
-            real_out_buf,
-            0,
-            scratch_buf,
-            scratch_offset,
-            batch,
-            scale,
-            rec,
-        )
+        self.encode_inverse_at((spec_buf, 0), (real_out_buf, 0), scratch, batch, scale, rec)
     }
 
-    /// Encode inverse RFFT passes with explicit byte offsets on `spec_buf` and `real_out_buf`.
-    #[allow(clippy::too_many_arguments)]
+    /// Encode inverse RFFT passes with explicit byte offsets on `spectrum` and `real_out`.
     pub(crate) fn encode_inverse_at<'b>(
         &'b self,
-        spec_buf: GraphBuffer<'b>,
-        spec_offset: usize,
-        real_out_buf: GraphBuffer<'b>,
-        real_offset: usize,
-        scratch_buf: Option<GraphBuffer<'b>>,
-        scratch_offset: usize,
+        spectrum: (GraphBuffer<'b>, usize),
+        real_out: (GraphBuffer<'b>, usize),
+        scratch: (Option<GraphBuffer<'b>>, usize),
         batch: usize,
         scale: [f32; 2],
         rec: &mut PassRecorder<'b>,
     ) -> Result<(), MetalFftError> {
+        let (spec_buf, spec_offset) = spectrum;
+        let (real_out_buf, real_offset) = real_out;
+        let (scratch_buf, scratch_offset) = scratch;
         if batch == 0 {
             return Ok(());
         }
@@ -811,8 +793,7 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
         self.encode_inverse(
             spec_buf,
             real_buf,
-            scratch_ref,
-            0,
+            (scratch_ref, 0),
             batch,
             scale,
             graph.recorder_mut(),
@@ -998,8 +979,7 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
             self.encode_inverse(
                 GraphBuffer::External(spectrum),
                 GraphBuffer::External(real_out),
-                scratch_ref,
-                0,
+                (scratch_ref, 0),
                 batch,
                 scale,
                 &mut rec,
@@ -1338,8 +1318,7 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                     self.encode_inverse(
                         GraphBuffer::External(spec_buf),
                         GraphBuffer::External(real_buf),
-                        bufs[2].map(GraphBuffer::External),
-                        0,
+                        (bufs[2].map(GraphBuffer::External), 0),
                         batch,
                         scale,
                         rec,

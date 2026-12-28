@@ -267,7 +267,6 @@ pub(super) fn cis_f64(angle: f64, direction: Direction) -> Complex<f64> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn make_nufft_params<S: MetalScalar>(
     n: [usize; 3],
     nf: [usize; 3],

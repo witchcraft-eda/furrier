@@ -12,7 +12,7 @@ use crate::plan1d::{OwnedIcbKey, PassRecorder, SUB_BUFFER_ALIGN, checked_align_u
 use crate::scalar::MetalScalar;
 use crate::workspace::MetalWorkspace;
 
-use super::engine::TorusCore;
+use super::engine::{TorusCore, TorusPassArgs, TorusScratch};
 
 struct TorusIfftSlot {
     spec_buf: SharedMetalBuffer,
@@ -112,12 +112,16 @@ impl<S: MetalScalar> TorusCore<S> {
         self.encode_ifft_passes(
             GraphBuffer::External(spec),
             GraphBuffer::External(real_ref),
-            scratch_gb,
-            inner_buf,
-            half_bytes,
-            batch,
-            total_spec,
-            params,
+            TorusScratch {
+                buf: scratch_gb,
+                inner: inner_buf,
+                half_bytes,
+            },
+            TorusPassArgs {
+                batch,
+                count: total_spec,
+                params,
+            },
             &mut rec,
         )?;
 
@@ -212,12 +216,16 @@ impl<S: MetalScalar> TorusCore<S> {
         self.encode_fft_passes(
             GraphBuffer::External(samples_ref),
             GraphBuffer::External(spec_ref),
-            scratch_gb,
-            inner_buf,
-            half_bytes,
-            batch,
-            total_tones,
-            params,
+            TorusScratch {
+                buf: scratch_gb,
+                inner: inner_buf,
+                half_bytes,
+            },
+            TorusPassArgs {
+                batch,
+                count: total_tones,
+                params,
+            },
             &mut rec,
         )?;
 
@@ -318,8 +326,19 @@ impl<S: MetalScalar> TorusCore<S> {
                     let inner_buf = (rfft_sb > 0).then_some(scratch_gb);
 
                     self.encode_ifft_passes(
-                        spec_gb, real_gb, scratch_gb, inner_buf, half_bytes, batch, total_spec,
-                        params, rec,
+                        spec_gb,
+                        real_gb,
+                        TorusScratch {
+                            buf: scratch_gb,
+                            inner: inner_buf,
+                            half_bytes,
+                        },
+                        TorusPassArgs {
+                            batch,
+                            count: total_spec,
+                            params,
+                        },
+                        rec,
                     )
                 },
                 |io, bufs| {
@@ -426,12 +445,16 @@ impl<S: MetalScalar> TorusCore<S> {
                     self.encode_fft_passes(
                         real_gb,
                         spec_gb,
-                        scratch_gb,
-                        inner_buf,
-                        half_bytes,
-                        batch,
-                        total_tones,
-                        params,
+                        TorusScratch {
+                            buf: scratch_gb,
+                            inner: inner_buf,
+                            half_bytes,
+                        },
+                        TorusPassArgs {
+                            batch,
+                            count: total_tones,
+                            params,
+                        },
                         rec,
                     )
                 },

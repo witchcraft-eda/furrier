@@ -525,6 +525,7 @@ fn fft_128_portable<F: Float>(
 
 mod portable_stages;
 use portable_stages::*;
+pub(crate) use portable_stages::{SplitDstUninit, SplitSrc, SplitStageParams};
 
 // ============================================================================
 // Public(crate) Dispatchers (Unified NEON / AVX2+FMA / WASM simd128 + Portable)
@@ -532,17 +533,11 @@ use portable_stages::*;
 
 macro_rules! dispatch_split_stage {
     ($fn_name:ident, $try_simd:ident, $portable:ident) => {
-        #[allow(clippy::too_many_arguments)]
         #[inline]
         pub(crate) fn $fn_name<F: Float>(
-            src_re: &[F],
-            src_im: &[F],
-            dst_re: &mut [MaybeUninit<F>],
-            dst_im: &mut [MaybeUninit<F>],
-            m: usize,
-            q: usize,
-            twiddles: &[Complex<F>],
-            inverse: bool,
+            src: SplitSrc<'_, F>,
+            dst: SplitDstUninit<'_, F>,
+            params: SplitStageParams<'_, F>,
         ) {
             #[cfg(all(
                 feature = "simd",
@@ -553,12 +548,21 @@ macro_rules! dispatch_split_stage {
                 )
             ))]
             {
-                if simd_split::$try_simd(src_re, src_im, dst_re, dst_im, m, q, twiddles, inverse) {
+                if simd_split::$try_simd(
+                    src.re,
+                    src.im,
+                    dst.re,
+                    dst.im,
+                    params.m,
+                    params.stride,
+                    params.twiddles,
+                    params.inverse,
+                ) {
                     return;
                 }
             }
 
-            $portable(src_re, src_im, dst_re, dst_im, m, q, twiddles, inverse);
+            $portable(src, dst, params);
         }
     };
 }

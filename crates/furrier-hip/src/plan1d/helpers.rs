@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use broomstick_core::Float;
-use cauldrun_hip::{Dim3, HipBuffer, HipContext, HipFlight, HipPipeline};
+use cauldrun_hip::{Dim3, HipBuffer, HipContext, HipPipeline};
 use furrier_core::FftError;
 
 use crate::HipFftError;
@@ -83,20 +83,19 @@ pub(crate) unsafe fn encode_transpose_target(
 /// Encode a bank-conflict-free 32x32 SoA LDS batched 2D real transpose onto `target`.
 ///
 /// # Safety
-/// Caller must ensure `src` (at `src_offset`) and `dst` (at `dst_offset`) do not alias,
+/// Caller must ensure `src.0` (at `src.1`) and `dst.0` (at `dst.1`) do not alias,
 /// cover `batch * rows * cols` real elements, and remain alive until execution completes.
-#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn encode_transpose_real_target(
     target: &mut DispatchTarget<'_>,
     kernels: &PrecisionKernels,
-    src: &HipBuffer,
-    src_offset: usize,
-    dst: &HipBuffer,
-    dst_offset: usize,
+    src: (&HipBuffer, usize),
+    dst: (&HipBuffer, usize),
     rows: usize,
     cols: usize,
     batch: usize,
 ) -> Result<(), HipFftError> {
+    let (src, src_offset) = src;
+    let (dst, dst_offset) = dst;
     if rows == 0 || cols == 0 || batch == 0 {
         return Ok(());
     }
@@ -130,40 +129,6 @@ pub(crate) unsafe fn encode_transpose_real_target(
         )?;
     }
     Ok(())
-}
-
-/// Encode a bank-conflict-free 32x32 SoA LDS batched 2D complex transpose onto `flight`.
-///
-/// # Safety
-/// Caller must ensure `src` and `dst` do not alias, cover `batch * rows * cols` complex elements,
-/// and remain alive until `flight.synchronize()`.
-#[allow(clippy::too_many_arguments, dead_code)]
-pub(crate) unsafe fn encode_transpose(
-    flight: &HipFlight,
-    kernels: &PrecisionKernels,
-    src: &HipBuffer,
-    src_offset: usize,
-    dst: &HipBuffer,
-    dst_offset: usize,
-    rows: usize,
-    cols: usize,
-    batch: usize,
-) -> Result<(), HipFftError> {
-    let mut target = DispatchTarget::Flight(flight);
-    // SAFETY: Caller guarantees non-overlapping, in-bounds buffers alive through `flight.synchronize()`.
-    unsafe {
-        encode_transpose_target(
-            &mut target,
-            kernels,
-            src,
-            src_offset,
-            dst,
-            dst_offset,
-            rows,
-            cols,
-            batch,
-        )
-    }
 }
 
 #[derive(Clone, Copy, Debug)]

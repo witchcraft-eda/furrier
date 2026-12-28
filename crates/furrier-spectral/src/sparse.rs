@@ -408,18 +408,31 @@ fn solve_real_tones_ls(
     Ok((phasors, residual))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn cyclic_nomp_refine(
-    tau: &[f64],
-    y: &[Complex<f64>],
-    freqs_hz: &mut [f64],
+/// Parameters for cyclic multi-tone off-grid NOMP Newton refinement.
+#[derive(Clone, Copy)]
+struct NompRefineConfig {
     freq_min_hz: f64,
     freq_max_hz: f64,
     span_s: f64,
     rounds: usize,
     newton_steps: usize,
     real_mode: bool,
+}
+
+fn cyclic_nomp_refine(
+    tau: &[f64],
+    y: &[Complex<f64>],
+    freqs_hz: &mut [f64],
+    cfg: NompRefineConfig,
 ) -> Result<CoeffsAndResidual, SpectralError> {
+    let NompRefineConfig {
+        freq_min_hz,
+        freq_max_hz,
+        span_s,
+        rounds,
+        newton_steps,
+        real_mode,
+    } = cfg;
     let (mut coeffs, mut residual) = if real_mode {
         solve_real_tones_ls(tau, y, freqs_hz)?
     } else {
@@ -651,12 +664,14 @@ fn run_nomp<F: Float>(
             &tau,
             y,
             &mut freqs_hz,
-            opts.freq_min_hz,
-            opts.freq_max_hz,
-            span_s,
-            opts.cyclic_refinement_rounds,
-            opts.newton_steps,
-            real_mode,
+            NompRefineConfig {
+                freq_min_hz: opts.freq_min_hz,
+                freq_max_hz: opts.freq_max_hz,
+                span_s,
+                rounds: opts.cyclic_refinement_rounds,
+                newton_steps: opts.newton_steps,
+                real_mode,
+            },
         )?;
         coeffs = next_c;
         residual = next_r;
@@ -1002,19 +1017,30 @@ fn estimate_lipschitz(
     Ok(norm_sq.sqrt() * 1.03)
 }
 
-/// Core matrix-free weighted complex FISTA with O'Donoghue–Candès adaptive gradient restart.
-#[allow(clippy::too_many_arguments)]
-fn solve_weighted_fista(
-    op: &mut SparseNufftOperator,
-    y: &[Complex<f64>],
-    weights: &[f64],
+/// Scalar solver hyperparameters for weighted FISTA with adaptive restart.
+#[derive(Clone, Copy)]
+struct FistaSolveParams {
     lambda: f64,
     lipschitz: f64,
     max_iterations: usize,
     tol: f64,
+}
+
+/// Core matrix-free weighted complex FISTA with O'Donoghue–Candès adaptive gradient restart.
+fn solve_weighted_fista(
+    op: &mut SparseNufftOperator,
+    y: &[Complex<f64>],
+    weights: &[f64],
+    params: FistaSolveParams,
     init_x: Option<&[Complex<f64>]>,
     ws: &mut FftWorkspace,
 ) -> Result<(Vec<Complex<f64>>, usize, bool), SpectralError> {
+    let FistaSolveParams {
+        lambda,
+        lipschitz,
+        max_iterations,
+        tol,
+    } = params;
     let m = y.len();
     let g = op.num_grid;
     let step = 1.0 / lipschitz;
@@ -1099,20 +1125,31 @@ fn solve_weighted_fista(
     Ok((x, iterations, converged))
 }
 
+/// Time-axis and convergence metadata for post-FISTA peak extraction and debiasing.
+#[derive(Clone, Copy)]
+struct DebiasRunMeta {
+    t_origin: f64,
+    span_s: f64,
+    iterations: usize,
+    converged: bool,
+}
+
 /// Extract distinct peak clusters from a sparse oversampled grid spectrum using power-weighted
 /// centroids, then optionally refine off-grid via cyclic NOMP + QR debiasing.
-#[allow(clippy::too_many_arguments)]
 fn extract_peaks_and_debias<F: Float>(
     grid_freqs: &[f64],
     grid_x: &[Complex<f64>],
     tau: &[f64],
     y: &[Complex<f64>],
-    t_origin: f64,
-    span_s: f64,
     opts: &FistaOptions,
-    iterations: usize,
-    converged: bool,
+    meta: DebiasRunMeta,
 ) -> Result<FistaLassoReport<F>, SpectralError> {
+    let DebiasRunMeta {
+        t_origin,
+        span_s,
+        iterations,
+        converged,
+    } = meta;
     let mags: Vec<f64> = grid_x.iter().map(|c| c.norm_sqr().sqrt()).collect();
     let max_mag = mags.iter().copied().fold(0.0_f64, f64::max);
     let thresh = max_mag * opts.peak_threshold_ratio;
@@ -1152,12 +1189,14 @@ fn extract_peaks_and_debias<F: Float>(
             tau,
             y,
             &mut peak_freqs,
-            opts.freq_min_hz,
-            opts.freq_max_hz,
-            span_s,
-            8,
-            6,
-            false,
+            NompRefineConfig {
+                freq_min_hz: opts.freq_min_hz,
+                freq_max_hz: opts.freq_max_hz,
+                span_s,
+                rounds: 8,
+                newton_steps: 6,
+                real_mode: false,
+            },
         )?
     } else {
         solve_complex_tones_ls(tau, y, &peak_freqs)?
@@ -1281,16 +1320,28 @@ pub fn sparse_fista_lasso<F: Float>(
         &mut op,
         &y,
         &weights,
-        lambda,
-        lipschitz,
-        opts.max_iterations,
-        opts.tol,
+        FistaSolveParams {
+            lambda,
+            lipschitz,
+            max_iterations: opts.max_iterations,
+            tol: opts.tol,
+        },
         None,
         &mut ws,
     )?;
 
     extract_peaks_and_debias(
-        &grid, &x, &tau, &y, t_origin, span_s, opts, iterations, converged,
+        &grid,
+        &x,
+        &tau,
+        &y,
+        opts,
+        DebiasRunMeta {
+            t_origin,
+            span_s,
+            iterations,
+            converged,
+        },
     )
 }
 
@@ -1391,10 +1442,12 @@ pub fn sparse_reweighted_l1<F: Float>(
             &mut op,
             &y,
             &weights,
-            lambda,
-            lipschitz,
-            opts.fista.max_iterations,
-            opts.fista.tol,
+            FistaSolveParams {
+                lambda,
+                lipschitz,
+                max_iterations: opts.fista.max_iterations,
+                tol: opts.fista.tol,
+            },
             init,
             &mut ws,
         )?;
@@ -1425,10 +1478,12 @@ pub fn sparse_reweighted_l1<F: Float>(
         &x,
         &tau,
         &y,
-        t_origin,
-        span_s,
         &opts.fista,
-        total_iters,
-        last_converged,
+        DebiasRunMeta {
+            t_origin,
+            span_s,
+            iterations: total_iters,
+            converged: last_converged,
+        },
     )
 }

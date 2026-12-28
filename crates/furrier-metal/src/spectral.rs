@@ -291,12 +291,9 @@ impl<S: MetalScalar> MetalStftPlan<S> {
         );
 
         self.rfft.encode_forward_at(
-            scratch,
-            0,
-            output,
-            0,
-            inner_buf,
-            frame_bytes,
+            (scratch, 0),
+            (output, 0),
+            (inner_buf, frame_bytes),
             total_frames,
             rec,
         )?;
@@ -916,18 +913,16 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
             .unwrap_or(usize::MAX)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn encode_welch<'b>(
         &'b self,
-        signal: GraphBuffer<'b>,
-        output: GraphBuffer<'b>,
-        scratch: GraphBuffer<'b>,
+        io: [GraphBuffer<'b>; 3],
         signal_len: usize,
         batch: usize,
         sample_rate_hz: f64,
         density: bool,
         rec: &mut PassRecorder<'b>,
     ) -> Result<(), MetalFftError> {
+        let [signal, output, scratch] = io;
         if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
             return Err(FftError::InvalidParameter {
                 message: "sample_rate_hz must be finite and positive".into(),
@@ -1015,7 +1010,11 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
         );
 
         self.rfft.encode_forward_at(
-            scratch, 0, scratch, spec_off, inner_buf, inner_off, total_segs, rec,
+            (scratch, 0),
+            (scratch, spec_off),
+            (inner_buf, inner_off),
+            total_segs,
+            rec,
         )?;
 
         let norm = if density {
@@ -1132,9 +1131,7 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
             .expect("MetalWelchPlan requires scratch for non-empty Welch");
 
         self.encode_welch(
-            sig_buf,
-            out_buf,
-            scratch_buf,
+            [sig_buf, out_buf, scratch_buf],
             signal_len,
             batch,
             sample_rate_hz.to_f64(),
@@ -1256,9 +1253,11 @@ impl<S: MetalScalar> MetalWelchPlan<S> {
 
         let mut rec = PassRecorder::new();
         self.encode_welch(
-            GraphBuffer::External(in_buf),
-            GraphBuffer::External(out_buf),
-            GraphBuffer::External(scratch),
+            [
+                GraphBuffer::External(in_buf),
+                GraphBuffer::External(out_buf),
+                GraphBuffer::External(scratch),
+            ],
             signal_len,
             batch,
             sample_rate_hz.to_f64(),

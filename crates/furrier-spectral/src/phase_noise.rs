@@ -834,20 +834,12 @@ fn refine_hermite_root(u0: f64, u1: f64, h: f64, m0: f64, m1: f64) -> f64 {
 }
 
 /// Solve the exact 4-point non-uniform Newton divided-difference cubic passing through
-/// `(t0, u0), (t1, u1), (t2, u2), (t3, u3)` for its root inside `[t1, t2]` via safeguarded
-/// Newton–bisection. Returns the offset `tau in [0, t2 - t1]` relative to `t1`.
+/// `(t[0], u[0]), ..., (t[3], u[3])` for its root inside `[t[1], t[2]]` via safeguarded
+/// Newton–bisection. Returns the offset `tau in [0, t[2] - t[1]]` relative to `t[1]`.
 #[inline]
-#[allow(clippy::too_many_arguments)]
-fn refine_nonuniform_cubic_root(
-    t0: f64,
-    t1: f64,
-    t2: f64,
-    t3: f64,
-    u0: f64,
-    u1: f64,
-    u2: f64,
-    u3: f64,
-) -> f64 {
+fn refine_nonuniform_cubic_root(t: [f64; 4], u: [f64; 4]) -> f64 {
+    let [t0, t1, t2, t3] = t;
+    let [u0, u1, u2, u3] = u;
     if u1 == 0.0 {
         return 0.0;
     }
@@ -1035,7 +1027,7 @@ pub fn extract_crossings_nonuniform<F: Float>(
                 let t3 = times_s[i + 2].to_f64();
                 let u_m1 = samples[i - 1].to_f64() - threshold;
                 let u2 = samples[i + 2].to_f64() - threshold;
-                refine_nonuniform_cubic_root(t0, t1, t2, t3, u_m1, u0, u1, u2)
+                refine_nonuniform_cubic_root([t0, t1, t2, t3], [u_m1, u0, u1, u2])
             } else {
                 let m0 = pchip_slope(times_s, samples, i);
                 let m1 = pchip_slope(times_s, samples, i + 1);
@@ -1062,11 +1054,9 @@ pub fn extract_crossings_nonuniform<F: Float>(
     Ok(crossings)
 }
 
-/// Shared post-crossing phase-noise and jitter analysis core used by both uniform and non-uniform
-/// transient oscillator analyzers.
-#[allow(clippy::too_many_arguments)]
-fn analyze_phase_noise_from_crossings<F: Float>(
-    crossings: Vec<f64>,
+/// Bundled configuration for post-crossing phase-noise and jitter analysis.
+#[derive(Clone, Copy)]
+struct PhaseNoiseAnalysisConfig {
     threshold: f64,
     slope: CrossingSlope,
     nominal_freq_hz: Option<f64>,
@@ -1075,7 +1065,24 @@ fn analyze_phase_noise_from_crossings<F: Float>(
     segment_len: Option<usize>,
     multitaper_nw: f64,
     integration_band_hz: Option<(f64, f64)>,
+}
+
+/// Shared post-crossing phase-noise and jitter analysis core used by both uniform and non-uniform
+/// transient oscillator analyzers.
+fn analyze_phase_noise_from_crossings<F: Float>(
+    crossings: Vec<f64>,
+    cfg: PhaseNoiseAnalysisConfig,
 ) -> Result<TransientPhaseNoiseReport<F>, SpectralError> {
+    let PhaseNoiseAnalysisConfig {
+        threshold,
+        slope,
+        nominal_freq_hz,
+        method,
+        window,
+        segment_len,
+        multitaper_nw,
+        integration_band_hz,
+    } = cfg;
     let m = crossings.len();
     if m < 16 {
         return Err(SpectralError::InvalidParameter {
@@ -1387,14 +1394,16 @@ pub fn analyze_transient_phase_noise<F: Float>(
 
     analyze_phase_noise_from_crossings(
         crossings,
-        threshold,
-        opts.slope,
-        opts.nominal_freq_hz,
-        opts.method,
-        opts.window,
-        opts.segment_len,
-        opts.multitaper_nw,
-        opts.integration_band_hz,
+        PhaseNoiseAnalysisConfig {
+            threshold,
+            slope: opts.slope,
+            nominal_freq_hz: opts.nominal_freq_hz,
+            method: opts.method,
+            window: opts.window,
+            segment_len: opts.segment_len,
+            multitaper_nw: opts.multitaper_nw,
+            integration_band_hz: opts.integration_band_hz,
+        },
     )
 }
 
@@ -1467,13 +1476,15 @@ pub fn analyze_nonuniform_phase_noise<F: Float>(
 
     analyze_phase_noise_from_crossings(
         crossings,
-        threshold,
-        opts.slope,
-        opts.nominal_freq_hz,
-        opts.method,
-        opts.window,
-        opts.segment_len,
-        opts.multitaper_nw,
-        opts.integration_band_hz,
+        PhaseNoiseAnalysisConfig {
+            threshold,
+            slope: opts.slope,
+            nominal_freq_hz: opts.nominal_freq_hz,
+            method: opts.method,
+            window: opts.window,
+            segment_len: opts.segment_len,
+            multitaper_nw: opts.multitaper_nw,
+            integration_band_hz: opts.integration_band_hz,
+        },
     )
 }

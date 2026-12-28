@@ -224,19 +224,18 @@ fn type3_1d_centered_gpu<S: MetalScalar>(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn type3_2d_centered_gpu<S: MetalScalar>(
-    x: &[S],
-    span0: &AxisSpan,
-    y: &[S],
-    span1: &AxisSpan,
+    src: [&[S]; 2],
+    spans: [&AxisSpan; 2],
     c_shifted: &[Complex<S>],
-    s: &[S],
-    t: &[S],
+    tgt: [&[S]; 2],
     direction: Direction,
     options: NufftOptions,
     stage_tol_divisor: f64,
 ) -> Result<Vec<Complex<S>>, MetalFftError> {
+    let [x, y] = src;
+    let [span0, span1] = spans;
+    let [s, t] = tgt;
     let spread_tol = (options.tol / stage_tol_divisor).max(f64::MIN_POSITIVE);
     let plan_tol = (options.tol * 0.5).max(f64::MIN_POSITIVE);
     let plan_opts = NufftOptions::new(plan_tol).with_oversample(options.oversample);
@@ -332,8 +331,7 @@ fn type3_2d_centered_gpu<S: MetalScalar>(
     );
 
     plan2.encode_type2_from_buf(
-        &u0_tgt_buf,
-        &u1_tgt_buf,
+        [&u0_tgt_buf, &u1_tgt_buf],
         GraphBuffer::Transient(g_buf),
         &out_buf,
         s.len(),
@@ -362,21 +360,17 @@ fn type3_2d_centered_gpu<S: MetalScalar>(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn type3_3d_centered_gpu<S: MetalScalar>(
-    x: &[S],
-    span0: &AxisSpan,
-    y: &[S],
-    span1: &AxisSpan,
-    z: &[S],
-    span2: &AxisSpan,
+    src: [&[S]; 3],
+    spans: [&AxisSpan; 3],
     c_shifted: &[Complex<S>],
-    s: &[S],
-    t: &[S],
-    u: &[S],
+    tgt: [&[S]; 3],
     direction: Direction,
     options: NufftOptions,
 ) -> Result<Vec<Complex<S>>, MetalFftError> {
+    let [x, y, z] = src;
+    let [span0, span1, span2] = spans;
+    let [s, t, u] = tgt;
     let spread_tol = (options.tol / 6.0).max(f64::MIN_POSITIVE);
     let plan_tol = (options.tol * 0.5).max(f64::MIN_POSITIVE);
     let plan_opts = NufftOptions::new(plan_tol).with_oversample(options.oversample);
@@ -488,9 +482,7 @@ fn type3_3d_centered_gpu<S: MetalScalar>(
     );
 
     plan2.encode_type2_from_buf(
-        &u0_tgt_buf,
-        &u1_tgt_buf,
-        &u2_tgt_buf,
+        [&u0_tgt_buf, &u1_tgt_buf, &u2_tgt_buf],
         GraphBuffer::Transient(g_buf),
         &out_buf,
         s.len(),
@@ -624,7 +616,6 @@ pub fn metal_nufft1d3_with_options<S: MetalScalar>(
 /// Returns [`MetalFftError::Fft`] on mismatched lengths, invalid `tol`, non-finite coordinates,
 /// or grid overflow, [`MetalFftError::ExceedsGpuLimit`] if derived grid sizes exceed `u32::MAX`,
 /// or [`MetalFftError::Metal`] if Metal device initialization or execution fails.
-#[allow(clippy::too_many_arguments)]
 pub fn metal_nufft2d3<S: MetalScalar>(
     x: &[S],
     y: &[S],
@@ -642,7 +633,6 @@ pub fn metal_nufft2d3<S: MetalScalar>(
 /// # Errors
 ///
 /// See [`metal_nufft2d3`].
-#[allow(clippy::too_many_arguments)]
 pub fn metal_nufft2d3_with_options<S: MetalScalar>(
     x: &[S],
     y: &[S],
@@ -715,7 +705,13 @@ pub fn metal_nufft2d3_with_options<S: MetalScalar>(
         (true, false) => type3_1d_centered_gpu(x, &span0, &c_shifted, s, direction, options, 2.0)?,
         (false, true) => type3_1d_centered_gpu(y, &span1, &c_shifted, t, direction, options, 2.0)?,
         (true, true) => type3_2d_centered_gpu(
-            x, &span0, y, &span1, &c_shifted, s, t, direction, options, 4.0,
+            [x, y],
+            [&span0, &span1],
+            &c_shifted,
+            [s, t],
+            direction,
+            options,
+            4.0,
         )?,
     };
 
@@ -869,16 +865,39 @@ pub fn metal_nufft3d3_with_options<S: MetalScalar>(
             type3_1d_centered_gpu(z, &span2, &c_shifted, u, direction, options, 2.0)?
         }
         (true, true, false) => type3_2d_centered_gpu(
-            x, &span0, y, &span1, &c_shifted, s, t, direction, options, 4.0,
+            [x, y],
+            [&span0, &span1],
+            &c_shifted,
+            [s, t],
+            direction,
+            options,
+            4.0,
         )?,
         (true, false, true) => type3_2d_centered_gpu(
-            x, &span0, z, &span2, &c_shifted, s, u, direction, options, 4.0,
+            [x, z],
+            [&span0, &span2],
+            &c_shifted,
+            [s, u],
+            direction,
+            options,
+            4.0,
         )?,
         (false, true, true) => type3_2d_centered_gpu(
-            y, &span1, z, &span2, &c_shifted, t, u, direction, options, 4.0,
+            [y, z],
+            [&span1, &span2],
+            &c_shifted,
+            [t, u],
+            direction,
+            options,
+            4.0,
         )?,
         (true, true, true) => type3_3d_centered_gpu(
-            x, &span0, y, &span1, z, &span2, &c_shifted, s, t, u, direction, options,
+            [x, y, z],
+            [&span0, &span1, &span2],
+            &c_shifted,
+            [s, t, u],
+            direction,
+            options,
         )?,
     };
 

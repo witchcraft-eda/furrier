@@ -17,6 +17,20 @@ use crate::scalar::{MetalKernelsExt, MetalScalar};
 
 use super::mapping::TorusRfftBackend;
 
+#[derive(Clone, Copy)]
+pub(super) struct TorusScratch<'b> {
+    pub(super) buf: GraphBuffer<'b>,
+    pub(super) inner: Option<GraphBuffer<'b>>,
+    pub(super) half_bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TorusPassArgs {
+    pub(super) batch: usize,
+    pub(super) count: usize,
+    pub(super) params: TorusParams,
+}
+
 pub(super) struct TorusCore<S: MetalScalar> {
     /// Declared FIRST so cached hardware ICBs drop before plan-owned constant GPU buffers.
     pub(super) icb_cache: PlanIcbCache,
@@ -131,27 +145,26 @@ impl<S: MetalScalar> TorusCore<S> {
         self.encode_ifft_passes(
             spec,
             real_out,
-            scratch_buf,
-            inner_buf,
-            half_bytes,
-            batch,
-            total_spec,
-            params,
+            TorusScratch {
+                buf: scratch_buf,
+                inner: inner_buf,
+                half_bytes,
+            },
+            TorusPassArgs {
+                batch,
+                count: total_spec,
+                params,
+            },
             rec,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_ifft_passes<'b>(
         &'b self,
         spec: GraphBuffer<'b>,
         real_out: GraphBuffer<'b>,
-        scratch_buf: GraphBuffer<'b>,
-        inner_buf: Option<GraphBuffer<'b>>,
-        half_bytes: usize,
-        batch: usize,
-        total_spec: usize,
-        params: TorusParams,
+        scratch: TorusScratch<'b>,
+        args: TorusPassArgs,
         rec: &mut PassRecorder<'b>,
     ) -> Result<(), MetalFftError> {
         // Fused dense coalesced zero-fill + tone scatter into half-spectrum scratch.
@@ -159,22 +172,19 @@ impl<S: MetalScalar> TorusCore<S> {
             S::pipe_torus_scatter_dense(self.kernels),
             &[
                 PassBufferBinding::new(0, spec),
-                PassBufferBinding::with_offset(1, scratch_buf, 0),
+                PassBufferBinding::with_offset(1, scratch.buf, 0),
                 PassBufferBinding::new(2, self.dense_scatter_buf.as_ref()),
             ],
             3,
-            ParamBox::Torus(params),
-            total_spec,
+            ParamBox::Torus(args.params),
+            args.count,
         );
 
         self.backend.encode_inverse_at(
-            scratch_buf,
-            0,
-            real_out,
-            0,
-            inner_buf,
-            half_bytes,
-            batch,
+            (scratch.buf, 0),
+            (real_out, 0),
+            (scratch.inner, scratch.half_bytes),
+            args.batch,
             S::ONE_SCALE,
             rec,
         )
@@ -265,50 +275,46 @@ impl<S: MetalScalar> TorusCore<S> {
         self.encode_fft_passes(
             samples_work,
             spec_out,
-            scratch_buf,
-            inner_buf,
-            half_bytes,
-            batch,
-            total_tones,
-            params,
+            TorusScratch {
+                buf: scratch_buf,
+                inner: inner_buf,
+                half_bytes,
+            },
+            TorusPassArgs {
+                batch,
+                count: total_tones,
+                params,
+            },
             rec,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_fft_passes<'b>(
         &'b self,
         samples_work: GraphBuffer<'b>,
         spec_out: GraphBuffer<'b>,
-        scratch_buf: GraphBuffer<'b>,
-        inner_buf: Option<GraphBuffer<'b>>,
-        half_bytes: usize,
-        batch: usize,
-        total_tones: usize,
-        params: TorusParams,
+        scratch: TorusScratch<'b>,
+        args: TorusPassArgs,
         rec: &mut PassRecorder<'b>,
     ) -> Result<(), MetalFftError> {
         self.backend.encode_forward_at(
-            samples_work,
-            0,
-            scratch_buf,
-            0,
-            inner_buf,
-            half_bytes,
-            batch,
+            (samples_work, 0),
+            (scratch.buf, 0),
+            (scratch.inner, scratch.half_bytes),
+            args.batch,
             rec,
         )?;
 
         rec.push_1d(
             S::pipe_torus_gather(self.kernels),
             &[
-                PassBufferBinding::with_offset(0, scratch_buf, 0),
+                PassBufferBinding::with_offset(0, scratch.buf, 0),
                 PassBufferBinding::new(1, spec_out),
                 PassBufferBinding::new(2, self.mapping_buf.as_ref()),
             ],
             3,
-            ParamBox::Torus(params),
-            total_tones,
+            ParamBox::Torus(args.params),
+            args.count,
         );
 
         Ok(())
@@ -401,12 +407,16 @@ impl<S: MetalScalar> TorusCore<S> {
             self.encode_ifft_passes(
                 GraphBuffer::External(spec),
                 GraphBuffer::External(real_out),
-                scratch_gb,
-                inner_buf,
-                half_bytes,
-                batch,
-                total_spec,
-                params,
+                TorusScratch {
+                    buf: scratch_gb,
+                    inner: inner_buf,
+                    half_bytes,
+                },
+                TorusPassArgs {
+                    batch,
+                    count: total_spec,
+                    params,
+                },
                 &mut rec,
             )?;
         }
@@ -497,12 +507,16 @@ impl<S: MetalScalar> TorusCore<S> {
             self.encode_fft_passes(
                 GraphBuffer::External(samples_work),
                 GraphBuffer::External(spec_out),
-                scratch_gb,
-                inner_buf,
-                half_bytes,
-                batch,
-                total_tones,
-                params,
+                TorusScratch {
+                    buf: scratch_gb,
+                    inner: inner_buf,
+                    half_bytes,
+                },
+                TorusPassArgs {
+                    batch,
+                    count: total_tones,
+                    params,
+                },
                 &mut rec,
             )?;
         }

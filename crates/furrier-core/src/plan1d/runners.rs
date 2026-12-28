@@ -216,9 +216,11 @@ pub(super) fn run_dif_split_in_place<F: Float>(
         scratch_uninit,
         stride,
         buffer,
-        direction,
-        scale,
-        false,
+        DifInterleaveOpts {
+            direction,
+            scale,
+            streaming: false,
+        },
         rest,
     );
 }
@@ -249,22 +251,28 @@ pub(super) fn run_dif_split_out_of_place<F: Float>(
         scratch_uninit,
         stride,
         output,
-        direction,
-        scale,
-        streaming,
+        DifInterleaveOpts {
+            direction,
+            scale,
+            streaming,
+        },
         rest,
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct DifInterleaveOpts<F: Float> {
+    direction: Direction,
+    scale: Option<F>,
+    streaming: bool,
+}
+
 fn run_dif_split_sub_and_interleave<F: Float>(
     d: &DifSplitData<F>,
     scratch_uninit: &mut [MaybeUninit<Complex<F>>],
     stride: usize,
     output: &mut [Complex<F>],
-    direction: Direction,
-    scale: Option<F>,
-    streaming: bool,
+    opts: DifInterleaveOpts<F>,
     rest: &mut MemStack,
 ) {
     let m = d.m;
@@ -272,12 +280,13 @@ fn run_dif_split_sub_and_interleave<F: Float>(
     for p in 0..d.radix {
         // SAFETY: Step 1 initialized `scratch_uninit[p * stride .. p * stride + m]`.
         let row = unsafe { assume_init_slice_mut(&mut scratch_uninit[p * stride..p * stride + m]) };
-        d.sub.process_scaled_unchecked(row, direction, scale, rest);
+        d.sub
+            .process_scaled_unchecked(row, opts.direction, opts.scale, rest);
     }
 
     // SAFETY: `scratch_uninit[p * stride + q]` for `p in 0..d.radix, q < m` was initialized above.
     unsafe {
-        if streaming {
+        if opts.streaming {
             transpose_complex_strided_from_uninit_streaming(
                 scratch_uninit,
                 stride,
@@ -436,7 +445,20 @@ pub(super) fn run_vertical_four_step_split_in_place<F: Float>(
         return;
     }
 
-    run_vertical_four_step_portable_split(v, re, im, scr_re, scr_im, s_stride, inverse, scale);
+    run_vertical_four_step_portable_split(
+        v,
+        re,
+        im,
+        kernels::split::SplitDstUninit {
+            re: scr_re,
+            im: scr_im,
+        },
+        VerticalSplitOpts {
+            s_stride,
+            inverse,
+            scale,
+        },
+    );
 }
 
 fn run_vertical_four_step_portable_aos<F: Float>(
@@ -498,17 +520,26 @@ fn run_vertical_four_step_portable_aos<F: Float>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct VerticalSplitOpts<F: Float> {
+    s_stride: usize,
+    inverse: bool,
+    scale: Option<F>,
+}
+
 fn run_vertical_four_step_portable_split<F: Float>(
     v: &VerticalFourStepData<F>,
     re: &mut [F],
     im: &mut [F],
-    scr_re: &mut [MaybeUninit<F>],
-    scr_im: &mut [MaybeUninit<F>],
-    s_stride: usize,
-    inverse: bool,
-    scale: Option<F>,
+    scr: kernels::split::SplitDstUninit<'_, F>,
+    opts: VerticalSplitOpts<F>,
 ) {
+    let (scr_re, scr_im) = (scr.re, scr.im);
+    let VerticalSplitOpts {
+        s_stride,
+        inverse,
+        scale,
+    } = opts;
     let (n1, n2) = (v.n1, v.n2);
     let im_off = v.tw_inter_im_off;
     let mut col_re = [F::ZERO; 128];
@@ -676,44 +707,29 @@ fn run_stage_split<F: Float>(
     dst_im: &mut [MaybeUninit<F>],
     inverse: bool,
 ) {
-    let tw = &stage.twiddles;
+    let src = kernels::split::SplitSrc {
+        re: src_re,
+        im: src_im,
+    };
+    let dst = kernels::split::SplitDstUninit {
+        re: dst_re,
+        im: dst_im,
+    };
+    let params = kernels::split::SplitStageParams {
+        m: stage.m,
+        stride: stage.q,
+        twiddles: &stage.twiddles,
+        inverse,
+    };
 
     match stage.radix {
-        Radix::R2 => {
-            kernels::split::stage_radix2(
-                src_re, src_im, dst_re, dst_im, stage.m, stage.q, tw, inverse,
-            );
-        }
-        Radix::R3 => {
-            kernels::split::stage_radix3(
-                src_re, src_im, dst_re, dst_im, stage.m, stage.q, tw, inverse,
-            );
-        }
-        Radix::R4 => {
-            kernels::split::stage_radix4(
-                src_re, src_im, dst_re, dst_im, stage.m, stage.q, tw, inverse,
-            );
-        }
-        Radix::R5 => {
-            kernels::split::stage_radix5(
-                src_re, src_im, dst_re, dst_im, stage.m, stage.q, tw, inverse,
-            );
-        }
-        Radix::R7 => {
-            kernels::split::stage_radix7(
-                src_re, src_im, dst_re, dst_im, stage.m, stage.q, tw, inverse,
-            );
-        }
-        Radix::R8 => {
-            kernels::split::stage_radix8(
-                src_re, src_im, dst_re, dst_im, stage.m, stage.q, tw, inverse,
-            );
-        }
-        Radix::R16 => {
-            kernels::split::stage_radix16(
-                src_re, src_im, dst_re, dst_im, stage.m, stage.q, tw, inverse,
-            );
-        }
+        Radix::R2 => kernels::split::stage_radix2(src, dst, params),
+        Radix::R3 => kernels::split::stage_radix3(src, dst, params),
+        Radix::R4 => kernels::split::stage_radix4(src, dst, params),
+        Radix::R5 => kernels::split::stage_radix5(src, dst, params),
+        Radix::R7 => kernels::split::stage_radix7(src, dst, params),
+        Radix::R8 => kernels::split::stage_radix8(src, dst, params),
+        Radix::R16 => kernels::split::stage_radix16(src, dst, params),
     }
 }
 
@@ -876,27 +892,21 @@ pub(super) fn run_dif_split_split_in_place<F: Float>(
     let scr_re_uninit = &mut scr_re_padded[..elems];
     let (scr_im_uninit, rest) = rest.make_uninit::<F>(elems);
 
+    let src = kernels::split::SplitSrc { re, im };
+    let dst = kernels::split::SplitDstUninit {
+        re: scr_re_uninit,
+        im: scr_im_uninit,
+    };
+    let params = kernels::split::SplitStageParams {
+        m,
+        stride,
+        twiddles: &d.twiddles,
+        inverse,
+    };
+
     match d.radix {
-        4 => kernels::split::dif_split_radix4(
-            re,
-            im,
-            scr_re_uninit,
-            scr_im_uninit,
-            m,
-            stride,
-            &d.twiddles,
-            inverse,
-        ),
-        8 => kernels::split::dif_split_radix8(
-            re,
-            im,
-            scr_re_uninit,
-            scr_im_uninit,
-            m,
-            stride,
-            &d.twiddles,
-            inverse,
-        ),
+        4 => kernels::split::dif_split_radix4(src, dst, params),
+        8 => kernels::split::dif_split_radix8(src, dst, params),
         _ => unreachable!(),
     }
 

@@ -232,7 +232,6 @@ unsafe fn transpose_4x4_complex_f64_tile(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 #[target_feature(enable = "avx512f")]
 unsafe fn swap_transpose_4x4_complex_f64_tiles(pa: *mut f64, pb: *mut f64, stride: usize) {
@@ -288,7 +287,6 @@ unsafe fn transpose_8x8_complex_f32_tile(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 #[target_feature(enable = "avx512f")]
 unsafe fn swap_transpose_8x8_complex_f32_tiles(pa: *mut f32, pb: *mut f32, stride: usize) {
@@ -347,7 +345,6 @@ unsafe fn transpose_8x8_real_f64_tile(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 #[target_feature(enable = "avx512f")]
 unsafe fn swap_transpose_8x8_real_f64_tiles(pa: *mut f64, pb: *mut f64, stride: usize) {
@@ -414,7 +411,6 @@ unsafe fn transpose_16x16_real_f32_tile(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 #[target_feature(enable = "avx512f")]
 unsafe fn swap_transpose_16x16_real_f32_tiles(pa: *mut f32, pb: *mut f32, stride: usize) {
@@ -1140,7 +1136,6 @@ pub(super) unsafe fn transpose_strided_complex_f32_streaming(
 }
 
 /// Cache-blocked AVX-512F in-place transpose of a contiguous square `n x n` `Complex<f64>` matrix.
-#[cfg_attr(not(test), allow(dead_code))]
 #[target_feature(enable = "avx512f")]
 pub(super) unsafe fn transpose_square_in_place_complex_f64(data: &mut [Complex<f64>], n: usize) {
     assert_eq!(data.len(), n * n);
@@ -1188,7 +1183,6 @@ pub(super) unsafe fn transpose_square_in_place_complex_f64(data: &mut [Complex<f
 }
 
 /// Cache-blocked AVX-512F in-place transpose of a contiguous square `n x n` `Complex<f32>` matrix.
-#[cfg_attr(not(test), allow(dead_code))]
 #[target_feature(enable = "avx512f")]
 pub(super) unsafe fn transpose_square_in_place_complex_f32(data: &mut [Complex<f32>], n: usize) {
     assert_eq!(data.len(), n * n);
@@ -1236,7 +1230,6 @@ pub(super) unsafe fn transpose_square_in_place_complex_f32(data: &mut [Complex<f
 }
 
 /// Cache-blocked AVX-512F in-place transpose of a contiguous square `n x n` real `f64` matrix.
-#[cfg_attr(not(test), allow(dead_code))]
 #[target_feature(enable = "avx512f")]
 pub(super) unsafe fn transpose_square_in_place_real_f64(data: &mut [f64], n: usize) {
     assert_eq!(data.len(), n * n);
@@ -1272,7 +1265,6 @@ pub(super) unsafe fn transpose_square_in_place_real_f64(data: &mut [f64], n: usi
 }
 
 /// Cache-blocked AVX-512F in-place transpose of a contiguous square `n x n` real `f32` matrix.
-#[cfg_attr(not(test), allow(dead_code))]
 #[target_feature(enable = "avx512f")]
 pub(super) unsafe fn transpose_square_in_place_real_f32(data: &mut [f32], n: usize) {
     assert_eq!(data.len(), n * n);

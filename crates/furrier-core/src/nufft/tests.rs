@@ -73,11 +73,13 @@ fn continuous_to_discrete_deconv_constant_is_exact() {
     let start = eval_axis_support(
         u,
         nf,
-        w,
-        half_w,
-        inv_half_w,
-        plan.beta(),
-        None,
+        EsKernelSpec {
+            w,
+            half_w,
+            inv_half_w,
+            beta: plan.beta(),
+            poly: None,
+        },
         &mut weights,
     );
 
@@ -140,11 +142,25 @@ fn es_poly_table_activates_and_matches_exact_kernel() {
         let mut poly_w = [0.0_f64; MAX_ES_WIDTH];
         let mut exact_w = [0.0_f64; MAX_ES_WIDTH];
 
+        let poly_spec = EsKernelSpec {
+            w,
+            half_w,
+            inv_half_w,
+            beta,
+            poly: Some(&poly),
+        };
+        let exact_spec = EsKernelSpec {
+            w,
+            half_w,
+            inv_half_w,
+            beta,
+            poly: None,
+        };
+
         for step in 0..41 {
             let u = 10.0 + (step as f64) / 40.0;
-            let s_poly =
-                eval_axis_support(u, 64, w, half_w, inv_half_w, beta, Some(&poly), &mut poly_w);
-            let s_exact = eval_axis_support(u, 64, w, half_w, inv_half_w, beta, None, &mut exact_w);
+            let s_poly = eval_axis_support(u, 64, poly_spec, &mut poly_w);
+            let s_exact = eval_axis_support(u, 64, exact_spec, &mut exact_w);
             assert_eq!(s_poly, s_exact);
 
             for m in 0..w {
@@ -167,10 +183,25 @@ fn es_poly_table_activates_and_matches_exact_kernel() {
         let mut poly_w = [0.0_f32; MAX_ES_WIDTH];
         let mut exact_w = [0.0_f32; MAX_ES_WIDTH];
 
+        let poly_spec = EsKernelSpec {
+            w,
+            half_w,
+            inv_half_w,
+            beta,
+            poly: Some(&poly),
+        };
+        let exact_spec = EsKernelSpec {
+            w,
+            half_w,
+            inv_half_w,
+            beta,
+            poly: None,
+        };
+
         for step in 0..21 {
             let u = 10.0 + (step as f64) / 20.0;
-            eval_axis_support(u, 64, w, half_w, inv_half_w, beta, Some(&poly), &mut poly_w);
-            eval_axis_support(u, 64, w, half_w, inv_half_w, beta, None, &mut exact_w);
+            eval_axis_support(u, 64, poly_spec, &mut poly_w);
+            eval_axis_support(u, 64, exact_spec, &mut exact_w);
 
             for m in 0..w {
                 let err = (poly_w[m] - exact_w[m]).abs();

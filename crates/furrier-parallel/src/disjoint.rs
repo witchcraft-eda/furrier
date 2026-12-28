@@ -174,6 +174,15 @@ impl<'a, T: Copy> DisjointNdFibersMut<'a, T> {
     }
 }
 
+/// Dimensions and strides for a parallel tiled strided transpose (`rows x cols` -> `cols x rows`).
+#[derive(Clone, Copy)]
+pub(crate) struct TransposeDims {
+    pub(crate) src_stride: usize,
+    pub(crate) dst_stride: usize,
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
+}
+
 /// Core parallel SIMD/cache-blocked tiled transpose from `rows x cols` (`src_stride`)
 /// into `cols x rows` (`dst_stride`) over raw pointers.
 ///
@@ -185,17 +194,20 @@ impl<'a, T: Copy> DisjointNdFibersMut<'a, T> {
 /// - Every source element `src[r * src_stride + c]` (`r < rows, c < cols`) must be initialized and readable.
 /// - `dst` must point to a valid writable allocation of at least `cols * dst_stride` elements,
 ///   non-overlapping with `src`.
-#[allow(clippy::too_many_arguments)]
 unsafe fn par_transpose_strided_raw<T: Copy + Send + Sync + 'static>(
     scheduler: &WorkScheduler,
     src: *const T,
-    src_stride: usize,
     dst: *mut T,
-    dst_stride: usize,
-    rows: usize,
-    cols: usize,
+    dims: TransposeDims,
     opts: DispatchOptions,
 ) -> Result<(), ParallelFftError> {
+    let TransposeDims {
+        src_stride,
+        dst_stride,
+        rows,
+        cols,
+    } = dims;
+
     if rows == 0 || cols == 0 {
         return Ok(());
     }
@@ -241,30 +253,30 @@ unsafe fn par_transpose_strided_raw<T: Copy + Send + Sync + 'static>(
 
 /// Parallel SIMD/cache-blocked tiled transpose from `rows x cols` (`src_stride`) into
 /// `cols x rows` (`dst_stride`) without pre-initializing `dst`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn par_transpose_strided_uninit<T: Copy + Send + Sync + 'static>(
     scheduler: &WorkScheduler,
     src: &[T],
-    src_stride: usize,
     dst: &mut [MaybeUninit<T>],
-    dst_stride: usize,
-    rows: usize,
-    cols: usize,
+    dims: TransposeDims,
     opts: DispatchOptions,
 ) -> Result<(), ParallelFftError> {
-    assert!(rows == 0 || (src_stride >= cols && src.len() >= (rows - 1) * src_stride + cols));
-    assert!(cols == 0 || (dst_stride >= rows && dst.len() >= cols * dst_stride));
+    assert!(
+        dims.rows == 0
+            || (dims.src_stride >= dims.cols
+                && src.len() >= (dims.rows - 1) * dims.src_stride + dims.cols)
+    );
+    assert!(
+        dims.cols == 0
+            || (dims.dst_stride >= dims.rows && dst.len() >= dims.cols * dims.dst_stride)
+    );
 
     // SAFETY: Bounds validated above; `src` is fully initialized and non-overlapping with `dst`.
     unsafe {
         par_transpose_strided_raw(
             scheduler,
             src.as_ptr(),
-            src_stride,
             dst.as_mut_ptr().cast::<T>(),
-            dst_stride,
-            rows,
-            cols,
+            dims,
             opts,
         )
     }
@@ -275,30 +287,30 @@ pub(crate) fn par_transpose_strided_uninit<T: Copy + Send + Sync + 'static>(
 ///
 /// # Safety
 /// Every element `src[r * src_stride + c]` for `r in 0..rows, c in 0..cols` must be initialized.
-#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn par_transpose_strided_from_uninit<T: Copy + Send + Sync + 'static>(
     scheduler: &WorkScheduler,
     src: &[MaybeUninit<T>],
-    src_stride: usize,
     dst: &mut [T],
-    dst_stride: usize,
-    rows: usize,
-    cols: usize,
+    dims: TransposeDims,
     opts: DispatchOptions,
 ) -> Result<(), ParallelFftError> {
-    assert!(rows == 0 || (src_stride >= cols && src.len() >= (rows - 1) * src_stride + cols));
-    assert!(cols == 0 || (dst_stride >= rows && dst.len() >= cols * dst_stride));
+    assert!(
+        dims.rows == 0
+            || (dims.src_stride >= dims.cols
+                && src.len() >= (dims.rows - 1) * dims.src_stride + dims.cols)
+    );
+    assert!(
+        dims.cols == 0
+            || (dims.dst_stride >= dims.rows && dst.len() >= dims.cols * dims.dst_stride)
+    );
 
     // SAFETY: Caller guarantees `src[..rows, ..cols]` is initialized; bounds checked above.
     unsafe {
         par_transpose_strided_raw(
             scheduler,
             src.as_ptr().cast::<T>(),
-            src_stride,
             dst.as_mut_ptr(),
-            dst_stride,
-            rows,
-            cols,
+            dims,
             opts,
         )
     }
@@ -309,30 +321,30 @@ pub(crate) unsafe fn par_transpose_strided_from_uninit<T: Copy + Send + Sync + '
 ///
 /// # Safety
 /// Every element `src[r * src_stride + c]` for `r in 0..rows, c in 0..cols` must be initialized.
-#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn par_transpose_strided_uninit_to_uninit<T: Copy + Send + Sync + 'static>(
     scheduler: &WorkScheduler,
     src: &[MaybeUninit<T>],
-    src_stride: usize,
     dst: &mut [MaybeUninit<T>],
-    dst_stride: usize,
-    rows: usize,
-    cols: usize,
+    dims: TransposeDims,
     opts: DispatchOptions,
 ) -> Result<(), ParallelFftError> {
-    assert!(rows == 0 || (src_stride >= cols && src.len() >= (rows - 1) * src_stride + cols));
-    assert!(cols == 0 || (dst_stride >= rows && dst.len() >= cols * dst_stride));
+    assert!(
+        dims.rows == 0
+            || (dims.src_stride >= dims.cols
+                && src.len() >= (dims.rows - 1) * dims.src_stride + dims.cols)
+    );
+    assert!(
+        dims.cols == 0
+            || (dims.dst_stride >= dims.rows && dst.len() >= dims.cols * dims.dst_stride)
+    );
 
     // SAFETY: Caller guarantees `src[..rows, ..cols]` is initialized; bounds checked above.
     unsafe {
         par_transpose_strided_raw(
             scheduler,
             src.as_ptr().cast::<T>(),
-            src_stride,
             dst.as_mut_ptr().cast::<T>(),
-            dst_stride,
-            rows,
-            cols,
+            dims,
             opts,
         )
     }
@@ -480,9 +492,9 @@ mod tests {
     use furrier_core::{Direction, FftPlan};
 
     use super::{
-        DisjointFibersMut, DisjointNdFibersMut, par_copy_from_uninit, par_fft_strided_uninit_rows,
-        par_transpose_strided_from_uninit, par_transpose_strided_uninit,
-        par_transpose_strided_uninit_to_uninit,
+        DisjointFibersMut, DisjointNdFibersMut, TransposeDims, par_copy_from_uninit,
+        par_fft_strided_uninit_rows, par_transpose_strided_from_uninit,
+        par_transpose_strided_uninit, par_transpose_strided_uninit_to_uninit,
     };
 
     #[test]
@@ -549,11 +561,13 @@ mod tests {
         par_transpose_strided_uninit(
             sched,
             &src,
-            cols,
             &mut mid,
-            pad_stride,
-            rows,
-            cols,
+            TransposeDims {
+                src_stride: cols,
+                dst_stride: pad_stride,
+                rows,
+                cols,
+            },
             opts.clone(),
         )
         .unwrap();
@@ -564,11 +578,13 @@ mod tests {
             par_transpose_strided_uninit_to_uninit(
                 sched,
                 &mid,
-                pad_stride,
                 &mut mid2,
-                cols,
-                cols,
-                rows,
+                TransposeDims {
+                    src_stride: pad_stride,
+                    dst_stride: cols,
+                    rows: cols,
+                    cols: rows,
+                },
                 opts.clone(),
             )
             .unwrap();
@@ -587,11 +603,13 @@ mod tests {
             par_transpose_strided_from_uninit(
                 sched,
                 &mid,
-                pad_stride,
                 &mut direct_rt,
-                cols,
-                cols,
-                rows,
+                TransposeDims {
+                    src_stride: pad_stride,
+                    dst_stride: cols,
+                    rows: cols,
+                    cols: rows,
+                },
                 opts.clone(),
             )
             .unwrap();

@@ -10,21 +10,46 @@ use super::super::portable::{
 };
 use super::bfly4_soa;
 
+/// Borrowed split-complex (SoA) source planes.
+#[derive(Clone, Copy)]
+pub(crate) struct SplitSrc<'a, F> {
+    pub(crate) re: &'a [F],
+    pub(crate) im: &'a [F],
+}
+
+/// Borrowed uninitialized split-complex (SoA) destination planes.
+pub(crate) struct SplitDstUninit<'a, F> {
+    pub(crate) re: &'a mut [MaybeUninit<F>],
+    pub(crate) im: &'a mut [MaybeUninit<F>],
+}
+
+/// Geometry, twiddles, and direction for a split-complex Stockham stage or DIF split.
+#[derive(Clone, Copy)]
+pub(crate) struct SplitStageParams<'a, F> {
+    pub(crate) m: usize,
+    pub(crate) stride: usize,
+    pub(crate) twiddles: &'a [Complex<F>],
+    pub(crate) inverse: bool,
+}
+
 // ============================================================================
 // Portable SoA Stockham Stages, DIF Split, and Utilities
 // ============================================================================
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn stage_radix2_portable<F: Float>(
-    src_re: &[F],
-    src_im: &[F],
-    dst_re: &mut [MaybeUninit<F>],
-    dst_im: &mut [MaybeUninit<F>],
-    m: usize,
-    q: usize,
-    twiddles: &[Complex<F>],
-    inverse: bool,
+    src: SplitSrc<'_, F>,
+    dst: SplitDstUninit<'_, F>,
+    params: SplitStageParams<'_, F>,
 ) {
+    let (src_re, src_im) = (src.re, src.im);
+    let (dst_re, dst_im) = (dst.re, dst.im);
+    let SplitStageParams {
+        m,
+        stride: q,
+        twiddles,
+        inverse,
+    } = params;
+
     let stride_src = 2 * q;
     let half_dst = m * q;
 
@@ -101,17 +126,20 @@ pub(super) fn radix3_bfly<F: Float>(
     [v0 + t1, m1 + m2, m1 - m2]
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn stage_radix3_portable<F: Float>(
-    src_re: &[F],
-    src_im: &[F],
-    dst_re: &mut [MaybeUninit<F>],
-    dst_im: &mut [MaybeUninit<F>],
-    m: usize,
-    q: usize,
-    twiddles: &[Complex<F>],
-    inverse: bool,
+    src: SplitSrc<'_, F>,
+    dst: SplitDstUninit<'_, F>,
+    params: SplitStageParams<'_, F>,
 ) {
+    let (src_re, src_im) = (src.re, src.im);
+    let (dst_re, dst_im) = (dst.re, dst.im);
+    let SplitStageParams {
+        m,
+        stride: q,
+        twiddles,
+        inverse,
+    } = params;
+
     let neg_half = F::from_f64(-0.5);
     let sqrt3_2 = F::from_f64(0.866_025_403_784_438_6);
     let s = if inverse { sqrt3_2 } else { -sqrt3_2 };
@@ -194,17 +222,20 @@ pub(super) fn stage_radix3_portable<F: Float>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn stage_radix4_portable<F: Float>(
-    src_re: &[F],
-    src_im: &[F],
-    dst_re: &mut [MaybeUninit<F>],
-    dst_im: &mut [MaybeUninit<F>],
-    m: usize,
-    q: usize,
-    twiddles: &[Complex<F>],
-    inverse: bool,
+    src: SplitSrc<'_, F>,
+    dst: SplitDstUninit<'_, F>,
+    params: SplitStageParams<'_, F>,
 ) {
+    let (src_re, src_im) = (src.re, src.im);
+    let (dst_re, dst_im) = (dst.re, dst.im);
+    let SplitStageParams {
+        m,
+        stride: q,
+        twiddles,
+        inverse,
+    } = params;
+
     let stride_src = 4 * q;
     let qm = m * q;
 
@@ -294,17 +325,20 @@ pub(super) fn stage_radix4_portable<F: Float>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn stage_radix5_portable<F: Float>(
-    src_re: &[F],
-    src_im: &[F],
-    dst_re: &mut [MaybeUninit<F>],
-    dst_im: &mut [MaybeUninit<F>],
-    m: usize,
-    q: usize,
-    twiddles: &[Complex<F>],
-    inverse: bool,
+    src: SplitSrc<'_, F>,
+    dst: SplitDstUninit<'_, F>,
+    params: SplitStageParams<'_, F>,
 ) {
+    let (src_re, src_im) = (src.re, src.im);
+    let (dst_re, dst_im) = (dst.re, dst.im);
+    let SplitStageParams {
+        m,
+        stride: q,
+        twiddles,
+        inverse,
+    } = params;
+
     let c1 = F::from_f64(0.309_016_994_374_947_45);
     let c2 = F::from_f64(-0.809_016_994_374_947_5);
     let s1_abs = F::from_f64(0.951_056_516_295_153_5);
@@ -424,17 +458,20 @@ pub(super) fn stage_radix5_portable<F: Float>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn stage_radix7_portable<F: Float>(
-    src_re: &[F],
-    src_im: &[F],
-    dst_re: &mut [MaybeUninit<F>],
-    dst_im: &mut [MaybeUninit<F>],
-    m: usize,
-    q: usize,
-    twiddles: &[Complex<F>],
-    inverse: bool,
+    src: SplitSrc<'_, F>,
+    dst: SplitDstUninit<'_, F>,
+    params: SplitStageParams<'_, F>,
 ) {
+    let (src_re, src_im) = (src.re, src.im);
+    let (dst_re, dst_im) = (dst.re, dst.im);
+    let SplitStageParams {
+        m,
+        stride: q,
+        twiddles,
+        inverse,
+    } = params;
+
     let c1 = F::from_f64(6.234_898_018_587_336e-1);
     let c2 = F::from_f64(-2.225_209_339_563_143_4e-1);
     let c3 = F::from_f64(-9.009_688_679_024_19e-1);
@@ -586,17 +623,20 @@ pub(super) fn stage_radix7_portable<F: Float>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn stage_radix8_portable<F: Float>(
-    src_re: &[F],
-    src_im: &[F],
-    dst_re: &mut [MaybeUninit<F>],
-    dst_im: &mut [MaybeUninit<F>],
-    m: usize,
-    q: usize,
-    twiddles: &[Complex<F>],
-    inverse: bool,
+    src: SplitSrc<'_, F>,
+    dst: SplitDstUninit<'_, F>,
+    params: SplitStageParams<'_, F>,
 ) {
+    let (src_re, src_im) = (src.re, src.im);
+    let (dst_re, dst_im) = (dst.re, dst.im);
+    let SplitStageParams {
+        m,
+        stride: q,
+        twiddles,
+        inverse,
+    } = params;
+
     let c = F::from_f64(core::f64::consts::FRAC_1_SQRT_2);
     let neg_c = -c;
     let stride_src = 8 * q;
@@ -742,17 +782,20 @@ pub(super) fn stage_radix8_portable<F: Float>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn stage_radix16_portable<F: Float>(
-    src_re: &[F],
-    src_im: &[F],
-    dst_re: &mut [MaybeUninit<F>],
-    dst_im: &mut [MaybeUninit<F>],
-    m: usize,
-    q: usize,
-    twiddles: &[Complex<F>],
-    inverse: bool,
+    src: SplitSrc<'_, F>,
+    dst: SplitDstUninit<'_, F>,
+    params: SplitStageParams<'_, F>,
 ) {
+    let (src_re, src_im) = (src.re, src.im);
+    let (dst_re, dst_im) = (dst.re, dst.im);
+    let SplitStageParams {
+        m,
+        stride: q,
+        twiddles,
+        inverse,
+    } = params;
+
     let stride_src = 16 * q;
     let qm = m * q;
 
@@ -821,17 +864,20 @@ pub(super) fn stage_radix16_portable<F: Float>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn dif_split_radix4_portable<F: Float>(
-    src_re: &[F],
-    src_im: &[F],
-    dst_re: &mut [MaybeUninit<F>],
-    dst_im: &mut [MaybeUninit<F>],
-    m: usize,
-    dst_stride: usize,
-    twiddles: &[Complex<F>],
-    inverse: bool,
+    src: SplitSrc<'_, F>,
+    dst: SplitDstUninit<'_, F>,
+    params: SplitStageParams<'_, F>,
 ) {
+    let (src_re, src_im) = (src.re, src.im);
+    let (dst_re, dst_im) = (dst.re, dst.im);
+    let SplitStageParams {
+        m,
+        stride: dst_stride,
+        twiddles,
+        inverse,
+    } = params;
+
     for j in 0..m {
         let y = bfly4_soa(
             Complex::new(src_re[j], src_im[j]),
@@ -857,17 +903,20 @@ pub(super) fn dif_split_radix4_portable<F: Float>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn dif_split_radix8_portable<F: Float>(
-    src_re: &[F],
-    src_im: &[F],
-    dst_re: &mut [MaybeUninit<F>],
-    dst_im: &mut [MaybeUninit<F>],
-    m: usize,
-    dst_stride: usize,
-    twiddles: &[Complex<F>],
-    inverse: bool,
+    src: SplitSrc<'_, F>,
+    dst: SplitDstUninit<'_, F>,
+    params: SplitStageParams<'_, F>,
 ) {
+    let (src_re, src_im) = (src.re, src.im);
+    let (dst_re, dst_im) = (dst.re, dst.im);
+    let SplitStageParams {
+        m,
+        stride: dst_stride,
+        twiddles,
+        inverse,
+    } = params;
+
     let c = F::from_f64(core::f64::consts::FRAC_1_SQRT_2);
     let neg_c = -c;
 

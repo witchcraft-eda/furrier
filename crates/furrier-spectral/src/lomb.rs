@@ -139,6 +139,13 @@ pub fn lomb_scargle<F: Float>(
         });
     }
 
+    let cfg = LombScaleCfg {
+        yy,
+        n,
+        denom_floor,
+        norm,
+    };
+
     for (idx, &f_hz) in freqs_hz.iter().enumerate() {
         let freq = f_hz.to_f64();
         if freq == 0.0 {
@@ -200,15 +207,14 @@ pub fn lomb_scargle<F: Float>(
 
         // Diagonalizing time shift: tan(2 * omega * tau) = 2 * CS / (CC - SS)
         power[idx] = F::from_f64(eval_lomb_bin(
-            yc_v,
-            ys_v,
-            cc_v,
-            ss_v,
-            cs_v,
-            yy,
-            n,
-            denom_floor,
-            norm,
+            LombBinSums {
+                yc: yc_v,
+                ys: ys_v,
+                cc: cc_v,
+                ss: ss_v,
+                cs: cs_v,
+            },
+            cfg,
         ));
     }
 
@@ -567,7 +573,12 @@ impl LombScarglePlan {
 
         let n_f = n as f64;
         let inv_n = 1.0 / n_f;
-        let denom_floor = 1e-13 * n_f;
+        let cfg = LombScaleCfg {
+            yy,
+            n,
+            denom_floor: 1e-13 * n_f,
+            norm: self.norm,
+        };
 
         for k in 1..=self.n_freqs {
             let yc_v = spec_y[k].re;
@@ -593,15 +604,14 @@ impl LombScarglePlan {
             };
 
             power_out[k - 1] = F::from_f64(eval_lomb_bin(
-                yc_v,
-                ys_v,
-                cc_v,
-                ss_v,
-                cs_v,
-                yy,
-                n,
-                denom_floor,
-                self.norm,
+                LombBinSums {
+                    yc: yc_v,
+                    ys: ys_v,
+                    cc: cc_v,
+                    ss: ss_v,
+                    cs: cs_v,
+                },
+                cfg,
             ));
         }
 
@@ -748,46 +758,53 @@ fn extirpolate_periodic_8(grid: &mut [f64], x: f64, val: f64) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn eval_lomb_bin(
-    yc_v: f64,
-    ys_v: f64,
-    cc_v: f64,
-    ss_v: f64,
-    cs_v: f64,
+#[derive(Clone, Copy)]
+struct LombBinSums {
+    yc: f64,
+    ys: f64,
+    cc: f64,
+    ss: f64,
+    cs: f64,
+}
+
+#[derive(Clone, Copy)]
+struct LombScaleCfg {
     yy: f64,
     n: usize,
     denom_floor: f64,
     norm: LombScargleNorm,
-) -> f64 {
-    let two_wt = (2.0 * cs_v).atan2(cc_v - ss_v);
+}
+
+#[inline]
+fn eval_lomb_bin(sums: LombBinSums, cfg: LombScaleCfg) -> f64 {
+    let LombBinSums { yc, ys, cc, ss, cs } = sums;
+    let two_wt = (2.0 * cs).atan2(cc - ss);
     let wt = 0.5 * two_wt;
     let (st, ct) = wt.sin_cos();
 
-    let yc_tau = ct * yc_v + st * ys_v;
-    let ys_tau = ct * ys_v - st * yc_v;
+    let yc_tau = ct * yc + st * ys;
+    let ys_tau = ct * ys - st * yc;
 
     let c2 = ct * ct;
     let s2 = st * st;
     let two_sc = 2.0 * st * ct;
 
-    let cc_tau = c2 * cc_v + two_sc * cs_v + s2 * ss_v;
-    let ss_tau = c2 * ss_v - two_sc * cs_v + s2 * cc_v;
+    let cc_tau = c2 * cc + two_sc * cs + s2 * ss;
+    let ss_tau = c2 * ss - two_sc * cs + s2 * cc;
 
-    let term_c = if cc_tau > denom_floor {
+    let term_c = if cc_tau > cfg.denom_floor {
         (yc_tau * yc_tau) / cc_tau
     } else {
         0.0
     };
-    let term_s = if ss_tau > denom_floor {
+    let term_s = if ss_tau > cfg.denom_floor {
         (ys_tau * ys_tau) / ss_tau
     } else {
         0.0
     };
 
     let p_psd = f64::midpoint(term_c, term_s);
-    scale_lomb(p_psd, yy, n, norm)
+    scale_lomb(p_psd, cfg.yy, cfg.n, cfg.norm)
 }
 
 #[inline]

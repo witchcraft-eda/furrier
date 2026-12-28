@@ -232,18 +232,17 @@ impl<S: HipScalar> HipConvolver<S> {
             .map_or(usize::MAX, |(_, _, _, total)| total)
     }
 
-    #[allow(clippy::too_many_arguments)]
     unsafe fn encode_full_device_target(
         &self,
         target: &mut DispatchTarget<'_>,
-        dev_signal: &HipBuffer,
-        sig_offset: usize,
+        io: [(&HipBuffer, usize); 3],
         signal_len: usize,
-        dev_out: &HipBuffer,
-        out_offset: usize,
-        scratch: &HipBuffer,
-        scratch_offset: usize,
     ) -> Result<(), HipFftError> {
+        let [
+            (dev_signal, sig_offset),
+            (dev_out, out_offset),
+            (scratch, scratch_offset),
+        ] = io;
         let full_len = signal_len
             .checked_add(self.kernel_len)
             .and_then(|v| v.checked_sub(1))
@@ -417,13 +416,8 @@ impl<S: HipScalar> HipConvolver<S> {
                     let mut target = DispatchTarget::Flight(cap_flight);
                     self.encode_full_device_target(
                         &mut target,
-                        dev_signal,
-                        0,
+                        [(dev_signal, 0), (dev_out, 0), (scratch, 0)],
                         signal_len,
-                        dev_out,
-                        0,
-                        scratch,
-                        0,
                     )
                 })?
         } {
@@ -436,13 +430,8 @@ impl<S: HipScalar> HipConvolver<S> {
         unsafe {
             self.encode_full_device_target(
                 &mut target,
-                dev_signal,
-                0,
+                [(dev_signal, 0), (dev_out, 0), (scratch, 0)],
                 signal_len,
-                dev_out,
-                0,
-                scratch,
-                0,
             )?;
         }
         flight.record_end()?;
@@ -474,7 +463,9 @@ impl<S: HipScalar> HipConvolver<S> {
             // SAFETY: Caller guarantees `self` and buffers outlive all launches.
             unsafe {
                 self.encode_full_device_target(
-                    target, dev_signal, 0, signal_len, dev_out, 0, scratch, 0,
+                    target,
+                    [(dev_signal, 0), (dev_out, 0), (scratch, 0)],
+                    signal_len,
                 )
             }
         })
@@ -534,7 +525,11 @@ impl<S: HipScalar> HipConvolver<S> {
             unsafe {
                 flight.upload_async(pin_in, dev_in, in_bytes)?;
                 let mut target = DispatchTarget::Flight(flight);
-                self.encode_full_device_target(&mut target, dev_in, 0, n, dev_out, 0, scratch, 0)?;
+                self.encode_full_device_target(
+                    &mut target,
+                    [(dev_in, 0), (dev_out, 0), (scratch, 0)],
+                    n,
+                )?;
                 flight.download_async(dev_out, pin_out, out_bytes)?;
             }
             flight.record_end()?;
@@ -570,13 +565,8 @@ impl<S: HipScalar> HipConvolver<S> {
                 let mut target = DispatchTarget::Flight(flight);
                 self.encode_full_device_target(
                     &mut target,
-                    dev_in,
-                    0,
+                    [(dev_in, 0), (dev_out, 0), (scratch, 0)],
                     cur_n,
-                    dev_out,
-                    0,
-                    scratch,
-                    0,
                 )?;
                 flight.download_async(dev_out, pin_out, out_bytes)?;
             }
@@ -663,13 +653,8 @@ impl<S: HipScalar> HipConvolver<S> {
                     let mut target = DispatchTarget::Flight(compute_flight);
                     self.encode_full_device_target(
                         &mut target,
-                        dev_in,
-                        0,
+                        [(dev_in, 0), (dev_out, 0), (scratch, 0)],
                         cur_n,
-                        dev_out,
-                        0,
-                        scratch,
-                        0,
                     )
                     .map_err(|e| match e {
                         HipFftError::Hip(h) => h,

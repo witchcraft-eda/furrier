@@ -18,20 +18,31 @@ use crate::{PAR_2D_SERIAL_THRESHOLD, ParallelFftError, check_cancelled, check_st
 /// cache-line utilization and SIMD strided transpose dispatch.
 const AXIS0_FIBER_TILE: usize = 16;
 
-/// Execute 1D FFTs along axis 0 (`d0` planes, `plane_size` fibers per plane) in parallel tiles
-/// of up to 16 adjacent fibers using SIMD strided gather/scatter transposes into L1d-hot padded
-/// worker-local scratch.
-#[allow(clippy::too_many_arguments)]
-fn par_axis0_tiled_fft<F: Float>(
-    scheduler: &WorkScheduler,
-    axis0: &FftPlan<F>,
-    data: &mut [Complex<F>],
+/// Axis-0 tiled FFT geometry and transform parameters.
+#[derive(Clone, Copy)]
+struct Axis0FftConfig<F> {
     d0: usize,
     plane_size: usize,
     direction: Direction,
     scale: Option<F>,
+}
+
+/// Execute 1D FFTs along axis 0 (`d0` planes, `plane_size` fibers per plane) in parallel tiles
+/// of up to 16 adjacent fibers using SIMD strided gather/scatter transposes into L1d-hot padded
+/// worker-local scratch.
+fn par_axis0_tiled_fft<F: Float>(
+    scheduler: &WorkScheduler,
+    axis0: &FftPlan<F>,
+    data: &mut [Complex<F>],
+    cfg: Axis0FftConfig<F>,
     opts: DispatchOptions,
 ) -> Result<(), ParallelFftError> {
+    let Axis0FftConfig {
+        d0,
+        plane_size,
+        direction,
+        scale,
+    } = cfg;
     if d0 <= 1 || plane_size == 0 {
         if let Some(s) = scale {
             scale_slice(data, s);
@@ -190,10 +201,12 @@ fn par_fft_3d_scaled_with_stack<F: Float>(
         scheduler,
         plan.axis0_plan(),
         data,
-        d0,
-        plane_size,
-        direction,
-        scale,
+        Axis0FftConfig {
+            d0,
+            plane_size,
+            direction,
+            scale,
+        },
         opts,
     )
 }
@@ -423,10 +436,12 @@ pub fn par_rfft_3d_with_stack<F: Float>(
         scheduler,
         plan.axis0_plan(),
         output,
-        d0,
-        spec_plane,
-        Direction::Forward,
-        None,
+        Axis0FftConfig {
+            d0,
+            plane_size: spec_plane,
+            direction: Direction::Forward,
+            scale: None,
+        },
         opts,
     )
 }
@@ -586,10 +601,12 @@ pub fn par_irfft_3d_with_stack<F: Float>(
             scheduler,
             plan.axis0_plan(),
             work_spec,
-            d0,
-            spec_plane,
-            Direction::Inverse,
-            None,
+            Axis0FftConfig {
+                d0,
+                plane_size: spec_plane,
+                direction: Direction::Inverse,
+                scale: None,
+            },
             opts.clone(),
         )?;
     }

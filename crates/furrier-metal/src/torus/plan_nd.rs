@@ -23,18 +23,28 @@ use super::mapping::{
     alloc_dense_scatter_table, alloc_mapping_table, compute_torus_dim,
 };
 
-/// Recursively enumerate canonical N-D harmonic index vectors under `Box` or `Diamond` truncation.
-#[allow(clippy::too_many_arguments)]
-fn enumerate_nd_tones(
-    dim: usize,
-    freqs_hz: &[f64],
-    harmonics: &[i32],
+#[derive(Clone, Copy)]
+struct ToneEnumCfg<'a> {
+    freqs_hz: &'a [f64],
+    harmonics: &'a [i32],
     truncation: MetalTorusTruncation,
     eps: f64,
+}
+
+/// Recursively enumerate canonical N-D harmonic index vectors under `Box` or `Diamond` truncation.
+fn enumerate_nd_tones(
+    dim: usize,
+    cfg: ToneEnumCfg<'_>,
     diamond_acc: f64,
     current: &mut Vec<i32>,
     out: &mut Vec<(f64, Vec<i32>)>,
 ) {
+    let ToneEnumCfg {
+        freqs_hz,
+        harmonics,
+        truncation,
+        eps,
+    } = cfg;
     let d_total = freqs_hz.len();
     if dim == d_total {
         if current.iter().all(|&k| k == 0) {
@@ -72,16 +82,7 @@ fn enumerate_nd_tones(
         }
 
         current.push(k);
-        enumerate_nd_tones(
-            dim + 1,
-            freqs_hz,
-            harmonics,
-            truncation,
-            eps,
-            next_acc,
-            current,
-            out,
-        );
+        enumerate_nd_tones(dim + 1, cfg, next_acc, current, out);
         current.pop();
     }
 }
@@ -212,10 +213,12 @@ impl<S: MetalScalar> MetalTorusPlanNd<S> {
         let mut scratch_k = Vec::with_capacity(num_dims);
         enumerate_nd_tones(
             0,
-            freqs_hz,
-            &harms_i32,
-            truncation,
-            1e-12 * f_scale,
+            ToneEnumCfg {
+                freqs_hz,
+                harmonics: &harms_i32,
+                truncation,
+                eps: 1e-12 * f_scale,
+            },
             0.0,
             &mut scratch_k,
             &mut raw_tones,

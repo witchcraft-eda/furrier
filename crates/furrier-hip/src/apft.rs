@@ -488,7 +488,6 @@ impl<S: HipScalar> HipApftPlan<S> {
     /// # Errors
     ///
     /// Returns the same errors as [`Self::from_matrices`].
-    #[allow(clippy::too_many_arguments)]
     pub fn with_context_and_matrices(
         ctx: &'static HipContext,
         frequencies_hz: &[f64],

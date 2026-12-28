@@ -8,8 +8,7 @@ use broomstick_complex::Complex;
 use broomstick_core::Float;
 use cauldrun_scheduler::{DispatchOptions, WorkScheduler};
 use furrier_core::{
-    Direction, FftError, FftWorkspace, MemBuffer, MemStack, NufftPlan1D, NufftPlan2D, NufftPlan3D,
-    StackReq,
+    Direction, FftError, FftWorkspace, MemStack, NufftPlan1D, NufftPlan2D, NufftPlan3D, StackReq,
 };
 
 use crate::fft1d::{par_fft_1d_scratch_req, par_fft_1d_with_stack};
@@ -81,18 +80,29 @@ fn stripe_spread_scratch_req<F: Float>(num_points: usize, num_stripes: usize) ->
         .and(StackReq::new::<usize>(num_stripes).or(StackReq::new::<StripeTask<'_, '_, F>>(pairs)))
 }
 
-/// Partition `0..num_points` into `num_stripes` axis-0 stripes inside `stack` (zero heap
-/// allocations, single pass over `start_row_of`) and execute lock-free two-color stripe spreading.
-#[allow(clippy::too_many_arguments)]
-fn partition_and_spread_two_color<F: Float, R, S>(
-    scheduler: &WorkScheduler,
-    grid: &mut [Complex<F>],
+/// Axis-0 stripe geometry for lock-free two-color NUFFT spreading.
+#[derive(Clone, Copy)]
+struct StripeLayout {
     nf0: usize,
     plane_len: usize,
-    num_points: usize,
     num_stripes: usize,
+}
+
+/// Scheduler and dispatch options bundled for two-color stripe spreading.
+#[derive(Clone, Copy)]
+struct StripeSchedule<'a> {
+    scheduler: &'a WorkScheduler,
+    opts: &'a DispatchOptions,
+}
+
+/// Partition `0..num_points` into `layout.num_stripes` axis-0 stripes inside `stack` (zero heap
+/// allocations, single pass over `start_row_of`) and execute lock-free two-color stripe spreading.
+fn partition_and_spread_two_color<F: Float, R, S>(
+    sched: StripeSchedule<'_>,
+    layout: StripeLayout,
+    grid: &mut [Complex<F>],
+    num_points: usize,
     stack: &mut MemStack,
-    opts: &DispatchOptions,
     start_row_of: R,
     spread_point: S,
 ) -> Result<(), ParallelFftError>
@@ -100,6 +110,10 @@ where
     R: Fn(usize) -> usize,
     S: Fn(usize, usize, &mut [Complex<F>], &mut [Complex<F>]) + Sync,
 {
+    let StripeLayout {
+        nf0, num_stripes, ..
+    } = layout;
+
     debug_assert!(num_stripes >= 4 && num_stripes.is_multiple_of(2));
 
     let (mut offsets, rest) = stack.make_with(num_stripes + 1, |_| 0usize);
@@ -132,18 +146,7 @@ where
         }
     }
 
-    par_spread_two_color(
-        scheduler,
-        grid,
-        nf0,
-        plane_len,
-        num_stripes,
-        &offsets,
-        &order,
-        rest,
-        opts,
-        spread_point,
-    )
+    par_spread_two_color(sched, layout, grid, &offsets, &order, rest, spread_point)
 }
 
 /// Disjoint per-stripe task owning exclusive mutable grid slices for one color pass.
@@ -156,22 +159,24 @@ struct StripeTask<'a, 'b, F: Float> {
 
 /// Execute lock-free two-color stripe spreading across `grid` (outer length `nf0`, slab `plane_len`)
 /// using `task_stack` for zero heap allocations.
-#[allow(clippy::too_many_arguments)]
 fn par_spread_two_color<F: Float, S>(
-    scheduler: &WorkScheduler,
+    sched: StripeSchedule<'_>,
+    layout: StripeLayout,
     grid: &mut [Complex<F>],
-    nf0: usize,
-    plane_len: usize,
-    num_stripes: usize,
     offsets: &[usize],
     order: &[usize],
     task_stack: &mut MemStack,
-    opts: &DispatchOptions,
     spread_point: S,
 ) -> Result<(), ParallelFftError>
 where
     S: Fn(usize, usize, &mut [Complex<F>], &mut [Complex<F>]) + Sync,
 {
+    let StripeLayout {
+        nf0,
+        plane_len,
+        num_stripes,
+    } = layout;
+
     debug_assert!(num_stripes >= 4 && num_stripes.is_multiple_of(2));
     let pairs = num_stripes / 2;
 
@@ -195,10 +200,13 @@ where
         });
 
         let sp = &spread_point;
-        scheduler
-            .dispatch(opts.clone())
+
+        sched
+            .scheduler
+            .dispatch(sched.opts.clone())
             .for_each_chunks_mut(&mut tasks, 1, |_, slot, _| {
                 let task = &mut slot[0];
+
                 for &j in task.pts {
                     sp(j, task.r_start, task.first, task.second);
                 }
@@ -241,10 +249,13 @@ where
         });
 
         let sp = &spread_point;
-        scheduler
-            .dispatch(opts.clone())
+
+        sched
+            .scheduler
+            .dispatch(sched.opts.clone())
             .for_each_chunks_mut(&mut tasks, 1, |_, slot, _| {
                 let task = &mut slot[0];
+
                 for &j in task.pts {
                     sp(j, task.r_start, task.first, task.second);
                 }
@@ -324,14 +335,18 @@ pub fn par_nufft_1d_type1_with<F: Float>(
     let (mut grid, rest) = stack.make_with(nf, |_| Complex::new(F::ZERO, F::ZERO));
 
     partition_and_spread_two_color(
-        scheduler,
+        StripeSchedule {
+            scheduler,
+            opts: &opts,
+        },
+        StripeLayout {
+            nf0: nf,
+            plane_len: 1,
+            num_stripes,
+        },
         &mut grid,
-        nf,
-        1,
         x.len(),
-        num_stripes,
         rest,
-        &opts,
         |j| plan.fold_start_cell(x[j]),
         |j, r_start, first, second| {
             plan.spread_point_into_pair(first, r_start, second, x[j], strengths[j]);
@@ -543,14 +558,18 @@ pub fn par_nufft_2d_type1_with<F: Float>(
 
     if use_stripes {
         partition_and_spread_two_color(
-            scheduler,
+            StripeSchedule {
+                scheduler,
+                opts: &opts,
+            },
+            StripeLayout {
+                nf0,
+                plane_len: nf1,
+                num_stripes,
+            },
             &mut grid,
-            nf0,
-            nf1,
             x.len(),
-            num_stripes,
             rest,
-            &opts,
             |j| plan.fold_axis0_start_cell(x[j]),
             |j, r_start, first, second| {
                 plan.spread_point_into_pair(first, r_start, second, x[j], y[j], strengths[j]);
@@ -810,17 +829,27 @@ pub fn par_nufft_3d_type1_with<F: Float>(
 
     if use_stripes {
         partition_and_spread_two_color(
-            scheduler,
+            StripeSchedule {
+                scheduler,
+                opts: &opts,
+            },
+            StripeLayout {
+                nf0,
+                plane_len: plane_stride,
+                num_stripes,
+            },
             &mut grid,
-            nf0,
-            plane_stride,
             x.len(),
-            num_stripes,
             rest,
-            &opts,
             |j| plan.fold_axis0_start_cell(x[j]),
             |j, r_start, first, second| {
-                plan.spread_point_into_pair(first, r_start, second, x[j], y[j], z[j], strengths[j]);
+                plan.spread_point_into_pair(
+                    first,
+                    r_start,
+                    second,
+                    [x[j], y[j], z[j]],
+                    strengths[j],
+                );
             },
         )?;
     } else {
@@ -1000,7 +1029,3 @@ pub fn par_nufft_3d_type2<F: Float>(
         scheduler, plan, x, y, z, modes, output, direction, &mut ws, opts,
     )
 }
-
-// Keep `MemBuffer`/`MemStack` available if callers expand stack-only variants later.
-#[allow(dead_code)]
-fn _assert_stack_types(_: Option<(&MemBuffer, &MemStack)>) {}

@@ -248,26 +248,16 @@ impl<F: Float> NufftPlan2D<F> {
         let u0 = fold_to_grid_finite(x.to_f64(), self.nf0, self.inv_h0);
         let u1 = fold_to_grid_finite(y.to_f64(), self.nf1, self.inv_h1);
 
-        let mut r = eval_axis_support(
-            u0,
-            self.nf0,
+        let spec = EsKernelSpec {
             w,
-            self.half_w,
-            self.inv_half_w,
-            self.beta,
+            half_w: self.half_w,
+            inv_half_w: self.inv_half_w,
+            beta: self.beta,
             poly,
-            &mut w0,
-        );
-        let start1 = eval_axis_support(
-            u1,
-            self.nf1,
-            w,
-            self.half_w,
-            self.inv_half_w,
-            self.beta,
-            poly,
-            &mut w1,
-        );
+        };
+
+        let mut r = eval_axis_support(u0, self.nf0, spec, &mut w0);
+        let start1 = eval_axis_support(u1, self.nf1, spec, &mut w1);
 
         let contiguous1 = start1 + w <= self.nf1;
         let first1 = self.nf1 - start1;
@@ -304,26 +294,16 @@ impl<F: Float> NufftPlan2D<F> {
         let mut w0 = [F::ZERO; MAX_ES_WIDTH];
         let mut w1 = [F::ZERO; MAX_ES_WIDTH];
 
-        let mut r = eval_axis_support(
-            u0,
-            self.nf0,
+        let spec = EsKernelSpec {
             w,
-            self.half_w,
-            self.inv_half_w,
-            self.beta,
+            half_w: self.half_w,
+            inv_half_w: self.inv_half_w,
+            beta: self.beta,
             poly,
-            &mut w0,
-        );
-        let start1 = eval_axis_support(
-            u1,
-            self.nf1,
-            w,
-            self.half_w,
-            self.inv_half_w,
-            self.beta,
-            poly,
-            &mut w1,
-        );
+        };
+
+        let mut r = eval_axis_support(u0, self.nf0, spec, &mut w0);
+        let start1 = eval_axis_support(u1, self.nf1, spec, &mut w1);
 
         if start1 + w <= self.nf1 {
             for &wt0 in &w0[..w] {
@@ -378,26 +358,16 @@ impl<F: Float> NufftPlan2D<F> {
         let mut w0 = [F::ZERO; MAX_ES_WIDTH];
         let mut w1 = [F::ZERO; MAX_ES_WIDTH];
 
-        let mut r = eval_axis_support(
-            u0,
-            self.nf0,
+        let spec = EsKernelSpec {
             w,
-            self.half_w,
-            self.inv_half_w,
-            self.beta,
+            half_w: self.half_w,
+            inv_half_w: self.inv_half_w,
+            beta: self.beta,
             poly,
-            &mut w0,
-        );
-        let start1 = eval_axis_support(
-            u1,
-            self.nf1,
-            w,
-            self.half_w,
-            self.inv_half_w,
-            self.beta,
-            poly,
-            &mut w1,
-        );
+        };
+
+        let mut r = eval_axis_support(u0, self.nf0, spec, &mut w0);
+        let start1 = eval_axis_support(u1, self.nf1, spec, &mut w1);
 
         let mut acc_re = F::ZERO;
         let mut acc_im = F::ZERO;
@@ -811,7 +781,6 @@ impl<F: Float> NufftPlan2D<F> {
 /// # Errors
 ///
 /// Propagates validation errors from [`NufftPlan2D::new`] and [`NufftPlan2D::type1`].
-#[allow(clippy::too_many_arguments)]
 pub fn nufft2d1<F: Float>(
     x: &[F],
     y: &[F],
@@ -830,7 +799,6 @@ pub fn nufft2d1<F: Float>(
 /// # Errors
 ///
 /// Propagates validation errors from [`NufftPlan2D::new`] and [`NufftPlan2D::type2`].
-#[allow(clippy::too_many_arguments)]
 pub fn nufft2d2<F: Float>(
     x: &[F],
     y: &[F],

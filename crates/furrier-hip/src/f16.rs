@@ -342,7 +342,6 @@ impl HipFftPlanF16 {
         0
     }
 
-    #[allow(clippy::too_many_arguments)]
     unsafe fn encode_target(
         &self,
         target: &mut DispatchTarget<'_>,

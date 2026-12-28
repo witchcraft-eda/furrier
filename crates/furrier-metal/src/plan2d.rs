@@ -1015,30 +1015,27 @@ impl<S: MetalScalar> MetalRfftPlan2D<S> {
     }
 
     /// Encode batched forward 2D RFFT passes with explicit byte offsets on all buffers.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_forward_at<'b>(
         &'b self,
-        real_work: GraphBuffer<'b>,
-        real_offset: usize,
-        spectrum: GraphBuffer<'b>,
-        spec_offset: usize,
-        scratch: Option<GraphBuffer<'b>>,
-        scratch_offset: usize,
+        real_work: (GraphBuffer<'b>, usize),
+        spectrum: (GraphBuffer<'b>, usize),
+        scratch: (Option<GraphBuffer<'b>>, usize),
         batch: usize,
         rec: &mut PassRecorder<'b>,
     ) -> Result<(), MetalFftError> {
+        let (real_work, real_offset) = real_work;
+        let (spectrum, spec_offset) = spectrum;
+        let (scratch, scratch_offset) = scratch;
+
         if batch == 0 {
             return Ok(());
         }
 
         if self.rows == 1 {
             return self.row_plan.encode_forward_at(
-                real_work,
-                real_offset,
-                spectrum,
-                spec_offset,
-                scratch,
-                scratch_offset,
+                (real_work, real_offset),
+                (spectrum, spec_offset),
+                (scratch, scratch_offset),
                 batch,
                 rec,
             );
@@ -1069,12 +1066,9 @@ impl<S: MetalScalar> MetalRfftPlan2D<S> {
         let trans_pipe = S::pipe_transpose_2d(self.kernels);
 
         self.row_plan.encode_forward_at(
-            real_work,
-            real_offset,
-            spectrum,
-            spec_offset,
-            inner_buf,
-            inner_off,
+            (real_work, real_offset),
+            (spectrum, spec_offset),
+            (inner_buf, inner_off),
             batch * self.rows,
             rec,
         )?;
@@ -1118,31 +1112,28 @@ impl<S: MetalScalar> MetalRfftPlan2D<S> {
     }
 
     /// Encode batched inverse 2D RFFT passes with explicit byte offsets on all buffers.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_inverse_at<'b>(
         &'b self,
-        spectrum_work: GraphBuffer<'b>,
-        spec_offset: usize,
-        real_out: GraphBuffer<'b>,
-        real_offset: usize,
-        scratch: Option<GraphBuffer<'b>>,
-        scratch_offset: usize,
+        spectrum_work: (GraphBuffer<'b>, usize),
+        real_out: (GraphBuffer<'b>, usize),
+        scratch: (Option<GraphBuffer<'b>>, usize),
         batch: usize,
         scale: [f32; 2],
         rec: &mut PassRecorder<'b>,
     ) -> Result<(), MetalFftError> {
+        let (spectrum_work, spec_offset) = spectrum_work;
+        let (real_out, real_offset) = real_out;
+        let (scratch, scratch_offset) = scratch;
+
         if batch == 0 {
             return Ok(());
         }
 
         if self.rows == 1 {
             return self.row_plan.encode_inverse_at(
-                spectrum_work,
-                spec_offset,
-                real_out,
-                real_offset,
-                scratch,
-                scratch_offset,
+                (spectrum_work, spec_offset),
+                (real_out, real_offset),
+                (scratch, scratch_offset),
                 batch,
                 scale,
                 rec,
@@ -1209,12 +1200,9 @@ impl<S: MetalScalar> MetalRfftPlan2D<S> {
         )?;
 
         self.row_plan.encode_inverse_at(
-            spectrum_work,
-            spec_offset,
-            real_out,
-            real_offset,
-            inner_buf,
-            inner_off,
+            (spectrum_work, spec_offset),
+            (real_out, real_offset),
+            (inner_buf, inner_off),
             batch * self.rows,
             scale,
             rec,
@@ -1300,12 +1288,9 @@ impl<S: MetalScalar> MetalRfftPlan2D<S> {
             .expect("MetalRfftPlan2D with rows > 1 requires scratch");
 
         self.encode_forward_at(
-            real_buf,
-            0,
-            spec_buf,
-            0,
-            Some(scratch_buf),
-            0,
+            (real_buf, 0),
+            (spec_buf, 0),
+            (Some(scratch_buf), 0),
             batch,
             graph.recorder_mut(),
         )
@@ -1400,12 +1385,9 @@ impl<S: MetalScalar> MetalRfftPlan2D<S> {
             .unwrap_or(S::ONE_SCALE);
 
         self.encode_inverse_at(
-            spec_buf,
-            0,
-            real_buf,
-            0,
-            Some(scratch_buf),
-            0,
+            (spec_buf, 0),
+            (real_buf, 0),
+            (Some(scratch_buf), 0),
             batch,
             scale,
             graph.recorder_mut(),

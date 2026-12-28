@@ -13,7 +13,27 @@ pub use plan1d::HipNufftPlan1D;
 pub use plan2d::HipNufftPlan2D;
 pub use plan3d::HipNufftPlan3D;
 
+use cauldrun_hip::HipBuffer;
+
 use crate::kernels::GpuPrecision;
+
+#[derive(Clone, Copy)]
+pub(super) struct NufftBuf<'a> {
+    pub(super) buf: &'a HipBuffer,
+    pub(super) off: usize,
+}
+
+impl<'a> NufftBuf<'a> {
+    #[inline]
+    pub(super) fn at(buf: &'a HipBuffer, off: usize) -> Self {
+        Self { buf, off }
+    }
+
+    #[inline]
+    pub(super) fn zero(buf: &'a HipBuffer) -> Self {
+        Self { buf, off: 0 }
+    }
+}
 
 /// Compute `(width, beta)` for the ES kernel $\psi(z) = \exp(\beta(\sqrt{1 - z^2} - 1))$
 /// at oversampling ratio $\sigma = 2$.

@@ -14,7 +14,14 @@ use crate::plan1d::{HipFftPlan, SUB_BUFFER_ALIGN, checked_align_up, to_u32};
 use crate::scalar::{HipFftPrecision, HipScalar};
 use crate::workspace::HipWorkspace;
 
-use super::{build_inv_phi_table, es_kernel_params};
+use super::{NufftBuf, build_inv_phi_table, es_kernel_params};
+
+#[derive(Clone, Copy)]
+struct Nufft1dScratch<'a> {
+    grid: NufftBuf<'a>,
+    fft_scratch: Option<&'a HipBuffer>,
+    fft_scr_off: usize,
+}
 
 /// AMD HIP GPU 1D Non-Uniform FFT plan supporting Type-1 (`NU -> U`) and Type-2 (`U -> NU`)
 /// end-to-end on GPU (including GPU ES spreading for Type-1 and GPU interpolation for Type-2).
@@ -162,22 +169,36 @@ impl<S: HipScalar> HipNufftPlan1D<S> {
             .map_or(usize::MAX, |(_, _, total)| total)
     }
 
-    #[allow(clippy::too_many_arguments)]
     unsafe fn encode_type1_target(
         &self,
         target: &mut DispatchTarget<'_>,
-        dev_x: &HipBuffer,
-        x_off: usize,
-        dev_c: &HipBuffer,
-        c_off: usize,
+        x: NufftBuf<'_>,
+        c: NufftBuf<'_>,
         n_pts: usize,
-        dev_modes_out: &HipBuffer,
-        modes_off: usize,
-        dev_grid: &HipBuffer,
-        grid_off: usize,
-        fft_scratch: Option<&HipBuffer>,
-        fft_scr_off: usize,
+        modes_out: NufftBuf<'_>,
+        scratch: Nufft1dScratch<'_>,
     ) -> Result<(), HipFftError> {
+        let NufftBuf {
+            buf: dev_x,
+            off: x_off,
+        } = x;
+        let NufftBuf {
+            buf: dev_c,
+            off: c_off,
+        } = c;
+        let NufftBuf {
+            buf: dev_modes_out,
+            off: modes_off,
+        } = modes_out;
+        let Nufft1dScratch {
+            grid:
+                NufftBuf {
+                    buf: dev_grid,
+                    off: grid_off,
+                },
+            fft_scratch,
+            fft_scr_off,
+        } = scratch;
         let prec = self.fft.gpu_precision();
         let kernels = self.fft.kernels();
         let grid_bytes = self
@@ -239,22 +260,36 @@ impl<S: HipScalar> HipNufftPlan1D<S> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     unsafe fn encode_type2_target(
         &self,
         target: &mut DispatchTarget<'_>,
-        dev_modes: &HipBuffer,
-        modes_off: usize,
-        dev_x: &HipBuffer,
-        x_off: usize,
+        modes: NufftBuf<'_>,
+        x: NufftBuf<'_>,
         n_pts: usize,
-        dev_out: &HipBuffer,
-        out_off: usize,
-        dev_grid: &HipBuffer,
-        grid_off: usize,
-        fft_scratch: Option<&HipBuffer>,
-        fft_scr_off: usize,
+        out: NufftBuf<'_>,
+        scratch: Nufft1dScratch<'_>,
     ) -> Result<(), HipFftError> {
+        let NufftBuf {
+            buf: dev_modes,
+            off: modes_off,
+        } = modes;
+        let NufftBuf {
+            buf: dev_x,
+            off: x_off,
+        } = x;
+        let NufftBuf {
+            buf: dev_out,
+            off: out_off,
+        } = out;
+        let Nufft1dScratch {
+            grid:
+                NufftBuf {
+                    buf: dev_grid,
+                    off: grid_off,
+                },
+            fft_scratch,
+            fft_scr_off,
+        } = scratch;
         let prec = self.fft.gpu_precision();
         let kernels = self.fft.kernels();
         let grid_bytes = self
@@ -314,7 +349,6 @@ impl<S: HipScalar> HipNufftPlan1D<S> {
     /// # Errors
     ///
     /// Returns [`HipFftError::Hip`] if buffer sizes are insufficient or execution fails.
-    #[allow(clippy::too_many_arguments)]
     pub fn type1_device(
         &self,
         dev_x: &HipBuffer,
@@ -372,17 +406,15 @@ impl<S: HipScalar> HipNufftPlan1D<S> {
                     let mut target = DispatchTarget::Flight(cap_flight);
                     self.encode_type1_target(
                         &mut target,
-                        dev_x,
-                        0,
-                        dev_c,
-                        0,
+                        NufftBuf::zero(dev_x),
+                        NufftBuf::zero(dev_c),
                         n_pts,
-                        dev_modes_out,
-                        0,
-                        scratch,
-                        0,
-                        inner_scr,
-                        grid_span,
+                        NufftBuf::zero(dev_modes_out),
+                        Nufft1dScratch {
+                            grid: NufftBuf::zero(scratch),
+                            fft_scratch: inner_scr,
+                            fft_scr_off: grid_span,
+                        },
                     )
                 })?
         } {
@@ -395,17 +427,15 @@ impl<S: HipScalar> HipNufftPlan1D<S> {
         unsafe {
             self.encode_type1_target(
                 &mut target,
-                dev_x,
-                0,
-                dev_c,
-                0,
+                NufftBuf::zero(dev_x),
+                NufftBuf::zero(dev_c),
                 n_pts,
-                dev_modes_out,
-                0,
-                scratch,
-                0,
-                inner_scr,
-                grid_span,
+                NufftBuf::zero(dev_modes_out),
+                Nufft1dScratch {
+                    grid: NufftBuf::zero(scratch),
+                    fft_scratch: inner_scr,
+                    fft_scr_off: grid_span,
+                },
             )?;
         }
         flight.record_end()?;
@@ -419,7 +449,6 @@ impl<S: HipScalar> HipNufftPlan1D<S> {
     /// # Errors
     ///
     /// Returns [`HipFftError::Hip`] if buffer sizes are insufficient or execution fails.
-    #[allow(clippy::too_many_arguments)]
     pub fn type2_device(
         &self,
         dev_modes: &HipBuffer,
@@ -468,17 +497,15 @@ impl<S: HipScalar> HipNufftPlan1D<S> {
                     let mut target = DispatchTarget::Flight(cap_flight);
                     self.encode_type2_target(
                         &mut target,
-                        dev_modes,
-                        0,
-                        dev_x,
-                        0,
+                        NufftBuf::zero(dev_modes),
+                        NufftBuf::zero(dev_x),
                         n_pts,
-                        dev_out,
-                        0,
-                        scratch,
-                        0,
-                        inner_scr,
-                        grid_span,
+                        NufftBuf::zero(dev_out),
+                        Nufft1dScratch {
+                            grid: NufftBuf::zero(scratch),
+                            fft_scratch: inner_scr,
+                            fft_scr_off: grid_span,
+                        },
                     )
                 })?
         } {
@@ -491,17 +518,15 @@ impl<S: HipScalar> HipNufftPlan1D<S> {
         unsafe {
             self.encode_type2_target(
                 &mut target,
-                dev_modes,
-                0,
-                dev_x,
-                0,
+                NufftBuf::zero(dev_modes),
+                NufftBuf::zero(dev_x),
                 n_pts,
-                dev_out,
-                0,
-                scratch,
-                0,
-                inner_scr,
-                grid_span,
+                NufftBuf::zero(dev_out),
+                Nufft1dScratch {
+                    grid: NufftBuf::zero(scratch),
+                    fft_scratch: inner_scr,
+                    fft_scr_off: grid_span,
+                },
             )?;
         }
         flight.record_end()?;
@@ -540,17 +565,15 @@ impl<S: HipScalar> HipNufftPlan1D<S> {
             unsafe {
                 self.encode_type1_target(
                     target,
-                    dev_x,
-                    0,
-                    dev_c,
-                    0,
+                    NufftBuf::zero(dev_x),
+                    NufftBuf::zero(dev_c),
                     n_pts,
-                    dev_modes_out,
-                    0,
-                    scratch,
-                    0,
-                    inner_scr,
-                    grid_span,
+                    NufftBuf::zero(dev_modes_out),
+                    Nufft1dScratch {
+                        grid: NufftBuf::zero(scratch),
+                        fft_scratch: inner_scr,
+                        fft_scr_off: grid_span,
+                    },
                 )
             }
         })
@@ -586,8 +609,16 @@ impl<S: HipScalar> HipNufftPlan1D<S> {
             // SAFETY: Caller guarantees `self` and buffers outlive all launches.
             unsafe {
                 self.encode_type2_target(
-                    target, dev_modes, 0, dev_x, 0, n_pts, dev_out, 0, scratch, 0, inner_scr,
-                    grid_span,
+                    target,
+                    NufftBuf::zero(dev_modes),
+                    NufftBuf::zero(dev_x),
+                    n_pts,
+                    NufftBuf::zero(dev_out),
+                    Nufft1dScratch {
+                        grid: NufftBuf::zero(scratch),
+                        fft_scratch: inner_scr,
+                        fft_scr_off: grid_span,
+                    },
                 )
             }
         })
@@ -665,17 +696,15 @@ impl<S: HipScalar> HipNufftPlan1D<S> {
             let mut target = DispatchTarget::Flight(flight);
             self.encode_type1_target(
                 &mut target,
-                dev_p,
-                x_off,
-                dev_p,
-                0,
+                NufftBuf::at(dev_p, x_off),
+                NufftBuf::zero(dev_p),
                 x.len(),
-                dev_s,
-                0,
-                scratch,
-                0,
-                inner_scr,
-                grid_span,
+                NufftBuf::zero(dev_s),
+                Nufft1dScratch {
+                    grid: NufftBuf::zero(scratch),
+                    fft_scratch: inner_scr,
+                    fft_scr_off: grid_span,
+                },
             )?;
             flight.download_async(dev_s, pin_out, out_bytes)?;
         }
@@ -770,17 +799,15 @@ impl<S: HipScalar> HipNufftPlan1D<S> {
             let mut target = DispatchTarget::Flight(flight);
             self.encode_type2_target(
                 &mut target,
-                dev_p,
-                0,
-                dev_p,
-                x_off,
+                NufftBuf::zero(dev_p),
+                NufftBuf::at(dev_p, x_off),
                 x.len(),
-                dev_s,
-                0,
-                scratch,
-                0,
-                inner_scr,
-                grid_span,
+                NufftBuf::zero(dev_s),
+                Nufft1dScratch {
+                    grid: NufftBuf::zero(scratch),
+                    fft_scratch: inner_scr,
+                    fft_scr_off: grid_span,
+                },
             )?;
             flight.download_async(dev_s, pin_out, out_bytes)?;
         }

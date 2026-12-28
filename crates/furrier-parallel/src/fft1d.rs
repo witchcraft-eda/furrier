@@ -7,7 +7,7 @@ use furrier_core::__internal::{
 };
 use furrier_core::{Direction, FftError, FftPlan, FftWorkspace, MemBuffer, MemStack, StackReq};
 
-use crate::disjoint::{SendConstPtr, SendMutPtr, par_transpose_strided_from_uninit};
+use crate::disjoint::{SendConstPtr, SendMutPtr, TransposeDims, par_transpose_strided_from_uninit};
 use crate::{PAR_1D_SINGLE_THRESHOLD, ParallelFftError, check_cancelled, check_stack};
 
 /// Choose an L1d-hot panel width (multiple of 8 when `>= 8`) for parallel 2-sweep 4-step FFTs
@@ -235,7 +235,16 @@ fn par_fft_1d_scaled_with_stack<F: Float>(
             // SAFETY: All `d.radix * m` elements in `scratch` are initialized.
             unsafe {
                 par_transpose_strided_from_uninit(
-                    scheduler, scratch, stride, data, d.radix, d.radix, m, opts,
+                    scheduler,
+                    scratch,
+                    data,
+                    TransposeDims {
+                        src_stride: stride,
+                        dst_stride: d.radix,
+                        rows: d.radix,
+                        cols: m,
+                    },
+                    opts,
                 )?;
             }
 

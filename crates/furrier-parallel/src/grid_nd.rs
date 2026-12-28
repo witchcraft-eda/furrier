@@ -11,19 +11,31 @@ use crate::batch::{par_fft_batch, par_irfft_batch_scaled, par_rfft_batch};
 use crate::disjoint::DisjointNdFibersMut;
 use crate::{PAR_2D_SERIAL_THRESHOLD, ParallelFftError, check_cancelled, check_stack};
 
-/// Execute one parallel axis pass along `(outer, axis_len, inner)` with optional fused scaling.
-#[allow(clippy::too_many_arguments)]
-fn par_process_nd_axis<F: Float>(
-    scheduler: &WorkScheduler,
-    axis_plan: &FftPlan<F>,
-    data: &mut [Complex<F>],
+/// Stride layout and transform parameters for a single parallel N-D axis pass.
+#[derive(Clone, Copy)]
+struct NdAxisConfig<F> {
     outer: usize,
     inner: usize,
     direction: Direction,
     scale: Option<F>,
+}
+
+/// Execute one parallel axis pass along `(outer, axis_len, inner)` with optional fused scaling.
+fn par_process_nd_axis<F: Float>(
+    scheduler: &WorkScheduler,
+    axis_plan: &FftPlan<F>,
+    data: &mut [Complex<F>],
+    cfg: NdAxisConfig<F>,
     opts: DispatchOptions,
 ) -> Result<(), ParallelFftError> {
     const FIBER_TILE: usize = 16;
+
+    let NdAxisConfig {
+        outer,
+        inner,
+        direction,
+        scale,
+    } = cfg;
 
     let axis_len = axis_plan.len();
 
@@ -159,10 +171,12 @@ fn par_fft_nd_scaled_with_stack<F: Float>(
             scheduler,
             axis_plan,
             data,
-            outer,
-            inner,
-            direction,
-            axis_scale,
+            NdAxisConfig {
+                outer,
+                inner,
+                direction,
+                scale: axis_scale,
+            },
             opts.clone(),
         )?;
     }
@@ -389,10 +403,12 @@ pub fn par_rfft_nd_with_stack<F: Float>(
             scheduler,
             axis_plan,
             output,
-            outer,
-            inner,
-            Direction::Forward,
-            None,
+            NdAxisConfig {
+                outer,
+                inner,
+                direction: Direction::Forward,
+                scale: None,
+            },
             opts.clone(),
         )?;
     }
@@ -538,10 +554,12 @@ pub fn par_irfft_nd_with_stack<F: Float>(
             scheduler,
             axis_plan,
             &mut spec_work,
-            outer,
-            inner,
-            Direction::Inverse,
-            None,
+            NdAxisConfig {
+                outer,
+                inner,
+                direction: Direction::Inverse,
+                scale: None,
+            },
             opts.clone(),
         )?;
     }

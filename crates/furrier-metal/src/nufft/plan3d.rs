@@ -371,18 +371,16 @@ impl<S: MetalScalar> MetalNufftPlan3D<S> {
         Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_type2_from_buf<'b>(
         &'b self,
-        u0_buf: &'b SharedMetalBuffer,
-        u1_buf: &'b SharedMetalBuffer,
-        u2_buf: &'b SharedMetalBuffer,
+        u_bufs: [&'b SharedMetalBuffer; 3],
         modes_buf: GraphBuffer<'b>,
         out_buf: &'b SharedMetalBuffer,
         num_points: usize,
         direction: Direction,
         graph: &mut MetalFftGraph<'b>,
     ) -> Result<(), MetalFftError> {
+        let [u0_buf, u1_buf, u2_buf] = u_bufs;
         let fine_total = self.nf0 * self.nf1 * self.nf2;
         let fine_bytes = fine_total
             .checked_mul(S::COMPLEX_BYTES)
@@ -527,9 +525,7 @@ impl<S: MetalScalar> MetalNufftPlan3D<S> {
 
         let mut graph = MetalFftGraph::with_context(self.ctx);
         self.encode_type2_from_buf(
-            &u0_buf,
-            &u1_buf,
-            &u2_buf,
+            [&u0_buf, &u1_buf, &u2_buf],
             GraphBuffer::External(&modes_buf),
             &out_buf,
             x.len(),

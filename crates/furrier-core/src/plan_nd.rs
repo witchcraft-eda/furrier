@@ -53,18 +53,24 @@ fn axis_scratch_req<F: Float>(plan: &FftPlan<F>, dim: usize, inner: usize) -> St
     StackReq::new::<Complex<F>>(block * stride).and(plan.scratch_req())
 }
 
-/// Transform all fibers along axis `ax` of a row-major N-D complex array with shape `shape`.
-#[allow(clippy::too_many_arguments)]
-fn transform_axis_in_place<F: Float>(
-    plan: &FftPlan<F>,
-    data: &mut [Complex<F>],
+#[derive(Clone, Copy)]
+struct AxisDims {
     outer: usize,
     dim: usize,
     inner: usize,
+}
+
+/// Transform all fibers along axis `ax` of a row-major N-D complex array with shape `shape`.
+fn transform_axis_in_place<F: Float>(
+    plan: &FftPlan<F>,
+    data: &mut [Complex<F>],
+    dims: AxisDims,
     direction: Direction,
     scale: Option<F>,
     stack: &mut MemStack,
 ) {
+    let AxisDims { outer, dim, inner } = dims;
+
     if dim <= 1 {
         if let Some(s) = scale {
             kernels::scale_slice(data, s);
@@ -348,7 +354,14 @@ impl<F: Float> FftPlanNd<F> {
             let inner: usize = self.shape[ax + 1..].iter().product();
             let axis_scale = if i == last_idx { scale } else { None };
 
-            transform_axis_in_place(plan, data, outer, dim, inner, direction, axis_scale, stack);
+            transform_axis_in_place(
+                plan,
+                data,
+                AxisDims { outer, dim, inner },
+                direction,
+                axis_scale,
+                stack,
+            );
         }
 
         Ok(())
@@ -816,9 +829,7 @@ impl<F: Float> RfftPlanNd<F> {
             transform_axis_in_place(
                 &self.outer_plans[ax],
                 output,
-                outer,
-                dim,
-                inner,
+                AxisDims { outer, dim, inner },
                 Direction::Forward,
                 None,
                 stack,
@@ -882,9 +893,7 @@ impl<F: Float> RfftPlanNd<F> {
             transform_axis_in_place(
                 &self.outer_plans[ax],
                 &mut work,
-                outer,
-                dim,
-                inner,
+                AxisDims { outer, dim, inner },
                 Direction::Inverse,
                 None,
                 rest,

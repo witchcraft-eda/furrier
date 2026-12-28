@@ -255,12 +255,9 @@ impl<S: MetalScalar> MetalConvolver<S> {
         let rec = graph.recorder_mut();
 
         self.rfft.encode_forward_at(
-            padded_io,
-            0,
-            scratch_buf,
-            0,
-            inner_buf,
-            spec_bytes,
+            (padded_io, 0),
+            (scratch_buf, 0),
+            (inner_buf, spec_bytes),
             batch,
             rec,
         )?;
@@ -282,12 +279,9 @@ impl<S: MetalScalar> MetalConvolver<S> {
         );
 
         self.rfft.encode_inverse_at(
-            scratch_buf,
-            0,
-            padded_io,
-            0,
-            inner_buf,
-            spec_bytes,
+            (scratch_buf, 0),
+            (padded_io, 0),
+            (inner_buf, spec_bytes),
             batch,
             inv_scale,
             rec,
@@ -472,8 +466,7 @@ impl<S: MetalScalar> MetalConvolver<S> {
         self.rfft.encode_inverse(
             GraphBuffer::External(spec_buf),
             GraphBuffer::External(real_buf),
-            scratch_ref,
-            0,
+            (scratch_ref, 0),
             batch,
             inv_scale,
             &mut rec,
