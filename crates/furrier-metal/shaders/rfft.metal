@@ -172,10 +172,9 @@ kernel void rfft_unpack_even_ds(
     float4 a = z[zbase + k];
     float4 bval = cds_conj(z[zbase + (p.half_n - k)]);
 
-    const float2 half_s = float2(0.5f, 0.0f);
-    float4 even_part = cds_scale(cds_add(a, bval), half_s);
-    float2 odd_re = ds_mul(ds_sub(a.zw, bval.zw), half_s);
-    float2 odd_im = ds_mul(ds_sub(bval.xy, a.xy), half_s);
+    float4 even_part = cds_add(a, bval) * 0.5f;
+    float2 odd_re = fft_ds_sub(a.zw, bval.zw) * 0.5f;
+    float2 odd_im = fft_ds_sub(bval.xy, a.xy) * 0.5f;
     float4 odd_part = float4(odd_re.x, odd_re.y, odd_im.x, odd_im.y);
 
     spec[gid] = cds_add(even_part, cds_mul(odd_part, half_twiddles[k]));
@@ -395,7 +394,6 @@ kernel void rfft_tg_even_ds(
 
     tg_high_radix_stages_ds(sdata, fft_twiddles, p, tid, tg_size, false, spec, spec_base);
 
-    const float2 half_s = float2(0.5f, 0.0f);
     for (uint k = tid; k <= half_n; k += tg_size) {
         if (k == 0u) {
             float4 z0 = sdata[tg_swizzle_ds(0u)];
@@ -408,9 +406,9 @@ kernel void rfft_tg_even_ds(
         } else {
             float4 a = sdata[tg_swizzle_ds(k)];
             float4 bval = cds_conj(sdata[tg_swizzle_ds(half_n - k)]);
-            float4 even_part = cds_scale(cds_add(a, bval), half_s);
-            float2 odd_re = ds_mul(ds_sub(a.zw, bval.zw), half_s);
-            float2 odd_im = ds_mul(ds_sub(bval.xy, a.xy), half_s);
+            float4 even_part = cds_add(a, bval) * 0.5f;
+            float2 odd_re = fft_ds_sub(a.zw, bval.zw) * 0.5f;
+            float2 odd_im = fft_ds_sub(bval.xy, a.xy) * 0.5f;
             float4 odd_part = float4(odd_re.x, odd_re.y, odd_im.x, odd_im.y);
             spec[spec_base + k] = cds_add(even_part, cds_mul(odd_part, half_twiddles[k]));
         }

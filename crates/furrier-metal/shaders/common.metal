@@ -10,15 +10,40 @@ inline float2 c_conj(float2 a) {
 
 // ---- Complex Double-Single helpers: float4(re_hi, re_lo, im_hi, im_lo) ----
 
+// Branchless double-single (~48-bit) arithmetic for finite FFT / spectral transforms.
+// Eliminates 3 `isfinite` branches per `ds_mul` (12 branches per `cds_mul`) and trims
+// redundant low-word TwoSum ops while preserving ~48-bit accuracy on finite inputs.
+inline float2 fft_ds_add(float2 a, float2 b) {
+    float2 s = ds_two_sum(a.x, b.x);
+    return ds_quick_two_sum(s.x, s.y + (a.y + b.y));
+}
+
+inline float2 fft_ds_sub(float2 a, float2 b) {
+    return fft_ds_add(a, float2(-b.x, -b.y));
+}
+
+inline float2 fft_ds_mul(float2 a, float2 b) {
+    float p_hi = a.x * b.x;
+    float p_lo = metal::fma(a.x, b.x, -p_hi);
+    float c = metal::fma(a.x, b.y, metal::fma(a.y, b.x, p_lo));
+    return ds_quick_two_sum(p_hi, c);
+}
+
+inline float2 fft_ds_mul_f32(float2 a, float s) {
+    float p_hi = a.x * s;
+    float p_lo = metal::fma(a.x, s, -p_hi);
+    return ds_quick_two_sum(p_hi, metal::fma(a.y, s, p_lo));
+}
+
 inline float4 cds_add(float4 a, float4 b) {
-    float2 re = ds_add(a.xy, b.xy);
-    float2 im = ds_add(a.zw, b.zw);
+    float2 re = fft_ds_add(a.xy, b.xy);
+    float2 im = fft_ds_add(a.zw, b.zw);
     return float4(re.x, re.y, im.x, im.y);
 }
 
 inline float4 cds_sub(float4 a, float4 b) {
-    float2 re = ds_sub(a.xy, b.xy);
-    float2 im = ds_sub(a.zw, b.zw);
+    float2 re = fft_ds_sub(a.xy, b.xy);
+    float2 im = fft_ds_sub(a.zw, b.zw);
     return float4(re.x, re.y, im.x, im.y);
 }
 
@@ -27,14 +52,20 @@ inline float4 cds_conj(float4 a) {
 }
 
 inline float4 cds_mul(float4 a, float4 b) {
-    float2 re = ds_sub(ds_mul(a.xy, b.xy), ds_mul(a.zw, b.zw));
-    float2 im = ds_add(ds_mul(a.xy, b.zw), ds_mul(a.zw, b.xy));
+    float2 re = fft_ds_sub(fft_ds_mul(a.xy, b.xy), fft_ds_mul(a.zw, b.zw));
+    float2 im = fft_ds_add(fft_ds_mul(a.xy, b.zw), fft_ds_mul(a.zw, b.xy));
     return float4(re.x, re.y, im.x, im.y);
 }
 
 inline float4 cds_scale(float4 a, float2 s) {
-    float2 re = ds_mul(a.xy, s);
-    float2 im = ds_mul(a.zw, s);
+    float2 re = fft_ds_mul(a.xy, s);
+    float2 im = fft_ds_mul(a.zw, s);
+    return float4(re.x, re.y, im.x, im.y);
+}
+
+inline float4 cds_scale_f32(float4 a, float s) {
+    float2 re = fft_ds_mul_f32(a.xy, s);
+    float2 im = fft_ds_mul_f32(a.zw, s);
     return float4(re.x, re.y, im.x, im.y);
 }
 

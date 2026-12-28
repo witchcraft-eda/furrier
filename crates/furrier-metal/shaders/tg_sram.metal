@@ -182,6 +182,8 @@ inline void tg_high_radix_stages_ds(
     uint n = p.n;
     bool inv = (p.inverse != 0u);
     float2 scale = float2(p.scale_hi, p.scale_lo);
+    bool is_unit_scale = (p.scale_hi == 1.0f && p.scale_lo == 0.0f);
+    bool is_f32_scale = (p.scale_lo == 0.0f);
     uint m_log2 = 0u;
 
     for (uint st = 0u; st < p.num_stages; ++st) {
@@ -224,10 +226,22 @@ inline void tg_high_radix_stages_ds(
                 bfly4_ds(x0, x1, x2, x3, inv, out);
 
                 if (is_last && write_global) {
-                    global_out[global_base + g] = cds_scale(out[0], scale);
-                    global_out[global_base + g + m] = cds_scale(out[1], scale);
-                    global_out[global_base + g + (m << 1)] = cds_scale(out[2], scale);
-                    global_out[global_base + g + 3u * m] = cds_scale(out[3], scale);
+                    if (is_unit_scale) {
+                        global_out[global_base + g] = out[0];
+                        global_out[global_base + g + m] = out[1];
+                        global_out[global_base + g + (m << 1)] = out[2];
+                        global_out[global_base + g + 3u * m] = out[3];
+                    } else if (is_f32_scale) {
+                        global_out[global_base + g] = cds_scale_f32(out[0], scale.x);
+                        global_out[global_base + g + m] = cds_scale_f32(out[1], scale.x);
+                        global_out[global_base + g + (m << 1)] = cds_scale_f32(out[2], scale.x);
+                        global_out[global_base + g + 3u * m] = cds_scale_f32(out[3], scale.x);
+                    } else {
+                        global_out[global_base + g] = cds_scale(out[0], scale);
+                        global_out[global_base + g + m] = cds_scale(out[1], scale);
+                        global_out[global_base + g + (m << 1)] = cds_scale(out[2], scale);
+                        global_out[global_base + g + 3u * m] = cds_scale(out[3], scale);
+                    }
                 } else {
                     sdata[tg_swizzle_ds(g)] = out[0];
                     sdata[tg_swizzle_ds(g + m)] = out[1];
@@ -276,14 +290,34 @@ inline void tg_high_radix_stages_ds(
                 bfly8_ds(x0, x1, x2, x3, x4, x5, x6, x7, inv, out);
 
                 if (is_last && write_global) {
-                    global_out[global_base + g] = cds_scale(out[0], scale);
-                    global_out[global_base + g + m] = cds_scale(out[1], scale);
-                    global_out[global_base + g + (m << 1)] = cds_scale(out[2], scale);
-                    global_out[global_base + g + 3u * m] = cds_scale(out[3], scale);
-                    global_out[global_base + g + (m << 2)] = cds_scale(out[4], scale);
-                    global_out[global_base + g + 5u * m] = cds_scale(out[5], scale);
-                    global_out[global_base + g + 6u * m] = cds_scale(out[6], scale);
-                    global_out[global_base + g + 7u * m] = cds_scale(out[7], scale);
+                    if (is_unit_scale) {
+                        global_out[global_base + g] = out[0];
+                        global_out[global_base + g + m] = out[1];
+                        global_out[global_base + g + (m << 1)] = out[2];
+                        global_out[global_base + g + 3u * m] = out[3];
+                        global_out[global_base + g + (m << 2)] = out[4];
+                        global_out[global_base + g + 5u * m] = out[5];
+                        global_out[global_base + g + 6u * m] = out[6];
+                        global_out[global_base + g + 7u * m] = out[7];
+                    } else if (is_f32_scale) {
+                        global_out[global_base + g] = cds_scale_f32(out[0], scale.x);
+                        global_out[global_base + g + m] = cds_scale_f32(out[1], scale.x);
+                        global_out[global_base + g + (m << 1)] = cds_scale_f32(out[2], scale.x);
+                        global_out[global_base + g + 3u * m] = cds_scale_f32(out[3], scale.x);
+                        global_out[global_base + g + (m << 2)] = cds_scale_f32(out[4], scale.x);
+                        global_out[global_base + g + 5u * m] = cds_scale_f32(out[5], scale.x);
+                        global_out[global_base + g + 6u * m] = cds_scale_f32(out[6], scale.x);
+                        global_out[global_base + g + 7u * m] = cds_scale_f32(out[7], scale.x);
+                    } else {
+                        global_out[global_base + g] = cds_scale(out[0], scale);
+                        global_out[global_base + g + m] = cds_scale(out[1], scale);
+                        global_out[global_base + g + (m << 1)] = cds_scale(out[2], scale);
+                        global_out[global_base + g + 3u * m] = cds_scale(out[3], scale);
+                        global_out[global_base + g + (m << 2)] = cds_scale(out[4], scale);
+                        global_out[global_base + g + 5u * m] = cds_scale(out[5], scale);
+                        global_out[global_base + g + 6u * m] = cds_scale(out[6], scale);
+                        global_out[global_base + g + 7u * m] = cds_scale(out[7], scale);
+                    }
                 } else {
                     sdata[tg_swizzle_ds(g)] = out[0];
                     sdata[tg_swizzle_ds(g + m)] = out[1];

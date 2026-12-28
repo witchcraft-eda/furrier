@@ -13,7 +13,8 @@ inline void bfly3_ds(float4 v0, float4 v1, float4 v2, bool inv, thread float4* o
     const float2 s_abs = float2(8.660253882408142e-01f, 1.554362441712113e-08f);
     float2 s = inv ? s_abs : float2(-s_abs.x, -s_abs.y);
 
-    float4 half_t1 = cds_scale(t1, float2(0.5f, 0.0f));
+    // Multiplying by exact power-of-two 0.5 decrements exponents without rounding error.
+    float4 half_t1 = t1 * 0.5f;
     float4 m1 = cds_sub(v0, half_t1);
     float4 st2 = cds_scale(t2, s);
     float4 m2 = float4(-st2.z, -st2.w, st2.x, st2.y);
@@ -144,21 +145,21 @@ inline void bfly8_ds(
     float4 o2 = cds_sub(b0, b2);
     float4 o3 = cds_sub(b1, b3_rot);
 
-    float2 o1_sum = ds_add(o1.xy, o1.zw);
-    float2 o1_diff = ds_sub(o1.xy, o1.zw);
-    float2 u1_re = ds_mul(inv ? o1_diff : o1_sum, sqrt1_2);
-    float2 u1_im = ds_mul(inv ? o1_sum : float2(-o1_diff.x, -o1_diff.y), sqrt1_2);
+    float2 o1_sum = fft_ds_add(o1.xy, o1.zw);
+    float2 o1_diff = fft_ds_sub(o1.xy, o1.zw);
+    float2 u1_re = fft_ds_mul(inv ? o1_diff : o1_sum, sqrt1_2);
+    float2 u1_im = fft_ds_mul(inv ? o1_sum : float2(-o1_diff.x, -o1_diff.y), sqrt1_2);
     float4 u1 = float4(u1_re.x, u1_re.y, u1_im.x, u1_im.y);
 
     float4 u2 = inv
         ? float4(-o2.z, -o2.w, o2.x, o2.y)
         : float4(o2.z, o2.w, -o2.x, -o2.y);
 
-    float2 o3_sum = ds_add(o3.xy, o3.zw);
-    float2 o3_diff = ds_sub(o3.xy, o3.zw);
+    float2 o3_sum = fft_ds_add(o3.xy, o3.zw);
+    float2 o3_diff = fft_ds_sub(o3.xy, o3.zw);
     float2 neg_o3_sum = float2(-o3_sum.x, -o3_sum.y);
-    float2 u3_re = ds_mul(inv ? neg_o3_sum : float2(-o3_diff.x, -o3_diff.y), sqrt1_2);
-    float2 u3_im = ds_mul(inv ? o3_diff : neg_o3_sum, sqrt1_2);
+    float2 u3_re = fft_ds_mul(inv ? neg_o3_sum : float2(-o3_diff.x, -o3_diff.y), sqrt1_2);
+    float2 u3_im = fft_ds_mul(inv ? o3_diff : neg_o3_sum, sqrt1_2);
     float4 u3 = float4(u3_re.x, u3_re.y, u3_im.x, u3_im.y);
 
     out[0] = cds_add(e0, o0);

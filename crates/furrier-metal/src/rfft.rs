@@ -12,11 +12,12 @@ use cauldrun_metal::{MetalContext, MetalError, MtlSize, SharedMetalBuffer};
 use furrier_core::{Direction, FftError, Normalization};
 
 use crate::MetalFftError;
-use crate::graph::{GraphBuffer, GraphScratch, MetalFftGraph};
+use crate::graph::{GraphBuffer, GraphScratch, MetalFftGraph, PreparedMetalGraph};
 use crate::msl::{MAX_TG_HIGH_RADIX_STAGES, MetalFftKernels, RfftParams, TgHighRadixParams};
 use crate::plan1d::{
-    MetalFftPlan, ParamBox, PassBufferBinding, PassRecorder, SUB_BUFFER_ALIGN, checked_align_up,
-    factor_high_radix_pow2, high_radix_tg_size, to_u32, twiddle_f64,
+    MetalFftPlan, OwnedIcbKey, ParamBox, PassBufferBinding, PassRecorder, PlanIcbCache,
+    SUB_BUFFER_ALIGN, checked_align_up, factor_high_radix_pow2, high_radix_tg_size, norm_tag,
+    to_u32, twiddle_f64,
 };
 use crate::scalar::{MetalKernelsExt, MetalScalar};
 use crate::workspace::MetalWorkspace;
@@ -49,6 +50,8 @@ enum MetalRfftInner<S: MetalScalar> {
 /// Maps `batch * N` real samples to `batch * (N / 2 + 1)` Hermitian complex bins (and back).
 /// Even lengths use the `N / 2`-complex packing trick directly on GPU inside one `MTLCommandBuffer`.
 pub struct MetalRfftPlan<S: MetalScalar> {
+    /// Declared FIRST so cached hardware ICBs drop before plan-owned constant GPU buffers.
+    icb_cache: PlanIcbCache,
     len: usize,
     ctx: &'static MetalContext,
     kernels: &'static MetalFftKernels,
@@ -87,6 +90,7 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
 
         if len == 1 {
             return Ok(Self {
+                icb_cache: PlanIcbCache::new(),
                 len,
                 ctx,
                 kernels,
@@ -115,6 +119,7 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
                 let fft_twiddles = Box::new(S::alloc_complex_table(ctx, &fft_tw_host)?);
 
                 return Ok(Self {
+                    icb_cache: PlanIcbCache::new(),
                     len,
                     ctx,
                     kernels,
@@ -133,6 +138,7 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
             let half_plan = MetalFftPlan::<S>::new(half)?;
 
             Ok(Self {
+                icb_cache: PlanIcbCache::new(),
                 len,
                 ctx,
                 kernels,
@@ -147,6 +153,7 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
             let full_plan = MetalFftPlan::<S>::new(len)?;
 
             Ok(Self {
+                icb_cache: PlanIcbCache::new(),
                 len,
                 ctx,
                 kernels,
@@ -182,6 +189,14 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
     #[inline]
     pub fn context(&self) -> &'static MetalContext {
         self.ctx
+    }
+
+    /// Returns `true` when host-slice batch execution replays through a hardware
+    /// `MTLIndirectCommandBuffer`.
+    #[must_use]
+    #[inline]
+    pub fn uses_indirect_command_buffer(&self) -> bool {
+        self.icb_cache.uses_indirect_command_buffer(self.kernels)
     }
 
     pub(crate) fn checked_scratch_bytes(&self, batch: usize) -> Result<usize, MetalFftError> {
@@ -804,6 +819,197 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
         )
     }
 
+    /// Pre-encode a batched forward GPU RFFT over caller-owned [`SharedMetalBuffer`]s into a
+    /// lifetime-checked [`PreparedMetalGraph`] backed by a hardware `MTLIndirectCommandBuffer`
+    /// for `< 5 µs` zero-allocation repeated replay.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on size overflow, [`MetalFftError::ExceedsGpuLimit`] if
+    /// `batch` or total element counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers
+    /// alias, are too small, required scratch is missing, or Metal ICB encoding fails.
+    pub fn prepare_forward_shared<'b>(
+        &'b self,
+        real_work: &'b SharedMetalBuffer,
+        spectrum: &'b SharedMetalBuffer,
+        scratch: Option<&'b SharedMetalBuffer>,
+        batch: usize,
+    ) -> Result<PreparedMetalGraph<'b>, MetalFftError> {
+        let mut rec = PassRecorder::new();
+
+        if batch > 0 {
+            if std::ptr::eq(real_work, spectrum) {
+                return Err(MetalError::InvalidArgument {
+                    message: "MetalRfftPlan real_work and spectrum buffers must be distinct".into(),
+                }
+                .into());
+            }
+
+            let need_real = batch
+                .checked_mul(self.len)
+                .and_then(|v| v.checked_mul(S::REAL_BYTES))
+                .ok_or(FftError::SizeOverflow)?;
+            let need_spec = batch
+                .checked_mul(self.spectrum_len())
+                .and_then(|v| v.checked_mul(S::COMPLEX_BYTES))
+                .ok_or(FftError::SizeOverflow)?;
+
+            if real_work.logical_bytes() < need_real {
+                return Err(MetalError::InvalidArgument {
+                    message: "SharedMetalBuffer too small for MetalRfftPlan real input".into(),
+                }
+                .into());
+            }
+
+            if spectrum.logical_bytes() < need_spec {
+                return Err(MetalError::InvalidArgument {
+                    message: "SharedMetalBuffer too small for MetalRfftPlan spectrum output".into(),
+                }
+                .into());
+            }
+
+            let need_scratch = self.checked_scratch_bytes(batch)?;
+            let scratch_ref = if need_scratch > 0 {
+                let Some(sb) = scratch else {
+                    return Err(MetalError::InvalidArgument {
+                        message: "MetalRfftPlan requires a scratch SharedMetalBuffer".into(),
+                    }
+                    .into());
+                };
+
+                if std::ptr::eq(sb, real_work) || std::ptr::eq(sb, spectrum) {
+                    return Err(MetalError::InvalidArgument {
+                        message: "MetalRfftPlan scratch buffer must not alias input or output"
+                            .into(),
+                    }
+                    .into());
+                }
+
+                if sb.logical_bytes() < need_scratch {
+                    return Err(MetalError::InvalidArgument {
+                        message: "SharedMetalBuffer too small for MetalRfftPlan scratch".into(),
+                    }
+                    .into());
+                }
+
+                Some(GraphBuffer::External(sb))
+            } else {
+                None
+            };
+
+            self.encode_forward(
+                GraphBuffer::External(real_work),
+                GraphBuffer::External(spectrum),
+                scratch_ref,
+                0,
+                batch,
+                &mut rec,
+            )?;
+        }
+
+        let passes = rec.prepare_with_arena(self.ctx, None)?;
+        Ok(PreparedMetalGraph::from_passes(passes))
+    }
+
+    /// Pre-encode a batched inverse GPU RFFT over caller-owned [`SharedMetalBuffer`]s into a
+    /// lifetime-checked [`PreparedMetalGraph`] backed by a hardware `MTLIndirectCommandBuffer`
+    /// for `< 5 µs` zero-allocation repeated replay.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on size overflow, [`MetalFftError::ExceedsGpuLimit`] if
+    /// `batch` or total element counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers
+    /// alias, are too small, required scratch is missing, or Metal ICB encoding fails.
+    pub fn prepare_inverse_shared<'b>(
+        &'b self,
+        spectrum: &'b SharedMetalBuffer,
+        real_out: &'b SharedMetalBuffer,
+        scratch: Option<&'b SharedMetalBuffer>,
+        batch: usize,
+        normalization: Normalization,
+    ) -> Result<PreparedMetalGraph<'b>, MetalFftError> {
+        let mut rec = PassRecorder::new();
+
+        if batch > 0 {
+            if std::ptr::eq(spectrum, real_out) {
+                return Err(MetalError::InvalidArgument {
+                    message: "MetalRfftPlan spectrum and real_out buffers must be distinct".into(),
+                }
+                .into());
+            }
+
+            let need_spec = batch
+                .checked_mul(self.spectrum_len())
+                .and_then(|v| v.checked_mul(S::COMPLEX_BYTES))
+                .ok_or(FftError::SizeOverflow)?;
+            let need_real = batch
+                .checked_mul(self.len)
+                .and_then(|v| v.checked_mul(S::REAL_BYTES))
+                .ok_or(FftError::SizeOverflow)?;
+
+            if spectrum.logical_bytes() < need_spec {
+                return Err(MetalError::InvalidArgument {
+                    message: "SharedMetalBuffer too small for MetalRfftPlan spectrum input".into(),
+                }
+                .into());
+            }
+
+            if real_out.logical_bytes() < need_real {
+                return Err(MetalError::InvalidArgument {
+                    message: "SharedMetalBuffer too small for MetalRfftPlan real output".into(),
+                }
+                .into());
+            }
+
+            let need_scratch = self.checked_scratch_bytes(batch)?;
+            let scratch_ref = if need_scratch > 0 {
+                let Some(sb) = scratch else {
+                    return Err(MetalError::InvalidArgument {
+                        message: "MetalRfftPlan requires a scratch SharedMetalBuffer".into(),
+                    }
+                    .into());
+                };
+
+                if std::ptr::eq(sb, spectrum) || std::ptr::eq(sb, real_out) {
+                    return Err(MetalError::InvalidArgument {
+                        message: "MetalRfftPlan scratch buffer must not alias input or output"
+                            .into(),
+                    }
+                    .into());
+                }
+
+                if sb.logical_bytes() < need_scratch {
+                    return Err(MetalError::InvalidArgument {
+                        message: "SharedMetalBuffer too small for MetalRfftPlan scratch".into(),
+                    }
+                    .into());
+                }
+
+                Some(GraphBuffer::External(sb))
+            } else {
+                None
+            };
+
+            let scale = normalization
+                .scale_factor(Direction::Inverse, self.len)
+                .map(S::scale_from_f64)
+                .unwrap_or(S::ONE_SCALE);
+
+            self.encode_inverse(
+                GraphBuffer::External(spectrum),
+                GraphBuffer::External(real_out),
+                scratch_ref,
+                0,
+                batch,
+                scale,
+                &mut rec,
+            )?;
+        }
+
+        let passes = rec.prepare_with_arena(self.ctx, None)?;
+        Ok(PreparedMetalGraph::from_passes(passes))
+    }
+
     /// Execute batched forward GPU RFFT directly on caller-owned [`SharedMetalBuffer`]s.
     ///
     /// # Errors
@@ -972,6 +1178,9 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
 
     /// Execute batched forward GPU RFFT (`input.len() == batch * N`).
     ///
+    /// Replays a plan-cached hardware `MTLIndirectCommandBuffer` backed by heap-pinned Unified
+    /// Memory staging buffers for zero steady-state GPU or host heap allocations.
+    ///
     /// # Errors
     ///
     /// Returns [`MetalFftError::Fft`] if `input` or `output` lengths are mismatched or overflow,
@@ -982,11 +1191,82 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
         input: &[S],
         output: &mut [Complex<S>],
     ) -> Result<(), MetalFftError> {
-        let mut ws = MetalWorkspace::with_context(self.ctx);
-        self.forward_batch_with(input, output, &mut ws)
+        if !input.len().is_multiple_of(self.len) {
+            return Err(FftError::BatchLengthMismatch {
+                stride: self.len,
+                actual: input.len(),
+            }
+            .into());
+        }
+
+        let batch = input.len() / self.len;
+        let expected_out = batch
+            .checked_mul(self.spectrum_len())
+            .ok_or(FftError::SizeOverflow)?;
+
+        if output.len() != expected_out {
+            return Err(FftError::LengthMismatch {
+                expected: expected_out,
+                actual: output.len(),
+            }
+            .into());
+        }
+
+        if batch == 0 {
+            return Ok(());
+        }
+
+        let real_bytes = input
+            .len()
+            .checked_mul(S::REAL_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let spec_bytes = output
+            .len()
+            .checked_mul(S::COMPLEX_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let sb = self.checked_scratch_bytes(batch)?;
+
+        let key = OwnedIcbKey {
+            op_tag: 0,
+            batch,
+            flags: 0,
+        };
+
+        // SAFETY: `self.icb_cache` is declared FIRST in `MetalRfftPlan`, and every plan-owned
+        // constant buffer in `self.inner` (and any nested sub-plans) is heap-pinned in `Box`.
+        unsafe {
+            let mut host = (input, output);
+            self.icb_cache.execute_owned(
+                self.ctx,
+                key,
+                [real_bytes, spec_bytes, sb],
+                &mut host,
+                |bufs, rec| {
+                    let real_buf = bufs[0].expect("allocated real buffer");
+                    let spec_buf = bufs[1].expect("allocated spectrum buffer");
+                    self.encode_forward(
+                        GraphBuffer::External(real_buf),
+                        GraphBuffer::External(spec_buf),
+                        bufs[2].map(GraphBuffer::External),
+                        0,
+                        batch,
+                        rec,
+                    )
+                },
+                |(inp, _), bufs| {
+                    S::upload_real(inp, bufs[0].as_deref_mut().expect("real buffer"));
+                },
+                |(_, out), bufs| {
+                    S::download_complex(bufs[1].as_deref().expect("spectrum buffer"), out);
+                },
+            )
+        }
     }
 
     /// Execute batched inverse GPU RFFT.
+    ///
+    /// Replays a plan-cached hardware `MTLIndirectCommandBuffer` backed by heap-pinned Unified
+    /// Memory staging buffers for zero steady-state GPU or host heap allocations.
     ///
     /// # Errors
     ///
@@ -999,8 +1279,80 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
         output: &mut [S],
         normalization: Normalization,
     ) -> Result<(), MetalFftError> {
-        let mut ws = MetalWorkspace::with_context(self.ctx);
-        self.inverse_batch_with(spectra, output, normalization, &mut ws)
+        let spec_len = self.spectrum_len();
+        if !spectra.len().is_multiple_of(spec_len) {
+            return Err(FftError::BatchLengthMismatch {
+                stride: spec_len,
+                actual: spectra.len(),
+            }
+            .into());
+        }
+
+        let batch = spectra.len() / spec_len;
+        let expected_out = batch.checked_mul(self.len).ok_or(FftError::SizeOverflow)?;
+
+        if output.len() != expected_out {
+            return Err(FftError::LengthMismatch {
+                expected: expected_out,
+                actual: output.len(),
+            }
+            .into());
+        }
+
+        if batch == 0 {
+            return Ok(());
+        }
+
+        let spec_bytes = spectra
+            .len()
+            .checked_mul(S::COMPLEX_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let real_bytes = output
+            .len()
+            .checked_mul(S::REAL_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let sb = self.checked_scratch_bytes(batch)?;
+        let scale = normalization
+            .scale_factor(Direction::Inverse, self.len)
+            .map(S::scale_from_f64)
+            .unwrap_or(S::ONE_SCALE);
+
+        let key = OwnedIcbKey {
+            op_tag: 1,
+            batch,
+            flags: norm_tag(normalization),
+        };
+
+        // SAFETY: `self.icb_cache` is declared FIRST in `MetalRfftPlan`, and every plan-owned
+        // constant buffer in `self.inner` (and any nested sub-plans) is heap-pinned in `Box`.
+        unsafe {
+            let mut host = (spectra, output);
+            self.icb_cache.execute_owned(
+                self.ctx,
+                key,
+                [spec_bytes, real_bytes, sb],
+                &mut host,
+                |bufs, rec| {
+                    let spec_buf = bufs[0].expect("allocated spectrum buffer");
+                    let real_buf = bufs[1].expect("allocated real buffer");
+                    self.encode_inverse(
+                        GraphBuffer::External(spec_buf),
+                        GraphBuffer::External(real_buf),
+                        bufs[2].map(GraphBuffer::External),
+                        0,
+                        batch,
+                        scale,
+                        rec,
+                    )
+                },
+                |(spec, _), bufs| {
+                    S::upload_complex(spec, bufs[0].as_deref_mut().expect("spectrum buffer"));
+                },
+                |(_, out), bufs| {
+                    S::download_real(bufs[1].as_deref().expect("real buffer"), out);
+                },
+            )
+        }
     }
 
     /// Convenience single forward GPU RFFT.

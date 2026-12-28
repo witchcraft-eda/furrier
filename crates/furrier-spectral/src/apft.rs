@@ -802,8 +802,9 @@ fn householder_qr_pinv(
     let mut a = gamma.to_vec();
     let mut betas = vec![0.0_f64; n_cols];
     let mut vs = vec![0.0_f64; n_cols * n_rows];
+    let mut dots = vec![0.0_f64; n_cols];
 
-    // Householder reduction `A -> R`.
+    // Householder reduction `A -> R` using row-major unit-stride trailing-matrix updates.
     for j in 0..n_cols {
         let mut norm2 = 0.0_f64;
         for i in j..n_rows {
@@ -840,15 +841,33 @@ fn householder_qr_pinv(
             a[i * n_cols + j] = 0.0;
         }
 
-        // Apply reflector `I - beta * v * v^T` to trailing columns `j+1 .. n_cols`.
-        for col in (j + 1)..n_cols {
-            let mut dot = 0.0_f64;
+        // Apply reflector `I - beta * v * v^T` to trailing columns `j+1 .. n_cols`
+        // with unit-stride row-major access (`dots = v^T * A[j.., j+1..]`).
+        let trail = n_cols - (j + 1);
+        if trail > 0 {
+            let d = &mut dots[..trail];
+            d.fill(0.0);
+
             for i in j..n_rows {
-                dot += v_col[i] * a[i * n_cols + col];
+                let vi = v_col[i];
+                let row = &a[i * n_cols + (j + 1)..(i + 1) * n_cols];
+
+                for (acc, &val) in d.iter_mut().zip(row.iter()) {
+                    *acc += vi * val;
+                }
             }
-            let scale = beta * dot;
+
+            for acc in d.iter_mut() {
+                *acc *= beta;
+            }
+
             for i in j..n_rows {
-                a[i * n_cols + col] -= scale * v_col[i];
+                let vi = v_col[i];
+                let row = &mut a[i * n_cols + (j + 1)..(i + 1) * n_cols];
+
+                for (val, &scaled) in row.iter_mut().zip(d.iter()) {
+                    *val -= vi * scaled;
+                }
             }
         }
     }
@@ -856,58 +875,65 @@ fn householder_qr_pinv(
     // Extract upper-triangular `R` (`n_cols x n_cols`).
     let mut r_mat = vec![0.0_f64; n_cols * n_cols];
     for i in 0..n_cols {
-        for j in i..n_cols {
-            r_mat[i * n_cols + j] = a[i * n_cols + j];
-        }
+        r_mat[i * n_cols + i..(i + 1) * n_cols]
+            .copy_from_slice(&a[i * n_cols + i..(i + 1) * n_cols]);
     }
 
-    // Form `Q^T` (`n_cols x n_rows`) by applying reflectors `H_0, ..., H_{n_cols-1}` to `I_{n_rows}`'s
-    // columns (equivalently: for each canonical column `e_col` in `R^{n_rows}`, compute `Q^T e_col`).
+    // Form `Q^T = [I_{n_cols}, 0] H_{n_cols-1} ... H_0` via backward unit-stride right updates:
+    // at step `j`, rows `0..j` have zero overlap with `v_j[j..n_rows]`, so only rows `j..n_cols`
+    // touch contiguous tail slices `qt[r * n_rows + j .. (r + 1) * n_rows]`.
     let mut qt = vec![0.0_f64; n_cols * n_rows];
-    let mut work = vec![0.0_f64; n_rows];
+    for r in 0..n_cols {
+        qt[r * n_rows + r] = 1.0;
+    }
 
-    for col in 0..n_rows {
-        work.fill(0.0);
-        work[col] = 1.0;
+    for j in (0..n_cols).rev() {
+        let beta = betas[j];
+        let v_tail = &vs[j * n_rows + j..(j + 1) * n_rows];
 
-        for j in 0..n_cols {
-            let v_col = &vs[j * n_rows..(j + 1) * n_rows];
+        for r in j..n_cols {
+            let row_tail = &mut qt[r * n_rows + j..(r + 1) * n_rows];
             let mut dot = 0.0_f64;
-            for i in j..n_rows {
-                dot += v_col[i] * work[i];
-            }
-            let scale = betas[j] * dot;
-            for i in j..n_rows {
-                work[i] -= scale * v_col[i];
-            }
-        }
 
-        for i in 0..n_cols {
-            qt[i * n_rows + col] = work[i];
+            for (&q_val, &v_val) in row_tail.iter().zip(v_tail.iter()) {
+                dot += q_val * v_val;
+            }
+
+            let scale = beta * dot;
+            for (q_val, &v_val) in row_tail.iter_mut().zip(v_tail.iter()) {
+                *q_val -= scale * v_val;
+            }
         }
     }
 
-    // Solve `R * pinv = Q^T` via back-substitution for each column `0..n_rows`.
-    let mut pinv = vec![0.0_f64; n_cols * n_rows];
-    for col in 0..n_rows {
-        for i in (0..n_cols).rev() {
-            let mut sum = qt[i * n_rows + col];
-            for k in (i + 1)..n_cols {
-                sum -= r_mat[i * n_cols + k] * pinv[k * n_rows + col];
-            }
+    // Solve `R * pinv = Q^T` in place via unit-stride row-major back-substitution.
+    for i in (0..n_cols).rev() {
+        let diag = r_mat[i * n_cols + i];
+        if diag.abs() <= 1e-14 {
+            return Err(SpectralError::InvalidParameter {
+                message: "APFT R factor has near-zero diagonal".into(),
+            });
+        }
 
-            let diag = r_mat[i * n_cols + i];
-            if diag.abs() <= 1e-14 {
-                return Err(SpectralError::InvalidParameter {
-                    message: "APFT R factor has near-zero diagonal".into(),
-                });
-            }
+        let (top, bottom) = qt.split_at_mut((i + 1) * n_rows);
+        let row_i = &mut top[i * n_rows..(i + 1) * n_rows];
 
-            pinv[i * n_rows + col] = sum / diag;
+        for k in (i + 1)..n_cols {
+            let rik = r_mat[i * n_cols + k];
+            let row_k = &bottom[(k - (i + 1)) * n_rows..(k - i) * n_rows];
+
+            for (dst, &src) in row_i.iter_mut().zip(row_k.iter()) {
+                *dst -= rik * src;
+            }
+        }
+
+        let inv_diag = 1.0 / diag;
+        for dst in row_i.iter_mut() {
+            *dst *= inv_diag;
         }
     }
 
-    Ok((pinv, r_mat))
+    Ok((qt, r_mat))
 }
 
 /// Compute `(sigma_max, sigma_min)` of an upper-triangular `m x m` matrix `R` via power iteration
@@ -927,9 +953,10 @@ fn triangular_singular_extrema(r_mat: &[f64], m: usize) -> (f64, f64) {
 
     let mut w = vec![0.0_f64; m];
     let mut sigma_max = 1.0_f64;
+    let mut prev_sigma = 0.0_f64;
 
-    // Power iteration on R^T R for sigma_max.
-    for _ in 0..48 {
+    // Power iteration on R^T R for sigma_max with relative-change convergence early exit.
+    for iter in 0..48 {
         // w = R * v
         for i in 0..m {
             let mut acc = 0.0_f64;
@@ -940,6 +967,12 @@ fn triangular_singular_extrema(r_mat: &[f64], m: usize) -> (f64, f64) {
         }
 
         sigma_max = Elementary::sqrt(w.iter().map(|&x| x * x).sum::<f64>());
+
+        if iter >= 2 && (sigma_max - prev_sigma).abs() <= 1e-12 * sigma_max.max(1e-30) {
+            break;
+        }
+
+        prev_sigma = sigma_max;
 
         // v = R^T * w
         v.fill(0.0);
@@ -954,6 +987,7 @@ fn triangular_singular_extrema(r_mat: &[f64], m: usize) -> (f64, f64) {
         if vn == 0.0 {
             break;
         }
+
         for x in &mut v {
             *x /= vn;
         }
@@ -963,13 +997,16 @@ fn triangular_singular_extrema(r_mat: &[f64], m: usize) -> (f64, f64) {
     for x in &mut v {
         *x = splitmix64_unit(&mut seed) - 0.5;
     }
+
     let v_norm2: f64 = Elementary::sqrt(v.iter().map(|&x| x * x).sum::<f64>());
     for x in &mut v {
         *x /= v_norm2.max(1e-30);
     }
 
     let mut inv_sigma_min = 1.0_f64;
-    for _ in 0..48 {
+    let mut prev_inv_sigma = 0.0_f64;
+
+    for iter in 0..48 {
         // Forward solve R^T * w = v
         for i in 0..m {
             let mut acc = v[i];
@@ -980,6 +1017,12 @@ fn triangular_singular_extrema(r_mat: &[f64], m: usize) -> (f64, f64) {
         }
 
         inv_sigma_min = Elementary::sqrt(w.iter().map(|&x| x * x).sum::<f64>());
+
+        if iter >= 2 && (inv_sigma_min - prev_inv_sigma).abs() <= 1e-12 * inv_sigma_min.max(1e-30) {
+            break;
+        }
+
+        prev_inv_sigma = inv_sigma_min;
 
         // Back solve R * v = w
         for i in (0..m).rev() {
@@ -994,6 +1037,7 @@ fn triangular_singular_extrema(r_mat: &[f64], m: usize) -> (f64, f64) {
         if vn == 0.0 {
             break;
         }
+
         for x in &mut v {
             *x /= vn;
         }
@@ -1919,5 +1963,53 @@ impl ApftPlan {
         }
 
         Ok(acc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn householder_qr_pinv_backward_qt_matches_identity_and_extrema() {
+        let n_rows = 48usize;
+        let n_cols = 15usize;
+        let mut gamma = vec![0.0_f64; n_rows * n_cols];
+        let mut seed = 0xA9F7_0042_u64;
+
+        for r in 0..n_rows {
+            let t = (r as f64) * 0.137;
+            gamma[r * n_cols] = 1.0;
+
+            for k in 1..=7 {
+                let w = (k as f64) * 1.13 + 0.05 * splitmix64_unit(&mut seed);
+                let (s, c) = (w * t).sin_cos();
+                gamma[r * n_cols + 2 * k - 1] = c;
+                gamma[r * n_cols + 2 * k] = s;
+            }
+        }
+
+        let (pinv, r_mat) = householder_qr_pinv(&gamma, n_rows, n_cols).expect("qr pinv");
+        let (sigma_max, sigma_min) = triangular_singular_extrema(&r_mat, n_cols);
+
+        let mut max_id_err = 0.0_f64;
+        for i in 0..n_cols {
+            for j in 0..n_cols {
+                let mut acc = 0.0_f64;
+                for k in 0..n_rows {
+                    acc += pinv[i * n_rows + k] * gamma[k * n_cols + j];
+                }
+
+                let expected = if i == j { 1.0 } else { 0.0 };
+                max_id_err = max_id_err.max((acc - expected).abs());
+            }
+        }
+
+        assert!(
+            max_id_err < 1e-13,
+            "pinv * gamma deviated from identity by {max_id_err:.3e}"
+        );
+        assert!(sigma_max >= sigma_min && sigma_min > 0.0);
+        assert!((sigma_max / sigma_min).is_finite());
     }
 }

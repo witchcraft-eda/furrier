@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use furrier_core::{Complex32, Direction, Normalization};
 use furrier_metal::{
-    MetalContext, MetalFftGraph, MetalFftPlan, MetalFftPlan2D, MetalFftPlan3D, MetalTorusPlan,
-    MetalTorusPlanNd, MetalTorusTruncation,
+    MetalContext, MetalFftGraph, MetalFftPlan, MetalFftPlan2D, MetalFftPlan3D, MetalRfftPlan,
+    MetalTorusPlan, MetalTorusPlanNd, MetalTorusTruncation,
 };
 
 struct CountingAllocator;
@@ -397,6 +397,43 @@ fn metal_graph_replay_and_shared_fft_perform_zero_rust_heap_allocations() {
             for _ in 0..5 {
                 // SAFETY: No CPU slice borrows torus_nd buffers during GPU execution.
                 unsafe { prep_nd.execute().unwrap() };
+            }
+        },
+    );
+
+    let rfft = MetalRfftPlan::<f32>::new(256).unwrap();
+    let host_r_in = vec![0.5_f32; 8 * 256];
+    let mut host_r_out = vec![Complex32::new(0.0, 0.0); 8 * rfft.spectrum_len()];
+    rfft.forward_batch(&host_r_in, &mut host_r_out).unwrap();
+    assert!(rfft.uses_indirect_command_buffer());
+
+    assert_zero_allocs(
+        "MetalRfftPlan<f32>::forward_batch (PlanIcbCache ICB)",
+        || {
+            for _ in 0..5 {
+                rfft.forward_batch(&host_r_in, &mut host_r_out).unwrap();
+            }
+        },
+    );
+
+    let r_buf = ctx.alloc_shared::<f32>(8 * 256).unwrap();
+    let s_buf = ctx
+        .alloc_shared::<[f32; 2]>(8 * rfft.spectrum_len())
+        .unwrap();
+    let prep_rfft = rfft
+        .prepare_forward_shared(&r_buf, &s_buf, None, 8)
+        .unwrap();
+    assert!(prep_rfft.uses_indirect_command_buffer());
+
+    // SAFETY: No CPU slice borrows RFFT buffers during GPU execution.
+    unsafe { prep_rfft.execute().unwrap() };
+
+    assert_zero_allocs(
+        "MetalRfftPlan<f32>::prepare_forward_shared (ICB replay)",
+        || {
+            for _ in 0..5 {
+                // SAFETY: No CPU slice borrows RFFT buffers during GPU execution.
+                unsafe { prep_rfft.execute().unwrap() };
             }
         },
     );
