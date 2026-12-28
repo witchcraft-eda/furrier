@@ -85,18 +85,21 @@ unsafe fn bfly4_f64x2(
         let t3r = vsubq_f64(v1r, v3r);
         let t3i = vsubq_f64(v1i, v3i);
 
-        let (rr, ri) = if inverse {
-            (vnegq_f64(t3i), t3r)
+        if inverse {
+            [
+                (vaddq_f64(t0r, t2r), vaddq_f64(t0i, t2i)),
+                (vsubq_f64(t1r, t3i), vaddq_f64(t1i, t3r)),
+                (vsubq_f64(t0r, t2r), vsubq_f64(t0i, t2i)),
+                (vaddq_f64(t1r, t3i), vsubq_f64(t1i, t3r)),
+            ]
         } else {
-            (t3i, vnegq_f64(t3r))
-        };
-
-        [
-            (vaddq_f64(t0r, t2r), vaddq_f64(t0i, t2i)),
-            (vaddq_f64(t1r, rr), vaddq_f64(t1i, ri)),
-            (vsubq_f64(t0r, t2r), vsubq_f64(t0i, t2i)),
-            (vsubq_f64(t1r, rr), vsubq_f64(t1i, ri)),
-        ]
+            [
+                (vaddq_f64(t0r, t2r), vaddq_f64(t0i, t2i)),
+                (vaddq_f64(t1r, t3i), vsubq_f64(t1i, t3r)),
+                (vsubq_f64(t0r, t2r), vsubq_f64(t0i, t2i)),
+                (vsubq_f64(t1r, t3i), vaddq_f64(t1i, t3r)),
+            ]
+        }
     }
 }
 
@@ -152,43 +155,40 @@ unsafe fn bfly8_f64x2(
         );
 
         let c = vdupq_n_f64(core::f64::consts::FRAC_1_SQRT_2);
-        let (t1, t2, t3) = if inverse {
-            (
-                (
-                    vmulq_f64(c, vsubq_f64(o[1].0, o[1].1)),
-                    vmulq_f64(c, vaddq_f64(o[1].0, o[1].1)),
-                ),
-                (vnegq_f64(o[2].1), o[2].0),
-                (
-                    vnegq_f64(vmulq_f64(c, vaddq_f64(o[3].0, o[3].1))),
-                    vmulq_f64(c, vsubq_f64(o[3].0, o[3].1)),
-                ),
-            )
-        } else {
-            (
-                (
-                    vmulq_f64(c, vaddq_f64(o[1].0, o[1].1)),
-                    vmulq_f64(c, vsubq_f64(o[1].1, o[1].0)),
-                ),
-                (o[2].1, vnegq_f64(o[2].0)),
-                (
-                    vmulq_f64(c, vsubq_f64(o[3].1, o[3].0)),
-                    vnegq_f64(vmulq_f64(c, vaddq_f64(o[3].0, o[3].1))),
-                ),
-            )
-        };
 
-        let t = [o[0], t1, t2, t3];
-        [
-            (vaddq_f64(e[0].0, t[0].0), vaddq_f64(e[0].1, t[0].1)),
-            (vaddq_f64(e[1].0, t[1].0), vaddq_f64(e[1].1, t[1].1)),
-            (vaddq_f64(e[2].0, t[2].0), vaddq_f64(e[2].1, t[2].1)),
-            (vaddq_f64(e[3].0, t[3].0), vaddq_f64(e[3].1, t[3].1)),
-            (vsubq_f64(e[0].0, t[0].0), vsubq_f64(e[0].1, t[0].1)),
-            (vsubq_f64(e[1].0, t[1].0), vsubq_f64(e[1].1, t[1].1)),
-            (vsubq_f64(e[2].0, t[2].0), vsubq_f64(e[2].1, t[2].1)),
-            (vsubq_f64(e[3].0, t[3].0), vsubq_f64(e[3].1, t[3].1)),
-        ]
+        if inverse {
+            let t1r = vmulq_f64(c, vsubq_f64(o[1].0, o[1].1));
+            let t1i = vmulq_f64(c, vaddq_f64(o[1].0, o[1].1));
+            let p3r = vmulq_f64(c, vaddq_f64(o[3].0, o[3].1));
+            let t3i = vmulq_f64(c, vsubq_f64(o[3].0, o[3].1));
+
+            [
+                (vaddq_f64(e[0].0, o[0].0), vaddq_f64(e[0].1, o[0].1)),
+                (vaddq_f64(e[1].0, t1r), vaddq_f64(e[1].1, t1i)),
+                (vsubq_f64(e[2].0, o[2].1), vaddq_f64(e[2].1, o[2].0)),
+                (vsubq_f64(e[3].0, p3r), vaddq_f64(e[3].1, t3i)),
+                (vsubq_f64(e[0].0, o[0].0), vsubq_f64(e[0].1, o[0].1)),
+                (vsubq_f64(e[1].0, t1r), vsubq_f64(e[1].1, t1i)),
+                (vaddq_f64(e[2].0, o[2].1), vsubq_f64(e[2].1, o[2].0)),
+                (vaddq_f64(e[3].0, p3r), vsubq_f64(e[3].1, t3i)),
+            ]
+        } else {
+            let t1r = vmulq_f64(c, vaddq_f64(o[1].0, o[1].1));
+            let t1i = vmulq_f64(c, vsubq_f64(o[1].1, o[1].0));
+            let t3r = vmulq_f64(c, vsubq_f64(o[3].1, o[3].0));
+            let p3i = vmulq_f64(c, vaddq_f64(o[3].0, o[3].1));
+
+            [
+                (vaddq_f64(e[0].0, o[0].0), vaddq_f64(e[0].1, o[0].1)),
+                (vaddq_f64(e[1].0, t1r), vaddq_f64(e[1].1, t1i)),
+                (vaddq_f64(e[2].0, o[2].1), vsubq_f64(e[2].1, o[2].0)),
+                (vaddq_f64(e[3].0, t3r), vsubq_f64(e[3].1, p3i)),
+                (vsubq_f64(e[0].0, o[0].0), vsubq_f64(e[0].1, o[0].1)),
+                (vsubq_f64(e[1].0, t1r), vsubq_f64(e[1].1, t1i)),
+                (vsubq_f64(e[2].0, o[2].1), vaddq_f64(e[2].1, o[2].0)),
+                (vsubq_f64(e[3].0, t3r), vaddq_f64(e[3].1, p3i)),
+            ]
+        }
     }
 }
 
@@ -1453,11 +1453,17 @@ pub(crate) unsafe fn v4s_split_16x16_f64(
 }
 
 mod cols;
+mod dif;
 mod rfft;
+mod v4s;
 
 pub(crate) use cols::{supports_direct_cols, try_fft_cols_direct};
+pub(crate) use dif::{dif_split_radix4_f64, dif_split_radix8_f64};
 pub(crate) use rfft::{
-    try_irfft_inverse_16, try_irfft_inverse_32, try_irfft_inverse_64, try_irfft_inverse_128,
-    try_irfft_inverse_256, try_rfft_forward_16, try_rfft_forward_32, try_rfft_forward_64,
-    try_rfft_forward_128, try_rfft_forward_256,
+    try_dif_split_interleave_rfft_unpack, try_irfft_inverse_16, try_irfft_inverse_32,
+    try_irfft_inverse_64, try_irfft_inverse_128, try_irfft_inverse_256, try_rfft_forward_16,
+    try_rfft_forward_32, try_rfft_forward_64, try_rfft_forward_128, try_rfft_forward_256,
+};
+pub(crate) use v4s::{
+    v4s_aos_32x32_f64, v4s_aos_64x64_f64, v4s_split_32x32_f64, v4s_split_64x64_f64,
 };

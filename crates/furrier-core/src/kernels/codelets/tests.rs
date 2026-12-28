@@ -525,3 +525,232 @@ fn neon_small_rfft_and_irfft_match_portable() {
         }
     }
 }
+
+#[test]
+fn neon_dif_split_interleave_rfft_unpack_matches_portable_even_and_odd_m() {
+    use core::mem::MaybeUninit;
+
+    use crate::kernels::portable;
+    use crate::twiddle::half_twiddle;
+
+    for &radix in &[4usize, 8] {
+        for &m in &[2usize, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64] {
+            let half = radix * m;
+            let stride = m + 8;
+
+            let tw64: Vec<Complex<f64>> = (0..half).map(|k| half_twiddle(k, half, false)).collect();
+            let tw32: Vec<Complex<f32>> = (0..half).map(|k| half_twiddle(k, half, false)).collect();
+
+            let mut src64 = vec![MaybeUninit::<Complex<f64>>::uninit(); radix * stride];
+            let mut src32 = vec![MaybeUninit::<Complex<f32>>::uninit(); radix * stride];
+            let mut ref64 = vec![Complex::new(0.0_f64, 0.0_f64); half + 1];
+            let mut ref32 = vec![Complex::new(0.0_f32, 0.0_f32); half + 1];
+
+            for p in 0..radix {
+                for q in 0..m {
+                    let idx = radix * q + p;
+                    let re = ((idx as f64) * 0.173 + 0.25).sin();
+                    let im = ((idx as f64) * 0.291 - 0.5).cos();
+                    let z64 = Complex::new(re, im);
+                    let z32 = Complex::new(re as f32, im as f32);
+
+                    src64[p * stride + q].write(z64);
+                    src32[p * stride + q].write(z32);
+                    ref64[idx] = z64;
+                    ref32[idx] = z32;
+                }
+            }
+
+            portable::rfft_unpack_even_in_place(&mut ref64, &tw64);
+            portable::rfft_unpack_even_in_place(&mut ref32, &tw32);
+
+            let mut got64 = vec![Complex::new(0.0_f64, 0.0_f64); half + 1];
+            let mut got32 = vec![Complex::new(0.0_f32, 0.0_f32); half + 1];
+
+            // SAFETY: all `p in 0..radix, q in 0..m` entries were written above.
+            unsafe {
+                assert!(neon_codelets::try_dif_split_interleave_rfft_unpack(
+                    &src64, stride, radix, m, &tw64, &mut got64,
+                ));
+                assert!(neon_codelets::try_dif_split_interleave_rfft_unpack(
+                    &src32, stride, radix, m, &tw32, &mut got32,
+                ));
+            }
+
+            for (k, (&a, &b)) in ref64.iter().zip(got64.iter()).enumerate() {
+                assert!(
+                    (a - b).norm() < 1e-14,
+                    "dif_fuse f64 radix={radix} m={m} k={k}: ref={a:?} got={b:?}"
+                );
+            }
+
+            for (k, (&a, &b)) in ref32.iter().zip(got32.iter()).enumerate() {
+                assert!(
+                    (a - b).norm() < 1e-6,
+                    "dif_fuse f32 radix={radix} m={m} k={k}: ref={a:?} got={b:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn neon_dif_split_radix4_and_radix8_match_portable() {
+    use core::mem::MaybeUninit;
+
+    use crate::kernels::portable;
+    use crate::twiddle::twiddle;
+
+    for &radix in &[4usize, 8] {
+        for &m in &[8usize, 9, 10, 15, 16, 17, 23, 24, 65, 128] {
+            let len = radix * m;
+            let stride = m + 8;
+
+            let src: Vec<Complex<f64>> = (0..len)
+                .map(|i| Complex::new(((i as f64) * 0.137).sin(), ((i as f64) * 0.251).cos()))
+                .collect();
+
+            let mut tw = Vec::with_capacity((radix - 1) * m);
+            for p in 1..radix {
+                for j in 0..m {
+                    tw.push(twiddle(p * j, len, false));
+                }
+            }
+
+            for &inverse in &[false, true] {
+                let mut ref_dst = vec![MaybeUninit::<Complex<f64>>::uninit(); radix * stride];
+                let mut got_dst = vec![MaybeUninit::<Complex<f64>>::uninit(); radix * stride];
+
+                if radix == 4 {
+                    portable::dif_split_radix4(&src, &mut ref_dst, m, stride, &tw, inverse);
+                    neon_codelets::dif_split_radix4_f64(
+                        &src,
+                        &mut got_dst,
+                        m,
+                        stride,
+                        &tw,
+                        inverse,
+                    );
+                } else {
+                    portable::dif_split_radix8(&src, &mut ref_dst, m, stride, &tw, inverse);
+                    neon_codelets::dif_split_radix8_f64(
+                        &src,
+                        &mut got_dst,
+                        m,
+                        stride,
+                        &tw,
+                        inverse,
+                    );
+                }
+
+                for p in 0..radix {
+                    for q in 0..m {
+                        // SAFETY: both kernels initialize every `(p, q)` in `0..radix x 0..m`.
+                        let a = unsafe { ref_dst[p * stride + q].assume_init() };
+                        let b = unsafe { got_dst[p * stride + q].assume_init() };
+
+                        assert!(
+                            (a - b).norm() < 1e-13,
+                            "dif_split f64 radix={radix} m={m} inv={inverse} p={p} q={q}: ref={a:?} got={b:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn neon_v4s_and_large_rfft_even_and_odd_m_accuracy() {
+    use crate::{Direction, FftPlan, RfftPlan};
+    use dyn_stack::{MemBuffer, MemStack};
+
+    // 1. V4S 32x32 (1024), V4S 64x64 (4096), and large DifSplit C2C AoS + SoA round-trips
+    for &n in &[1024usize, 4096, 8192, 16_384, 32_768, 65_536] {
+        let plan = FftPlan::<f64>::new(n).unwrap();
+        let input: Vec<Complex<f64>> = (0..n)
+            .map(|i| Complex::new(((i as f64) * 0.113).sin(), ((i as f64) * 0.271).cos()))
+            .collect();
+
+        let mut out_oop = vec![Complex::new(0.0, 0.0); n];
+        let mut mem = MemBuffer::new(plan.scratch_req());
+        plan.process_out_of_place_with_stack(
+            &input,
+            &mut out_oop,
+            Direction::Forward,
+            MemStack::new(&mut mem),
+        )
+        .unwrap();
+
+        let mut out_ip = input.clone();
+        plan.forward_with_stack(&mut out_ip, MemStack::new(&mut mem))
+            .unwrap();
+
+        let mut re: Vec<f64> = input.iter().map(|z| z.re).collect();
+        let mut im: Vec<f64> = input.iter().map(|z| z.im).collect();
+        let mut split_mem = MemBuffer::new(plan.split_scratch_req());
+        plan.forward_split_with_stack(&mut re, &mut im, MemStack::new(&mut split_mem))
+            .unwrap();
+
+        let max_mag = out_oop.iter().map(|z| z.norm()).fold(1.0_f64, f64::max);
+
+        for k in 0..n {
+            assert!(
+                (out_oop[k] - out_ip[k]).norm() / max_mag < 1e-14,
+                "oop vs ip mismatch n={n} k={k}"
+            );
+            assert!(
+                (out_oop[k] - Complex::new(re[k], im[k])).norm() / max_mag < 1e-14,
+                "aos vs soa mismatch n={n} k={k}"
+            );
+        }
+
+        plan.inverse_normalized_with_stack(&mut out_ip, MemStack::new(&mut mem))
+            .unwrap();
+        plan.inverse_normalized_split_with_stack(&mut re, &mut im, MemStack::new(&mut split_mem))
+            .unwrap();
+
+        for k in 0..n {
+            assert!((out_ip[k] - input[k]).norm() < 1e-14, "rt aos n={n} k={k}");
+            assert!(
+                (Complex::new(re[k], im[k]) - input[k]).norm() < 1e-14,
+                "rt soa n={n} k={k}"
+            );
+        }
+    }
+
+    // 2. Large RFFT with fused DifSplit interleave+unpack across both even and odd `m` (`f64` & `f32`)
+    for &n in &[8232usize, 8400, 16_384, 16_464, 32_768, 65_536] {
+        let rplan64 = RfftPlan::<f64>::new(n).unwrap();
+        let cplan64 = FftPlan::<f64>::new(n).unwrap();
+
+        let x64: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.193 + 0.3).sin()).collect();
+        let xc64: Vec<Complex<f64>> = x64.iter().map(|&v| Complex::new(v, 0.0)).collect();
+
+        let rspec64 = rplan64.forward(&x64).unwrap();
+        let cspec64 = cplan64.forward(&xc64).unwrap();
+        let max_mag64 = cspec64[..=n / 2]
+            .iter()
+            .map(|z| z.norm())
+            .fold(1.0_f64, f64::max);
+
+        for k in 0..=n / 2 {
+            assert!(
+                (rspec64[k] - cspec64[k]).norm() / max_mag64 < 1e-14,
+                "rfft f64 n={n} k={k}"
+            );
+        }
+
+        let rplan32 = RfftPlan::<f32>::new(n).unwrap();
+        let x32: Vec<f32> = x64.iter().map(|&v| v as f32).collect();
+        let rspec32 = rplan32.forward(&x32).unwrap();
+
+        for k in 0..=n / 2 {
+            let ref32 = Complex::new(cspec64[k].re as f32, cspec64[k].im as f32);
+            assert!(
+                (rspec32[k] - ref32).norm() / (max_mag64 as f32) < 1e-5,
+                "rfft f32 n={n} k={k}"
+            );
+        }
+    }
+}

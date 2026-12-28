@@ -334,13 +334,7 @@ impl<F: Float> RfftPlan<F> {
                 // SAFETY: `input.len() == self.len == 2 * half`.
                 let packed = unsafe { as_complex_slice(input, *half) };
 
-                plan.process_out_of_place_unchecked(
-                    packed,
-                    &mut output[..*half],
-                    Direction::Forward,
-                    stack,
-                );
-                kernels::rfft_unpack_even_in_place(output, twiddles_fwd);
+                plan.process_rfft_forward_even_unchecked(packed, twiddles_fwd, output, stack);
 
                 Ok(())
             }

@@ -439,7 +439,13 @@ pub(super) fn try_build_dif_split<F: Float>(
         return Ok(None);
     }
 
-    let radix = if len.is_multiple_of(4) && len / 4 <= 2_048 {
+    #[cfg(target_arch = "aarch64")]
+    let prefer_r4 = len.is_multiple_of(4)
+        && (len / 4 <= 4_096 || (len == 65_536 && core::mem::size_of::<F>() == 8));
+    #[cfg(not(target_arch = "aarch64"))]
+    let prefer_r4 = len.is_multiple_of(4) && len / 4 <= 2_048;
+
+    let radix = if prefer_r4 {
         4
     } else if len.is_multiple_of(8) {
         8

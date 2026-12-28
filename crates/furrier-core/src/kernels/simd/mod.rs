@@ -330,8 +330,130 @@ dispatch_stage!(try_stage_radix5, stage_radix5);
 dispatch_stage!(try_stage_radix7, stage_radix7);
 dispatch_stage!(try_stage_radix8, stage_radix8);
 dispatch_stage!(try_stage_radix16, stage_radix16);
-dispatch_stage!(try_dif_split_radix4, dif_split_radix4);
-dispatch_stage!(try_dif_split_radix8, dif_split_radix8);
+
+#[inline]
+pub(crate) fn try_dif_split_radix4<F: Float>(
+    src: &[Complex<F>],
+    dst: &mut [MaybeUninit<Complex<F>>],
+    m: usize,
+    q: usize,
+    twiddles: &[Complex<F>],
+    inverse: bool,
+) -> bool {
+    if !simd_available() {
+        return false;
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f64>() {
+        // SAFETY: `TypeId` proves `F == f64` and `simd_available()` verified ISA support.
+        unsafe {
+            let src = core::slice::from_raw_parts(src.as_ptr().cast::<Complex<f64>>(), src.len());
+            let dst = core::slice::from_raw_parts_mut(
+                dst.as_mut_ptr().cast::<MaybeUninit<Complex<f64>>>(),
+                dst.len(),
+            );
+            let tw = core::slice::from_raw_parts(
+                twiddles.as_ptr().cast::<Complex<f64>>(),
+                twiddles.len(),
+            );
+
+            #[cfg(target_arch = "aarch64")]
+            if m >= 8 {
+                crate::kernels::codelets::neon_codelets::dif_split_radix4_f64(
+                    src, dst, m, q, tw, inverse,
+                );
+                return true;
+            }
+
+            call_backend_aos_f64!(dif_split_radix4(src, dst, m, q, tw, inverse));
+        }
+
+        return true;
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f32>() {
+        // SAFETY: `TypeId` proves `F == f32` and `simd_available()` verified ISA support.
+        unsafe {
+            let src = core::slice::from_raw_parts(src.as_ptr().cast::<Complex<f32>>(), src.len());
+            let dst = core::slice::from_raw_parts_mut(
+                dst.as_mut_ptr().cast::<MaybeUninit<Complex<f32>>>(),
+                dst.len(),
+            );
+            let tw = core::slice::from_raw_parts(
+                twiddles.as_ptr().cast::<Complex<f32>>(),
+                twiddles.len(),
+            );
+
+            call_backend_aos_f32!(dif_split_radix4(src, dst, m, q, tw, inverse));
+        }
+
+        return true;
+    }
+
+    false
+}
+
+#[inline]
+pub(crate) fn try_dif_split_radix8<F: Float>(
+    src: &[Complex<F>],
+    dst: &mut [MaybeUninit<Complex<F>>],
+    m: usize,
+    q: usize,
+    twiddles: &[Complex<F>],
+    inverse: bool,
+) -> bool {
+    if !simd_available() {
+        return false;
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f64>() {
+        // SAFETY: `TypeId` proves `F == f64` and `simd_available()` verified ISA support.
+        unsafe {
+            let src = core::slice::from_raw_parts(src.as_ptr().cast::<Complex<f64>>(), src.len());
+            let dst = core::slice::from_raw_parts_mut(
+                dst.as_mut_ptr().cast::<MaybeUninit<Complex<f64>>>(),
+                dst.len(),
+            );
+            let tw = core::slice::from_raw_parts(
+                twiddles.as_ptr().cast::<Complex<f64>>(),
+                twiddles.len(),
+            );
+
+            #[cfg(target_arch = "aarch64")]
+            if m >= 8 {
+                crate::kernels::codelets::neon_codelets::dif_split_radix8_f64(
+                    src, dst, m, q, tw, inverse,
+                );
+                return true;
+            }
+
+            call_backend_aos_f64!(dif_split_radix8(src, dst, m, q, tw, inverse));
+        }
+
+        return true;
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f32>() {
+        // SAFETY: `TypeId` proves `F == f32` and `simd_available()` verified ISA support.
+        unsafe {
+            let src = core::slice::from_raw_parts(src.as_ptr().cast::<Complex<f32>>(), src.len());
+            let dst = core::slice::from_raw_parts_mut(
+                dst.as_mut_ptr().cast::<MaybeUninit<Complex<f32>>>(),
+                dst.len(),
+            );
+            let tw = core::slice::from_raw_parts(
+                twiddles.as_ptr().cast::<Complex<f32>>(),
+                twiddles.len(),
+            );
+
+            call_backend_aos_f32!(dif_split_radix8(src, dst, m, q, tw, inverse));
+        }
+
+        return true;
+    }
+
+    false
+}
 
 #[inline]
 pub(crate) fn try_rfft_unpack_even_in_place<F: Float>(
@@ -574,6 +696,39 @@ pub(crate) fn try_vertical_four_step_aos_in_place<F: Float>(
                 return true;
             }
 
+            #[cfg(target_arch = "aarch64")]
+            if n1 == 32 && n2 == 32 {
+                crate::kernels::codelets::neon_codelets::v4s_aos_32x32_f64(
+                    bp,
+                    bp,
+                    sr,
+                    si,
+                    s_stride,
+                    tir,
+                    tii,
+                    inverse,
+                    scale.map(Float::to_f64),
+                );
+                return true;
+            }
+
+            #[cfg(target_arch = "aarch64")]
+            if n1 == 64 && n2 == 64 {
+                crate::kernels::codelets::neon_codelets::v4s_aos_64x64_f64(
+                    bp,
+                    bp,
+                    sr,
+                    si,
+                    s_stride,
+                    t1,
+                    tir,
+                    tii,
+                    inverse,
+                    scale.map(Float::to_f64),
+                );
+                return true;
+            }
+
             call_backend_f64!(vertical_four_step_aos(
                 bp,
                 bp,
@@ -709,6 +864,39 @@ pub(crate) fn try_vertical_four_step_aos_out_of_place<F: Float>(
                 return true;
             }
 
+            #[cfg(target_arch = "aarch64")]
+            if n1 == 32 && n2 == 32 {
+                crate::kernels::codelets::neon_codelets::v4s_aos_32x32_f64(
+                    ip,
+                    op,
+                    sr,
+                    si,
+                    s_stride,
+                    tir,
+                    tii,
+                    inverse,
+                    scale.map(Float::to_f64),
+                );
+                return true;
+            }
+
+            #[cfg(target_arch = "aarch64")]
+            if n1 == 64 && n2 == 64 {
+                crate::kernels::codelets::neon_codelets::v4s_aos_64x64_f64(
+                    ip,
+                    op,
+                    sr,
+                    si,
+                    s_stride,
+                    t1,
+                    tir,
+                    tii,
+                    inverse,
+                    scale.map(Float::to_f64),
+                );
+                return true;
+            }
+
             call_backend_f64!(vertical_four_step_aos(
                 ip,
                 op,
@@ -835,6 +1023,39 @@ pub(crate) fn try_vertical_four_step_split_in_place<F: Float>(
                     sr,
                     si,
                     s_stride,
+                    tir,
+                    tii,
+                    inverse,
+                    scale.map(Float::to_f64),
+                );
+                return true;
+            }
+
+            #[cfg(target_arch = "aarch64")]
+            if n1 == 32 && n2 == 32 {
+                crate::kernels::codelets::neon_codelets::v4s_split_32x32_f64(
+                    r,
+                    i,
+                    sr,
+                    si,
+                    s_stride,
+                    tir,
+                    tii,
+                    inverse,
+                    scale.map(Float::to_f64),
+                );
+                return true;
+            }
+
+            #[cfg(target_arch = "aarch64")]
+            if n1 == 64 && n2 == 64 {
+                crate::kernels::codelets::neon_codelets::v4s_split_64x64_f64(
+                    r,
+                    i,
+                    sr,
+                    si,
+                    s_stride,
+                    t1,
                     tir,
                     tii,
                     inverse,

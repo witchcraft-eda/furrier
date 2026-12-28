@@ -286,7 +286,174 @@ unsafe fn swap_transpose_4x4_f32_tiles(pa: *mut f32, pb: *mut f32, stride_f32: u
     }
 }
 
-/// Cache-blocked 8x8 NEON transpose for `Complex<f64>` using 4x4 in-register sub-tiles.
+/// Contiguous full-cache-line NEON transpose for `8 x cols` `Complex<f64>` (`DifSplit(8, m)`).
+#[inline(always)]
+unsafe fn transpose_8_rows_complex_f64(
+    src: *const Complex<f64>,
+    src_stride: usize,
+    dst: *mut Complex<f64>,
+    dst_stride: usize,
+    cols: usize,
+) {
+    let sp = src.cast::<f64>();
+    let dp = dst.cast::<f64>();
+    let s_stride = 2 * src_stride;
+    let d_stride = 2 * dst_stride;
+
+    unsafe {
+        let s0 = sp;
+        let s1 = sp.add(s_stride);
+        let s2 = sp.add(2 * s_stride);
+        let s3 = sp.add(3 * s_stride);
+        let s4 = sp.add(4 * s_stride);
+        let s5 = sp.add(5 * s_stride);
+        let s6 = sp.add(6 * s_stride);
+        let s7 = sp.add(7 * s_stride);
+
+        let mut c = 0usize;
+
+        while c + 2 <= cols {
+            let c2 = 2 * c;
+
+            let a0 = vld1q_f64(s0.add(c2));
+            let b0 = vld1q_f64(s0.add(c2 + 2));
+            let a1 = vld1q_f64(s1.add(c2));
+            let b1 = vld1q_f64(s1.add(c2 + 2));
+            let a2 = vld1q_f64(s2.add(c2));
+            let b2 = vld1q_f64(s2.add(c2 + 2));
+            let a3 = vld1q_f64(s3.add(c2));
+            let b3 = vld1q_f64(s3.add(c2 + 2));
+            let a4 = vld1q_f64(s4.add(c2));
+            let b4 = vld1q_f64(s4.add(c2 + 2));
+            let a5 = vld1q_f64(s5.add(c2));
+            let b5 = vld1q_f64(s5.add(c2 + 2));
+            let a6 = vld1q_f64(s6.add(c2));
+            let b6 = vld1q_f64(s6.add(c2 + 2));
+            let a7 = vld1q_f64(s7.add(c2));
+            let b7 = vld1q_f64(s7.add(c2 + 2));
+
+            let d0 = dp.add(c * d_stride);
+            vst1q_f64(d0, a0);
+            vst1q_f64(d0.add(2), a1);
+            vst1q_f64(d0.add(4), a2);
+            vst1q_f64(d0.add(6), a3);
+            vst1q_f64(d0.add(8), a4);
+            vst1q_f64(d0.add(10), a5);
+            vst1q_f64(d0.add(12), a6);
+            vst1q_f64(d0.add(14), a7);
+
+            let d1 = dp.add((c + 1) * d_stride);
+            vst1q_f64(d1, b0);
+            vst1q_f64(d1.add(2), b1);
+            vst1q_f64(d1.add(4), b2);
+            vst1q_f64(d1.add(6), b3);
+            vst1q_f64(d1.add(8), b4);
+            vst1q_f64(d1.add(10), b5);
+            vst1q_f64(d1.add(12), b6);
+            vst1q_f64(d1.add(14), b7);
+
+            c += 2;
+        }
+
+        if c < cols {
+            let c2 = 2 * c;
+            let d0 = dp.add(c * d_stride);
+            vst1q_f64(d0, vld1q_f64(s0.add(c2)));
+            vst1q_f64(d0.add(2), vld1q_f64(s1.add(c2)));
+            vst1q_f64(d0.add(4), vld1q_f64(s2.add(c2)));
+            vst1q_f64(d0.add(6), vld1q_f64(s3.add(c2)));
+            vst1q_f64(d0.add(8), vld1q_f64(s4.add(c2)));
+            vst1q_f64(d0.add(10), vld1q_f64(s5.add(c2)));
+            vst1q_f64(d0.add(12), vld1q_f64(s6.add(c2)));
+            vst1q_f64(d0.add(14), vld1q_f64(s7.add(c2)));
+        }
+    }
+}
+
+/// Contiguous full-cache-line NEON transpose for `4 x cols` `Complex<f64>` (`DifSplit(4, m)`).
+#[inline(always)]
+unsafe fn transpose_4_rows_complex_f64(
+    src: *const Complex<f64>,
+    src_stride: usize,
+    dst: *mut Complex<f64>,
+    dst_stride: usize,
+    cols: usize,
+) {
+    let sp = src.cast::<f64>();
+    let dp = dst.cast::<f64>();
+    let s_stride = 2 * src_stride;
+    let d_stride = 2 * dst_stride;
+
+    unsafe {
+        let s0 = sp;
+        let s1 = sp.add(s_stride);
+        let s2 = sp.add(2 * s_stride);
+        let s3 = sp.add(3 * s_stride);
+
+        let mut c = 0usize;
+
+        while c + 4 <= cols {
+            let c2 = 2 * c;
+
+            let r00 = vld1q_f64(s0.add(c2));
+            let r01 = vld1q_f64(s0.add(c2 + 2));
+            let r02 = vld1q_f64(s0.add(c2 + 4));
+            let r03 = vld1q_f64(s0.add(c2 + 6));
+
+            let r10 = vld1q_f64(s1.add(c2));
+            let r11 = vld1q_f64(s1.add(c2 + 2));
+            let r12 = vld1q_f64(s1.add(c2 + 4));
+            let r13 = vld1q_f64(s1.add(c2 + 6));
+
+            let r20 = vld1q_f64(s2.add(c2));
+            let r21 = vld1q_f64(s2.add(c2 + 2));
+            let r22 = vld1q_f64(s2.add(c2 + 4));
+            let r23 = vld1q_f64(s2.add(c2 + 6));
+
+            let r30 = vld1q_f64(s3.add(c2));
+            let r31 = vld1q_f64(s3.add(c2 + 2));
+            let r32 = vld1q_f64(s3.add(c2 + 4));
+            let r33 = vld1q_f64(s3.add(c2 + 6));
+
+            let d0 = dp.add(c * d_stride);
+            vst1q_f64(d0, r00);
+            vst1q_f64(d0.add(2), r10);
+            vst1q_f64(d0.add(4), r20);
+            vst1q_f64(d0.add(6), r30);
+
+            let d1 = dp.add((c + 1) * d_stride);
+            vst1q_f64(d1, r01);
+            vst1q_f64(d1.add(2), r11);
+            vst1q_f64(d1.add(4), r21);
+            vst1q_f64(d1.add(6), r31);
+
+            let d2 = dp.add((c + 2) * d_stride);
+            vst1q_f64(d2, r02);
+            vst1q_f64(d2.add(2), r12);
+            vst1q_f64(d2.add(4), r22);
+            vst1q_f64(d2.add(6), r32);
+
+            let d3 = dp.add((c + 3) * d_stride);
+            vst1q_f64(d3, r03);
+            vst1q_f64(d3.add(2), r13);
+            vst1q_f64(d3.add(4), r23);
+            vst1q_f64(d3.add(6), r33);
+
+            c += 4;
+        }
+
+        while c < cols {
+            let c2 = 2 * c;
+            let d0 = dp.add(c * d_stride);
+            vst1q_f64(d0, vld1q_f64(s0.add(c2)));
+            vst1q_f64(d0.add(2), vld1q_f64(s1.add(c2)));
+            vst1q_f64(d0.add(4), vld1q_f64(s2.add(c2)));
+            vst1q_f64(d0.add(6), vld1q_f64(s3.add(c2)));
+            c += 1;
+        }
+    }
+}
+
 /// Cache-blocked 32×32 L1d-tiled NEON transpose for `Complex<f64>` using 8×8 / 4×4 in-register tiles.
 ///
 /// # Safety
@@ -300,6 +467,22 @@ pub(super) unsafe fn transpose_strided_complex_f64(
     cols: usize,
 ) {
     const BLOCK: usize = 32;
+
+    if rows == 8 {
+        // SAFETY: caller guarantees `src[0..8, 0..cols]` and `dst[0..cols, 0..8]` are valid.
+        unsafe {
+            transpose_8_rows_complex_f64(src, src_stride, dst, dst_stride, cols);
+        }
+        return;
+    }
+
+    if rows == 4 {
+        // SAFETY: caller guarantees `src[0..4, 0..cols]` and `dst[0..cols, 0..4]` are valid.
+        unsafe {
+            transpose_4_rows_complex_f64(src, src_stride, dst, dst_stride, cols);
+        }
+        return;
+    }
 
     let mut rb = 0usize;
     while rb < rows {

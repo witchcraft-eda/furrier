@@ -603,9 +603,11 @@ unsafe fn rfft_pack_aos_to_soa_f32<const HALF: usize, const SCALED: bool>(
     }
 }
 
+mod dif_fuse;
 mod large;
 mod small;
 
+pub(crate) use dif_fuse::try_dif_split_interleave_rfft_unpack;
 pub(crate) use large::{
     try_irfft_inverse_64, try_irfft_inverse_128, try_irfft_inverse_256, try_rfft_forward_64,
     try_rfft_forward_128, try_rfft_forward_256,

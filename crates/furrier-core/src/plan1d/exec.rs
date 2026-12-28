@@ -15,8 +15,8 @@ use super::cache::{
 use super::factor::split_plane_len;
 use super::runners::{
     run_bluestein_in_place, run_bluestein_out_of_place, run_dif_split_in_place,
-    run_dif_split_out_of_place, run_dif_split_split_in_place, run_four_step_aos,
-    run_four_step_split_in_place, run_rader_in_place, run_rader_out_of_place,
+    run_dif_split_out_of_place, run_dif_split_rfft_forward_even, run_dif_split_split_in_place,
+    run_four_step_aos, run_four_step_split_in_place, run_rader_in_place, run_rader_out_of_place,
     run_stockham_from_scratch_to_output, run_stockham_in_place, run_stockham_out_of_place,
     run_stockham_split_in_place, run_vertical_four_step_aos_in_place,
     run_vertical_four_step_aos_out_of_place, run_vertical_four_step_split_in_place,
@@ -684,6 +684,32 @@ impl<F: Float> FftPlan<F> {
         if let Some(s) = scale {
             kernels::scale_slice(output, s);
         }
+    }
+
+    /// Even-length RFFT forward FFT + unpack directly into `output[0..=half]`.
+    ///
+    /// For `DifSplit` plans this fuses the final radix-interleave transpose with RFFT unpack,
+    /// saving a full read+write pass over the output spectrum.
+    #[inline]
+    pub(crate) fn process_rfft_forward_even_unchecked(
+        &self,
+        packed_input: &[Complex<F>],
+        twiddles_fwd: &[Complex<F>],
+        output: &mut [Complex<F>],
+        stack: &mut MemStack,
+    ) {
+        if let PlanKind::DifSplit(d) = &self.kind {
+            run_dif_split_rfft_forward_even(d, packed_input, twiddles_fwd, output, stack);
+            return;
+        }
+
+        self.process_out_of_place_unchecked(
+            packed_input,
+            &mut output[..self.len],
+            Direction::Forward,
+            stack,
+        );
+        kernels::rfft_unpack_even_in_place(output, twiddles_fwd);
     }
 
     /// Even-length IRFFT fused pack + inverse FFT directly into `output` with zero extra copies.

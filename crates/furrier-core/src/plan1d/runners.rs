@@ -260,6 +260,62 @@ pub(super) fn run_dif_split_out_of_place<F: Float>(
     );
 }
 
+/// Execute a forward `DifSplit` half-length C2C FFT fused with even-length RFFT spectrum unpack
+/// directly into `output[0..=half]`, avoiding an intermediate full-spectrum write/read pass.
+pub(super) fn run_dif_split_rfft_forward_even<F: Float>(
+    d: &DifSplitData<F>,
+    packed_input: &[Complex<F>],
+    twiddles_fwd: &[Complex<F>],
+    output: &mut [Complex<F>],
+    stack: &mut MemStack,
+) {
+    let m = d.m;
+    let stride = dif_padded_stride(m);
+    let (scratch_uninit, rest) = stack.make_uninit::<Complex<F>>(d.radix * stride);
+
+    match d.radix {
+        4 => kernels::dif_split_radix4(packed_input, scratch_uninit, m, stride, &d.twiddles, false),
+        8 => kernels::dif_split_radix8(packed_input, scratch_uninit, m, stride, &d.twiddles, false),
+        _ => unreachable!(),
+    }
+
+    for p in 0..d.radix {
+        // SAFETY: Step 1 initialized `scratch_uninit[p * stride .. p * stride + m]`.
+        let row = unsafe { assume_init_slice_mut(&mut scratch_uninit[p * stride..p * stride + m]) };
+        d.sub.process_unchecked(row, Direction::Forward, rest);
+    }
+
+    // SAFETY: `scratch_uninit[p * stride + q]` for `p in 0..d.radix, q < m` was initialized above.
+    if unsafe {
+        kernels::try_dif_split_interleave_rfft_unpack(
+            scratch_uninit,
+            stride,
+            d.radix,
+            m,
+            twiddles_fwd,
+            output,
+        )
+    } {
+        return;
+    }
+
+    let half = d.radix * m;
+
+    // SAFETY: `scratch_uninit[p * stride + q]` for `p in 0..d.radix, q < m` was initialized above.
+    unsafe {
+        transpose_complex_strided_from_uninit(
+            scratch_uninit,
+            stride,
+            &mut output[..half],
+            d.radix,
+            d.radix,
+            m,
+        );
+    }
+
+    kernels::rfft_unpack_even_in_place(output, twiddles_fwd);
+}
+
 #[derive(Clone, Copy)]
 struct DifInterleaveOpts<F: Float> {
     direction: Direction,

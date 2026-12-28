@@ -195,12 +195,28 @@ pub(super) fn should_use_streaming_stores<F: Float>(len: usize) -> bool {
 #[inline]
 pub(super) const fn vertical_four_step_factors<F: Float>(len: usize) -> Option<(usize, usize)> {
     let _ = size_of::<F>();
-    match len {
-        256 => Some((16, 16)),
-        512 => Some((16, 32)),
-        1_024 => Some((32, 32)),
-        2_048 => Some((32, 64)),
-        _ => None,
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        match len {
+            256 => Some((16, 16)),
+            512 => Some((16, 32)),
+            1_024 => Some((32, 32)),
+            2_048 => Some((32, 64)),
+            4_096 => Some((64, 64)),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        match len {
+            256 => Some((16, 16)),
+            512 => Some((16, 32)),
+            1_024 => Some((32, 32)),
+            2_048 => Some((32, 64)),
+            _ => None,
+        }
     }
 }
 

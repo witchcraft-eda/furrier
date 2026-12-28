@@ -165,6 +165,42 @@ pub(crate) fn rfft_unpack_even_in_place<F: Float>(
     portable::rfft_unpack_even_in_place(data, twiddles_fwd);
 }
 
+/// Fused `DifSplit` radix-interleave transpose + even-length RFFT unpack directly from
+/// padded `DifSplit` scratch into `output[0..=radix * m]`.
+///
+/// # Safety
+/// `src[p * stride + q]` must be initialized for all `p in 0..radix`, `q in 0..m`.
+#[inline]
+pub(crate) unsafe fn try_dif_split_interleave_rfft_unpack<F: Float>(
+    src: &[MaybeUninit<Complex<F>>],
+    stride: usize,
+    radix: usize,
+    m: usize,
+    twiddles_fwd: &[Complex<F>],
+    output: &mut [Complex<F>],
+) -> bool {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        // SAFETY: caller guarantees `src[0..radix, 0..m]` is initialized.
+        unsafe {
+            codelets::neon_codelets::try_dif_split_interleave_rfft_unpack(
+                src,
+                stride,
+                radix,
+                m,
+                twiddles_fwd,
+                output,
+            )
+        }
+    }
+
+    #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
+    {
+        let _ = (src, stride, radix, m, twiddles_fwd, output);
+        false
+    }
+}
+
 #[inline]
 pub(crate) fn rfft_pack_even<'a, F: Float>(
     spectrum: &[Complex<F>],
