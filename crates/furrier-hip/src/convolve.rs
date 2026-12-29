@@ -11,7 +11,10 @@ use furrier_core::{FftError, RfftPlan, next_fast_len};
 use furrier_spectral::{ConvolveMode, SpectralError};
 
 use crate::HipFftError;
-use crate::graph::{DispatchTarget, GraphCacheKey, HipCapturedPlan, PlanGraphCache};
+use crate::graph::{
+    DispatchTarget, GraphCacheKey, HipCapturedPlan, HipFftGraph, HipGraphBuffer, HipGraphScratch,
+    PlanGraphCache,
+};
 use crate::kernels::{ConvolveBlocksParams, PointwiseMulParams};
 use crate::plan1d::{SUB_BUFFER_ALIGN, checked_align_up, to_u32};
 use crate::rfft::HipRfftPlan;
@@ -376,6 +379,76 @@ impl<S: HipScalar> HipConvolver<S> {
             }
             .into());
         }
+        Ok(())
+    }
+
+    /// Record full linear overlap-add FIR convolution into a composable [`HipFftGraph`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Spectral`] if `signal_len == 0`, [`HipFftError::Fft`] on overflow,
+    /// or [`HipFftError::Hip`] if buffer capacities are insufficient.
+    pub fn encode_convolve_device<'b>(
+        &'b self,
+        signal: impl Into<HipGraphBuffer<'b>>,
+        out: impl Into<HipGraphBuffer<'b>>,
+        scratch: impl Into<HipGraphScratch<'b>>,
+        signal_len: usize,
+        graph: &mut HipFftGraph<'b>,
+    ) -> Result<(), HipFftError> {
+        if signal_len == 0 {
+            return Err(SpectralError::InvalidParameter {
+                message: "HipConvolver input signal must be non-empty".into(),
+            }
+            .into());
+        }
+
+        let sig_buf = signal.into();
+        let out_buf = out.into();
+        graph.validate_buffer(sig_buf)?;
+        graph.validate_buffer(out_buf)?;
+
+        let prec = self.rfft.gpu_precision();
+        let full_len = signal_len
+            .checked_add(self.kernel_len)
+            .and_then(|v| v.checked_sub(1))
+            .ok_or(FftError::SizeOverflow)?;
+        let need_in = signal_len
+            .checked_mul(prec.real_bytes())
+            .ok_or(FftError::SizeOverflow)?;
+        let need_out = full_len
+            .checked_mul(prec.real_bytes())
+            .ok_or(FftError::SizeOverflow)?;
+
+        if sig_buf.logical_bytes() < need_in || out_buf.logical_bytes() < need_out {
+            return Err(HipError::InvalidArgument {
+                message: "HipBuffer too small for HipConvolver IO".into(),
+            }
+            .into());
+        }
+
+        let (_, _, _, need_scr) = self.checked_device_scratch_layout(signal_len)?;
+        let scr_buf = graph
+            .resolve_scratch(
+                scratch.into(),
+                need_scr,
+                &[sig_buf, out_buf],
+                "HipConvolver",
+            )?
+            .ok_or_else(|| HipError::InvalidArgument {
+                message: "HipConvolver requires scratch buffer".into(),
+            })?;
+
+        let ops = [sig_buf, out_buf, scr_buf];
+        graph.push_step(&ops, move |target, arena, offsets| {
+            let sb = sig_buf.resolve(arena, offsets)?;
+            let ob = out_buf.resolve(arena, offsets)?;
+            let sc = scr_buf.resolve(arena, offsets)?;
+
+            // SAFETY: Graph lifetime `'b` guarantees `self`, external buffers, and arena stay alive.
+            unsafe { self.encode_full_device_target(target, [sb, ob, sc], signal_len) }
+        });
+
         Ok(())
     }
 

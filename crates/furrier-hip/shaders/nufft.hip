@@ -678,3 +678,196 @@ extern "C" __global__ __launch_bounds__(256) void nufft_interp_3d(
 #endif
     out[j] = acc;
 }
+
+
+// ---- Batched Multi-Channel 1D NUFFT Kernels (Shared Coordinates & ES Weights) ----
+
+extern "C" __global__ __launch_bounds__(256) void nufft_double2_to_ds_batched(
+    unsigned char* grid_raw, NufftDeconvBatchedParams p)
+{
+#ifdef FURRIER_IS_DS
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int total = p.batch * p.n_grid;
+    if (idx >= total) { return; }
+    const double2* src = reinterpret_cast<const double2*>(grid_raw);
+    float4* dst = reinterpret_cast<float4*>(grid_raw);
+    double2 v = src[idx];
+    float2 re = r_from_f64(v.x);
+    float2 im = r_from_f64(v.y);
+    dst[idx] = make_float4(re.x, re.y, im.x, im.y);
+#else
+    (void)grid_raw;
+    (void)p;
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(256) void nufft_spread_1d_batched(
+    const double* x_coords,
+    const Cplx* c_vals,
+    unsigned char* grid_raw,
+    NufftBatched1dParams p)
+{
+    unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= p.n_pts) { return; }
+    const double TWO_PI = 6.28318530717958647692528676655900577;
+    double u = x_coords[j] * ((double)p.n_grid / TWO_PI);
+    u = u - floor(u / (double)p.n_grid) * (double)p.n_grid;
+    int half_w = (int)(p.width / 2u);
+    int i0 = (int)floor(u) - half_w + 1;
+
+#ifdef FURRIER_IS_F32
+    float* grid_f = reinterpret_cast<float*>(grid_raw);
+    float inv_hw = 2.0f / (float)p.width;
+    float beta_f = (float)p.beta;
+    float uf = (float)u;
+    float w_arr[24];
+    unsigned int idx_arr[24];
+    for (unsigned int t = 0u; t < p.width; ++t) {
+        int gi = i0 + (int)t;
+        float z = ((float)gi - uf) * inv_hw;
+        float arg = 1.0f - z * z;
+        w_arr[t] = (arg > 0.0f) ? expf(beta_f * (sqrtf(arg) - 1.0f)) : 0.0f;
+        int wrapped = gi % (int)p.n_grid;
+        idx_arr[t] = (unsigned int)((wrapped < 0) ? (wrapped + (int)p.n_grid) : wrapped);
+    }
+    for (unsigned int b = 0u; b < p.batch; ++b) {
+        Cplx cj = c_vals[b * p.n_pts + j];
+        unsigned int gbase = b * p.n_grid;
+        for (unsigned int t = 0u; t < p.width; ++t) {
+            float w = w_arr[t];
+            if (w != 0.0f) {
+                unsigned int cell = gbase + idx_arr[t];
+                atomicAdd(&grid_f[2u * cell], cj.x * w);
+                atomicAdd(&grid_f[2u * cell + 1u], cj.y * w);
+            }
+        }
+    }
+#else
+    double* grid_d = reinterpret_cast<double*>(grid_raw);
+    double inv_hw = 2.0 / (double)p.width;
+    double w_arr[24];
+    unsigned int idx_arr[24];
+    for (unsigned int t = 0u; t < p.width; ++t) {
+        int gi = i0 + (int)t;
+        double z = ((double)gi - u) * inv_hw;
+        double arg = 1.0 - z * z;
+        w_arr[t] = (arg > 0.0) ? exp(p.beta * (sqrt(arg) - 1.0)) : 0.0;
+        int wrapped = gi % (int)p.n_grid;
+        idx_arr[t] = (unsigned int)((wrapped < 0) ? (wrapped + (int)p.n_grid) : wrapped);
+    }
+    for (unsigned int b = 0u; b < p.batch; ++b) {
+        Cplx cj = c_vals[b * p.n_pts + j];
+        double cr = r_to_f64(c_re(cj));
+        double ci = r_to_f64(c_im(cj));
+        unsigned int gbase = b * p.n_grid;
+        for (unsigned int t = 0u; t < p.width; ++t) {
+            double w = w_arr[t];
+            if (w != 0.0) {
+                unsigned int cell = gbase + idx_arr[t];
+                atomicAdd_f64(&grid_d[2u * cell], cr * w);
+                atomicAdd_f64(&grid_d[2u * cell + 1u], ci * w);
+            }
+        }
+    }
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(256) void nufft_deconvolve_1d_batched(
+    const Cplx* grid_fft,
+    const RealT* inv_phi,
+    Cplx* modes_out,
+    NufftDeconvBatchedParams p)
+{
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.n_modes) { return; }
+    unsigned int b = gid / p.n_modes;
+    unsigned int idx = gid - b * p.n_modes;
+    int half_m = (int)(p.n_modes / 2u);
+    int k = (int)idx - half_m;
+    unsigned int g_idx = (k >= 0) ? (unsigned int)k : (unsigned int)((int)p.n_grid + k);
+    modes_out[gid] = c_scale(grid_fft[b * p.n_grid + g_idx], inv_phi[idx]);
+}
+
+extern "C" __global__ __launch_bounds__(256) void nufft_pad_deconvolve_1d_batched(
+    const Cplx* modes_in,
+    const RealT* inv_phi,
+    Cplx* grid_out,
+    NufftDeconvBatchedParams p)
+{
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.n_modes) { return; }
+    unsigned int b = gid / p.n_modes;
+    unsigned int idx = gid - b * p.n_modes;
+    int half_m = (int)(p.n_modes / 2u);
+    int k = (int)idx - half_m;
+    unsigned int g_idx = (k >= 0) ? (unsigned int)k : (unsigned int)((int)p.n_grid + k);
+    grid_out[b * p.n_grid + g_idx] = c_scale(modes_in[gid], inv_phi[idx]);
+}
+
+extern "C" __global__ __launch_bounds__(256) void nufft_interp_1d_batched(
+    const Cplx* grid,
+    const double* x_coords,
+    Cplx* out,
+    NufftBatched1dParams p)
+{
+    unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= p.n_pts) { return; }
+    const double TWO_PI = 6.28318530717958647692528676655900577;
+    double u = x_coords[j] * ((double)p.n_grid / TWO_PI);
+    u = u - floor(u / (double)p.n_grid) * (double)p.n_grid;
+    int half_w = (int)(p.width / 2u);
+    int i0 = (int)floor(u) - half_w + 1;
+
+#ifdef FURRIER_IS_F32
+    float inv_hw = 2.0f / (float)p.width;
+    float beta_f = (float)p.beta;
+    float uf = (float)u;
+    float w_arr[24];
+    unsigned int idx_arr[24];
+    for (unsigned int t = 0u; t < p.width; ++t) {
+        int gi = i0 + (int)t;
+        float z = ((float)gi - uf) * inv_hw;
+        float arg = 1.0f - z * z;
+        w_arr[t] = (arg > 0.0f) ? expf(beta_f * (sqrtf(arg) - 1.0f)) : 0.0f;
+        int wrapped = gi % (int)p.n_grid;
+        idx_arr[t] = (unsigned int)((wrapped < 0) ? (wrapped + (int)p.n_grid) : wrapped);
+    }
+    for (unsigned int b = 0u; b < p.batch; ++b) {
+        Cplx acc = c_zero();
+        unsigned int gbase = b * p.n_grid;
+        for (unsigned int t = 0u; t < p.width; ++t) {
+            float w = w_arr[t];
+            if (w != 0.0f) {
+                acc = c_add(acc, c_scale(grid[gbase + idx_arr[t]], w));
+            }
+        }
+        out[b * p.n_pts + j] = acc;
+    }
+#else
+    double inv_hw = 2.0 / (double)p.width;
+    double w_arr[24];
+    unsigned int idx_arr[24];
+    for (unsigned int t = 0u; t < p.width; ++t) {
+        int gi = i0 + (int)t;
+        double z = ((double)gi - u) * inv_hw;
+        double arg = 1.0 - z * z;
+        w_arr[t] = (arg > 0.0) ? exp(p.beta * (sqrt(arg) - 1.0)) : 0.0;
+        int wrapped = gi % (int)p.n_grid;
+        idx_arr[t] = (unsigned int)((wrapped < 0) ? (wrapped + (int)p.n_grid) : wrapped);
+    }
+    for (unsigned int b = 0u; b < p.batch; ++b) {
+        double acc_re = 0.0;
+        double acc_im = 0.0;
+        unsigned int gbase = b * p.n_grid;
+        for (unsigned int t = 0u; t < p.width; ++t) {
+            double w = w_arr[t];
+            if (w != 0.0) {
+                Cplx g = grid[gbase + idx_arr[t]];
+                acc_re = fma(r_to_f64(c_re(g)), w, acc_re);
+                acc_im = fma(r_to_f64(c_im(g)), w, acc_im);
+            }
+        }
+        out[b * p.n_pts + j] = c_make(r_from_f64(acc_re), r_from_f64(acc_im));
+    }
+#endif
+}

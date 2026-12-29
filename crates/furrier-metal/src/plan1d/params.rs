@@ -8,11 +8,11 @@ use furrier_core::Normalization;
 use crate::MetalFftError;
 use crate::graph::GraphBuffer;
 use crate::msl::{
-    ApftParams, Bf16ConvertParams, BluesteinParams, CmulBroadcastParams, Conv1dTgParams,
-    Conv2dOlsParams, DctParams, FourStepTwiddleParams, NufftParams, RfftParams, ScaleCopyParams,
-    StftFrameParams, StockhamParams, TgHighRadixParams, TgMixedParams, TgRadix2BatchedParams,
-    TgRadix2DsParams, TgRadix2Params, TorusParams, TransposeParams, WelchAccumParams,
-    ZeroFillParams,
+    ApftParams, Bf16ConvertParams, BluesteinParams, ChannelizerParams, CmulBroadcastParams,
+    Conv1dTgParams, Conv2dOlsParams, DctParams, FourStepTwiddleParams, NufftParams,
+    NufftScanParams, RfftParams, ScaleCopyParams, StftFrameParams, StockhamParams,
+    TgHighRadixParams, TgMixedParams, TgRadix2BatchedParams, TgRadix2DsParams, TgRadix2Params,
+    TorusParams, TransposeParams, WelchAccumParams, ZeroFillParams,
 };
 
 /// Metal buffer sub-slice alignment (256 bytes satisfies all Apple GPU constant/device rules).
@@ -55,6 +55,8 @@ pub(crate) enum ParamBox {
     WelchAccum(WelchAccumParams),
     Torus(TorusParams),
     Nufft(NufftParams),
+    NufftScan(NufftScanParams),
+    Channelizer(ChannelizerParams),
     Apft(ApftParams),
     Conv1dTg(Conv1dTgParams),
     Conv2dOls(Conv2dOlsParams),
@@ -93,6 +95,8 @@ impl ParamBox {
             Self::WelchAccum(p) => pod_as_bytes(p),
             Self::Torus(p) => pod_as_bytes(p),
             Self::Nufft(p) => pod_as_bytes(p),
+            Self::NufftScan(p) => pod_as_bytes(p),
+            Self::Channelizer(p) => pod_as_bytes(p),
             Self::Apft(p) => pod_as_bytes(p),
             Self::Conv1dTg(p) => pod_as_bytes(p),
             Self::Conv2dOls(p) => pod_as_bytes(p),

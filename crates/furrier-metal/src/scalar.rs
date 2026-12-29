@@ -732,6 +732,78 @@ pub(crate) trait MetalKernelsExt: MetalScalar {
     fn pipe_apft_time_to_freq(k: &'static MetalFftKernels) -> &'static MetalPipeline {
         &Self::extra(k).apft_time_to_freq
     }
+
+    #[inline]
+    fn pipe_nufft_zero_u32(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::extra(k).nufft_zero_u32
+    }
+
+    #[inline]
+    fn pipe_nufft_scan_blocks(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::extra(k).nufft_scan_blocks
+    }
+
+    #[inline]
+    fn pipe_nufft_scan_add_offsets(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::extra(k).nufft_scan_add_offsets
+    }
+
+    #[inline]
+    fn pipe_nufft_fold_only_1d(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::extra(k).nufft_fold_only_1d
+    }
+
+    #[inline]
+    fn pipe_nufft_fold_histogram_1d(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::extra(k).nufft_fold_histogram_1d
+    }
+
+    #[inline]
+    fn pipe_nufft_scatter_1d(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::extra(k).nufft_scatter_1d
+    }
+
+    #[inline]
+    fn pipe_nufft_spread_1d_batched(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::extra(k).nufft_spread_1d_batched
+    }
+
+    #[inline]
+    fn pipe_nufft_deconv_extract_1d_batched(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::extra(k).nufft_deconv_extract_1d_batched
+    }
+
+    #[inline]
+    fn pipe_nufft_deconv_pad_1d_batched(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::extra(k).nufft_deconv_pad_1d_batched
+    }
+
+    #[inline]
+    fn pipe_nufft_interp_1d_batched(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::extra(k).nufft_interp_1d_batched
+    }
+
+    #[inline]
+    fn pipe_czt_prep_real(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::extra(k).czt_prep_real
+    }
+
+    #[inline]
+    fn pipe_channelizer_analyze_fir_complex(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::extra(k).channelizer_analyze_fir_complex
+    }
+
+    #[inline]
+    fn pipe_channelizer_analyze_fir_real(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::extra(k).channelizer_analyze_fir_real
+    }
+
+    #[inline]
+    fn pipe_channelizer_synthesize_fir_complex(
+        k: &'static MetalFftKernels,
+    ) -> &'static MetalPipeline {
+        &Self::extra(k).channelizer_synthesize_fir_complex
+    }
 }
 
 impl<S: MetalScalar> MetalKernelsExt for S {}

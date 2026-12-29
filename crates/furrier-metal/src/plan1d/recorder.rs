@@ -140,6 +140,8 @@ fn param_bytes<'p>(pass: &'p RecordedPass<'_>) -> MetalBytesBinding<'p> {
         ParamBox::WelchAccum(p) => MetalBytesBinding::from_pod(pass.param_index, p),
         ParamBox::Torus(p) => MetalBytesBinding::from_pod(pass.param_index, p),
         ParamBox::Nufft(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+        ParamBox::NufftScan(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+        ParamBox::Channelizer(p) => MetalBytesBinding::from_pod(pass.param_index, p),
         ParamBox::Apft(p) => MetalBytesBinding::from_pod(pass.param_index, p),
         ParamBox::Conv1dTg(p) => MetalBytesBinding::from_pod(pass.param_index, p),
         ParamBox::Conv2dOls(p) => MetalBytesBinding::from_pod(pass.param_index, p),

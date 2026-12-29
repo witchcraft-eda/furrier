@@ -10,9 +10,17 @@ use std::fmt;
 use cauldrun_metal::{
     MetalContext, MetalDispatchReceipt, MetalError, MetalFlight, SharedMetalBuffer,
 };
+use furrier_core::{Direction, FftError};
 
 use crate::MetalFftError;
-use crate::plan1d::{PassRecorder, PreparedPasses};
+use crate::channelizer::MetalChannelizer;
+use crate::conv::MetalConvolver;
+use crate::czt::MetalCztPlan;
+use crate::msl::{MetalFftKernels, RfftParams};
+use crate::nufft::MetalNufftPlan1D;
+use crate::plan1d::{ParamBox, PassBufferBinding, PassRecorder, PreparedPasses, to_u32};
+use crate::scalar::{MetalKernelsExt, MetalScalar};
+use crate::spectral::{MetalStftPlan, MetalWelchPlan};
 use crate::workspace::MetalWorkspace;
 
 /// Opaque handle to a graph-managed transient GPU buffer allocated via
@@ -765,6 +773,226 @@ impl<'b> MetalFftGraph<'b> {
     #[inline]
     pub(crate) fn recorder_mut(&mut self) -> &mut PassRecorder<'b> {
         &mut self.rec
+    }
+
+    /// Record a GPU pass extracting the real component `Re(src[i])` from `count` complex elements
+    /// into `dst` (enabling zero-copy chaining from complex channelizer/CZT/NUFFT outputs into
+    /// real-input [`MetalWelchPlan`] or [`MetalStftPlan`] passes in the same graph).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on overflow, [`MetalFftError::ExceedsGpuLimit`] if `count`
+    /// exceeds `u32::MAX`, or [`MetalFftError::Metal`] if buffers are undersized or invalid.
+    pub fn encode_complex_to_real<S: MetalScalar>(
+        &mut self,
+        src: impl Into<GraphBuffer<'b>>,
+        dst: impl Into<GraphBuffer<'b>>,
+        count: usize,
+    ) -> Result<(), MetalFftError> {
+        if count == 0 {
+            return Ok(());
+        }
+
+        let src_buf = src.into();
+        let dst_buf = dst.into();
+        self.validate_buffer(src_buf)?;
+        self.validate_buffer(dst_buf)?;
+
+        let need_src = count
+            .checked_mul(S::COMPLEX_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+        let need_dst = count
+            .checked_mul(S::REAL_BYTES)
+            .ok_or(FftError::SizeOverflow)?;
+
+        if src_buf.logical_bytes() < need_src || dst_buf.logical_bytes() < need_dst {
+            return Err(MetalError::InvalidArgument {
+                message: "SharedMetalBuffer too small for encode_complex_to_real".into(),
+            }
+            .into());
+        }
+
+        let kernels = MetalFftKernels::global()?;
+        let _ = S::ensure_core(kernels)?;
+        let count_u32 = to_u32(count)?;
+
+        self.rec.push_1d(
+            S::pipe_complex_to_real(kernels),
+            &[
+                PassBufferBinding::new(0, src_buf),
+                PassBufferBinding::new(1, dst_buf),
+            ],
+            2,
+            ParamBox::Rfft(RfftParams {
+                n: count_u32,
+                half: 0,
+                spec_len: 0,
+                batch: 1,
+                scale: 1.0,
+                scale_lo: 0.0,
+                _pad1: 0,
+                _pad2: 0,
+            }),
+            count,
+        );
+
+        Ok(())
+    }
+
+    /// Composable graph helper delegating to [`MetalWelchPlan::encode_psd_shared`].
+    ///
+    /// # Errors
+    ///
+    /// See [`MetalWelchPlan::encode_psd_shared`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_welch<S: MetalScalar>(
+        &mut self,
+        plan: &'b MetalWelchPlan<S>,
+        signal: impl Into<GraphBuffer<'b>>,
+        output: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
+        signal_len: usize,
+        batch: usize,
+        sample_rate_hz: S,
+        density: bool,
+    ) -> Result<(), MetalFftError> {
+        plan.encode_psd_shared(
+            signal,
+            output,
+            scratch,
+            signal_len,
+            batch,
+            sample_rate_hz,
+            density,
+            self,
+        )
+    }
+
+    /// Composable graph helper delegating to [`MetalStftPlan::encode_stft_shared`].
+    ///
+    /// # Errors
+    ///
+    /// See [`MetalStftPlan::encode_stft_shared`].
+    pub fn encode_stft<S: MetalScalar>(
+        &mut self,
+        plan: &'b MetalStftPlan<S>,
+        signal: impl Into<GraphBuffer<'b>>,
+        output: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
+        signal_len: usize,
+        batch: usize,
+    ) -> Result<(), MetalFftError> {
+        plan.encode_stft_shared(signal, output, scratch, signal_len, batch, self)
+    }
+
+    /// Composable graph helper delegating to [`MetalConvolver::encode_convolve_shared`].
+    ///
+    /// # Errors
+    ///
+    /// See [`MetalConvolver::encode_convolve_shared`].
+    pub fn encode_convolve<S: MetalScalar>(
+        &mut self,
+        plan: &'b MetalConvolver<S>,
+        padded_io: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
+        batch: usize,
+    ) -> Result<(), MetalFftError> {
+        plan.encode_convolve_shared(padded_io, scratch, batch, self)
+    }
+
+    /// Composable graph helper delegating to [`MetalCztPlan::encode_shared`].
+    ///
+    /// # Errors
+    ///
+    /// See [`MetalCztPlan::encode_shared`].
+    pub fn encode_czt<S: MetalScalar>(
+        &mut self,
+        plan: &'b MetalCztPlan<S>,
+        input: impl Into<GraphBuffer<'b>>,
+        output: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
+        batch: usize,
+    ) -> Result<(), MetalFftError> {
+        plan.encode_shared(input, output, scratch, batch, self)
+    }
+
+    /// Composable graph helper delegating to [`MetalCztPlan::encode_real_shared`].
+    ///
+    /// # Errors
+    ///
+    /// See [`MetalCztPlan::encode_real_shared`].
+    pub fn encode_czt_real<S: MetalScalar>(
+        &mut self,
+        plan: &'b MetalCztPlan<S>,
+        input: impl Into<GraphBuffer<'b>>,
+        output: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
+        batch: usize,
+    ) -> Result<(), MetalFftError> {
+        plan.encode_real_shared(input, output, scratch, batch, self)
+    }
+
+    /// Composable graph helper delegating to [`MetalChannelizer::encode_analyze_shared`]
+    /// (frame-major) or [`MetalChannelizer::encode_analyze_channel_major_shared`] when
+    /// `channel_major` is `true`.
+    ///
+    /// # Errors
+    ///
+    /// See [`MetalChannelizer::encode_analyze_shared`].
+    pub fn encode_channelize<S: MetalScalar>(
+        &mut self,
+        plan: &'b MetalChannelizer<S>,
+        input: impl Into<GraphBuffer<'b>>,
+        output: impl Into<GraphBuffer<'b>>,
+        scratch: impl Into<GraphScratch<'b>>,
+        num_frames: usize,
+        channel_major: bool,
+    ) -> Result<(), MetalFftError> {
+        if channel_major {
+            plan.encode_analyze_channel_major_shared(input, output, scratch, num_frames, self)
+        } else {
+            plan.encode_analyze_shared(input, output, scratch, num_frames, self)
+        }
+    }
+
+    /// Composable graph helper delegating to [`MetalNufftPlan1D::encode_type1_batched_shared`].
+    ///
+    /// # Errors
+    ///
+    /// See [`MetalNufftPlan1D::encode_type1_batched_shared`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_nufft_type1<S: MetalScalar>(
+        &mut self,
+        plan: &'b MetalNufftPlan1D<S>,
+        x: impl Into<GraphBuffer<'b>>,
+        strengths: impl Into<GraphBuffer<'b>>,
+        modes_out: impl Into<GraphBuffer<'b>>,
+        num_points: usize,
+        batch: usize,
+        direction: Direction,
+    ) -> Result<(), MetalFftError> {
+        plan.encode_type1_batched_shared(
+            x, strengths, modes_out, num_points, batch, direction, self,
+        )
+    }
+
+    /// Composable graph helper delegating to [`MetalNufftPlan1D::encode_type2_batched_shared`].
+    ///
+    /// # Errors
+    ///
+    /// See [`MetalNufftPlan1D::encode_type2_batched_shared`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_nufft_type2<S: MetalScalar>(
+        &mut self,
+        plan: &'b MetalNufftPlan1D<S>,
+        x: impl Into<GraphBuffer<'b>>,
+        modes: impl Into<GraphBuffer<'b>>,
+        out: impl Into<GraphBuffer<'b>>,
+        num_points: usize,
+        batch: usize,
+        direction: Direction,
+    ) -> Result<(), MetalFftError> {
+        plan.encode_type2_batched_shared(x, modes, out, num_points, batch, direction, self)
     }
 }
 

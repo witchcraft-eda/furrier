@@ -8,10 +8,15 @@
 mod plan1d;
 mod plan2d;
 mod plan3d;
+mod type3;
 
 pub use plan1d::HipNufftPlan1D;
 pub use plan2d::HipNufftPlan2D;
 pub use plan3d::HipNufftPlan3D;
+pub use type3::{
+    hip_nufft1d3, hip_nufft1d3_with_precision, hip_nufft2d3, hip_nufft2d3_with_precision,
+    hip_nufft3d3, hip_nufft3d3_with_precision,
+};
 
 use cauldrun_hip::HipBuffer;
 
@@ -47,12 +52,13 @@ pub(super) fn es_kernel_params(prec: GpuPrecision) -> (usize, f64) {
     (width, beta)
 }
 
-/// Evaluate exact Fourier transform $\hat{\psi}(k)$ of the continuous ES kernel via the
-/// $z = \sin\theta$ spectral midpoint quadrature (`< 1e-15` error in `f64`).
-fn es_hat_phi(k: i64, n_grid: usize, width: usize, beta: f64) -> f64 {
+/// Evaluate exact Fourier transform $\hat{\psi}(\omega)$ of the continuous ES kernel at angular
+/// frequency `angle` ($\omega \in [-\pi, \pi]$) via the $z = \sin\theta$ spectral midpoint
+/// quadrature (`< 1e-15` error in `f64`).
+pub(super) fn es_hat_phi_angle(angle: f64, width: usize, beta: f64) -> f64 {
     const N_QUAD: usize = 128;
 
-    let a = std::f64::consts::PI * (width as f64) * (k as f64) / (n_grid as f64);
+    let a = 0.5 * (width as f64) * angle;
     let h = std::f64::consts::FRAC_PI_2 / (N_QUAD as f64);
     let mut sum = 0.0_f64;
 
@@ -64,6 +70,11 @@ fn es_hat_phi(k: i64, n_grid: usize, width: usize, beta: f64) -> f64 {
     }
 
     (width as f64) * h * sum
+}
+
+fn es_hat_phi(k: i64, n_grid: usize, width: usize, beta: f64) -> f64 {
+    let angle = std::f64::consts::TAU * (k as f64) / (n_grid as f64);
+    es_hat_phi_angle(angle, width, beta)
 }
 
 pub(super) fn build_inv_phi_table(

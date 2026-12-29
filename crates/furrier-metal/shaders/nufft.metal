@@ -1276,3 +1276,584 @@ kernel void nufft_interp_3d_ds(
 
     out[gid] = acc;
 }
+
+
+// ============================================================================
+// GPU-Resident 1D NUFFT Coordinate Folding, Histogram, Prefix-Sum & Bucketing
+// ============================================================================
+
+inline float nufft_fold_coord_f32(float x, uint nf0, float inv_h) {
+    constexpr float TAU_HI = 6.2831854820251465f;
+    constexpr float TAU_LO = -1.7484555267617756e-7f;
+    constexpr float INV_TAU = 0.15915493667125702f;
+
+    float r;
+    if (x >= 0.0f && x < TAU_HI) {
+        r = x;
+    } else {
+        float q = metal::floor(x * INV_TAU);
+        r = metal::fma(-q, TAU_HI, x);
+        r = metal::fma(-q, TAU_LO, r);
+        if (r < 0.0f) {
+            r = metal::fma(1.0f, TAU_HI, r) + TAU_LO;
+        }
+        if (r >= TAU_HI) {
+            r = metal::fma(-1.0f, TAU_HI, r) - TAU_LO;
+        }
+        if (r < 0.0f) {
+            r = 0.0f;
+        }
+    }
+
+    float nf_f = float(nf0);
+    float u = r * inv_h;
+    if (!(u >= 0.0f && u < nf_f)) {
+        u = 0.0f;
+    }
+
+    return u;
+}
+
+inline float2 nufft_ds_floor(float2 a) {
+    float f = metal::floor(a.x);
+    if (f == a.x) {
+        return fft_ds_add(float2(f, 0.0f), float2(metal::floor(a.y), 0.0f));
+    }
+
+    return float2(f, 0.0f);
+}
+
+inline float2 nufft_fold_coord_ds(float2 x, uint nf0, float2 inv_h) {
+    constexpr float TAU_HI = 6.2831854820251465f;
+    constexpr float TAU_LO = -1.7484555267617756e-7f;
+    constexpr float TAU_REM = -7.105427357601002e-15f;
+    constexpr float INV_TAU_HI = 0.15915493667125702f;
+    constexpr float INV_TAU_LO = 6.4206382433e-9f;
+
+    float2 tau_ds = float2(TAU_HI, TAU_LO);
+    float2 inv_tau_ds = float2(INV_TAU_HI, INV_TAU_LO);
+
+    float2 r;
+    bool in_pos = (x.x > 0.0f || (x.x == 0.0f && x.y >= 0.0f))
+        && (x.x < TAU_HI || (x.x == TAU_HI && x.y < TAU_LO));
+
+    if (in_pos) {
+        r = x;
+    } else {
+        float2 q = nufft_ds_floor(fft_ds_mul(x, inv_tau_ds));
+        r = fft_ds_sub(x, fft_ds_mul(q, tau_ds));
+        r = fft_ds_sub(r, fft_ds_mul_f32(q, TAU_REM));
+
+        if (r.x < 0.0f || (r.x == 0.0f && r.y < 0.0f)) {
+            r = fft_ds_add(r, tau_ds);
+        }
+        if (r.x > TAU_HI || (r.x == TAU_HI && r.y >= TAU_LO)) {
+            r = fft_ds_sub(r, tau_ds);
+        }
+        if (r.x < 0.0f || (r.x == 0.0f && r.y < 0.0f)) {
+            r = float2(0.0f, 0.0f);
+        }
+    }
+
+    float nf_f = float(nf0);
+    float2 u = fft_ds_mul(r, inv_h);
+    if (!metal::isfinite(u.x) || u.x < 0.0f || (u.x == 0.0f && u.y < 0.0f) || u.x >= nf_f) {
+        u = float2(0.0f, 0.0f);
+    }
+
+    return u;
+}
+
+kernel void nufft_zero_u32(
+    device uint* dst [[buffer(0)]],
+    constant ZeroFillParams& p [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid < p.count) {
+        dst[gid] = 0u;
+    }
+}
+
+kernel void nufft_scan_blocks(
+    device const uint* counts [[buffer(0)]],
+    device uint* offsets [[buffer(1)]],
+    device uint* block_sums [[buffer(2)]],
+    constant NufftScanParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]]
+) {
+    threadgroup uint tg[256];
+
+    uint base = tgid * 1024u + lid * 4u;
+    uint v0 = (base + 0u < p.count) ? counts[base + 0u] : 0u;
+    uint v1 = (base + 1u < p.count) ? counts[base + 1u] : 0u;
+    uint v2 = (base + 2u < p.count) ? counts[base + 2u] : 0u;
+    uint v3 = (base + 3u < p.count) ? counts[base + 3u] : 0u;
+
+    uint s01 = v0 + v1;
+    uint s012 = s01 + v2;
+    uint s_all = s012 + v3;
+
+    tg[lid] = s_all;
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+        uint idx = (lid + 1u) * (offset << 1u) - 1u;
+        if (idx < 256u) {
+            tg[idx] += tg[idx - offset];
+        }
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    }
+
+    if (lid == 0u) {
+        uint total = tg[255];
+        tg[255] = 0u;
+
+        if (p.num_blocks > 1u) {
+            block_sums[tgid] = total;
+        }
+        if (p.write_total != 0u && tgid == 0u) {
+            offsets[p.count] = total;
+        }
+    }
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    for (uint offset = 128u; offset > 0u; offset >>= 1u) {
+        uint idx = (lid + 1u) * (offset << 1u) - 1u;
+        if (idx < 256u) {
+            uint t = tg[idx - offset];
+            tg[idx - offset] = tg[idx];
+            tg[idx] += t;
+        }
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    }
+
+    uint prefix = tg[lid];
+    if (base + 0u < p.count) { offsets[base + 0u] = prefix; }
+    if (base + 1u < p.count) { offsets[base + 1u] = prefix + v0; }
+    if (base + 2u < p.count) { offsets[base + 2u] = prefix + s01; }
+    if (base + 3u < p.count) { offsets[base + 3u] = prefix + s012; }
+}
+
+kernel void nufft_scan_add_offsets(
+    device uint* offsets [[buffer(0)]],
+    device const uint* block_offsets [[buffer(1)]],
+    constant NufftScanParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid < p.count) {
+        offsets[gid] += block_offsets[gid >> 10u];
+    } else if (gid == p.count) {
+        offsets[p.count] = block_offsets[p.num_blocks];
+    }
+}
+
+kernel void nufft_fold_only_1d_f32(
+    device const float* x [[buffer(0)]],
+    device float* u_folded [[buffer(1)]],
+    constant NufftParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.num_points) {
+        return;
+    }
+
+    u_folded[gid] = nufft_fold_coord_f32(x[gid], p.nf0, p.inv_h_hi);
+}
+
+kernel void nufft_fold_only_1d_ds(
+    device const float2* x [[buffer(0)]],
+    device float2* u_folded [[buffer(1)]],
+    constant NufftParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.num_points) {
+        return;
+    }
+
+    u_folded[gid] = nufft_fold_coord_ds(x[gid], p.nf0, float2(p.inv_h_hi, p.inv_h_lo));
+}
+
+kernel void nufft_fold_histogram_1d_f32(
+    device const float* x [[buffer(0)]],
+    device float* u_folded [[buffer(1)]],
+    device uint* point_bins [[buffer(2)]],
+    device uint* point_local_pos [[buffer(3)]],
+    device metal::atomic_uint* bin_counts [[buffer(4)]],
+    constant NufftParams& p [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.num_points) {
+        return;
+    }
+
+    float u = nufft_fold_coord_f32(x[gid], p.nf0, p.inv_h_hi);
+    uint cell = metal::min(uint(metal::floor(u)), p.nf0 - 1u);
+    uint bin = metal::min(cell / p.bin_size0, p.nb0 - 1u);
+
+    u_folded[gid] = u;
+    point_bins[gid] = bin;
+    point_local_pos[gid] =
+        metal::atomic_fetch_add_explicit(&bin_counts[bin], 1u, metal::memory_order_relaxed);
+}
+
+kernel void nufft_fold_histogram_1d_ds(
+    device const float2* x [[buffer(0)]],
+    device float2* u_folded [[buffer(1)]],
+    device uint* point_bins [[buffer(2)]],
+    device uint* point_local_pos [[buffer(3)]],
+    device metal::atomic_uint* bin_counts [[buffer(4)]],
+    constant NufftParams& p [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.num_points) {
+        return;
+    }
+
+    float2 u = nufft_fold_coord_ds(x[gid], p.nf0, float2(p.inv_h_hi, p.inv_h_lo));
+    int cell_i = int(nufft_ds_floor(u).x);
+    uint cell = (cell_i <= 0) ? 0u : metal::min(uint(cell_i), p.nf0 - 1u);
+    uint bin = metal::min(cell / p.bin_size0, p.nb0 - 1u);
+
+    u_folded[gid] = u;
+    point_bins[gid] = bin;
+    point_local_pos[gid] =
+        metal::atomic_fetch_add_explicit(&bin_counts[bin], 1u, metal::memory_order_relaxed);
+}
+
+kernel void nufft_scatter_1d_f32(
+    device const float* u_folded [[buffer(0)]],
+    device const uint* point_bins [[buffer(1)]],
+    device const uint* point_local_pos [[buffer(2)]],
+    device const uint* bin_offsets [[buffer(3)]],
+    device float* u0_sorted [[buffer(4)]],
+    device uint* perm [[buffer(5)]],
+    constant NufftParams& p [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.num_points) {
+        return;
+    }
+
+    uint dst = bin_offsets[point_bins[gid]] + point_local_pos[gid];
+    u0_sorted[dst] = u_folded[gid];
+    perm[dst] = gid;
+}
+
+kernel void nufft_scatter_1d_ds(
+    device const float2* u_folded [[buffer(0)]],
+    device const uint* point_bins [[buffer(1)]],
+    device const uint* point_local_pos [[buffer(2)]],
+    device const uint* bin_offsets [[buffer(3)]],
+    device float2* u0_sorted [[buffer(4)]],
+    device uint* perm [[buffer(5)]],
+    constant NufftParams& p [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.num_points) {
+        return;
+    }
+
+    uint dst = bin_offsets[point_bins[gid]] + point_local_pos[gid];
+    u0_sorted[dst] = u_folded[gid];
+    perm[dst] = gid;
+}
+
+// ============================================================================
+// Batched Multi-Channel 1D NUFFT Kernels (Shared Buckets & ES Weights)
+// ============================================================================
+
+kernel void nufft_spread_1d_batched_f32(
+    device const float* u0_sorted [[buffer(0)]],
+    device const float2* strengths [[buffer(1)]],
+    device const uint* perm [[buffer(2)]],
+    device const uint* bin_offsets [[buffer(3)]],
+    device float2* fine_grid [[buffer(4)]],
+    constant NufftParams& p [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint num_tiles = (p.batch + 7u) >> 3u;
+    uint tile = gid / p.nf0;
+    if (tile >= num_tiles) {
+        return;
+    }
+
+    uint m = gid - tile * p.nf0;
+    uint b0 = tile << 3u;
+    uint tile_ch = metal::min(8u, p.batch - b0);
+
+    uint b_m = metal::min(m / p.bin_size0, p.nb0 - 1u);
+    uint n_nb = metal::min(p.nb0, 3u);
+    float m_f = float(m);
+    float nf_f = float(p.nf0);
+    float half_nf = 0.5f * nf_f;
+    float hw = p.half_w_hi;
+    float inv_hw = p.inv_half_w_hi;
+    float beta = p.beta_hi;
+
+    float2 acc[8];
+    for (uint t = 0u; t < 8u; ++t) {
+        acc[t] = float2(0.0f, 0.0f);
+    }
+
+    for (uint s0 = 0u; s0 < n_nb; ++s0) {
+        uint bin = nufft_neighbor_bin(b_m, p.nb0, s0);
+        uint start = bin_offsets[bin];
+        uint end = bin_offsets[bin + 1u];
+
+        for (uint idx = start; idx < end; ++idx) {
+            float d = nufft_wrap_diff_f32(m_f, u0_sorted[idx], nf_f, half_nf);
+            if (metal::fabs(d) < hw) {
+                float w = nufft_es_weight_f32(d, inv_hw, beta);
+                uint p_idx = perm[idx];
+
+                for (uint t = 0u; t < tile_ch; ++t) {
+                    acc[t] += strengths[(b0 + t) * p.num_points + p_idx] * w;
+                }
+            }
+        }
+    }
+
+    for (uint t = 0u; t < tile_ch; ++t) {
+        fine_grid[(b0 + t) * p.nf0 + m] = acc[t];
+    }
+}
+
+kernel void nufft_spread_1d_batched_ds(
+    device const float2* u0_sorted [[buffer(0)]],
+    device const float4* strengths [[buffer(1)]],
+    device const uint* perm [[buffer(2)]],
+    device const uint* bin_offsets [[buffer(3)]],
+    device float4* fine_grid [[buffer(4)]],
+    constant NufftParams& p [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint num_tiles = (p.batch + 3u) >> 2u;
+    uint tile = gid / p.nf0;
+    if (tile >= num_tiles) {
+        return;
+    }
+
+    uint m = gid - tile * p.nf0;
+    uint b0 = tile << 2u;
+    uint tile_ch = metal::min(4u, p.batch - b0);
+
+    uint b_m = metal::min(m / p.bin_size0, p.nb0 - 1u);
+    uint n_nb = metal::min(p.nb0, 3u);
+    float m_f = float(m);
+    float2 nf_ds = float2(float(p.nf0), 0.0f);
+    float half_nf = 0.5f * float(p.nf0);
+    float hw_bound = p.half_w_hi + 1e-4f;
+    float2 inv_hw = float2(p.inv_half_w_hi, p.inv_half_w_lo);
+    float2 beta = float2(p.beta_hi, p.beta_lo);
+
+    float4 acc[4];
+    for (uint t = 0u; t < 4u; ++t) {
+        acc[t] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    for (uint s0 = 0u; s0 < n_nb; ++s0) {
+        uint bin = nufft_neighbor_bin(b_m, p.nb0, s0);
+        uint start = bin_offsets[bin];
+        uint end = bin_offsets[bin + 1u];
+
+        for (uint idx = start; idx < end; ++idx) {
+            float2 d = nufft_wrap_diff_ds(m_f, u0_sorted[idx], nf_ds, half_nf);
+            if (metal::fabs(d.x) < hw_bound) {
+                float2 w = nufft_es_weight_ds(d, inv_hw, beta);
+                if (w.x != 0.0f) {
+                    uint p_idx = perm[idx];
+
+                    for (uint t = 0u; t < tile_ch; ++t) {
+                        acc[t] = cds_add(acc[t], cds_scale(strengths[(b0 + t) * p.num_points + p_idx], w));
+                    }
+                }
+            }
+        }
+    }
+
+    for (uint t = 0u; t < tile_ch; ++t) {
+        fine_grid[(b0 + t) * p.nf0 + m] = acc[t];
+    }
+}
+
+kernel void nufft_deconv_extract_1d_batched_f32(
+    device const float2* fine_grid [[buffer(0)]],
+    device float2* modes_out [[buffer(1)]],
+    device const float* deconv0 [[buffer(2)]],
+    constant NufftParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total = p.batch * p.n0;
+    if (gid >= total) {
+        return;
+    }
+
+    uint b = gid / p.n0;
+    uint k = gid - b * p.n0;
+    uint m = nufft_mode_to_grid(k, p.n0, p.nf0);
+
+    modes_out[gid] = fine_grid[b * p.nf0 + m] * deconv0[k];
+}
+
+kernel void nufft_deconv_extract_1d_batched_ds(
+    device const float4* fine_grid [[buffer(0)]],
+    device float4* modes_out [[buffer(1)]],
+    device const float2* deconv0 [[buffer(2)]],
+    constant NufftParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total = p.batch * p.n0;
+    if (gid >= total) {
+        return;
+    }
+
+    uint b = gid / p.n0;
+    uint k = gid - b * p.n0;
+    uint m = nufft_mode_to_grid(k, p.n0, p.nf0);
+
+    modes_out[gid] = cds_scale(fine_grid[b * p.nf0 + m], deconv0[k]);
+}
+
+kernel void nufft_deconv_pad_1d_batched_f32(
+    device const float2* modes_in [[buffer(0)]],
+    device float2* fine_grid [[buffer(1)]],
+    device const float* deconv0 [[buffer(2)]],
+    constant NufftParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total = p.batch * p.nf0;
+    if (gid >= total) {
+        return;
+    }
+
+    uint b = gid / p.nf0;
+    uint m = gid - b * p.nf0;
+    int idx = nufft_grid_to_mode(m, p.n0, p.nf0);
+
+    if (idx >= 0) {
+        uint ui = uint(idx);
+        fine_grid[gid] = modes_in[b * p.n0 + ui] * deconv0[ui];
+    } else {
+        fine_grid[gid] = float2(0.0f, 0.0f);
+    }
+}
+
+kernel void nufft_deconv_pad_1d_batched_ds(
+    device const float4* modes_in [[buffer(0)]],
+    device float4* fine_grid [[buffer(1)]],
+    device const float2* deconv0 [[buffer(2)]],
+    constant NufftParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total = p.batch * p.nf0;
+    if (gid >= total) {
+        return;
+    }
+
+    uint b = gid / p.nf0;
+    uint m = gid - b * p.nf0;
+    int idx = nufft_grid_to_mode(m, p.n0, p.nf0);
+
+    if (idx >= 0) {
+        uint ui = uint(idx);
+        fine_grid[gid] = cds_scale(modes_in[b * p.n0 + ui], deconv0[ui]);
+    } else {
+        fine_grid[gid] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+}
+
+kernel void nufft_interp_1d_batched_f32(
+    device const float* u0 [[buffer(0)]],
+    device const float2* fine_grid [[buffer(1)]],
+    device float2* out [[buffer(2)]],
+    constant NufftParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint num_tiles = (p.batch + 7u) >> 3u;
+    uint tile = gid / p.num_points;
+    if (tile >= num_tiles) {
+        return;
+    }
+
+    uint j = gid - tile * p.num_points;
+    uint b0 = tile << 3u;
+    uint tile_ch = metal::min(8u, p.batch - b0);
+
+    float u = u0[j];
+    int i0 = int(metal::ceil(u - p.half_w_hi));
+    uint m = nufft_wrap_start(i0, p.nf0);
+
+    float2 acc[8];
+    for (uint t = 0u; t < 8u; ++t) {
+        acc[t] = float2(0.0f, 0.0f);
+    }
+
+    for (uint r = 0u; r < p.kernel_width; ++r) {
+        float s = float(i0 + int(r)) - u;
+        float w = nufft_es_weight_f32(s, p.inv_half_w_hi, p.beta_hi);
+
+        for (uint t = 0u; t < tile_ch; ++t) {
+            acc[t] += fine_grid[(b0 + t) * p.nf0 + m] * w;
+        }
+
+        m += 1u;
+        if (m == p.nf0) {
+            m = 0u;
+        }
+    }
+
+    for (uint t = 0u; t < tile_ch; ++t) {
+        out[(b0 + t) * p.num_points + j] = acc[t];
+    }
+}
+
+kernel void nufft_interp_1d_batched_ds(
+    device const float2* u0 [[buffer(0)]],
+    device const float4* fine_grid [[buffer(1)]],
+    device float4* out [[buffer(2)]],
+    constant NufftParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint num_tiles = (p.batch + 3u) >> 2u;
+    uint tile = gid / p.num_points;
+    if (tile >= num_tiles) {
+        return;
+    }
+
+    uint j = gid - tile * p.num_points;
+    uint b0 = tile << 2u;
+    uint tile_ch = metal::min(4u, p.batch - b0);
+
+    float2 u = u0[j];
+    float2 half_w = float2(p.half_w_hi, p.half_w_lo);
+    float2 inv_hw = float2(p.inv_half_w_hi, p.inv_half_w_lo);
+    float2 beta = float2(p.beta_hi, p.beta_lo);
+
+    int i0 = nufft_ds_ceil_to_int(ds_sub(u, half_w));
+    uint m = nufft_wrap_start(i0, p.nf0);
+
+    float4 acc[4];
+    for (uint t = 0u; t < 4u; ++t) {
+        acc[t] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    for (uint r = 0u; r < p.kernel_width; ++r) {
+        float2 s = ds_sub(float2(float(i0 + int(r)), 0.0f), u);
+        float2 w = nufft_es_weight_ds(s, inv_hw, beta);
+        if (w.x != 0.0f) {
+            for (uint t = 0u; t < tile_ch; ++t) {
+                acc[t] = cds_add(acc[t], cds_scale(fine_grid[(b0 + t) * p.nf0 + m], w));
+            }
+        }
+
+        m += 1u;
+        if (m == p.nf0) {
+            m = 0u;
+        }
+    }
+
+    for (uint t = 0u; t < tile_ch; ++t) {
+        out[(b0 + t) * p.num_points + j] = acc[t];
+    }
+}

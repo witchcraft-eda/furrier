@@ -233,3 +233,219 @@ kernel void welch_power_accum_ds(
 
     dst[gid] = ds_mul(acc, float2(p.inv_scale_hi, p.inv_scale_lo));
 }
+
+// ---- GPU Chirp-Z Transform Real-Input Prep Kernels ----
+
+kernel void czt_prep_real_f32(
+    device const float* src [[buffer(0)]],
+    device float2* padded [[buffer(1)]],
+    device const float2* pre_chirp [[buffer(2)]],
+    constant BluesteinParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = p.batch * p.m;
+    if (gid >= total) {
+        return;
+    }
+
+    uint b = gid / p.m;
+    uint i = gid - b * p.m;
+
+    if (i < p.n) {
+        float x = src[b * p.n + i];
+        padded[gid] = pre_chirp[i] * x;
+    } else {
+        padded[gid] = float2(0.0f, 0.0f);
+    }
+}
+
+kernel void czt_prep_real_ds(
+    device const float2* src [[buffer(0)]],
+    device float4* padded [[buffer(1)]],
+    device const float4* pre_chirp [[buffer(2)]],
+    constant BluesteinParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = p.batch * p.m;
+    if (gid >= total) {
+        return;
+    }
+
+    uint b = gid / p.m;
+    uint i = gid - b * p.m;
+
+    if (i < p.n) {
+        float2 x = src[b * p.n + i];
+        padded[gid] = cds_scale(pre_chirp[i], x);
+    } else {
+        padded[gid] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+}
+
+// ---- GPU Polyphase Filterbank DDC / DUC FIR Kernels ----
+
+kernel void channelizer_analyze_fir_complex_f32(
+    device const float2* src [[buffer(0)]],
+    device const float* branches [[buffer(1)]],
+    device float2* dst [[buffer(2)]],
+    constant ChannelizerParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = p.num_frames * p.num_channels;
+    if (gid >= total) {
+        return;
+    }
+
+    uint f = gid / p.num_channels;
+    uint m = gid - f * p.num_channels;
+    uint rev_m = p.num_channels - 1u - m;
+    uint max_tap = metal::min(f + 1u, p.taps_per_channel);
+    uint branch_base = m * p.taps_per_channel;
+
+    float2 acc = float2(0.0f, 0.0f);
+
+    for (uint tap = 0u; tap < max_tap; ++tap) {
+        uint src_idx = (f - tap) * p.num_channels + rev_m;
+        acc += src[src_idx] * branches[branch_base + tap];
+    }
+
+    dst[gid] = acc;
+}
+
+kernel void channelizer_analyze_fir_complex_ds(
+    device const float4* src [[buffer(0)]],
+    device const float2* branches [[buffer(1)]],
+    device float4* dst [[buffer(2)]],
+    constant ChannelizerParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = p.num_frames * p.num_channels;
+    if (gid >= total) {
+        return;
+    }
+
+    uint f = gid / p.num_channels;
+    uint m = gid - f * p.num_channels;
+    uint rev_m = p.num_channels - 1u - m;
+    uint max_tap = metal::min(f + 1u, p.taps_per_channel);
+    uint branch_base = m * p.taps_per_channel;
+
+    float4 acc = float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    for (uint tap = 0u; tap < max_tap; ++tap) {
+        uint src_idx = (f - tap) * p.num_channels + rev_m;
+        acc = cds_add(acc, cds_scale(src[src_idx], branches[branch_base + tap]));
+    }
+
+    dst[gid] = acc;
+}
+
+kernel void channelizer_analyze_fir_real_f32(
+    device const float* src [[buffer(0)]],
+    device const float* branches [[buffer(1)]],
+    device float2* dst [[buffer(2)]],
+    constant ChannelizerParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = p.num_frames * p.num_channels;
+    if (gid >= total) {
+        return;
+    }
+
+    uint f = gid / p.num_channels;
+    uint m = gid - f * p.num_channels;
+    uint rev_m = p.num_channels - 1u - m;
+    uint max_tap = metal::min(f + 1u, p.taps_per_channel);
+    uint branch_base = m * p.taps_per_channel;
+
+    float acc = 0.0f;
+
+    for (uint tap = 0u; tap < max_tap; ++tap) {
+        uint src_idx = (f - tap) * p.num_channels + rev_m;
+        acc = metal::fma(src[src_idx], branches[branch_base + tap], acc);
+    }
+
+    dst[gid] = float2(acc, 0.0f);
+}
+
+kernel void channelizer_analyze_fir_real_ds(
+    device const float2* src [[buffer(0)]],
+    device const float2* branches [[buffer(1)]],
+    device float4* dst [[buffer(2)]],
+    constant ChannelizerParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = p.num_frames * p.num_channels;
+    if (gid >= total) {
+        return;
+    }
+
+    uint f = gid / p.num_channels;
+    uint m = gid - f * p.num_channels;
+    uint rev_m = p.num_channels - 1u - m;
+    uint max_tap = metal::min(f + 1u, p.taps_per_channel);
+    uint branch_base = m * p.taps_per_channel;
+
+    float2 acc = float2(0.0f, 0.0f);
+
+    for (uint tap = 0u; tap < max_tap; ++tap) {
+        uint src_idx = (f - tap) * p.num_channels + rev_m;
+        acc = fft_ds_add(acc, fft_ds_mul(src[src_idx], branches[branch_base + tap]));
+    }
+
+    dst[gid] = float4(acc.x, acc.y, 0.0f, 0.0f);
+}
+
+kernel void channelizer_synthesize_fir_complex_f32(
+    device const float2* src [[buffer(0)]],
+    device const float* branches [[buffer(1)]],
+    device float2* dst [[buffer(2)]],
+    constant ChannelizerParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = p.num_frames * p.num_channels;
+    if (gid >= total) {
+        return;
+    }
+
+    uint f = gid / p.num_channels;
+    uint m = gid - f * p.num_channels;
+    uint max_tap = metal::min(f + 1u, p.taps_per_channel);
+    uint branch_base = m * p.taps_per_channel;
+
+    float2 acc = float2(0.0f, 0.0f);
+
+    for (uint tap = 0u; tap < max_tap; ++tap) {
+        uint src_idx = (f - tap) * p.num_channels + m;
+        acc += src[src_idx] * branches[branch_base + tap];
+    }
+
+    dst[gid] = acc;
+}
+
+kernel void channelizer_synthesize_fir_complex_ds(
+    device const float4* src [[buffer(0)]],
+    device const float2* branches [[buffer(1)]],
+    device float4* dst [[buffer(2)]],
+    constant ChannelizerParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = p.num_frames * p.num_channels;
+    if (gid >= total) {
+        return;
+    }
+
+    uint f = gid / p.num_channels;
+    uint m = gid - f * p.num_channels;
+    uint max_tap = metal::min(f + 1u, p.taps_per_channel);
+    uint branch_base = m * p.taps_per_channel;
+
+    float4 acc = float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    for (uint tap = 0u; tap < max_tap; ++tap) {
+        uint src_idx = (f - tap) * p.num_channels + m;
+        acc = cds_add(acc, cds_scale(src[src_idx], branches[branch_base + tap]));
+    }
+
+    dst[gid] = acc;
+}

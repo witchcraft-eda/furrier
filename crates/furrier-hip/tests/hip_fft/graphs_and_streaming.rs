@@ -1234,3 +1234,208 @@ fn hip_large_pow2_4step_3step_2d_3d_accuracy() {
         assert!(rel_l2_f64(&rrt, &rdata) < 1e-13, "ds 3D IRFFT {nx}^3");
     }
 }
+
+#[test]
+fn hip_czt_channelizer_nufft_batched_type3_and_dsp_graph() {
+    use furrier_core::{CztPlan, Direction, nufft1d3, nufft2d3, nufft3d3};
+    use furrier_hip::{HipChannelizer, HipCztPlan, hip_nufft1d3, hip_nufft2d3, hip_nufft3d3};
+    use furrier_spectral::{ChannelizerConfig, PolyphaseChannelizer, PolyphaseSynthesizer};
+
+    let _g = GPU_CAPTURE_RW.read().unwrap();
+    let Some(ctx) = require_hip() else {
+        assert!(matches!(
+            HipCztPlan::<f32>::zoom_fft(64, 32, 0.0, 0.25, true),
+            Err(HipFftError::Hip(HipError::Unavailable))
+        ));
+        assert!(matches!(
+            HipChannelizer::<f32>::new(ChannelizerConfig::new(8)),
+            Err(HipFftError::Hip(HipError::Unavailable))
+        ));
+        assert!(matches!(
+            hip_nufft1d3::<f32>(&[0.1], &[Complex32::new(1.0, 0.0)], &[0.5], -1),
+            Err(HipFftError::Hip(HipError::Unavailable))
+        ));
+        assert!(matches!(
+            hip_nufft2d3::<f32>(
+                &[0.1],
+                &[0.2],
+                &[Complex32::new(1.0, 0.0)],
+                &[0.5],
+                &[0.3],
+                -1
+            ),
+            Err(HipFftError::Hip(HipError::Unavailable))
+        ));
+        assert!(matches!(
+            hip_nufft3d3::<f32>(
+                &[0.1],
+                &[0.2],
+                &[0.3],
+                &[Complex32::new(1.0, 0.0)],
+                &[0.5],
+                &[0.3],
+                &[0.2],
+                -1
+            ),
+            Err(HipFftError::Hip(HipError::Unavailable))
+        ));
+        return;
+    };
+
+    let mut ws = HipWorkspace::with_context(ctx).unwrap();
+
+    // 1. HipCztPlan parity vs CPU CztPlan
+    let sig_c = deterministic_complex64(128, 9801);
+    let sig_r = deterministic_real64(128, 9802);
+    let cpu_czt = CztPlan::<f64>::zoom_fft_hz(128, 48, 100.0, 220.0, 1000.0, true).unwrap();
+    let ref_c = cpu_czt.process(&sig_c).unwrap();
+    let ref_r = cpu_czt.process_real(&sig_r).unwrap();
+
+    let hip_czt = HipCztPlan::<f64>::zoom_fft_hz(128, 48, 100.0, 220.0, 1000.0, true).unwrap();
+    let got_c = hip_czt.process(&sig_c).unwrap();
+    let got_r = hip_czt.process_real(&sig_r).unwrap();
+    assert!(rel_l2_c64(&got_c, &ref_c) < 1e-11);
+    assert!(rel_l2_c64(&got_r, &ref_r) < 1e-11);
+
+    // 2. HipChannelizer parity vs CPU PolyphaseChannelizer & PolyphaseSynthesizer
+    let cfg = ChannelizerConfig::new(8).with_taps_per_channel(12);
+    let num_frames = 32usize;
+    let total = num_frames * cfg.num_channels;
+    let wb = deterministic_complex64(total, 9803);
+    let mut cpu_ch = PolyphaseChannelizer::<f64>::new(cfg).unwrap();
+    let mut cpu_sy = PolyphaseSynthesizer::<f64>::new(cfg).unwrap();
+    let mut ref_ddc = vec![Complex64::new(0.0, 0.0); total];
+    let mut ref_duc = vec![Complex64::new(0.0, 0.0); total];
+    let mut cpu_ws = furrier_core::FftWorkspace::new();
+    for f in 0..num_frames {
+        let s = f * cfg.num_channels;
+        let e = s + cfg.num_channels;
+        cpu_ch
+            .process_frame_with(&wb[s..e], &mut ref_ddc[s..e], &mut cpu_ws)
+            .unwrap();
+        cpu_sy
+            .process_frame_with(&ref_ddc[s..e], &mut ref_duc[s..e], &mut cpu_ws)
+            .unwrap();
+    }
+
+    let hip_ch = HipChannelizer::<f64>::new(cfg).unwrap();
+    let got_ddc = hip_ch.analyze(&wb).unwrap();
+    let got_duc = hip_ch.synthesize(&ref_ddc).unwrap();
+    assert!(rel_l2_c64(&got_ddc, &ref_ddc) < 1e-11);
+    assert!(rel_l2_c64(&got_duc, &ref_duc) < 1e-11);
+
+    // 3. Batched 1D NUFFT & Type-3 (1D/2D/3D) parity
+    let x1 = deterministic_real64(64, 9804);
+    let y1 = deterministic_real64(64, 9805);
+    let z1 = deterministic_real64(64, 9806);
+    let s1 = deterministic_real64(32, 9807);
+    let t1 = deterministic_real64(32, 9808);
+    let u1 = deterministic_real64(32, 9809);
+    let c1 = deterministic_complex64(64, 9810);
+
+    let ref_1d3 = nufft1d3(&x1, &c1, &s1, Direction::Forward, 1e-12).unwrap();
+    let got_1d3 = hip_nufft1d3::<f64>(&x1, &c1, &s1, -1).unwrap();
+    assert!(rel_l2_c64(&got_1d3, &ref_1d3) < 1e-10);
+
+    let ref_2d3 = nufft2d3(&x1, &y1, &c1, &s1, &t1, Direction::Forward, 1e-11).unwrap();
+    let got_2d3 = hip_nufft2d3::<f64>(&x1, &y1, &c1, &s1, &t1, -1).unwrap();
+    assert!(rel_l2_c64(&got_2d3, &ref_2d3) < 1e-9);
+
+    let ref_3d3 = nufft3d3(&x1, &y1, &z1, &c1, &s1, &t1, &u1, Direction::Forward, 1e-10).unwrap();
+    let got_3d3 = hip_nufft3d3::<f64>(&x1, &y1, &z1, &c1, &s1, &t1, &u1, -1).unwrap();
+    assert!(rel_l2_c64(&got_3d3, &ref_3d3) < 1e-8);
+
+    let nufft_b = HipNufftPlan1D::<f64>::new(32, -1).unwrap();
+    let c_batch = deterministic_complex64(4 * 64, 9811);
+    let got_b1 = nufft_b.type1_batched(&x1, &c_batch, 4).unwrap();
+    for b in 0..4 {
+        let single = nufft_b.type1(&x1, &c_batch[b * 64..(b + 1) * 64]).unwrap();
+        assert!(rel_l2_c64(&got_b1[b * 32..(b + 1) * 32], &single) < 1e-11);
+    }
+
+    // 4. Composable HipFftGraph DSP chain
+    let hip_ch32 = HipChannelizer::<f32>::new(cfg).unwrap();
+    let hip_czt32 = HipCztPlan::<f32>::zoom_fft(num_frames, 16, -0.2, 0.2, true).unwrap();
+    let hip_nufft32 = HipNufftPlan1D::<f32>::new(16, -1).unwrap();
+    let hip_welch32 = HipWelchPlan::<f32>::new(WelchOptions::new(16).with_overlap(8)).unwrap();
+    let hip_stft32 = HipStftPlan::<f32>::new(StftOptions::new(16, 8)).unwrap();
+    let hip_conv32 = HipConvolver::<f32>::new(&[0.25_f32; 4], Some(32)).unwrap();
+
+    let d_wb = ctx.alloc_device_bytes(total * 8).unwrap();
+    let d_x = ctx.alloc_device_bytes(num_frames * 8).unwrap();
+    let d_czt = ctx.alloc_device_bytes(cfg.num_channels * 16 * 8).unwrap();
+    let d_nufft = ctx.alloc_device_bytes(cfg.num_channels * 16 * 8).unwrap();
+    let d_welch = ctx.alloc_device_bytes(hip_welch32.bins() * 8).unwrap();
+    let d_stft = ctx
+        .alloc_device_bytes(hip_stft32.frame_count(num_frames) * hip_stft32.freq_bins() * 8)
+        .unwrap();
+    let d_conv = ctx.alloc_device_bytes((num_frames + 3) * 4).unwrap();
+
+    let mut graph = HipFftGraph::with_context(ctx);
+    let t_sub = graph.alloc_transient(total * 8).unwrap();
+    let t_real = graph.alloc_transient(total * 4).unwrap();
+    graph
+        .encode_channelize(
+            &hip_ch32,
+            &d_wb,
+            t_sub,
+            HipGraphScratch::Auto,
+            num_frames,
+            true,
+        )
+        .unwrap();
+    graph
+        .encode_czt(
+            &hip_czt32,
+            t_sub,
+            &d_czt,
+            HipGraphScratch::Auto,
+            cfg.num_channels,
+        )
+        .unwrap();
+    graph
+        .encode_nufft(
+            &hip_nufft32,
+            &d_x,
+            t_sub,
+            &d_nufft,
+            HipGraphScratch::Auto,
+            num_frames,
+            cfg.num_channels,
+        )
+        .unwrap();
+    graph
+        .encode_complex_to_real::<f32>(t_sub, t_real, total, HipFftPrecision::Auto)
+        .unwrap();
+    graph
+        .encode_welch(
+            &hip_welch32,
+            t_real,
+            &d_welch,
+            HipGraphScratch::Auto,
+            num_frames,
+            1000.0,
+        )
+        .unwrap();
+    graph
+        .encode_stft(
+            &hip_stft32,
+            t_real,
+            &d_stft,
+            HipGraphScratch::Auto,
+            num_frames,
+        )
+        .unwrap();
+    graph
+        .encode_convolve(
+            &hip_conv32,
+            t_real,
+            &d_conv,
+            HipGraphScratch::Auto,
+            num_frames,
+        )
+        .unwrap();
+    assert!(graph.peak_transient_bytes() < graph.unaliased_transient_bytes());
+    // SAFETY: Exclusively owned buffers and workspace.
+    unsafe { graph.execute_with_workspace(&mut ws).unwrap() };
+}

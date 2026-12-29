@@ -296,7 +296,7 @@ pub(crate) struct NufftParams {
     pub bin_size2: u32,
     pub num_points: u32,
     pub kernel_width: u32,
-    pub _pad0: u32,
+    pub batch: u32,
     pub _pad1: u32,
     pub beta_hi: f32,
     pub beta_lo: f32,
@@ -304,11 +304,35 @@ pub(crate) struct NufftParams {
     pub half_w_lo: f32,
     pub inv_half_w_hi: f32,
     pub inv_half_w_lo: f32,
-    pub _pad2: u32,
-    pub _pad3: u32,
+    pub inv_h_hi: f32,
+    pub inv_h_lo: f32,
 }
 // SAFETY: `#[repr(C)]` struct of `u32` and `f32` fields with no padding bytes.
 unsafe impl MetalPod for NufftParams {}
+
+/// Parameters for GPU exclusive prefix-sum bin-offset scans in GPU-resident NUFFT bucketing.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NufftScanParams {
+    pub count: u32,
+    pub num_blocks: u32,
+    pub write_total: u32,
+    pub _pad0: u32,
+}
+// SAFETY: `#[repr(C)]` struct of four `u32` fields with no padding bytes.
+unsafe impl MetalPod for NufftScanParams {}
+
+/// Parameters for GPU polyphase analysis/synthesis filterbank FIR stages (`MetalChannelizer`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChannelizerParams {
+    pub num_channels: u32,
+    pub taps_per_channel: u32,
+    pub num_frames: u32,
+    pub _pad0: u32,
+}
+// SAFETY: `#[repr(C)]` struct of four `u32` fields with no padding bytes.
+unsafe impl MetalPod for ChannelizerParams {}
 
 /// Parameters for GPU batched Almost-Periodic Fourier Transform (`MetalApftPlan`).
 #[repr(C)]
@@ -467,6 +491,20 @@ pub(crate) struct ExtraKernels {
     pub nufft_interp_3d: Arc<MetalPipeline>,
     pub apft_freq_to_time: Arc<MetalPipeline>,
     pub apft_time_to_freq: Arc<MetalPipeline>,
+    pub nufft_zero_u32: Arc<MetalPipeline>,
+    pub nufft_scan_blocks: Arc<MetalPipeline>,
+    pub nufft_scan_add_offsets: Arc<MetalPipeline>,
+    pub nufft_fold_only_1d: Arc<MetalPipeline>,
+    pub nufft_fold_histogram_1d: Arc<MetalPipeline>,
+    pub nufft_scatter_1d: Arc<MetalPipeline>,
+    pub nufft_spread_1d_batched: Arc<MetalPipeline>,
+    pub nufft_deconv_extract_1d_batched: Arc<MetalPipeline>,
+    pub nufft_deconv_pad_1d_batched: Arc<MetalPipeline>,
+    pub nufft_interp_1d_batched: Arc<MetalPipeline>,
+    pub czt_prep_real: Arc<MetalPipeline>,
+    pub channelizer_analyze_fir_complex: Arc<MetalPipeline>,
+    pub channelizer_analyze_fir_real: Arc<MetalPipeline>,
+    pub channelizer_synthesize_fir_complex: Arc<MetalPipeline>,
 }
 
 /// FP16 (`half2`) threadgroup-SRAM FFT and fused RFFT/IRFFT pipelines (`fast_math = true`).
@@ -789,9 +827,9 @@ impl MetalFftKernels {
         src.push_str(SHADER_NUFFT);
         src.push_str(SHADER_FP16_APFT);
 
-        let (lib_name, fast_math, names): (&str, bool, [&str; 33]) = if is_ds {
+        let (lib_name, fast_math, names): (&str, bool, [&str; 47]) = if is_ds {
             (
-                "furrier_metal_extra_ds_v2",
+                "furrier_metal_extra_ds_v3",
                 false,
                 [
                     "dct1_reflect_ds",
@@ -827,11 +865,25 @@ impl MetalFftKernels {
                     "nufft_interp_3d_ds",
                     "apft_freq_to_time_ds",
                     "apft_time_to_freq_ds",
+                    "nufft_zero_u32",
+                    "nufft_scan_blocks",
+                    "nufft_scan_add_offsets",
+                    "nufft_fold_only_1d_ds",
+                    "nufft_fold_histogram_1d_ds",
+                    "nufft_scatter_1d_ds",
+                    "nufft_spread_1d_batched_ds",
+                    "nufft_deconv_extract_1d_batched_ds",
+                    "nufft_deconv_pad_1d_batched_ds",
+                    "nufft_interp_1d_batched_ds",
+                    "czt_prep_real_ds",
+                    "channelizer_analyze_fir_complex_ds",
+                    "channelizer_analyze_fir_real_ds",
+                    "channelizer_synthesize_fir_complex_ds",
                 ],
             )
         } else {
             (
-                "furrier_metal_extra_f32_v2",
+                "furrier_metal_extra_f32_v3",
                 true,
                 [
                     "dct1_reflect_f32",
@@ -867,6 +919,20 @@ impl MetalFftKernels {
                     "nufft_interp_3d_f32",
                     "apft_freq_to_time_f32",
                     "apft_time_to_freq_f32",
+                    "nufft_zero_u32",
+                    "nufft_scan_blocks",
+                    "nufft_scan_add_offsets",
+                    "nufft_fold_only_1d_f32",
+                    "nufft_fold_histogram_1d_f32",
+                    "nufft_scatter_1d_f32",
+                    "nufft_spread_1d_batched_f32",
+                    "nufft_deconv_extract_1d_batched_f32",
+                    "nufft_deconv_pad_1d_batched_f32",
+                    "nufft_interp_1d_batched_f32",
+                    "czt_prep_real_f32",
+                    "channelizer_analyze_fir_complex_f32",
+                    "channelizer_analyze_fir_real_f32",
+                    "channelizer_synthesize_fir_complex_f32",
                 ],
             )
         };
@@ -875,39 +941,55 @@ impl MetalFftKernels {
         let mut iter = pipes.into_iter();
 
         Ok(ExtraKernels {
-            dct1_reflect: iter.next().unwrap(),
-            dct1_extract: iter.next().unwrap(),
-            dst1_reflect: iter.next().unwrap(),
-            dst1_extract: iter.next().unwrap(),
-            dct2_reorder: iter.next().unwrap(),
-            dct2_post: iter.next().unwrap(),
-            dct3_pre: iter.next().unwrap(),
-            dct3_unreorder: iter.next().unwrap(),
-            dct4_even_pre: iter.next().unwrap(),
-            dct4_even_post: iter.next().unwrap(),
-            dct4_odd_pre: iter.next().unwrap(),
-            dct4_odd_post: iter.next().unwrap(),
-            cmul_broadcast: iter.next().unwrap(),
-            stft_frame_window: iter.next().unwrap(),
-            welch_frame_window: iter.next().unwrap(),
-            welch_power_accum: iter.next().unwrap(),
-            torus_scatter_dense: iter.next().unwrap(),
-            torus_gather: iter.next().unwrap(),
-            nufft_spread_1d: iter.next().unwrap(),
-            nufft_spread_1d_indexed: iter.next().unwrap(),
-            nufft_deconv_extract_1d: iter.next().unwrap(),
-            nufft_deconv_pad_1d: iter.next().unwrap(),
-            nufft_interp_1d: iter.next().unwrap(),
-            nufft_spread_2d: iter.next().unwrap(),
-            nufft_deconv_extract_2d: iter.next().unwrap(),
-            nufft_deconv_pad_2d: iter.next().unwrap(),
-            nufft_interp_2d: iter.next().unwrap(),
-            nufft_spread_3d: iter.next().unwrap(),
-            nufft_deconv_extract_3d: iter.next().unwrap(),
-            nufft_deconv_pad_3d: iter.next().unwrap(),
-            nufft_interp_3d: iter.next().unwrap(),
-            apft_freq_to_time: iter.next().unwrap(),
-            apft_time_to_freq: iter.next().unwrap(),
+            dct1_reflect: iter.next().expect("dct1_reflect"),
+            dct1_extract: iter.next().expect("dct1_extract"),
+            dst1_reflect: iter.next().expect("dst1_reflect"),
+            dst1_extract: iter.next().expect("dst1_extract"),
+            dct2_reorder: iter.next().expect("dct2_reorder"),
+            dct2_post: iter.next().expect("dct2_post"),
+            dct3_pre: iter.next().expect("dct3_pre"),
+            dct3_unreorder: iter.next().expect("dct3_unreorder"),
+            dct4_even_pre: iter.next().expect("dct4_even_pre"),
+            dct4_even_post: iter.next().expect("dct4_even_post"),
+            dct4_odd_pre: iter.next().expect("dct4_odd_pre"),
+            dct4_odd_post: iter.next().expect("dct4_odd_post"),
+            cmul_broadcast: iter.next().expect("cmul_broadcast"),
+            stft_frame_window: iter.next().expect("stft_frame_window"),
+            welch_frame_window: iter.next().expect("welch_frame_window"),
+            welch_power_accum: iter.next().expect("welch_power_accum"),
+            torus_scatter_dense: iter.next().expect("torus_scatter_dense"),
+            torus_gather: iter.next().expect("torus_gather"),
+            nufft_spread_1d: iter.next().expect("nufft_spread_1d"),
+            nufft_spread_1d_indexed: iter.next().expect("nufft_spread_1d_indexed"),
+            nufft_deconv_extract_1d: iter.next().expect("nufft_deconv_extract_1d"),
+            nufft_deconv_pad_1d: iter.next().expect("nufft_deconv_pad_1d"),
+            nufft_interp_1d: iter.next().expect("nufft_interp_1d"),
+            nufft_spread_2d: iter.next().expect("nufft_spread_2d"),
+            nufft_deconv_extract_2d: iter.next().expect("nufft_deconv_extract_2d"),
+            nufft_deconv_pad_2d: iter.next().expect("nufft_deconv_pad_2d"),
+            nufft_interp_2d: iter.next().expect("nufft_interp_2d"),
+            nufft_spread_3d: iter.next().expect("nufft_spread_3d"),
+            nufft_deconv_extract_3d: iter.next().expect("nufft_deconv_extract_3d"),
+            nufft_deconv_pad_3d: iter.next().expect("nufft_deconv_pad_3d"),
+            nufft_interp_3d: iter.next().expect("nufft_interp_3d"),
+            apft_freq_to_time: iter.next().expect("apft_freq_to_time"),
+            apft_time_to_freq: iter.next().expect("apft_time_to_freq"),
+            nufft_zero_u32: iter.next().expect("nufft_zero_u32"),
+            nufft_scan_blocks: iter.next().expect("nufft_scan_blocks"),
+            nufft_scan_add_offsets: iter.next().expect("nufft_scan_add_offsets"),
+            nufft_fold_only_1d: iter.next().expect("nufft_fold_only_1d"),
+            nufft_fold_histogram_1d: iter.next().expect("nufft_fold_histogram_1d"),
+            nufft_scatter_1d: iter.next().expect("nufft_scatter_1d"),
+            nufft_spread_1d_batched: iter.next().expect("nufft_spread_1d_batched"),
+            nufft_deconv_extract_1d_batched: iter.next().expect("nufft_deconv_extract_1d_batched"),
+            nufft_deconv_pad_1d_batched: iter.next().expect("nufft_deconv_pad_1d_batched"),
+            nufft_interp_1d_batched: iter.next().expect("nufft_interp_1d_batched"),
+            czt_prep_real: iter.next().expect("czt_prep_real"),
+            channelizer_analyze_fir_complex: iter.next().expect("channelizer_analyze_fir_complex"),
+            channelizer_analyze_fir_real: iter.next().expect("channelizer_analyze_fir_real"),
+            channelizer_synthesize_fir_complex: iter
+                .next()
+                .expect("channelizer_synthesize_fir_complex"),
         })
     }
 

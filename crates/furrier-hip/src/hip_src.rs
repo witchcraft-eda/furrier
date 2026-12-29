@@ -174,8 +174,35 @@ mod tests {
                 src.contains("struct LdsMixedParams"),
                 "{label} missing params"
             );
+            assert!(
+                src.contains("struct ChannelizerParams"),
+                "{label} missing ChannelizerParams"
+            );
+            assert!(
+                src.contains("struct NufftBatched1dParams"),
+                "{label} missing NufftBatched1dParams"
+            );
             assert!(src.contains("TW512_TBL[256]"), "{label} missing TW512_TBL");
             assert!(src.contains(marker), "{label} missing marker {marker}");
+
+            if label != "f16" {
+                for kernel in [
+                    "czt_prep_real",
+                    "channelizer_analyze_fir_complex",
+                    "channelizer_analyze_fir_real",
+                    "channelizer_synthesize_fir_complex",
+                    "nufft_double2_to_ds_batched",
+                    "nufft_spread_1d_batched",
+                    "nufft_deconvolve_1d_batched",
+                    "nufft_pad_deconvolve_1d_batched",
+                    "nufft_interp_1d_batched",
+                ] {
+                    assert!(
+                        src.contains(kernel),
+                        "{label} missing FR30 kernel `{kernel}`"
+                    );
+                }
+            }
 
             let mut depth = 0isize;
 

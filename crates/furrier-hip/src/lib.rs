@@ -6,7 +6,9 @@
 //! dependencies and zero build-time `hipcc` / ROCm C++ SDK dependencies).
 
 mod apft;
+mod channelizer;
 mod convolve;
+mod czt;
 mod dct;
 mod f16;
 mod graph;
@@ -31,14 +33,19 @@ pub use cauldrun_hip::{
 };
 
 pub use apft::HipApftPlan;
+pub use channelizer::HipChannelizer;
 pub use convolve::HipConvolver;
+pub use czt::HipCztPlan;
 pub use dct::{HipDctPlan, HipDctPlan2D, HipDstPlan, HipDstPlan2D};
 pub use f16::HipFftPlanF16;
 pub use graph::{
     HipCapturedPlan, HipFftGraph, HipGraphBuffer, HipGraphScratch, HipTransientAllocation,
     HipTransientBuffer, HipTransientMemoryPlan, PreparedHipGraph,
 };
-pub use nufft::{HipNufftPlan1D, HipNufftPlan2D, HipNufftPlan3D};
+pub use nufft::{
+    HipNufftPlan1D, HipNufftPlan2D, HipNufftPlan3D, hip_nufft1d3, hip_nufft1d3_with_precision,
+    hip_nufft2d3, hip_nufft2d3_with_precision, hip_nufft3d3, hip_nufft3d3_with_precision,
+};
 pub use plan1d::HipFftPlan;
 pub use plan2d::{HipFftPlan2D, HipRfftPlan2D};
 pub use plan3d::{HipFftPlan3D, HipRfftPlan3D};

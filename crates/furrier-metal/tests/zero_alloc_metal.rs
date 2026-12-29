@@ -4,11 +4,12 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use furrier_core::{Complex32, Direction, Normalization};
+use furrier_core::{Complex32, Direction, Normalization, NufftOptions};
 use furrier_metal::{
-    MetalBf16FftPlan, MetalContext, MetalConvolve2DMode, MetalConvolver, MetalConvolver2D,
-    MetalFftGraph, MetalFftPlan, MetalFftPlan2D, MetalFftPlan3D, MetalRfftPlan, MetalTorusPlan,
-    MetalTorusPlanNd, MetalTorusTruncation,
+    GraphScratch, MetalBf16FftPlan, MetalChannelizer, MetalContext, MetalConvolve2DMode,
+    MetalConvolver, MetalConvolver2D, MetalCztPlan, MetalFftGraph, MetalFftPlan, MetalFftPlan2D,
+    MetalFftPlan3D, MetalNufftPlan1D, MetalRfftPlan, MetalStftPlan, MetalTorusPlan,
+    MetalTorusPlanNd, MetalTorusTruncation, MetalWelchPlan, MetalWorkspace,
 };
 
 struct CountingAllocator;
@@ -61,6 +62,9 @@ fn assert_zero_allocs(label: &str, f: impl FnOnce()) {
 #[test]
 fn metal_graph_replay_and_shared_fft_perform_zero_rust_heap_allocations() {
     let Some(ctx) = MetalContext::global() else {
+        if std::env::var_os("FURRIER_REQUIRE_METAL").is_some() {
+            panic!("FURRIER_REQUIRE_METAL is set, but MetalContext::global() returned None");
+        }
         return;
     };
 
@@ -584,5 +588,204 @@ fn metal_graph_replay_and_shared_fft_perform_zero_rust_heap_allocations() {
                 unsafe { prep_bf.execute().unwrap() };
             }
         });
+    }
+
+    // Verify FR30 GPU-resident batched 1D NUFFT Type-1 & Type-2 perform ZERO warm heap allocs.
+    {
+        let n_modes = 128usize;
+        let n_pts = 256usize;
+        let batch = 8usize;
+        let nufft = MetalNufftPlan1D::<f32>::new(n_modes, NufftOptions::new(1e-6)).unwrap();
+        let mut x_buf = ctx.alloc_shared::<f32>(n_pts).unwrap();
+        for (j, slot) in x_buf.as_mut_slice::<f32>(n_pts).iter_mut().enumerate() {
+            *slot = -std::f32::consts::PI
+                + (2.0 * std::f32::consts::PI) * ((j as f32) / (n_pts as f32));
+        }
+        let c_buf = ctx.alloc_shared::<[f32; 2]>(batch * n_pts).unwrap();
+        let mut m_buf = ctx.alloc_shared::<[f32; 2]>(batch * n_modes).unwrap();
+        let mut e_buf = ctx.alloc_shared::<[f32; 2]>(batch * n_pts).unwrap();
+        let mut ws = MetalWorkspace::with_context(ctx);
+
+        // Warm up scratch allocation & pipelines
+        nufft
+            .execute_type1_batched_shared(
+                &x_buf,
+                &c_buf,
+                &mut m_buf,
+                n_pts,
+                batch,
+                Direction::Forward,
+                &mut ws,
+            )
+            .unwrap();
+        nufft
+            .execute_type2_batched_shared(
+                &x_buf,
+                &m_buf,
+                &mut e_buf,
+                n_pts,
+                batch,
+                Direction::Inverse,
+                &mut ws,
+            )
+            .unwrap();
+
+        assert_zero_allocs(
+            "MetalNufftPlan1D<f32>::execute_type1_batched_shared (GPU-resident)",
+            || {
+                for _ in 0..5 {
+                    nufft
+                        .execute_type1_batched_shared(
+                            &x_buf,
+                            &c_buf,
+                            &mut m_buf,
+                            n_pts,
+                            batch,
+                            Direction::Forward,
+                            &mut ws,
+                        )
+                        .unwrap();
+                }
+            },
+        );
+
+        assert_zero_allocs(
+            "MetalNufftPlan1D<f32>::execute_type2_batched_shared (GPU-resident)",
+            || {
+                for _ in 0..5 {
+                    nufft
+                        .execute_type2_batched_shared(
+                            &x_buf,
+                            &m_buf,
+                            &mut e_buf,
+                            n_pts,
+                            batch,
+                            Direction::Inverse,
+                            &mut ws,
+                        )
+                        .unwrap();
+                }
+            },
+        );
+    }
+
+    // Verify FR30 MetalCztPlan, MetalChannelizer, and fused end-to-end
+    // `channelize -> zoom + NUFFT -> Welch + STFT` PreparedMetalGraph perform ZERO warm allocs.
+    {
+        let m_ch = 8usize;
+        let num_frames = 256usize;
+        let total = m_ch * num_frames;
+        let chan = MetalChannelizer::<f32>::new(m_ch, 12, 95.0, 0.85).unwrap();
+        let czt = MetalCztPlan::<f32>::zoom_fft(num_frames, 64, -0.15, 0.15, true).unwrap();
+        let nufft = MetalNufftPlan1D::<f32>::new(64, NufftOptions::new(1e-6)).unwrap();
+        let hann: Vec<f32> = (0..64)
+            .map(|i| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * (i as f64) / 64.0).cos()) as f32)
+            .collect();
+        let welch = MetalWelchPlan::<f32>::new(&hann, 32, 64, true, true).unwrap();
+        let stft = MetalStftPlan::<f32>::new(&hann, 32, 64, false).unwrap();
+
+        let wb_buf = ctx.alloc_shared::<[f32; 2]>(total).unwrap();
+        let chan_out = ctx.alloc_shared::<[f32; 2]>(total).unwrap();
+        let czt_out = ctx.alloc_shared::<[f32; 2]>(m_ch * 64).unwrap();
+        let czt_scr = ctx.alloc_shared_bytes(czt.scratch_bytes(m_ch)).unwrap();
+        let mut x_buf = ctx.alloc_shared::<f32>(num_frames).unwrap();
+        for (j, slot) in x_buf.as_mut_slice::<f32>(num_frames).iter_mut().enumerate() {
+            *slot = -std::f32::consts::PI
+                + (2.0 * std::f32::consts::PI) * ((j as f32) / (num_frames as f32));
+        }
+        let nufft_out = ctx.alloc_shared::<[f32; 2]>(m_ch * 64).unwrap();
+        let welch_out = ctx.alloc_shared::<f32>(m_ch * welch.bins()).unwrap();
+        let stft_out = ctx
+            .alloc_shared::<[f32; 2]>(m_ch * stft.frame_count(num_frames) * stft.freq_bins())
+            .unwrap();
+
+        let prep_czt = czt
+            .prepare_shared(&wb_buf, &czt_out, &czt_scr, m_ch)
+            .unwrap();
+        // SAFETY: No CPU slice borrows buffers during GPU execution.
+        unsafe { prep_czt.execute().unwrap() };
+        assert_zero_allocs("MetalCztPlan<f32>::prepare_shared (ICB replay)", || {
+            for _ in 0..5 {
+                // SAFETY: No CPU slice borrows buffers during GPU execution.
+                unsafe { prep_czt.execute().unwrap() };
+            }
+        });
+
+        let prep_chan = chan
+            .prepare_analyze_shared(&wb_buf, &chan_out, None, num_frames)
+            .unwrap();
+        // SAFETY: No CPU slice borrows buffers during GPU execution.
+        unsafe { prep_chan.execute().unwrap() };
+        assert_zero_allocs(
+            "MetalChannelizer<f32>::prepare_analyze_shared (ICB replay)",
+            || {
+                for _ in 0..5 {
+                    // SAFETY: No CPU slice borrows buffers during GPU execution.
+                    unsafe { prep_chan.execute().unwrap() };
+                }
+            },
+        );
+
+        let mut g_dsp = MetalFftGraph::with_context(ctx);
+        let t_sub = g_dsp.alloc_transient(total * 8).unwrap();
+        let t_real = g_dsp.alloc_transient(total * 4).unwrap();
+        g_dsp
+            .encode_channelize(&chan, &wb_buf, t_sub, GraphScratch::Auto, num_frames, true)
+            .unwrap();
+        g_dsp
+            .encode_czt(&czt, t_sub, &czt_out, GraphScratch::Auto, m_ch)
+            .unwrap();
+        g_dsp
+            .encode_nufft_type1(
+                &nufft,
+                &x_buf,
+                t_sub,
+                &nufft_out,
+                num_frames,
+                m_ch,
+                Direction::Forward,
+            )
+            .unwrap();
+        g_dsp
+            .encode_complex_to_real::<f32>(t_sub, t_real, total)
+            .unwrap();
+        g_dsp
+            .encode_welch(
+                &welch,
+                t_real,
+                &welch_out,
+                GraphScratch::Auto,
+                num_frames,
+                m_ch,
+                1000.0_f32,
+                true,
+            )
+            .unwrap();
+        g_dsp
+            .encode_stft(
+                &stft,
+                t_real,
+                &stft_out,
+                GraphScratch::Auto,
+                num_frames,
+                m_ch,
+            )
+            .unwrap();
+
+        let mut ws = MetalWorkspace::with_context(ctx);
+        let prep_dsp = g_dsp.prepare_with_workspace(&mut ws).unwrap();
+        assert!(prep_dsp.uses_indirect_command_buffer());
+        // SAFETY: No CPU slice borrows buffers during GPU execution.
+        unsafe { prep_dsp.execute().unwrap() };
+
+        assert_zero_allocs(
+            "Fused DSP Graph (channelize -> zoom + NUFFT -> Welch + STFT ICB)",
+            || {
+                for _ in 0..5 {
+                    // SAFETY: No CPU slice borrows buffers during GPU execution.
+                    unsafe { prep_dsp.execute().unwrap() };
+                }
+            },
+        );
     }
 }

@@ -102,7 +102,8 @@ pub(super) fn choose_grid_len(
 #[inline]
 pub(super) fn choose_bin_grid(nf: usize, w: usize, base_bin: usize) -> (usize, usize) {
     let radius = w.div_ceil(2);
-    let bin_size = radius.max(base_bin);
+    let min_bin_for_scan = nf.div_ceil(1_048_576);
+    let bin_size = radius.max(base_bin).max(min_bin_for_scan);
     let num_bins = (nf / bin_size).max(1);
 
     (bin_size, num_bins)
@@ -276,9 +277,24 @@ pub(super) fn make_nufft_params<S: MetalScalar>(
     kernel_width: usize,
     beta: f64,
 ) -> Result<NufftParams, MetalFftError> {
+    make_nufft_params_batched::<S>(n, nf, nb, bin_size, num_points, kernel_width, beta, 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn make_nufft_params_batched<S: MetalScalar>(
+    n: [usize; 3],
+    nf: [usize; 3],
+    nb: [usize; 3],
+    bin_size: [usize; 3],
+    num_points: usize,
+    kernel_width: usize,
+    beta: f64,
+    batch: usize,
+) -> Result<NufftParams, MetalFftError> {
     let beta_ds = S::scale_from_f64(beta);
     let half_w_ds = S::scale_from_f64(0.5 * (kernel_width as f64));
     let inv_half_w_ds = S::scale_from_f64(2.0 / (kernel_width as f64));
+    let inv_h_ds = S::scale_from_f64((nf[0] as f64) / TAU);
 
     Ok(NufftParams {
         n0: to_u32(n[0])?,
@@ -295,7 +311,7 @@ pub(super) fn make_nufft_params<S: MetalScalar>(
         bin_size2: to_u32(bin_size[2])?,
         num_points: to_u32(num_points)?,
         kernel_width: to_u32(kernel_width)?,
-        _pad0: 0,
+        batch: to_u32(batch)?,
         _pad1: 0,
         beta_hi: beta_ds[0],
         beta_lo: beta_ds[1],
@@ -303,8 +319,8 @@ pub(super) fn make_nufft_params<S: MetalScalar>(
         half_w_lo: half_w_ds[1],
         inv_half_w_hi: inv_half_w_ds[0],
         inv_half_w_lo: inv_half_w_ds[1],
-        _pad2: 0,
-        _pad3: 0,
+        inv_h_hi: inv_h_ds[0],
+        inv_h_lo: inv_h_ds[1],
     })
 }
 
@@ -341,49 +357,8 @@ pub(super) fn alloc_complex_buffer<S: MetalScalar>(
 }
 
 pub(super) type SortedPoints1D<S> = (Vec<S>, Vec<Complex<S>>, Vec<u32>);
-pub(super) type SortedIndices1D<S> = (Vec<S>, Vec<u32>, Vec<u32>);
 pub(super) type SortedPoints2D<S> = (Vec<S>, Vec<S>, Vec<Complex<S>>, Vec<u32>);
 pub(super) type SortedPoints3D<S> = (Vec<S>, Vec<S>, Vec<S>, Vec<Complex<S>>, Vec<u32>);
-
-/// Counting-sort 1D coordinates `u0` and point permutation indices into CSR bins `0..nb0`
-/// without copying strengths to CPU.
-pub(super) fn sort_indices_1d<S: MetalScalar>(
-    u0: &[S],
-    bins: &[usize],
-    nb0: usize,
-) -> SortedIndices1D<S> {
-    let m = u0.len();
-    let mut offsets = vec![0u32; nb0 + 1];
-
-    for &b in bins {
-        offsets[b + 1] += 1;
-    }
-
-    for i in 0..nb0 {
-        offsets[i + 1] += offsets[i];
-    }
-
-    let mut cursor = offsets[..nb0].to_vec();
-    let mut u0_sorted = vec![S::ZERO; m];
-    let mut perm = vec![0u32; m];
-
-    for j in 0..m {
-        let b = bins[j];
-        let pos = cursor[b] as usize;
-        cursor[b] += 1;
-        u0_sorted[pos] = u0[j];
-        perm[pos] = j as u32;
-    }
-
-    (u0_sorted, perm, offsets)
-}
-
-#[inline]
-pub(super) fn upload_u32_into(data: &[u32], dst: &mut SharedMetalBuffer) {
-    if !data.is_empty() {
-        dst.as_mut_slice::<u32>(data.len()).copy_from_slice(data);
-    }
-}
 
 /// Counting-sort 1D coordinates `u0` and strengths `c` into CSR bins `0..nb0`.
 pub(super) fn sort_points_1d<S: MetalScalar>(

@@ -13,7 +13,8 @@ use furrier_spectral::{
 };
 
 use crate::HipFftError;
-use crate::kernels::{PsdAccumParams, WindowFrameParams, launch_1d, launch_explicit};
+use crate::graph::{DispatchTarget, HipFftGraph, HipGraphBuffer, HipGraphScratch};
+use crate::kernels::{PsdAccumParams, WindowFrameParams};
 use crate::plan1d::{SUB_BUFFER_ALIGN, checked_align_up, to_u32};
 use crate::rfft::HipRfftPlan;
 use crate::scalar::{HipFftPrecision, HipScalar};
@@ -149,6 +150,227 @@ impl<S: HipScalar> HipWelchPlan<S> {
         self.rfft.context()
     }
 
+    fn checked_welch_scratch_layout(
+        &self,
+        signal_len: usize,
+    ) -> Result<(usize, usize, usize, usize, usize), HipFftError> {
+        let n_seg = self.opts.segment_len;
+        if n_seg > signal_len {
+            return Err(SpectralError::InvalidParameter {
+                message: "segment_len must satisfy 1 <= segment_len <= samples.len()".into(),
+            }
+            .into());
+        }
+
+        let n_segments = (signal_len - self.opts.overlap) / self.step;
+        let spec_len = self.rfft.spectrum_len();
+        let prec = self.rfft.gpu_precision();
+
+        let frames_bytes = n_segments
+            .checked_mul(self.nfft)
+            .and_then(|v| v.checked_mul(prec.real_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+        let frames_span =
+            checked_align_up(frames_bytes, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
+
+        let spec_bytes = n_segments
+            .checked_mul(spec_len)
+            .and_then(|v| v.checked_mul(prec.complex_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+        let spec_span =
+            checked_align_up(spec_bytes, SUB_BUFFER_ALIGN).ok_or(FftError::SizeOverflow)?;
+
+        let rfft_scr = self.rfft.checked_scratch_bytes(n_segments)?;
+        let total = frames_span
+            .checked_add(spec_span)
+            .and_then(|v| v.checked_add(rfft_scr))
+            .ok_or(FftError::SizeOverflow)?;
+
+        Ok((n_segments, frames_span, spec_span, rfft_scr, total))
+    }
+
+    /// Required VRAM scratch buffer size in bytes for [`Self::encode_welch_device`] on a signal
+    /// of length `signal_len`.
+    #[must_use]
+    pub fn device_scratch_bytes(&self, signal_len: usize) -> usize {
+        self.checked_welch_scratch_layout(signal_len)
+            .map_or(usize::MAX, |(_, _, _, _, total)| total)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn encode_welch_target(
+        &self,
+        target: &mut DispatchTarget<'_>,
+        dev_signal: (&HipBuffer, usize),
+        dev_psd_f64_out: (&HipBuffer, usize),
+        frames_buf: (&HipBuffer, usize),
+        spec_buf: (&HipBuffer, usize),
+        rfft_scratch: Option<(&HipBuffer, usize)>,
+        signal_len: usize,
+        sample_rate_hz: f64,
+    ) -> Result<usize, HipFftError> {
+        let n_seg = self.opts.segment_len;
+        let n_segments = (signal_len - self.opts.overlap) / self.step;
+        let spec_len = self.rfft.spectrum_len();
+        let kernels = self.rfft.kernels();
+
+        let norm = match self.opts.scaling {
+            SpectrumScaling::Density => sample_rate_hz * self.window.power_sum(),
+            SpectrumScaling::Power => self.window.sum() * self.window.sum(),
+        };
+        let inv_scale = 1.0 / (norm * (n_segments as f64));
+
+        let detrend_mode = match self.opts.detrend {
+            Detrend::None => 0u32,
+            Detrend::Constant => 1u32,
+            Detrend::Linear => 2u32,
+        };
+        let frame_params = WindowFrameParams {
+            sig_len: to_u32(signal_len)?,
+            seg_len: to_u32(n_seg)?,
+            hop_len: to_u32(self.step)?,
+            nfft: to_u32(self.nfft)?,
+            num_frames: to_u32(n_segments)?,
+            pad_left: 0,
+            detrend_mode,
+            _pad: 0,
+        };
+        let psd_params = PsdAccumParams {
+            spec_len: to_u32(spec_len)?,
+            num_segments: to_u32(n_segments)?,
+            one_sided: u32::from(self.opts.sides == SpectrumSides::OneSided),
+            nfft: to_u32(self.nfft)?,
+            scale_f64: inv_scale,
+        };
+        let block_x = kernels
+            .window_frame_real
+            .recommended_1d_block_size(self.nfft);
+        let (r_scr, r_off) = match rfft_scratch {
+            Some((b, o)) => (Some(b), o),
+            None => (None, 0),
+        };
+
+        // SAFETY: Caller guarantees non-overlapping active stages and validated buffer bounds.
+        unsafe {
+            target.launch_explicit(
+                &kernels.window_frame_real,
+                &[dev_signal, (&self.dev_window, 0), frames_buf],
+                &frame_params,
+                Dim3::new_1d(to_u32(n_segments)?),
+                Dim3::new_1d(block_x),
+                0,
+            )?;
+            self.rfft.encode_forward_target(
+                target,
+                frames_buf.0,
+                frames_buf.1,
+                spec_buf.0,
+                spec_buf.1,
+                r_scr,
+                r_off,
+                n_segments,
+            )?;
+            target.launch_1d(
+                &kernels.psd_accum_real,
+                &[spec_buf, dev_psd_f64_out],
+                &psd_params,
+                spec_len,
+            )?;
+        }
+
+        Ok(n_segments)
+    }
+
+    /// Record a GPU Welch PSD pass (writing `nfft / 2 + 1` FP64 PSD bins into `psd_f64_out`) into
+    /// a composable [`HipFftGraph`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Spectral`] if `sample_rate_hz` is invalid or `signal_len < segment_len`,
+    /// [`HipFftError::Fft`] on overflow, or [`HipFftError::Hip`] if buffers are undersized.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_welch_device<'b>(
+        &'b self,
+        signal: impl Into<HipGraphBuffer<'b>>,
+        psd_f64_out: impl Into<HipGraphBuffer<'b>>,
+        scratch: impl Into<HipGraphScratch<'b>>,
+        signal_len: usize,
+        sample_rate_hz: S,
+        graph: &mut HipFftGraph<'b>,
+    ) -> Result<(), HipFftError> {
+        let fs = sample_rate_hz.to_f64();
+        if !fs.is_finite() || fs <= 0.0 {
+            return Err(SpectralError::InvalidParameter {
+                message: "sample_rate_hz must be positive and finite".into(),
+            }
+            .into());
+        }
+
+        let sig_buf = signal.into();
+        let out_buf = psd_f64_out.into();
+        graph.validate_buffer(sig_buf)?;
+        graph.validate_buffer(out_buf)?;
+
+        let prec = self.rfft.gpu_precision();
+        let spec_len = self.rfft.spectrum_len();
+        let need_sig = signal_len
+            .checked_mul(prec.real_bytes())
+            .ok_or(FftError::SizeOverflow)?;
+        let need_out = spec_len
+            .checked_mul(size_of::<f64>())
+            .ok_or(FftError::SizeOverflow)?;
+
+        if sig_buf.logical_bytes() < need_sig || out_buf.logical_bytes() < need_out {
+            return Err(HipError::InvalidArgument {
+                message: "HipBuffer too small for HipWelchPlan IO".into(),
+            }
+            .into());
+        }
+
+        let (_, frames_span, spec_span, rfft_scr, need_scr) =
+            self.checked_welch_scratch_layout(signal_len)?;
+        let scr_buf = graph
+            .resolve_scratch(
+                scratch.into(),
+                need_scr,
+                &[sig_buf, out_buf],
+                "HipWelchPlan",
+            )?
+            .ok_or_else(|| HipError::InvalidArgument {
+                message: "HipWelchPlan requires scratch buffer".into(),
+            })?;
+
+        let ops = [sig_buf, out_buf, scr_buf];
+        graph.push_step(&ops, move |target, arena, offsets| {
+            let sig = sig_buf.resolve(arena, offsets)?;
+            let out = out_buf.resolve(arena, offsets)?;
+            let (sb, so) = scr_buf.resolve(arena, offsets)?;
+            let spec_off = so.checked_add(frames_span).ok_or(FftError::SizeOverflow)?;
+            let rfft_off = spec_off
+                .checked_add(spec_span)
+                .ok_or(FftError::SizeOverflow)?;
+            let r_scr = (rfft_scr > 0).then_some((sb, rfft_off));
+
+            // SAFETY: Graph lifetime `'b` guarantees `self`, external buffers, and arena stay alive.
+            unsafe {
+                let _ = self.encode_welch_target(
+                    target,
+                    sig,
+                    out,
+                    (sb, so),
+                    (sb, spec_off),
+                    r_scr,
+                    signal_len,
+                    fs,
+                )?;
+            }
+
+            Ok(())
+        });
+
+        Ok(())
+    }
+
     /// Compute Welch's averaged modified periodogram on GPU using a reusable [`HipWorkspace`].
     ///
     /// # Errors
@@ -177,14 +399,7 @@ impl<S: HipScalar> HipWelchPlan<S> {
         let n_segments = (samples.len() - self.opts.overlap) / self.step;
         let spec_len = self.rfft.spectrum_len();
         let prec = self.rfft.gpu_precision();
-        let kernels = self.rfft.kernels();
-
         let fs = sample_rate_hz.to_f64();
-        let norm = match self.opts.scaling {
-            SpectrumScaling::Density => fs * self.window.power_sum(),
-            SpectrumScaling::Power => self.window.sum() * self.window.sum(),
-        };
-        let inv_scale = 1.0 / (norm * (n_segments as f64));
 
         let sig_bytes = samples
             .len()
@@ -212,63 +427,23 @@ impl<S: HipScalar> HipWelchPlan<S> {
         let (flight, pin_in, pin_out, dev_p, dev_spec, scratch) =
             ws.acquire_io(sig_bytes, psd_bytes, dev_p_bytes, spec_bytes, scratch_bytes)?;
         S::pack_real_pinned(prec, samples, pin_in);
-
-        let detrend_mode = match self.opts.detrend {
-            Detrend::None => 0u32,
-            Detrend::Constant => 1u32,
-            Detrend::Linear => 2u32,
-        };
-        let frame_params = WindowFrameParams {
-            sig_len: to_u32(samples.len())?,
-            seg_len: to_u32(n_seg)?,
-            hop_len: to_u32(self.step)?,
-            nfft: to_u32(self.nfft)?,
-            num_frames: to_u32(n_segments)?,
-            pad_left: 0,
-            detrend_mode,
-            _pad: 0,
-        };
-        let psd_params = PsdAccumParams {
-            spec_len: to_u32(spec_len)?,
-            num_segments: to_u32(n_segments)?,
-            one_sided: u32::from(self.opts.sides == SpectrumSides::OneSided),
-            nfft: to_u32(self.nfft)?,
-            scale_f64: inv_scale,
-        };
-        let block_x = kernels
-            .window_frame_real
-            .recommended_1d_block_size(self.nfft);
+        let rfft_scr = scratch.as_deref().map(|b| (b, 0));
 
         flight.record_start()?;
         // SAFETY: `dev_p` sub-regions are disjoint during framing and `dev_p[0..psd_bytes]` is
         // only written after `encode_forward` finishes reading `dev_p[sig_span..]`.
         unsafe {
             flight.upload_async(pin_in, dev_p, sig_bytes)?;
-            launch_explicit(
-                flight,
-                &kernels.window_frame_real,
-                &[(dev_p, 0), (&self.dev_window, 0), (dev_p, sig_span)],
-                &frame_params,
-                Dim3::new_1d(to_u32(n_segments)?),
-                Dim3::new_1d(block_x),
-                0,
-            )?;
-            self.rfft.encode_forward(
-                flight,
-                dev_p,
-                sig_span,
-                dev_spec,
-                0,
-                scratch.as_deref(),
-                0,
-                n_segments,
-            )?;
-            launch_1d(
-                flight,
-                &kernels.psd_accum_real,
-                &[(dev_spec, 0), (dev_p, 0)],
-                &psd_params,
-                spec_len,
+            let mut target = DispatchTarget::Flight(flight);
+            let _ = self.encode_welch_target(
+                &mut target,
+                (dev_p, 0),
+                (dev_p, 0),
+                (dev_p, sig_span),
+                (dev_spec, 0),
+                rfft_scr,
+                samples.len(),
+                fs,
             )?;
             flight.download_async(dev_p, pin_out, psd_bytes)?;
         }

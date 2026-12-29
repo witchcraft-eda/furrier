@@ -6,9 +6,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use cauldrun_hip::{
-    Dim3, HipBuffer, HipCompileOptions, HipContext, HipError, HipFlight, HipPipeline, HipPod,
-};
+use cauldrun_hip::{HipBuffer, HipCompileOptions, HipContext, HipError, HipPipeline, HipPod};
 
 use crate::graph::DispatchTarget;
 use crate::hip_src::{source_ds, source_f16, source_f32, source_f64};
@@ -392,6 +390,34 @@ pub(crate) struct DctParams {
     pub scale_f64: f64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChannelizerParams {
+    pub num_channels: u32,
+    pub taps_per_channel: u32,
+    pub num_frames: u32,
+    pub _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NufftBatched1dParams {
+    pub n_pts: u32,
+    pub n_grid: u32,
+    pub width: u32,
+    pub batch: u32,
+    pub beta: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NufftDeconvBatchedParams {
+    pub n_modes: u32,
+    pub n_grid: u32,
+    pub batch: u32,
+    pub sign_pos: u32,
+}
+
 // SAFETY: All parameter structs above are `#[repr(C)]`, `Copy`, and contain only `u32`/`f32`/`f64`
 // scalars and arrays matching the exact HIP C++ struct definitions in `hip_src.rs` with zero padding.
 unsafe impl HipPod for LdsMixedParams {}
@@ -424,6 +450,9 @@ unsafe impl HipPod for ThreeStepP1Params {}
 unsafe impl HipPod for ThreeStepP2Params {}
 unsafe impl HipPod for Fft2dLdsParams {}
 unsafe impl HipPod for DctParams {}
+unsafe impl HipPod for ChannelizerParams {}
+unsafe impl HipPod for NufftBatched1dParams {}
+unsafe impl HipPod for NufftDeconvBatchedParams {}
 
 /// Compiled HIP pipeline bundle for one precision (`FP32`, `ds_float2`, or native `FP64`).
 pub(crate) struct PrecisionKernels {
@@ -524,6 +553,15 @@ pub(crate) struct PrecisionKernels {
     pub dct4_even_post: Arc<HipPipeline>,
     pub dct4_odd_pre: Arc<HipPipeline>,
     pub dct4_odd_post: Arc<HipPipeline>,
+    pub czt_prep_real: Arc<HipPipeline>,
+    pub channelizer_analyze_fir_complex: Arc<HipPipeline>,
+    pub channelizer_analyze_fir_real: Arc<HipPipeline>,
+    pub channelizer_synthesize_fir_complex: Arc<HipPipeline>,
+    pub nufft_double2_to_ds_batched: Arc<HipPipeline>,
+    pub nufft_spread_1d_batched: Arc<HipPipeline>,
+    pub nufft_deconvolve_1d_batched: Arc<HipPipeline>,
+    pub nufft_pad_deconvolve_1d_batched: Arc<HipPipeline>,
+    pub nufft_interp_1d_batched: Arc<HipPipeline>,
 }
 
 /// Compiled HIP pipeline bundle for `FP16` (`half2` storage, `FP32` compute accumulation) FFTs.
@@ -563,19 +601,19 @@ impl PrecisionKernels {
         let is_rdna4 = ctx.info().is_rdna4();
         let (label, src, base_opts, has_f32_extra) = match prec {
             GpuPrecision::Fp32 => (
-                "furrier_hip_f32_v9",
+                "furrier_hip_f32_v10",
                 source_f32(),
                 HipCompileOptions::fast_math(),
                 true,
             ),
             GpuPrecision::DoubleSingle => (
-                "furrier_hip_ds_v6",
+                "furrier_hip_ds_v7",
                 source_ds(),
                 HipCompileOptions::strict_ieee(),
                 false,
             ),
             GpuPrecision::Fp64 => (
-                "furrier_hip_f64_v6",
+                "furrier_hip_f64_v7",
                 source_f64(),
                 HipCompileOptions::fast_math(),
                 false,
@@ -683,6 +721,15 @@ impl PrecisionKernels {
             "dct4_even_post",
             "dct4_odd_pre",
             "dct4_odd_post",
+            "czt_prep_real",
+            "channelizer_analyze_fir_complex",
+            "channelizer_analyze_fir_real",
+            "channelizer_synthesize_fir_complex",
+            "nufft_double2_to_ds_batched",
+            "nufft_spread_1d_batched",
+            "nufft_deconvolve_1d_batched",
+            "nufft_pad_deconvolve_1d_batched",
+            "nufft_interp_1d_batched",
             "fft_w32_4096",
             "rfft_even_w32_4096",
             "irfft_even_w32_4096",
@@ -788,6 +835,16 @@ impl PrecisionKernels {
         let dct4_even_post = iter.next().expect("dct4_even_post");
         let dct4_odd_pre = iter.next().expect("dct4_odd_pre");
         let dct4_odd_post = iter.next().expect("dct4_odd_post");
+        let czt_prep_real = iter.next().expect("czt_prep_real");
+        let channelizer_analyze_fir_complex = iter.next().expect("channelizer_analyze_fir_complex");
+        let channelizer_analyze_fir_real = iter.next().expect("channelizer_analyze_fir_real");
+        let channelizer_synthesize_fir_complex =
+            iter.next().expect("channelizer_synthesize_fir_complex");
+        let nufft_double2_to_ds_batched = iter.next().expect("nufft_double2_to_ds_batched");
+        let nufft_spread_1d_batched = iter.next().expect("nufft_spread_1d_batched");
+        let nufft_deconvolve_1d_batched = iter.next().expect("nufft_deconvolve_1d_batched");
+        let nufft_pad_deconvolve_1d_batched = iter.next().expect("nufft_pad_deconvolve_1d_batched");
+        let nufft_interp_1d_batched = iter.next().expect("nufft_interp_1d_batched");
         let fft_w32_4096 = Some(iter.next().expect("fft_w32_4096"));
         let rfft_even_w32_4096 = Some(iter.next().expect("rfft_even_w32_4096"));
         let irfft_even_w32_4096 = Some(iter.next().expect("irfft_even_w32_4096"));
@@ -898,6 +955,15 @@ impl PrecisionKernels {
             dct4_even_post,
             dct4_odd_pre,
             dct4_odd_post,
+            czt_prep_real,
+            channelizer_analyze_fir_complex,
+            channelizer_analyze_fir_real,
+            channelizer_synthesize_fir_complex,
+            nufft_double2_to_ds_batched,
+            nufft_spread_1d_batched,
+            nufft_deconvolve_1d_batched,
+            nufft_pad_deconvolve_1d_batched,
+            nufft_interp_1d_batched,
         })
     }
 }
@@ -976,70 +1042,4 @@ pub(crate) unsafe fn encode_zero_bytes(
     };
     // SAFETY: Caller guarantees buffer capacity and lifetime.
     unsafe { target.launch_1d(&kernels.zero_u32, &[(buf, offset)], &params, count_u32) }
-}
-
-/// Launch a 1D kernel with `total_threads` global threads and `(bufs, param)` arguments.
-///
-/// # Safety
-/// Caller must ensure every bound buffer covers all indices accessed by the kernel up to
-/// `total_threads`, and that all buffers remain alive until `flight.synchronize()`.
-pub(crate) unsafe fn launch_1d<P: HipPod>(
-    flight: &HipFlight,
-    pipeline: &HipPipeline,
-    buffers: &[(&HipBuffer, usize)],
-    param: &P,
-    total_threads: usize,
-) -> Result<(), HipError> {
-    if total_threads == 0 {
-        return Ok(());
-    }
-    let total_u32 = u32::try_from(total_threads).map_err(|_| HipError::InvalidArgument {
-        message: "HIP 1D dispatch thread count exceeds u32".into(),
-    })?;
-    let block_x = pipeline.recommended_1d_block_size(total_threads);
-    let grid = Dim3::grid_1d_for(total_u32, block_x);
-    let block = Dim3::new_1d(block_x);
-    crate::graph::with_scratch_kernel_args(|args| {
-        for &(buf, off) in buffers {
-            if off == 0 {
-                args.push_buffer(buf);
-            } else {
-                args.push_buffer_offset(buf, off)?;
-            }
-        }
-        args.push_pod(param);
-        // SAFETY: Caller guarantees buffer bounds and lifetimes until stream synchronization.
-        unsafe { flight.launch(pipeline, grid, block, 0, args) }
-    })
-}
-
-/// Launch an explicit `(grid, block, shared_mem_bytes)` kernel with `(bufs, param)` arguments.
-///
-/// # Safety
-/// Caller must ensure every bound buffer covers all accesses made by the kernel and remains
-/// alive until `flight.synchronize()`.
-pub(crate) unsafe fn launch_explicit<P: HipPod>(
-    flight: &HipFlight,
-    pipeline: &HipPipeline,
-    buffers: &[(&HipBuffer, usize)],
-    param: &P,
-    grid: Dim3,
-    block: Dim3,
-    shared_mem_bytes: usize,
-) -> Result<(), HipError> {
-    let smem_u32 = u32::try_from(shared_mem_bytes).map_err(|_| HipError::InvalidArgument {
-        message: "HIP dynamic shared memory exceeds u32".into(),
-    })?;
-    crate::graph::with_scratch_kernel_args(|args| {
-        for &(buf, off) in buffers {
-            if off == 0 {
-                args.push_buffer(buf);
-            } else {
-                args.push_buffer_offset(buf, off)?;
-            }
-        }
-        args.push_pod(param);
-        // SAFETY: Caller guarantees buffer bounds and lifetimes until stream synchronization.
-        unsafe { flight.launch(pipeline, grid, block, smem_u32, args) }
-    })
 }

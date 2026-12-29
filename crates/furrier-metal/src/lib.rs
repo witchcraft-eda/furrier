@@ -4,8 +4,10 @@
 
 mod apft;
 mod bf16;
+mod channelizer;
 mod conv;
 mod conv2d;
+mod czt;
 mod dct;
 mod fp16;
 mod graph;
@@ -29,8 +31,10 @@ pub use apft::MetalApftPlan;
 pub use bf16::{
     METAL_BF16_MAX_SRAM_FFT_LEN, MetalBf16FftPlan, download_bf16_shared, upload_bf16_shared,
 };
+pub use channelizer::MetalChannelizer;
 pub use conv::MetalConvolver;
 pub use conv2d::{MetalConvolve2DMode, MetalConvolver2D};
+pub use czt::MetalCztPlan;
 pub use dct::{MetalDctPlan, MetalDctPlan2D, MetalDstPlan, MetalDstPlan2D};
 pub use fp16::{
     ComplexF16, METAL_FP16_MAX_FFT_LEN, METAL_FP16_MAX_RFFT_LEN, MetalFftPlanF16, MetalRfftPlanF16,

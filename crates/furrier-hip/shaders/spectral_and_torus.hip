@@ -213,3 +213,91 @@ extern "C" __global__ __launch_bounds__(256) void torus_gather_tones(
         spec_out[gid] = c_scale(z, s);
     }
 }
+
+
+// ---- Chirp-Z Transform Real Prep & Polyphase Filterbank Channelizer (DDC / DUC) ----
+
+extern "C" __global__ __launch_bounds__(256) void czt_prep_real(
+    const RealT* src,
+    Cplx* padded,
+    const Cplx* pre_chirp,
+    BluesteinParams p)
+{
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.m) { return; }
+    unsigned int b = gid / p.m;
+    unsigned int i = gid - b * p.m;
+    if (i < p.n) {
+        padded[gid] = c_scale(pre_chirp[i], src[b * p.n + i]);
+    } else {
+        padded[gid] = c_zero();
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void channelizer_analyze_fir_complex(
+    const Cplx* src,
+    const RealT* branches,
+    Cplx* dst,
+    ChannelizerParams p)
+{
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int total = p.num_frames * p.num_channels;
+    if (gid >= total) { return; }
+    unsigned int f = gid / p.num_channels;
+    unsigned int m = gid - f * p.num_channels;
+    unsigned int rev_m = p.num_channels - 1u - m;
+    unsigned int max_tap = (f + 1u < p.taps_per_channel) ? (f + 1u) : p.taps_per_channel;
+    unsigned int branch_base = m * p.taps_per_channel;
+
+    Cplx acc = c_zero();
+    for (unsigned int tap = 0u; tap < max_tap; ++tap) {
+        unsigned int src_idx = (f - tap) * p.num_channels + rev_m;
+        acc = c_add(acc, c_scale(src[src_idx], branches[branch_base + tap]));
+    }
+    dst[gid] = acc;
+}
+
+extern "C" __global__ __launch_bounds__(256) void channelizer_analyze_fir_real(
+    const RealT* src,
+    const RealT* branches,
+    Cplx* dst,
+    ChannelizerParams p)
+{
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int total = p.num_frames * p.num_channels;
+    if (gid >= total) { return; }
+    unsigned int f = gid / p.num_channels;
+    unsigned int m = gid - f * p.num_channels;
+    unsigned int rev_m = p.num_channels - 1u - m;
+    unsigned int max_tap = (f + 1u < p.taps_per_channel) ? (f + 1u) : p.taps_per_channel;
+    unsigned int branch_base = m * p.taps_per_channel;
+
+    RealT acc = r_zero();
+    for (unsigned int tap = 0u; tap < max_tap; ++tap) {
+        unsigned int src_idx = (f - tap) * p.num_channels + rev_m;
+        acc = r_add(acc, r_mul(src[src_idx], branches[branch_base + tap]));
+    }
+    dst[gid] = c_make(acc, r_zero());
+}
+
+extern "C" __global__ __launch_bounds__(256) void channelizer_synthesize_fir_complex(
+    const Cplx* src,
+    const RealT* branches,
+    Cplx* dst,
+    ChannelizerParams p)
+{
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int total = p.num_frames * p.num_channels;
+    if (gid >= total) { return; }
+    unsigned int f = gid / p.num_channels;
+    unsigned int m = gid - f * p.num_channels;
+    unsigned int max_tap = (f + 1u < p.taps_per_channel) ? (f + 1u) : p.taps_per_channel;
+    unsigned int branch_base = m * p.taps_per_channel;
+
+    Cplx acc = c_zero();
+    for (unsigned int tap = 0u; tap < max_tap; ++tap) {
+        unsigned int src_idx = (f - tap) * p.num_channels + m;
+        acc = c_add(acc, c_scale(src[src_idx], branches[branch_base + tap]));
+    }
+    dst[gid] = acc;
+}

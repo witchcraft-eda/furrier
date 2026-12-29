@@ -302,7 +302,7 @@ impl<S: HipScalar> HipNufftPlan2D<S> {
         Ok(())
     }
 
-    unsafe fn encode_type2_target(
+    pub(super) unsafe fn encode_type2_target(
         &self,
         target: &mut DispatchTarget<'_>,
         modes: NufftBuf<'_>,

@@ -267,6 +267,28 @@ struct DctParams {
     double scale_f64;
 };
 
+struct ChannelizerParams {
+    unsigned int num_channels;
+    unsigned int taps_per_channel;
+    unsigned int num_frames;
+    unsigned int _pad0;
+};
+
+struct NufftBatched1dParams {
+    unsigned int n_pts;
+    unsigned int n_grid;
+    unsigned int width;
+    unsigned int batch;
+    double beta;
+};
+
+struct NufftDeconvBatchedParams {
+    unsigned int n_modes;
+    unsigned int n_grid;
+    unsigned int batch;
+    unsigned int sign_pos;
+};
+
 // 32-bank conflict-free LDS indexing for RDNA 4 (32 banks x 4B):
 // Strictly injective and 0-conflict for every power-of-2 stride 1..1024.
 __device__ __forceinline__ unsigned int pad32(unsigned int i) {

@@ -14,7 +14,10 @@ use furrier_spectral::{
 };
 
 use crate::HipFftError;
-use crate::graph::{DispatchTarget, GraphCacheKey, HipCapturedPlan, PlanGraphCache};
+use crate::graph::{
+    DispatchTarget, GraphCacheKey, HipCapturedPlan, HipFftGraph, HipGraphBuffer, HipGraphScratch,
+    PlanGraphCache,
+};
 use crate::kernels::{IstftOverlapParams, WindowFrameParams};
 use crate::plan1d::{SUB_BUFFER_ALIGN, checked_align_up, to_u32};
 use crate::rfft::HipRfftPlan;
@@ -472,6 +475,149 @@ impl<S: HipScalar> HipStftPlan<S> {
             }
             .into());
         }
+        Ok(())
+    }
+
+    /// Record forward STFT into a composable [`HipFftGraph`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Spectral`] if `signal_len == 0`, [`HipFftError::Fft`] on overflow,
+    /// or [`HipFftError::Hip`] if buffer capacities are insufficient.
+    pub fn encode_stft_device<'b>(
+        &'b self,
+        signal: impl Into<HipGraphBuffer<'b>>,
+        spec_out: impl Into<HipGraphBuffer<'b>>,
+        scratch: impl Into<HipGraphScratch<'b>>,
+        signal_len: usize,
+        graph: &mut HipFftGraph<'b>,
+    ) -> Result<(), HipFftError> {
+        if signal_len == 0 {
+            return Err(SpectralError::InvalidParameter {
+                message: "STFT input signal must be non-empty".into(),
+            }
+            .into());
+        }
+
+        let sig_buf = signal.into();
+        let out_buf = spec_out.into();
+        graph.validate_buffer(sig_buf)?;
+        graph.validate_buffer(out_buf)?;
+
+        let prec = self.rfft.gpu_precision();
+        let num_frames = self.frame_count(signal_len);
+        let pad = if self.opts.center {
+            self.opts.window_len / 2
+        } else {
+            0
+        };
+        let need_in = signal_len
+            .checked_mul(prec.real_bytes())
+            .ok_or(FftError::SizeOverflow)?;
+        let need_out = num_frames
+            .checked_mul(self.freq_bins())
+            .and_then(|v| v.checked_mul(prec.complex_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+
+        if sig_buf.logical_bytes() < need_in || out_buf.logical_bytes() < need_out {
+            return Err(HipError::InvalidArgument {
+                message: "HipBuffer too small for HipStftPlan IO".into(),
+            }
+            .into());
+        }
+
+        let (_, _, need_scr) = self.checked_stft_scratch_layout(signal_len)?;
+        let scr_buf = graph
+            .resolve_scratch(scratch.into(), need_scr, &[sig_buf, out_buf], "HipStftPlan")?
+            .ok_or_else(|| HipError::InvalidArgument {
+                message: "HipStftPlan requires scratch buffer".into(),
+            })?;
+
+        let ops = [sig_buf, out_buf, scr_buf];
+        graph.push_step(&ops, move |target, arena, offsets| {
+            let sb = sig_buf.resolve(arena, offsets)?;
+            let ob = out_buf.resolve(arena, offsets)?;
+            let sc = scr_buf.resolve(arena, offsets)?;
+
+            // SAFETY: Graph lifetime `'b` guarantees `self`, external buffers, and arena stay alive.
+            unsafe { self.encode_stft_target(target, [sb, ob, sc], signal_len, pad, num_frames) }
+        });
+
+        Ok(())
+    }
+
+    /// Record inverse STFT (batched GPU IRFFT + weighted overlap-add) into a composable
+    /// [`HipFftGraph`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Spectral`] on NOLA violation, [`HipFftError::Fft`] on overflow, or
+    /// [`HipFftError::Hip`] if buffer capacities are insufficient.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_istft_device<'b>(
+        &'b self,
+        spec: impl Into<HipGraphBuffer<'b>>,
+        out: impl Into<HipGraphBuffer<'b>>,
+        scratch: impl Into<HipGraphScratch<'b>>,
+        num_frames: usize,
+        target_len: usize,
+        graph: &mut HipFftGraph<'b>,
+    ) -> Result<(), HipFftError> {
+        if num_frames == 0 || target_len == 0 {
+            return Ok(());
+        }
+
+        if !self.check_nola() {
+            return Err(SpectralError::InvalidParameter {
+                message: "STFT window and hop_len violate NOLA (zero squared overlap-add envelope)"
+                    .into(),
+            }
+            .into());
+        }
+
+        let spec_buf = spec.into();
+        let out_buf = out.into();
+        graph.validate_buffer(spec_buf)?;
+        graph.validate_buffer(out_buf)?;
+
+        let prec = self.rfft.gpu_precision();
+        let need_spec = num_frames
+            .checked_mul(self.freq_bins())
+            .and_then(|v| v.checked_mul(prec.complex_bytes()))
+            .ok_or(FftError::SizeOverflow)?;
+        let need_out = target_len
+            .checked_mul(prec.real_bytes())
+            .ok_or(FftError::SizeOverflow)?;
+
+        if spec_buf.logical_bytes() < need_spec || out_buf.logical_bytes() < need_out {
+            return Err(HipError::InvalidArgument {
+                message: "HipBuffer too small for HipStftPlan ISTFT IO".into(),
+            }
+            .into());
+        }
+
+        let need_scr = self.istft_scratch_bytes(num_frames);
+        let scr_buf = graph
+            .resolve_scratch(
+                scratch.into(),
+                need_scr,
+                &[spec_buf, out_buf],
+                "HipStftPlan",
+            )?
+            .ok_or_else(|| HipError::InvalidArgument {
+                message: "HipStftPlan ISTFT requires scratch buffer".into(),
+            })?;
+
+        let ops = [spec_buf, out_buf, scr_buf];
+        graph.push_step(&ops, move |target, arena, offsets| {
+            let sp = spec_buf.resolve(arena, offsets)?;
+            let ob = out_buf.resolve(arena, offsets)?;
+            let sc = scr_buf.resolve(arena, offsets)?;
+
+            // SAFETY: Graph lifetime `'b` guarantees `self`, external buffers, and arena stay alive.
+            unsafe { self.encode_istft_target(target, [sp, ob, sc], num_frames, target_len) }
+        });
+
         Ok(())
     }
 

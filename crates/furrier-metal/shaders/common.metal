@@ -253,7 +253,7 @@ struct NufftParams {
     uint bin_size2;
     uint num_points;
     uint kernel_width;
-    uint _pad0;
+    uint batch;
     uint _pad1;
     float beta_hi;
     float beta_lo;
@@ -261,8 +261,22 @@ struct NufftParams {
     float half_w_lo;
     float inv_half_w_hi;
     float inv_half_w_lo;
-    uint _pad2;
-    uint _pad3;
+    float inv_h_hi;
+    float inv_h_lo;
+};
+
+struct NufftScanParams {
+    uint count;
+    uint num_blocks;
+    uint write_total;
+    uint _pad0;
+};
+
+struct ChannelizerParams {
+    uint num_channels;
+    uint taps_per_channel;
+    uint num_frames;
+    uint _pad0;
 };
 
 struct ApftParams {

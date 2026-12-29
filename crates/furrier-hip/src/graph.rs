@@ -20,7 +20,15 @@ use cauldrun_hip::{
 use furrier_core::{FftError, Normalization};
 
 use crate::HipFftError;
-use crate::plan1d::{SUB_BUFFER_ALIGN, checked_align_up};
+use crate::channelizer::HipChannelizer;
+use crate::convolve::HipConvolver;
+use crate::czt::HipCztPlan;
+use crate::kernels::{PrecisionKernels, RfftParams};
+use crate::nufft::HipNufftPlan1D;
+use crate::plan1d::{SUB_BUFFER_ALIGN, checked_align_up, to_u32};
+use crate::scalar::{HipFftPrecision, HipScalar};
+use crate::stft::HipStftPlan;
+use crate::welch::HipWelchPlan;
 use crate::workspace::HipWorkspace;
 
 static NEXT_HIP_GRAPH_ID: AtomicU64 = AtomicU64::new(1);
@@ -53,15 +61,6 @@ thread_local! {
     /// Reusable per-thread kernel argument packer eliminating steady-state Rust heap allocations
     /// across warm `HipFlight::launch` dispatches.
     static SCRATCH_KERNEL_ARGS: RefCell<HipKernelArgs> = RefCell::new(HipKernelArgs::with_capacity(16));
-}
-
-#[inline]
-pub(crate) fn with_scratch_kernel_args<R>(f: impl FnOnce(&mut HipKernelArgs) -> R) -> R {
-    SCRATCH_KERNEL_ARGS.with(|cell| {
-        let mut args = cell.borrow_mut();
-        args.clear();
-        f(&mut args)
-    })
 }
 
 /// A single recorded kernel dispatch used as a lifetime-free fallback when HIP Graphs are
@@ -1331,5 +1330,216 @@ impl<'b> HipFftGraph<'b> {
         flight.record_end()?;
         flight.synchronize()?;
         Ok(flight.elapsed_ms().ok())
+    }
+
+    /// Record a GPU pass extracting `Re(src[i])` from `count` complex elements into `dst`,
+    /// enabling zero-copy chaining of complex channelizer/CZT/NUFFT outputs into real-input
+    /// [`HipWelchPlan`] or [`HipStftPlan`] passes inside the same [`HipFftGraph`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Fft`] on overflow, [`HipFftError::ExceedsGpuLimit`] if `count`
+    /// exceeds `u32::MAX`, or [`HipFftError::Hip`] if buffer capacities are insufficient.
+    pub fn encode_complex_to_real<S: HipScalar>(
+        &mut self,
+        src: impl Into<HipGraphBuffer<'b>>,
+        dst: impl Into<HipGraphBuffer<'b>>,
+        count: usize,
+        precision: HipFftPrecision,
+    ) -> Result<(), HipFftError> {
+        if count == 0 {
+            return Ok(());
+        }
+
+        let src_buf = src.into();
+        let dst_buf = dst.into();
+        self.validate_buffer(src_buf)?;
+        self.validate_buffer(dst_buf)?;
+
+        let prec = S::resolve_precision(self.ctx, precision);
+        let need_src = count
+            .checked_mul(prec.complex_bytes())
+            .ok_or(FftError::SizeOverflow)?;
+        let need_dst = count
+            .checked_mul(prec.real_bytes())
+            .ok_or(FftError::SizeOverflow)?;
+
+        if src_buf.logical_bytes() < need_src || dst_buf.logical_bytes() < need_dst {
+            return Err(HipError::InvalidArgument {
+                message: "HipBuffer too small for encode_complex_to_real".into(),
+            }
+            .into());
+        }
+
+        let kernels = PrecisionKernels::for_precision(prec)?;
+        let params = RfftParams {
+            n: to_u32(count)?,
+            half_n: 0,
+            spec_len: 0,
+            batch: 1,
+            scale_hi: 1.0,
+            scale_lo: 0.0,
+            scale_f64: 1.0,
+        };
+
+        self.push_step(&[src_buf, dst_buf], move |target, arena, offsets| {
+            let sb = src_buf.resolve(arena, offsets)?;
+            let db = dst_buf.resolve(arena, offsets)?;
+            // SAFETY: Validated buffer bounds and graph lifetime `'b`.
+            unsafe {
+                target.launch_1d(&kernels.complex_to_real, &[sb, db], &params, count)?;
+            }
+            Ok(())
+        });
+
+        Ok(())
+    }
+
+    /// Composable graph helper delegating to [`HipWelchPlan::encode_welch_device`].
+    ///
+    /// # Errors
+    ///
+    /// See [`HipWelchPlan::encode_welch_device`].
+    pub fn encode_welch<S: HipScalar>(
+        &mut self,
+        plan: &'b HipWelchPlan<S>,
+        signal: impl Into<HipGraphBuffer<'b>>,
+        psd_f64_out: impl Into<HipGraphBuffer<'b>>,
+        scratch: impl Into<HipGraphScratch<'b>>,
+        signal_len: usize,
+        sample_rate_hz: S,
+    ) -> Result<(), HipFftError> {
+        plan.encode_welch_device(
+            signal,
+            psd_f64_out,
+            scratch,
+            signal_len,
+            sample_rate_hz,
+            self,
+        )
+    }
+
+    /// Composable graph helper delegating to [`HipStftPlan::encode_stft_device`].
+    ///
+    /// # Errors
+    ///
+    /// See [`HipStftPlan::encode_stft_device`].
+    pub fn encode_stft<S: HipScalar>(
+        &mut self,
+        plan: &'b HipStftPlan<S>,
+        signal: impl Into<HipGraphBuffer<'b>>,
+        spec_out: impl Into<HipGraphBuffer<'b>>,
+        scratch: impl Into<HipGraphScratch<'b>>,
+        signal_len: usize,
+    ) -> Result<(), HipFftError> {
+        plan.encode_stft_device(signal, spec_out, scratch, signal_len, self)
+    }
+
+    /// Composable graph helper delegating to [`HipConvolver::encode_convolve_device`].
+    ///
+    /// # Errors
+    ///
+    /// See [`HipConvolver::encode_convolve_device`].
+    pub fn encode_convolve<S: HipScalar>(
+        &mut self,
+        plan: &'b HipConvolver<S>,
+        signal: impl Into<HipGraphBuffer<'b>>,
+        out: impl Into<HipGraphBuffer<'b>>,
+        scratch: impl Into<HipGraphScratch<'b>>,
+        signal_len: usize,
+    ) -> Result<(), HipFftError> {
+        plan.encode_convolve_device(signal, out, scratch, signal_len, self)
+    }
+
+    /// Composable graph helper delegating to [`HipCztPlan::encode_device`].
+    ///
+    /// # Errors
+    ///
+    /// See [`HipCztPlan::encode_device`].
+    pub fn encode_czt<S: HipScalar>(
+        &mut self,
+        plan: &'b HipCztPlan<S>,
+        input: impl Into<HipGraphBuffer<'b>>,
+        output: impl Into<HipGraphBuffer<'b>>,
+        scratch: impl Into<HipGraphScratch<'b>>,
+        batch: usize,
+    ) -> Result<(), HipFftError> {
+        plan.encode_device(input, output, scratch, batch, self)
+    }
+
+    /// Composable graph helper delegating to [`HipCztPlan::encode_real_device`].
+    ///
+    /// # Errors
+    ///
+    /// See [`HipCztPlan::encode_real_device`].
+    pub fn encode_czt_real<S: HipScalar>(
+        &mut self,
+        plan: &'b HipCztPlan<S>,
+        input: impl Into<HipGraphBuffer<'b>>,
+        output: impl Into<HipGraphBuffer<'b>>,
+        scratch: impl Into<HipGraphScratch<'b>>,
+        batch: usize,
+    ) -> Result<(), HipFftError> {
+        plan.encode_real_device(input, output, scratch, batch, self)
+    }
+
+    /// Composable graph helper delegating to [`HipChannelizer::encode_analyze_device`] (frame-major)
+    /// or [`HipChannelizer::encode_analyze_channel_major_device`] when `channel_major` is `true`.
+    ///
+    /// # Errors
+    ///
+    /// See [`HipChannelizer::encode_analyze_device`].
+    pub fn encode_channelize<S: HipScalar>(
+        &mut self,
+        plan: &'b HipChannelizer<S>,
+        input: impl Into<HipGraphBuffer<'b>>,
+        output: impl Into<HipGraphBuffer<'b>>,
+        scratch: impl Into<HipGraphScratch<'b>>,
+        num_frames: usize,
+        channel_major: bool,
+    ) -> Result<(), HipFftError> {
+        if channel_major {
+            plan.encode_analyze_channel_major_device(input, output, scratch, num_frames, self)
+        } else {
+            plan.encode_analyze_device(input, output, scratch, num_frames, self)
+        }
+    }
+
+    /// Composable graph helper delegating to [`HipNufftPlan1D::encode_type1_batched_device`].
+    ///
+    /// # Errors
+    ///
+    /// See [`HipNufftPlan1D::encode_type1_batched_device`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_nufft<S: HipScalar>(
+        &mut self,
+        plan: &'b HipNufftPlan1D<S>,
+        x: impl Into<HipGraphBuffer<'b>>,
+        strengths: impl Into<HipGraphBuffer<'b>>,
+        modes_out: impl Into<HipGraphBuffer<'b>>,
+        scratch: impl Into<HipGraphScratch<'b>>,
+        n_pts: usize,
+        batch: usize,
+    ) -> Result<(), HipFftError> {
+        plan.encode_type1_batched_device(x, strengths, modes_out, scratch, n_pts, batch, self)
+    }
+
+    /// Composable graph helper delegating to [`HipNufftPlan1D::encode_type2_batched_device`].
+    ///
+    /// # Errors
+    ///
+    /// See [`HipNufftPlan1D::encode_type2_batched_device`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_nufft_type2<S: HipScalar>(
+        &mut self,
+        plan: &'b HipNufftPlan1D<S>,
+        modes: impl Into<HipGraphBuffer<'b>>,
+        x: impl Into<HipGraphBuffer<'b>>,
+        out: impl Into<HipGraphBuffer<'b>>,
+        scratch: impl Into<HipGraphScratch<'b>>,
+        n_pts: usize,
+        batch: usize,
+    ) -> Result<(), HipFftError> {
+        plan.encode_type2_batched_device(modes, x, out, scratch, n_pts, batch, self)
     }
 }

@@ -30,7 +30,10 @@ use crate::hip::{HipFftError, HipScalar};
 
 mod bf16;
 #[cfg(feature = "spectral")]
+mod channelizer;
+#[cfg(feature = "spectral")]
 mod convolve;
+mod czt;
 mod engine;
 mod nufft;
 mod plan1d;
@@ -45,7 +48,10 @@ mod workspace;
 
 pub use self::bf16::AutoBf16FftPlan;
 #[cfg(feature = "spectral")]
+pub use self::channelizer::AutoChannelizer;
+#[cfg(feature = "spectral")]
 pub use self::convolve::{AutoConvolver, AutoConvolver2D};
+pub use self::czt::AutoCztPlan;
 pub use self::engine::SpectralEngine;
 pub use self::nufft::AutoNufftPlan1D;
 pub use self::plan1d::AutoFftPlan;

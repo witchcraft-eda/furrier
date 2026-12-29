@@ -1208,3 +1208,151 @@ fn auto_bf16_and_convolver2d_match_across_cpu_and_metal() {
         }
     }
 }
+
+#[test]
+fn auto_czt_and_channelizer_cross_backend_parity() {
+    use furrier::CztPlan;
+    use furrier::auto::AutoCztPlan;
+
+    let mut policies = vec![AutoPolicy::ForceCpu];
+    #[cfg(feature = "parallel")]
+    policies.push(AutoPolicy::ForceParallel);
+    if SpectralEngine::metal_available() {
+        policies.push(AutoPolicy::ForceMetal);
+    }
+    if SpectralEngine::hip_available() {
+        policies.push(AutoPolicy::ForceHip);
+    }
+
+    // 1. AutoCztPlan<f64> and <f32> across CPU, Parallel, and GPU (host + device buffers).
+    let n = 128usize;
+    let m = 48usize;
+    let batch = 4usize;
+    let in64: Vec<Complex64> = (0..batch * n)
+        .map(|i| Complex64::new(((i as f64) * 0.13).sin(), ((i as f64) * 0.21).cos()))
+        .collect();
+    let real64: Vec<f64> = in64.iter().map(|z| z.re).collect();
+
+    let cpu_czt = CztPlan::<f64>::zoom_fft_hz(n, m, 100.0, 220.0, 1000.0, true).unwrap();
+    let mut ref_c = Vec::with_capacity(batch * m);
+    let mut ref_r = Vec::with_capacity(batch * m);
+    for b in 0..batch {
+        ref_c.extend(cpu_czt.process(&in64[b * n..(b + 1) * n]).unwrap());
+        ref_r.extend(cpu_czt.process_real(&real64[b * n..(b + 1) * n]).unwrap());
+    }
+
+    for &pol in &policies {
+        let eng = SpectralEngine::with_policy(pol);
+        let plan = AutoCztPlan::<f64>::zoom_fft_hz_with_batch_hint(
+            n, m, 100.0, 220.0, 1000.0, true, batch, &eng,
+        )
+        .unwrap();
+        let mut ws = AutoWorkspace::new();
+        let mut got_c = vec![Complex64::ZERO; batch * m];
+        let mut got_r = vec![Complex64::ZERO; batch * m];
+
+        plan.process_batch_with(&in64, &mut got_c, &mut ws).unwrap();
+        plan.process_real_batch_with(&real64, &mut got_r, &mut ws)
+            .unwrap();
+
+        assert!(
+            rel_l2_c64(&got_c, &ref_c) < 1e-10,
+            "AutoCztPlan {pol:?} complex mismatch"
+        );
+        assert!(
+            rel_l2_c64(&got_r, &ref_r) < 1e-10,
+            "AutoCztPlan {pol:?} real mismatch"
+        );
+
+        let mut dev_in = AutoDeviceBuffer::alloc_complex::<f64>(plan.backend(), batch * n).unwrap();
+        let mut dev_out =
+            AutoDeviceBuffer::alloc_complex::<f64>(plan.backend(), batch * m).unwrap();
+        dev_in.upload_complex_with(&in64, &mut ws).unwrap();
+        plan.process_device_with(&dev_in, &mut dev_out, batch, &mut ws)
+            .unwrap();
+        let mut dev_got = vec![Complex64::ZERO; batch * m];
+        dev_out
+            .download_complex_with(&mut dev_got, &mut ws)
+            .unwrap();
+        assert!(rel_l2_c64(&dev_got, &ref_c) < 1e-10);
+    }
+
+    // 2. AutoChannelizer<f64> & <f32> vs CPU PolyphaseChannelizer & PolyphaseSynthesizer.
+    #[cfg(feature = "spectral")]
+    {
+        use furrier::auto::AutoChannelizer;
+        use furrier::spectral::{ChannelizerConfig, PolyphaseChannelizer, PolyphaseSynthesizer};
+
+        let cfg = ChannelizerConfig::new(8)
+            .with_taps_per_channel(12)
+            .with_stopband_attenuation_db(95.0);
+        let num_frames = 32usize;
+        let total = num_frames * cfg.num_channels;
+        let wb64: Vec<Complex64> = (0..total)
+            .map(|i| {
+                let ph = TAU * 2.0 * (i as f64) / (cfg.num_channels as f64);
+                Complex64::new(
+                    ph.cos() + 0.3 * ((i as f64) * 0.17).sin(),
+                    ph.sin() - 0.2 * ((i as f64) * 0.11).cos(),
+                )
+            })
+            .collect();
+
+        let mut cpu_ch = PolyphaseChannelizer::<f64>::new(cfg).unwrap();
+        let mut cpu_sy = PolyphaseSynthesizer::<f64>::new(cfg).unwrap();
+        let mut ref_ddc = vec![Complex64::ZERO; total];
+        let mut ref_duc = vec![Complex64::ZERO; total];
+        let mut cpu_ws = furrier::FftWorkspace::new();
+        for f in 0..num_frames {
+            let s = f * cfg.num_channels;
+            let e = s + cfg.num_channels;
+            cpu_ch
+                .process_frame_with(&wb64[s..e], &mut ref_ddc[s..e], &mut cpu_ws)
+                .unwrap();
+            cpu_sy
+                .process_frame_with(&ref_ddc[s..e], &mut ref_duc[s..e], &mut cpu_ws)
+                .unwrap();
+        }
+
+        for &pol in &policies {
+            let eng = SpectralEngine::with_policy(pol);
+            if pol == AutoPolicy::ForceParallel {
+                assert!(matches!(
+                    AutoChannelizer::<f64>::new(cfg, &eng),
+                    Err(AutoError::UnsupportedBackend { .. })
+                ));
+                continue;
+            }
+
+            let chan = AutoChannelizer::<f64>::with_frames_hint(cfg, num_frames, &eng).unwrap();
+            let got_ddc = chan.analyze(&wb64).unwrap();
+            let got_duc = chan.synthesize(&ref_ddc).unwrap();
+            assert!(
+                rel_l2_c64(&got_ddc, &ref_ddc) < 1e-10,
+                "AutoChannelizer {pol:?} DDC parity vs PolyphaseChannelizer"
+            );
+            assert!(
+                rel_l2_c64(&got_duc, &ref_duc) < 1e-10,
+                "AutoChannelizer {pol:?} DUC parity vs PolyphaseSynthesizer"
+            );
+
+            // Channel-major device buffer round-trip check
+            let mut ws = AutoWorkspace::new();
+            let mut d_in = AutoDeviceBuffer::alloc_complex::<f64>(chan.backend(), total).unwrap();
+            let mut d_out = AutoDeviceBuffer::alloc_complex::<f64>(chan.backend(), total).unwrap();
+            d_in.upload_complex_with(&wb64, &mut ws).unwrap();
+            chan.analyze_device_with(&d_in, &mut d_out, num_frames, true, &mut ws)
+                .unwrap();
+            let mut cm = vec![Complex64::ZERO; total];
+            d_out.download_complex_with(&mut cm, &mut ws).unwrap();
+            for f in 0..num_frames {
+                for ch in 0..cfg.num_channels {
+                    assert!(
+                        (cm[ch * num_frames + f] - ref_ddc[f * cfg.num_channels + ch]).norm()
+                            < 1e-10
+                    );
+                }
+            }
+        }
+    }
+}
