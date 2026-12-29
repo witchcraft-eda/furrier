@@ -69,6 +69,7 @@ parallel = ["std", "dep:furrier-parallel"]
 metal = ["std", "dep:furrier-metal"]
 hip = ["std", "spectral", "dep:furrier-hip"]
 distributed = ["std", "dep:cauldrun-cluster"]
+cluster = ["distributed"]
 interval = ["furrier-core/interval"]
 double-double = ["furrier-core/double-double"]
 serde = ["furrier-core/serde", "furrier-spectral?/serde"]
@@ -80,6 +81,7 @@ full = [
     "metal",
     "hip",
     "distributed",
+    "cluster",
     "interval",
     "double-double",
     "serde",

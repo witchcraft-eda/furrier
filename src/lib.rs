@@ -286,6 +286,12 @@ pub mod prelude {
     #[cfg(feature = "distributed")]
     pub use crate::distributed::{
         DistributedDecomposition, DistributedFftConfig, DistributedFftError, DistributedFftPlan3D,
-        DistributedFftWorker, DistributedRfftPlan3D, DistributedScalar, DistributedStats,
+        DistributedFftWorker, DistributedPencilGrid, DistributedRfftPlan3D, DistributedScalar,
+        DistributedStats, LocalPeerMesh, LocalPeerTransport, PeerPacket, PeerPacketHeader,
+        PeerTransport, PencilAxis, PencilBox, PencilConfig, PencilStats, PencilTopology,
+        execute_local_pencil_fft,
     };
+
+    #[cfg(feature = "cluster")]
+    pub use crate::distributed::{ClusterPeerEndpoint, ClusterPeerTransport};
 }
