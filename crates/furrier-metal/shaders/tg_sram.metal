@@ -35,7 +35,7 @@ inline uint tg_pad_ds(uint i) {
 inline void tg_high_radix_stages_f32(
     threadgroup float2* sdata,
     device const float2* twiddles,
-    constant TgHighRadixParams& p,
+    TgHighRadixParams p,
     uint tid,
     uint tg_size,
     bool write_global,
@@ -220,7 +220,7 @@ inline void tg_high_radix_stages_f32(
 inline void tg_high_radix_stages_ds(
     threadgroup float4* sdata,
     device const float4* twiddles,
-    constant TgHighRadixParams& p,
+    TgHighRadixParams p,
     uint tid,
     uint tg_size,
     bool write_global,

@@ -7,6 +7,7 @@ extern crate alloc;
 
 use alloc::string::String;
 
+mod bf16;
 mod czt;
 mod dct;
 #[cfg(feature = "double-double")]
@@ -38,6 +39,10 @@ pub use broomstick_interval::{EnclosureError, Interval};
 pub use broomstick_views::{MatrixView, MatrixViewMut, ShapeError};
 pub use dyn_stack::{MemBuffer, MemStack, StackReq};
 
+pub use bf16::{
+    Bf16, Bf16FftPlan, ComplexBf16, bf16_bits_to_complex32, bf16_bits_to_f32,
+    complex32_to_bf16_bits, f32_to_bf16_bits,
+};
 pub use czt::{CztPlan, zoom_fft_freqs};
 pub use dct::{
     DctNorm, DctPlan, DctPlan2D, DctPlanNd, DctType, DstPlan, DstPlan2D, DstPlanNd, DstType,

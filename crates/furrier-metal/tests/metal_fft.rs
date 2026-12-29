@@ -791,7 +791,7 @@ fn metal_3d_dct_dst_and_convolver_match_cpu_in_f32_and_ds() {
         }
     }
     let mut c_scr = ctx
-        .alloc_shared_bytes(conv_f32.scratch_bytes(batch))
+        .alloc_shared_bytes(conv_f32.scratch_bytes(batch).max(16))
         .unwrap();
     conv_f32
         .convolve_shared(&mut c_io, &mut c_scr, batch)

@@ -78,21 +78,22 @@ pub use furrier_core::{
 pub use furrier_core::{Planner, PlannerBuilder};
 
 pub use furrier_core::{
-    Complex, Complex32, Complex64, CztPlan, DctNorm, DctPlan, DctPlan2D, DctPlanNd, DctType,
-    Direction, DstPlan, DstPlan2D, DstPlanNd, DstType, FIXED_FFT_LENS, FftError, FftPlan,
-    FftPlan2D, FftPlan3D, FftPlanNd, FftWisdom, FftWorkspace, Float, GpuCrossoverHint,
-    MAX_FIXED_FFT_LEN, MatrixView, MatrixViewMut, MemBuffer, MemStack, Normalization, NufftOptions,
-    NufftPlan1D, NufftPlan2D, NufftPlan3D, PlanEffort, PlanStrategy, RfftPlan, RfftPlan2D,
-    RfftPlan3D, RfftPlanNd, ShapeError, StackReq, WisdomEntry, WisdomPrecision,
-    complex32_to_f16_bits, czt, dct, dst, f16_bits_to_complex32, f16_bits_to_f32, f32_to_f16_bits,
-    fft, fft_fixed_inplace, fft_fixed_slice_inplace, fftfreq, fftfreq_hz, fftshift, fftshift_2d,
-    fftshift_2d_view, fftshift_3d, ifft, ifft_fixed_normalized_inplace, ifft_normalized, ifftshift,
-    ifftshift_2d, ifftshift_2d_view, ifftshift_3d, irfft, irfft_fixed_normalized,
-    irfft_fixed_normalized_slice, irfft_normalized, is_supported_fixed_fft_len, next_fast_len,
-    nufft_mode_indices, nufft1d1, nufft1d2, nufft1d3, nufft1d3_with_options, nufft2d1, nufft2d2,
-    nufft2d3, nufft2d3_with_options, nufft3d1, nufft3d2, nufft3d3, nufft3d3_with_options, rfft,
-    rfft_fixed, rfft_fixed_slice, rfftfreq, rfftfreq_hz, transpose_tiled, zoom_fft, zoom_fft_freqs,
-    zoom_fft_real,
+    Bf16, Bf16FftPlan, Complex, Complex32, Complex64, ComplexBf16, CztPlan, DctNorm, DctPlan,
+    DctPlan2D, DctPlanNd, DctType, Direction, DstPlan, DstPlan2D, DstPlanNd, DstType,
+    FIXED_FFT_LENS, FftError, FftPlan, FftPlan2D, FftPlan3D, FftPlanNd, FftWisdom, FftWorkspace,
+    Float, GpuCrossoverHint, MAX_FIXED_FFT_LEN, MatrixView, MatrixViewMut, MemBuffer, MemStack,
+    Normalization, NufftOptions, NufftPlan1D, NufftPlan2D, NufftPlan3D, PlanEffort, PlanStrategy,
+    RfftPlan, RfftPlan2D, RfftPlan3D, RfftPlanNd, ShapeError, StackReq, WisdomEntry,
+    WisdomPrecision, bf16_bits_to_complex32, bf16_bits_to_f32, complex32_to_bf16_bits,
+    complex32_to_f16_bits, czt, dct, dst, f16_bits_to_complex32, f16_bits_to_f32, f32_to_bf16_bits,
+    f32_to_f16_bits, fft, fft_fixed_inplace, fft_fixed_slice_inplace, fftfreq, fftfreq_hz,
+    fftshift, fftshift_2d, fftshift_2d_view, fftshift_3d, ifft, ifft_fixed_normalized_inplace,
+    ifft_normalized, ifftshift, ifftshift_2d, ifftshift_2d_view, ifftshift_3d, irfft,
+    irfft_fixed_normalized, irfft_fixed_normalized_slice, irfft_normalized,
+    is_supported_fixed_fft_len, next_fast_len, nufft_mode_indices, nufft1d1, nufft1d2, nufft1d3,
+    nufft1d3_with_options, nufft2d1, nufft2d2, nufft2d3, nufft2d3_with_options, nufft3d1, nufft3d2,
+    nufft3d3, nufft3d3_with_options, rfft, rfft_fixed, rfft_fixed_slice, rfftfreq, rfftfreq_hz,
+    transpose_tiled, zoom_fft, zoom_fft_freqs, zoom_fft_real,
 };
 
 /// Convenient glob re-exports for enabled `furrier` features.
@@ -107,21 +108,23 @@ pub mod prelude {
     pub use crate::core::{Planner, PlannerBuilder};
 
     pub use crate::core::{
-        Complex, Complex32, Complex64, CztPlan, DctNorm, DctPlan, DctPlan2D, DctPlanNd, DctType,
-        Direction, DstPlan, DstPlan2D, DstPlanNd, DstType, FIXED_FFT_LENS, FftError, FftPlan,
-        FftPlan2D, FftPlan3D, FftPlanNd, FftWisdom, FftWorkspace, Float, GpuCrossoverHint,
-        MAX_FIXED_FFT_LEN, MatrixView, MatrixViewMut, MemBuffer, MemStack, Normalization,
-        NufftOptions, NufftPlan1D, NufftPlan2D, NufftPlan3D, PlanEffort, PlanStrategy, RfftPlan,
-        RfftPlan2D, RfftPlan3D, RfftPlanNd, ShapeError, StackReq, WisdomEntry, WisdomPrecision,
-        complex32_to_f16_bits, czt, dct, dst, f16_bits_to_complex32, f16_bits_to_f32,
-        f32_to_f16_bits, fft, fft_fixed_inplace, fft_fixed_slice_inplace, fftfreq, fftfreq_hz,
-        fftshift, fftshift_2d, fftshift_2d_view, fftshift_3d, ifft, ifft_fixed_normalized_inplace,
-        ifft_normalized, ifftshift, ifftshift_2d, ifftshift_2d_view, ifftshift_3d, irfft,
-        irfft_fixed_normalized, irfft_fixed_normalized_slice, irfft_normalized,
-        is_supported_fixed_fft_len, next_fast_len, nufft_mode_indices, nufft1d1, nufft1d2,
-        nufft1d3, nufft1d3_with_options, nufft2d1, nufft2d2, nufft2d3, nufft2d3_with_options,
-        nufft3d1, nufft3d2, nufft3d3, nufft3d3_with_options, rfft, rfft_fixed, rfft_fixed_slice,
-        rfftfreq, rfftfreq_hz, transpose_tiled, zoom_fft, zoom_fft_freqs, zoom_fft_real,
+        Bf16, Bf16FftPlan, Complex, Complex32, Complex64, ComplexBf16, CztPlan, DctNorm, DctPlan,
+        DctPlan2D, DctPlanNd, DctType, Direction, DstPlan, DstPlan2D, DstPlanNd, DstType,
+        FIXED_FFT_LENS, FftError, FftPlan, FftPlan2D, FftPlan3D, FftPlanNd, FftWisdom,
+        FftWorkspace, Float, GpuCrossoverHint, MAX_FIXED_FFT_LEN, MatrixView, MatrixViewMut,
+        MemBuffer, MemStack, Normalization, NufftOptions, NufftPlan1D, NufftPlan2D, NufftPlan3D,
+        PlanEffort, PlanStrategy, RfftPlan, RfftPlan2D, RfftPlan3D, RfftPlanNd, ShapeError,
+        StackReq, WisdomEntry, WisdomPrecision, bf16_bits_to_complex32, bf16_bits_to_f32,
+        complex32_to_bf16_bits, complex32_to_f16_bits, czt, dct, dst, f16_bits_to_complex32,
+        f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits, fft, fft_fixed_inplace,
+        fft_fixed_slice_inplace, fftfreq, fftfreq_hz, fftshift, fftshift_2d, fftshift_2d_view,
+        fftshift_3d, ifft, ifft_fixed_normalized_inplace, ifft_normalized, ifftshift, ifftshift_2d,
+        ifftshift_2d_view, ifftshift_3d, irfft, irfft_fixed_normalized,
+        irfft_fixed_normalized_slice, irfft_normalized, is_supported_fixed_fft_len, next_fast_len,
+        nufft_mode_indices, nufft1d1, nufft1d2, nufft1d3, nufft1d3_with_options, nufft2d1,
+        nufft2d2, nufft2d3, nufft2d3_with_options, nufft3d1, nufft3d2, nufft3d3,
+        nufft3d3_with_options, rfft, rfft_fixed, rfft_fixed_slice, rfftfreq, rfftfreq_hz,
+        transpose_tiled, zoom_fft, zoom_fft_freqs, zoom_fft_real,
     };
 
     #[cfg(feature = "spectral")]
@@ -239,17 +242,18 @@ pub mod prelude {
 
     #[cfg(feature = "metal")]
     pub use crate::metal::{
-        ComplexF16, GraphBuffer, GraphScratch, METAL_FP16_MAX_FFT_LEN, METAL_FP16_MAX_RFFT_LEN,
-        METAL_PAGE_ALIGN, MetalApftPlan, MetalContext, MetalConvolver, MetalDctPlan,
-        MetalDctPlan2D, MetalDispatchReceipt, MetalDstPlan, MetalDstPlan2D, MetalError,
-        MetalFftError, MetalFftGraph, MetalFftPlan, MetalFftPlan2D, MetalFftPlan3D,
-        MetalFftPlanF16, MetalFlight, MetalNufftPlan1D, MetalNufftPlan2D, MetalNufftPlan3D,
-        MetalRfftPlan, MetalRfftPlan2D, MetalRfftPlan3D, MetalRfftPlanF16, MetalScalar,
-        MetalStftPlan, MetalTorusPlan, MetalTorusPlanNd, MetalTorusTruncation, MetalWelchPlan,
-        MetalWorkspace, PreparedMetalGraph, SharedMetalBuffer, TransientAllocation,
-        TransientBuffer, TransientMemoryPlan, metal_disabled_by_env, metal_nufft1d3,
-        metal_nufft1d3_with_options, metal_nufft2d3, metal_nufft2d3_with_options, metal_nufft3d3,
-        metal_nufft3d3_with_options,
+        ComplexF16, GraphBuffer, GraphScratch, METAL_BF16_MAX_SRAM_FFT_LEN, METAL_FP16_MAX_FFT_LEN,
+        METAL_FP16_MAX_RFFT_LEN, METAL_PAGE_ALIGN, MetalApftPlan, MetalBf16FftPlan, MetalContext,
+        MetalConvolve2DMode, MetalConvolver, MetalConvolver2D, MetalDctPlan, MetalDctPlan2D,
+        MetalDispatchReceipt, MetalDstPlan, MetalDstPlan2D, MetalError, MetalFftError,
+        MetalFftGraph, MetalFftPlan, MetalFftPlan2D, MetalFftPlan3D, MetalFftPlanF16, MetalFlight,
+        MetalNufftPlan1D, MetalNufftPlan2D, MetalNufftPlan3D, MetalRfftPlan, MetalRfftPlan2D,
+        MetalRfftPlan3D, MetalRfftPlanF16, MetalScalar, MetalStftPlan, MetalTorusPlan,
+        MetalTorusPlanNd, MetalTorusTruncation, MetalWelchPlan, MetalWorkspace, PreparedMetalGraph,
+        SharedMetalBuffer, TransientAllocation, TransientBuffer, TransientMemoryPlan,
+        download_bf16_shared, metal_disabled_by_env, metal_nufft1d3, metal_nufft1d3_with_options,
+        metal_nufft2d3, metal_nufft2d3_with_options, metal_nufft3d3, metal_nufft3d3_with_options,
+        upload_bf16_shared,
     };
 
     #[cfg(feature = "hip")]
@@ -266,13 +270,15 @@ pub mod prelude {
 
     #[cfg(feature = "std")]
     pub use crate::auto::{
-        AutoBackend, AutoDeviceBuffer, AutoError, AutoFftPlan, AutoFftPlan2D, AutoFftPlan3D,
-        AutoNufftPlan1D, AutoPolicy, AutoRfftPlan, AutoRfftPlan2D, AutoScalar, AutoWorkspace,
-        SpectralEngine,
+        AutoBackend, AutoBf16FftPlan, AutoDeviceBuffer, AutoError, AutoFftPlan, AutoFftPlan2D,
+        AutoFftPlan3D, AutoNufftPlan1D, AutoPolicy, AutoRfftPlan, AutoRfftPlan2D, AutoScalar,
+        AutoWorkspace, SpectralEngine,
     };
 
     #[cfg(all(feature = "std", feature = "spectral"))]
-    pub use crate::auto::{AutoApftPlan, AutoConvolver, AutoTorusPlan, AutoWelchPlan};
+    pub use crate::auto::{
+        AutoApftPlan, AutoConvolver, AutoConvolver2D, AutoTorusPlan, AutoWelchPlan,
+    };
 
     #[cfg(feature = "distributed")]
     pub use crate::distributed::{

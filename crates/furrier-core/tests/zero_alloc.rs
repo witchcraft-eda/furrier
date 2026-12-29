@@ -125,6 +125,20 @@ fn core_tier1_hot_paths_perform_zero_warm_heap_allocations() {
         });
     }
 
+    // 2b. 1D Bf16FftPlan (BF16 storage + FP32 compute, including 1e25 high dynamic range)
+    for &n in &[16usize, 120, 256, 512] {
+        let bf_plan = furrier_core::Bf16FftPlan::new(n).unwrap();
+        let mut buf = vec![furrier_core::ComplexBf16::from_f32(1.0e25, -2.5e25); n];
+
+        bf_plan.forward_with(&mut buf, &mut ws).unwrap();
+        bf_plan.inverse_normalized_with(&mut buf, &mut ws).unwrap();
+
+        assert_zero_allocs(&format!("Bf16FftPlan({n})"), || {
+            bf_plan.forward_with(&mut buf, &mut ws).unwrap();
+            bf_plan.inverse_normalized_with(&mut buf, &mut ws).unwrap();
+        });
+    }
+
     // 3. 2D FftPlan2D & RfftPlan2D
     {
         let plan2d = FftPlan2D::<f64>::new(128, 128).unwrap();

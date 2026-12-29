@@ -544,6 +544,31 @@ pub(crate) trait MetalKernelsExt: MetalScalar {
     }
 
     #[inline]
+    fn pipe_conv1d_tg_fused(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::core(k).conv1d_tg_fused
+    }
+
+    #[inline]
+    fn pipe_conv1d_tg_ola(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::core(k).conv1d_tg_ola
+    }
+
+    #[inline]
+    fn pipe_zero_real(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::core(k).zero_real
+    }
+
+    #[inline]
+    fn pipe_conv2d_ols_gather(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::core(k).conv2d_ols_gather
+    }
+
+    #[inline]
+    fn pipe_conv2d_ols_scatter(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::core(k).conv2d_ols_scatter
+    }
+
+    #[inline]
     fn pipe_dct1_reflect(k: &'static MetalFftKernels) -> &'static MetalPipeline {
         &Self::extra(k).dct1_reflect
     }

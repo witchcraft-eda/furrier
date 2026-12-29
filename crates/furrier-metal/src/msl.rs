@@ -15,12 +15,14 @@ const SHADER_STOCKHAM_DS: &str = include_str!("../shaders/stockham_ds.metal");
 const SHADER_TG_SRAM: &str = include_str!("../shaders/tg_sram.metal");
 const SHADER_BLUESTEIN: &str = include_str!("../shaders/bluestein.metal");
 const SHADER_RFFT: &str = include_str!("../shaders/rfft.metal");
+const SHADER_CONV_SRAM: &str = include_str!("../shaders/conv_sram.metal");
 const SHADER_TRANSPOSE: &str = include_str!("../shaders/transpose.metal");
 const SHADER_DCT_CONV: &str = include_str!("../shaders/dct_conv.metal");
 const SHADER_SPECTRAL: &str = include_str!("../shaders/spectral.metal");
 const SHADER_TORUS: &str = include_str!("../shaders/torus.metal");
 const SHADER_NUFFT: &str = include_str!("../shaders/nufft.metal");
 const SHADER_FP16_APFT: &str = include_str!("../shaders/fp16_and_apft.metal");
+const SHADER_BF16: &str = include_str!("../shaders/bf16.metal");
 
 /// Parameters for single-pass threadgroup-SRAM radix-2 FP32 FFT (`N <= 1024`).
 #[repr(C)]
@@ -320,6 +322,81 @@ pub(crate) struct ApftParams {
 // SAFETY: `#[repr(C)]` struct of four `u32` fields with no padding bytes.
 unsafe impl MetalPod for ApftParams {}
 
+/// Parameters for single-pass fused threadgroup-SRAM 1D convolution and overlap-add.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Conv1dTgParams {
+    pub half_n: u32,
+    pub log2_half: u32,
+    pub num_stages: u32,
+    pub src_len: u32,
+    pub src_stride: u32,
+    pub total_src: u32,
+    pub out_len: u32,
+    pub out_stride: u32,
+    pub total_out: u32,
+    pub flags: u32,
+    pub frame_offset: u32,
+    pub frame_step: u32,
+    pub inv_n_hi: f32,
+    pub inv_n_lo: f32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub radices: [u32; MAX_TG_HIGH_RADIX_STAGES],
+    pub _pad2: u32,
+    pub _pad3: u32,
+}
+// SAFETY: `#[repr(C)]` struct of `u32` and `f32` fields with no padding bytes.
+unsafe impl MetalPod for Conv1dTgParams {}
+
+/// Parameters for 2D tiled overlap-save gather and scatter kernels.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Conv2dOlsParams {
+    pub in_rows: u32,
+    pub in_cols: u32,
+    pub out_rows: u32,
+    pub out_cols: u32,
+    pub k_rows: u32,
+    pub k_cols: u32,
+    pub tile_h: u32,
+    pub tile_w: u32,
+    pub valid_h: u32,
+    pub valid_w: u32,
+    pub tiles_y: u32,
+    pub tiles_x: u32,
+    pub out_y0: u32,
+    pub out_x0: u32,
+    pub batch: u32,
+    pub _pad0: u32,
+}
+// SAFETY: `#[repr(C)]` struct of sixteen `u32` fields with no padding bytes.
+unsafe impl MetalPod for Conv2dOlsParams {}
+
+/// Parameters for GPU zero-fill pass (`zero_real_{f32,ds}`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ZeroFillParams {
+    pub count: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+// SAFETY: `#[repr(C)]` struct of four `u32` fields with no padding bytes.
+unsafe impl MetalPod for ZeroFillParams {}
+
+/// Parameters for streaming `BF16 <-> FP32` complex conversion kernels.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Bf16ConvertParams {
+    pub count: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+// SAFETY: `#[repr(C)]` struct of four `u32` fields with no padding bytes.
+unsafe impl MetalPod for Bf16ConvertParams {}
+
 /// Core FFT/RFFT/Bluestein/transpose compute pipelines for one precision (`f32` or `ds`).
 pub(crate) struct CoreKernels {
     pub fft_tg_radix2: Arc<MetalPipeline>,
@@ -348,6 +425,11 @@ pub(crate) struct CoreKernels {
     pub complex_to_real: Arc<MetalPipeline>,
     pub transpose_2d: Arc<MetalPipeline>,
     pub transpose_real_2d: Arc<MetalPipeline>,
+    pub conv1d_tg_fused: Arc<MetalPipeline>,
+    pub conv1d_tg_ola: Arc<MetalPipeline>,
+    pub zero_real: Arc<MetalPipeline>,
+    pub conv2d_ols_gather: Arc<MetalPipeline>,
+    pub conv2d_ols_scatter: Arc<MetalPipeline>,
 }
 
 /// Specialty DCT/DST, convolution, STFT/Welch, torus, NUFFT, and APFT pipelines for one precision.
@@ -394,6 +476,13 @@ pub(crate) struct Fp16Kernels {
     pub irfft_tg_even_f16: Arc<MetalPipeline>,
 }
 
+/// BF16 (`ushort2`) storage + FP32 compute threadgroup-SRAM FFT and streaming conversion pipelines.
+pub(crate) struct Bf16Kernels {
+    pub fft_tg_high_radix_bf16: Arc<MetalPipeline>,
+    pub bf16_to_f32_complex: Arc<MetalPipeline>,
+    pub f32_to_bf16_complex: Arc<MetalPipeline>,
+}
+
 /// Lazily-compiled `OnceLock`-cached Metal compute libraries split by precision and domain:
 /// - FP32 and FP16 libraries compile with `fast_math = true` for full FMA and SFU throughput.
 /// - Double-single (`~48`-bit) libraries compile with `fast_math = false` to preserve exact
@@ -405,6 +494,7 @@ pub(crate) struct MetalFftKernels {
     extra_f32: OnceLock<Result<ExtraKernels, MetalError>>,
     extra_ds: OnceLock<Result<ExtraKernels, MetalError>>,
     fp16: OnceLock<Result<Fp16Kernels, MetalError>>,
+    bf16: OnceLock<Result<Bf16Kernels, MetalError>>,
     icb_supported: OnceLock<bool>,
 }
 
@@ -423,6 +513,7 @@ impl MetalFftKernels {
             extra_f32: OnceLock::new(),
             extra_ds: OnceLock::new(),
             fp16: OnceLock::new(),
+            bf16: OnceLock::new(),
             icb_supported: OnceLock::new(),
         }))
     }
@@ -505,6 +596,13 @@ impl MetalFftKernels {
         }
     }
 
+    pub fn bf16(&'static self) -> Result<&'static Bf16Kernels, MetalError> {
+        match self.bf16.get_or_init(|| Self::compile_bf16(self.ctx)) {
+            Ok(k) => Ok(k),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
     #[inline]
     pub fn core_cached(&'static self, is_ds: bool) -> &'static CoreKernels {
         self.core(is_ds)
@@ -523,6 +621,12 @@ impl MetalFftKernels {
             .expect("Metal FP16 FFT kernels compiled at plan creation")
     }
 
+    #[inline]
+    pub fn bf16_cached(&'static self) -> &'static Bf16Kernels {
+        self.bf16()
+            .expect("Metal BF16 FFT kernels compiled at plan creation")
+    }
+
     fn compile_core(ctx: &MetalContext, is_ds: bool) -> Result<CoreKernels, MetalError> {
         let total_len = 64
             + DS_FLOAT2_MSL_HEADER.len()
@@ -532,6 +636,7 @@ impl MetalFftKernels {
             + SHADER_TG_SRAM.len()
             + SHADER_BLUESTEIN.len()
             + SHADER_RFFT.len()
+            + SHADER_CONV_SRAM.len()
             + SHADER_TRANSPOSE.len();
 
         let mut src = String::with_capacity(total_len);
@@ -543,11 +648,12 @@ impl MetalFftKernels {
         src.push_str(SHADER_TG_SRAM);
         src.push_str(SHADER_BLUESTEIN);
         src.push_str(SHADER_RFFT);
+        src.push_str(SHADER_CONV_SRAM);
         src.push_str(SHADER_TRANSPOSE);
 
-        let (lib_name, fast_math, names): (&str, bool, [&str; 26]) = if is_ds {
+        let (lib_name, fast_math, names): (&str, bool, [&str; 31]) = if is_ds {
             (
-                "furrier_metal_core_ds_v3",
+                "furrier_metal_core_ds_v4",
                 false,
                 [
                     "fft_tg_radix2_ds",
@@ -576,11 +682,16 @@ impl MetalFftKernels {
                     "complex_to_real_ds",
                     "transpose_2d_ds",
                     "transpose_real_2d_ds",
+                    "conv1d_tg_fused_ds",
+                    "conv1d_tg_ola_ds",
+                    "zero_real_ds",
+                    "conv2d_ols_gather_ds",
+                    "conv2d_ols_scatter_ds",
                 ],
             )
         } else {
             (
-                "furrier_metal_core_f32_v3",
+                "furrier_metal_core_f32_v4",
                 true,
                 [
                     "fft_tg_radix2_f32",
@@ -609,6 +720,11 @@ impl MetalFftKernels {
                     "complex_to_real_f32",
                     "transpose_2d_f32",
                     "transpose_real_2d_f32",
+                    "conv1d_tg_fused_f32",
+                    "conv1d_tg_ola_f32",
+                    "zero_real_f32",
+                    "conv2d_ols_gather_f32",
+                    "conv2d_ols_scatter_f32",
                 ],
             )
         };
@@ -643,6 +759,11 @@ impl MetalFftKernels {
             complex_to_real: iter.next().unwrap(),
             transpose_2d: iter.next().unwrap(),
             transpose_real_2d: iter.next().unwrap(),
+            conv1d_tg_fused: iter.next().unwrap(),
+            conv1d_tg_ola: iter.next().unwrap(),
+            zero_real: iter.next().unwrap(),
+            conv2d_ols_gather: iter.next().unwrap(),
+            conv2d_ols_scatter: iter.next().unwrap(),
         })
     }
 
@@ -818,6 +939,37 @@ impl MetalFftKernels {
             fft_tg_high_radix_f16: iter.next().unwrap(),
             rfft_tg_even_f16: iter.next().unwrap(),
             irfft_tg_even_f16: iter.next().unwrap(),
+        })
+    }
+
+    fn compile_bf16(ctx: &MetalContext) -> Result<Bf16Kernels, MetalError> {
+        let total_len = 64
+            + DS_FLOAT2_MSL_HEADER.len()
+            + SHADER_COMMON.len()
+            + SHADER_STOCKHAM_F32.len()
+            + SHADER_BF16.len();
+
+        let mut src = String::with_capacity(total_len);
+        src.push_str("#include <metal_stdlib>\n");
+        src.push_str(DS_FLOAT2_MSL_HEADER);
+        src.push_str(SHADER_COMMON);
+        src.push_str(SHADER_STOCKHAM_F32);
+        src.push_str(SHADER_BF16);
+
+        let names = [
+            "fft_tg_high_radix_bf16",
+            "bf16_to_f32_complex",
+            "f32_to_bf16_complex",
+        ];
+
+        let pipes =
+            ctx.compile_library_kernels_with_options("furrier_metal_bf16_v1", &src, &names, true)?;
+        let mut iter = pipes.into_iter();
+
+        Ok(Bf16Kernels {
+            fft_tg_high_radix_bf16: iter.next().unwrap(),
+            bf16_to_f32_complex: iter.next().unwrap(),
+            f32_to_bf16_complex: iter.next().unwrap(),
         })
     }
 }

@@ -271,3 +271,58 @@ struct ApftParams {
     uint num_samples;
     uint batch;
 };
+
+struct Conv1dTgParams {
+    uint half_n;
+    uint log2_half;
+    uint num_stages;
+    uint src_len;
+    uint src_stride;
+    uint total_src;
+    uint out_len;
+    uint out_stride;
+    uint total_out;
+    uint flags;
+    uint frame_offset;
+    uint frame_step;
+    float inv_n_hi;
+    float inv_n_lo;
+    uint _pad0;
+    uint _pad1;
+    uint radices[6];
+    uint _pad2;
+    uint _pad3;
+};
+
+struct Conv2dOlsParams {
+    uint in_rows;
+    uint in_cols;
+    uint out_rows;
+    uint out_cols;
+    uint k_rows;
+    uint k_cols;
+    uint tile_h;
+    uint tile_w;
+    uint valid_h;
+    uint valid_w;
+    uint tiles_y;
+    uint tiles_x;
+    uint out_y0;
+    uint out_x0;
+    uint batch;
+    uint _pad0;
+};
+
+struct ZeroFillParams {
+    uint count;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+struct Bf16ConvertParams {
+    uint count;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};

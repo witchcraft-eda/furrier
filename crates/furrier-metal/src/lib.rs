@@ -3,7 +3,9 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod apft;
+mod bf16;
 mod conv;
+mod conv2d;
 mod dct;
 mod fp16;
 mod graph;
@@ -24,7 +26,11 @@ pub use cauldrun_metal::{
 };
 
 pub use apft::MetalApftPlan;
+pub use bf16::{
+    METAL_BF16_MAX_SRAM_FFT_LEN, MetalBf16FftPlan, download_bf16_shared, upload_bf16_shared,
+};
 pub use conv::MetalConvolver;
+pub use conv2d::{MetalConvolve2DMode, MetalConvolver2D};
 pub use dct::{MetalDctPlan, MetalDctPlan2D, MetalDstPlan, MetalDstPlan2D};
 pub use fp16::{
     ComplexF16, METAL_FP16_MAX_FFT_LEN, METAL_FP16_MAX_RFFT_LEN, MetalFftPlanF16, MetalRfftPlanF16,

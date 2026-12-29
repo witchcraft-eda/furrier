@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use furrier_core::{Complex32, Direction, Normalization};
 use furrier_metal::{
-    MetalContext, MetalFftGraph, MetalFftPlan, MetalFftPlan2D, MetalFftPlan3D, MetalRfftPlan,
-    MetalTorusPlan, MetalTorusPlanNd, MetalTorusTruncation,
+    MetalBf16FftPlan, MetalContext, MetalConvolve2DMode, MetalConvolver, MetalConvolver2D,
+    MetalFftGraph, MetalFftPlan, MetalFftPlan2D, MetalFftPlan3D, MetalRfftPlan, MetalTorusPlan,
+    MetalTorusPlanNd, MetalTorusTruncation,
 };
 
 struct CountingAllocator;
@@ -473,6 +474,114 @@ fn metal_graph_replay_and_shared_fft_perform_zero_rust_heap_allocations() {
             for _ in 0..5 {
                 // SAFETY: No CPU slice borrows `b` during GPU execution.
                 unsafe { prep.execute().unwrap() };
+            }
+        });
+    }
+
+    // Verify single-pass fused 1D SRAM convolution + overlap-add perform zero warm heap allocs.
+    {
+        let kernel = vec![0.25_f32; 65];
+        let conv = MetalConvolver::<f32>::new(960, &kernel).unwrap();
+        assert!(conv.is_fused_sram());
+        assert_eq!(conv.scratch_bytes(8), 0);
+
+        let io = ctx.alloc_shared::<f32>(8 * conv.nfft()).unwrap();
+        let mut g = MetalFftGraph::with_context(ctx);
+        conv.encode_convolve_shared(&io, None, 8, &mut g).unwrap();
+        assert_eq!(g.pass_count(), 1);
+        let prep = g.prepare().unwrap();
+
+        // SAFETY: No CPU slice borrows `io` during GPU execution.
+        unsafe { prep.execute().unwrap() };
+
+        assert_zero_allocs("MetalConvolver<f32> single-pass SRAM ICB", || {
+            for _ in 0..5 {
+                // SAFETY: No CPU slice borrows `io` during GPU execution.
+                unsafe { prep.execute().unwrap() };
+            }
+        });
+
+        let sig_in = ctx.alloc_shared::<f32>(4096).unwrap();
+        let ola_out = ctx
+            .alloc_shared::<f32>(conv.overlap_add_output_len(4096, 960))
+            .unwrap();
+        let mut g_ola = MetalFftGraph::with_context(ctx);
+        conv.encode_overlap_add_shared(&sig_in, &ola_out, None, 4096, 960, &mut g_ola)
+            .unwrap();
+        let prep_ola = g_ola.prepare().unwrap();
+
+        // SAFETY: No CPU slice borrows `sig_in`/`ola_out` during GPU execution.
+        unsafe { prep_ola.execute().unwrap() };
+
+        assert_zero_allocs("MetalConvolver<f32> fused OLA ICB", || {
+            for _ in 0..5 {
+                // SAFETY: No CPU slice borrows `sig_in`/`ola_out` during GPU execution.
+                unsafe { prep_ola.execute().unwrap() };
+            }
+        });
+    }
+
+    // Verify MetalConvolver2D tiled overlap-save performs zero warm heap allocations.
+    {
+        let kernel = vec![0.04_f32; 25];
+        let conv2d = MetalConvolver2D::<f32>::with_tile_shape(
+            96,
+            96,
+            &kernel,
+            5,
+            5,
+            MetalConvolve2DMode::Same,
+            64,
+            64,
+        )
+        .unwrap();
+        let img_in = ctx.alloc_shared::<f32>(2 * 96 * 96).unwrap();
+        let img_out = ctx.alloc_shared::<f32>(2 * 96 * 96).unwrap();
+        let scr = ctx.alloc_shared_bytes(conv2d.scratch_bytes(2)).unwrap();
+
+        let mut g2d = MetalFftGraph::with_context(ctx);
+        conv2d
+            .encode_convolve_shared(&img_in, &img_out, &scr, 2, &mut g2d)
+            .unwrap();
+        let prep2d = g2d.prepare().unwrap();
+
+        // SAFETY: No CPU slice borrows 2D buffers during GPU execution.
+        unsafe { prep2d.execute().unwrap() };
+
+        assert_zero_allocs("MetalConvolver2D<f32> tiled OLS ICB", || {
+            for _ in 0..5 {
+                // SAFETY: No CPU slice borrows 2D buffers during GPU execution.
+                unsafe { prep2d.execute().unwrap() };
+            }
+        });
+    }
+
+    // Verify MetalBf16FftPlan (SRAM + general) performs zero warm heap allocations.
+    for &n in &[1024usize, 120] {
+        let bf = MetalBf16FftPlan::new(n).unwrap();
+        let data = ctx.alloc_shared_bytes(8 * n * 4).unwrap();
+        let sb = bf.scratch_bytes(8);
+        let scr = (sb > 0).then(|| ctx.alloc_shared_bytes(sb).unwrap());
+
+        let mut g_bf = MetalFftGraph::with_context(ctx);
+        bf.encode_shared(
+            &data,
+            scr.as_ref(),
+            8,
+            Direction::Forward,
+            Normalization::Unnormalized,
+            &mut g_bf,
+        )
+        .unwrap();
+        let prep_bf = g_bf.prepare().unwrap();
+
+        // SAFETY: No CPU slice borrows BF16 buffers during GPU execution.
+        unsafe { prep_bf.execute().unwrap() };
+
+        assert_zero_allocs(&format!("MetalBf16FftPlan({n}) ICB"), || {
+            for _ in 0..5 {
+                // SAFETY: No CPU slice borrows BF16 buffers during GPU execution.
+                unsafe { prep_bf.execute().unwrap() };
             }
         });
     }

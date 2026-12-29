@@ -1116,3 +1116,95 @@ fn auto_torus_and_apft_metadata_and_in_place_update_f1() {
         assert!(alias.condition_number.is_finite() && alias.condition_number >= 1.0);
     }
 }
+
+#[test]
+fn auto_bf16_and_convolver2d_match_across_cpu_and_metal() {
+    use furrier::ComplexBf16;
+    use furrier::auto::{AutoBf16FftPlan, AutoConvolver2D};
+    use furrier::spectral::ConvolveMode;
+
+    let mut policies = vec![AutoPolicy::ForceCpu];
+    #[cfg(feature = "metal")]
+    if furrier::metal::MetalContext::global().is_some() {
+        policies.push(AutoPolicy::ForceMetal);
+    }
+
+    // 1. AutoBf16FftPlan across SRAM and general lengths at high dynamic range (1e±30).
+    for &pol in &policies {
+        let eng = SpectralEngine::with_policy(pol);
+        let mut ws = AutoWorkspace::new();
+
+        for &scale in &[1.0_f32, 1.0e30_f32, 1.0e-30_f32] {
+            for &n in &[64usize, 120, 1024] {
+                let plan = AutoBf16FftPlan::new(n, &eng).unwrap();
+                let orig: Vec<ComplexBf16> = (0..n)
+                    .map(|i| {
+                        let t = (i as f32) * 0.19 + 0.1;
+                        ComplexBf16::from_f32(scale * t.cos(), scale * (t * 0.7).sin())
+                    })
+                    .collect();
+
+                let mut buf = orig.clone();
+                plan.forward_with(&mut buf, &mut ws).unwrap();
+                assert!(buf.iter().all(|z| z.is_finite()));
+
+                plan.inverse_normalized_with(&mut buf, &mut ws).unwrap();
+                assert!(buf.iter().all(|z| z.is_finite()));
+
+                let mut err2 = 0.0_f64;
+                let mut ref2 = 0.0_f64;
+                for (&g, &o) in buf.iter().zip(orig.iter()) {
+                    let gf = g.to_complex32();
+                    let of = o.to_complex32();
+                    let dr = f64::from(gf.re - of.re);
+                    let di = f64::from(gf.im - of.im);
+                    err2 += dr * dr + di * di;
+                    ref2 +=
+                        f64::from(of.re) * f64::from(of.re) + f64::from(of.im) * f64::from(of.im);
+                }
+
+                assert!(
+                    (err2 / ref2).sqrt() < 3e-2,
+                    "AutoBf16FftPlan {pol:?} n={n} scale={scale:e} rt mismatch"
+                );
+            }
+        }
+    }
+
+    // 2. AutoConvolver2D CPU vs Metal parity across Full/Same/Valid modes.
+    let (rows, cols) = (48usize, 56usize);
+    let (kr, kc) = (5usize, 7usize);
+    let img: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i as f32) * 0.13).sin() + 0.3 * ((i as f32) * 0.29).cos())
+        .collect();
+    let ker: Vec<f32> = (0..kr * kc)
+        .map(|i| ((i as f32) * 0.31 - 0.4).cos() * 0.1)
+        .collect();
+
+    for mode in [ConvolveMode::Full, ConvolveMode::Same, ConvolveMode::Valid] {
+        let cpu_eng = SpectralEngine::with_policy(AutoPolicy::ForceCpu);
+        let cpu_conv =
+            AutoConvolver2D::<f32>::new(rows, cols, &ker, kr, kc, mode, &cpu_eng).unwrap();
+        let ref_out = cpu_conv.convolve(&img).unwrap();
+
+        for &pol in &policies {
+            let eng = SpectralEngine::with_policy(pol);
+            let conv = AutoConvolver2D::<f32>::new(rows, cols, &ker, kr, kc, mode, &eng).unwrap();
+            let got = conv.convolve(&img).unwrap();
+            assert_eq!(got.len(), ref_out.len());
+
+            let mut err2 = 0.0_f64;
+            let mut ref2 = 0.0_f64;
+            for (&g, &r) in got.iter().zip(ref_out.iter()) {
+                let d = f64::from(g - r);
+                err2 += d * d;
+                ref2 += f64::from(r) * f64::from(r);
+            }
+
+            assert!(
+                (err2 / ref2).sqrt() < 1e-5,
+                "AutoConvolver2D {pol:?} {mode:?} mismatch"
+            );
+        }
+    }
+}
