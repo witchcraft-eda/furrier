@@ -125,26 +125,46 @@ pub(crate) fn twiddle_f64(k: usize, m: usize) -> (f64, f64) {
     (c, -s)
 }
 
-/// Decompose a power-of-two length `16 <= len <= 4096` into register-blocked radix-4/radix-8 stages.
+/// Decompose a power-of-two length `16 <= len <= 4096` into register-blocked radix-4/8/16 stages.
+///
+/// When `allow_radix16` is `true` (FP32), power-of-4/16 sizes (`N = 256, 1024, 2048, 4096`)
+/// use radix-16 SRAM stages to cut threadgroup barriers and SRAM round-trips while keeping
+/// zero bank conflicts on `tg_swizzle_f32`.
 pub(crate) fn factor_high_radix_pow2(
     len: usize,
+    allow_radix16: bool,
 ) -> Option<(u32, [u32; MAX_TG_HIGH_RADIX_STAGES], usize)> {
     if !len.is_power_of_two() || len < 16 {
         return None;
     }
 
     let log2_n = len.trailing_zeros();
-    let stages: &[u32] = match log2_n {
-        4 => &[4, 4],
-        5 => &[8, 4],
-        6 => &[4, 4, 4],
-        7 => &[8, 4, 4],
-        8 => &[8, 8, 4],
-        9 => &[8, 8, 8],
-        10 => &[8, 8, 4, 4],
-        11 => &[8, 8, 8, 4],
-        12 => &[8, 8, 8, 8],
-        _ => return None,
+    let stages: &[u32] = if allow_radix16 {
+        match log2_n {
+            4 => &[4, 4],
+            5 => &[8, 4],
+            6 => &[4, 4, 4],
+            7 => &[8, 4, 4],
+            8 => &[16, 16],
+            9 => &[8, 8, 8],
+            10 => &[16, 16, 4],
+            11 => &[16, 16, 8],
+            12 => &[16, 16, 16],
+            _ => return None,
+        }
+    } else {
+        match log2_n {
+            4 => &[4, 4],
+            5 => &[8, 4],
+            6 => &[4, 4, 4],
+            7 => &[8, 4, 4],
+            8 => &[8, 8, 4],
+            9 => &[8, 8, 8],
+            10 => &[8, 8, 4, 4],
+            11 => &[8, 8, 8, 4],
+            12 => &[8, 8, 8, 8],
+            _ => return None,
+        }
     };
 
     let mut radices = [0u32; MAX_TG_HIGH_RADIX_STAGES];
@@ -153,10 +173,23 @@ pub(crate) fn factor_high_radix_pow2(
     Some((log2_n, radices, stages.len()))
 }
 
-/// Choose threadgroup size for register-blocked radix-4/radix-8 SRAM kernels (`4` or `8` elems/thread).
+/// Choose threadgroup size for register-blocked radix-4/8/16 SRAM kernels (`4`, `8`, or `16`
+/// elements per thread, keeping full Apple Silicon 32-thread SIMDgroup occupancy when possible).
 #[inline]
-pub(crate) fn high_radix_tg_size(n: usize, pipe: &MetalPipeline) -> usize {
-    let desired = if n >= 256 { n / 8 } else { n / 4 };
+pub(crate) fn high_radix_tg_size(
+    n: usize,
+    radices: &[u32; MAX_TG_HIGH_RADIX_STAGES],
+    num_stages: usize,
+    pipe: &MetalPipeline,
+) -> usize {
+    let uses_r16 = radices[..num_stages].contains(&16);
+    let desired = if uses_r16 {
+        (n / 16).max(32)
+    } else if n >= 256 {
+        n / 8
+    } else {
+        n / 4
+    };
     desired.min(pipe.max_threads_per_threadgroup()).max(1)
 }
 

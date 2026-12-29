@@ -143,6 +143,49 @@ inline void bfly8_f32(
     out[7] = e3 - u3;
 }
 
+inline void bfly16_f32(thread const float2* v, bool inv, thread float2* out) {
+    const float c8 = 0.9238795325112867f;
+    const float s8 = 0.3826834323650898f;
+    const float sq = 0.7071067811865476f;
+
+    float2 w1 = inv ? float2(c8, s8) : float2(c8, -s8);
+    float2 w2 = inv ? float2(sq, sq) : float2(sq, -sq);
+    float2 w3 = inv ? float2(s8, c8) : float2(s8, -c8);
+    float2 w6 = inv ? float2(-sq, sq) : float2(-sq, -sq);
+    float2 w9 = inv ? float2(-c8, -s8) : float2(-c8, s8);
+
+    float2 c0[4], c1[4], c2[4], c3[4];
+    bfly4_f32(v[0], v[4], v[8], v[12], inv, c0);
+    bfly4_f32(v[1], v[5], v[9], v[13], inv, c1);
+    bfly4_f32(v[2], v[6], v[10], v[14], inv, c2);
+    bfly4_f32(v[3], v[7], v[11], v[15], inv, c3);
+
+    float2 r0[4], r1[4], r2[4], r3[4];
+    bfly4_f32(c0[0], c1[0], c2[0], c3[0], inv, r0);
+    bfly4_f32(c0[1], c_mul(c1[1], w1), c_mul(c2[1], w2), c_mul(c3[1], w3), inv, r1);
+
+    float2 c2_rot = inv ? float2(-c2[2].y, c2[2].x) : float2(c2[2].y, -c2[2].x);
+    bfly4_f32(c0[2], c_mul(c1[2], w2), c2_rot, c_mul(c3[2], w6), inv, r2);
+    bfly4_f32(c0[3], c_mul(c1[3], w3), c_mul(c2[3], w6), c_mul(c3[3], w9), inv, r3);
+
+    out[0] = r0[0];
+    out[1] = r1[0];
+    out[2] = r2[0];
+    out[3] = r3[0];
+    out[4] = r0[1];
+    out[5] = r1[1];
+    out[6] = r2[1];
+    out[7] = r3[1];
+    out[8] = r0[2];
+    out[9] = r1[2];
+    out[10] = r2[2];
+    out[11] = r3[2];
+    out[12] = r0[3];
+    out[13] = r1[3];
+    out[14] = r2[3];
+    out[15] = r3[3];
+}
+
 // ---- FP32 global Stockham kernels ----
 
 kernel void stockham_r2_f32(

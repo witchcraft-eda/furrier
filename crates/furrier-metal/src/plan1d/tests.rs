@@ -61,3 +61,67 @@ fn inline_bindings_and_transient_aliasing_soundness() {
         plan.unaliased_bytes()
     );
 }
+
+#[test]
+#[ignore = "manual live-Metal GPU timing benchmark for power-of-two SRAM FFT stages"]
+fn bench_metal_sram_high_radix_f32() {
+    use furrier_core::{Direction, Normalization};
+
+    use crate::{MetalContext, MetalFftGraph, MetalFftPlan};
+
+    let Some(ctx) = MetalContext::global() else {
+        return;
+    };
+
+    for &(n, batch) in &[
+        (256usize, 8192usize),
+        (1024, 4096),
+        (2048, 2048),
+        (4096, 1024),
+    ] {
+        let plan = MetalFftPlan::<f32>::new(n).unwrap();
+        let mut buf = ctx.alloc_shared::<[f32; 2]>(batch * n).unwrap();
+        for (i, slot) in buf
+            .as_mut_slice::<[f32; 2]>(batch * n)
+            .iter_mut()
+            .enumerate()
+        {
+            *slot = [((i % 29) as f32) * 0.03, ((i % 13) as f32) * -0.02];
+        }
+
+        let mut graph = MetalFftGraph::with_context(ctx);
+        for _ in 0..8 {
+            plan.encode_shared(
+                &buf,
+                None,
+                batch,
+                Direction::Forward,
+                Normalization::Unnormalized,
+                &mut graph,
+            )
+            .unwrap();
+        }
+        let prepared = graph.prepare().unwrap();
+
+        // Warmup
+        for _ in 0..5 {
+            // SAFETY: exclusive GPU access to `buf`.
+            unsafe { prepared.execute().unwrap() };
+        }
+
+        let mut samples = [0.0_f64; 9];
+        for s in &mut samples {
+            // SAFETY: exclusive GPU access to `buf`.
+            let rec = unsafe { prepared.execute_timed().unwrap() };
+            *s = (rec.gpu_end_s - rec.gpu_start_s) * 1e6 / 8.0;
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let us = samples[4];
+        let gflops = (5.0 * (n as f64) * (n as f64).log2() * (batch as f64)) / (us * 1e3);
+        let gb_s = (2.0 * (batch * n * 8) as f64) / (us * 1e3);
+
+        eprintln!(
+            "Metal FP32 N={n:<5} batch={batch:<5} | median_gpu={us:7.2} us | {gflops:7.1} GFLOP/s | {gb_s:6.1} GB/s"
+        );
+    }
+}

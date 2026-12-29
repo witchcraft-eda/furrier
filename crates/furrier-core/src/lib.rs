@@ -23,6 +23,7 @@ mod plan3d;
 mod plan_nd;
 mod planner;
 mod rfft;
+mod rfft_odd;
 mod shift;
 mod twiddle;
 mod wisdom;

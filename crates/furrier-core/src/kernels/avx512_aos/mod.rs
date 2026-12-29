@@ -22,6 +22,7 @@ mod codelets;
 mod dct;
 mod direct_cols;
 mod dispatch;
+mod rfft_fuse;
 mod vec;
 
 use vec::{Avx512C32x8, Avx512C64x4, Avx512ComplexVec};
@@ -37,6 +38,7 @@ pub(crate) use dispatch::{
     try_irfft_inverse_128, try_irfft_inverse_256, try_rfft_forward_32, try_rfft_forward_64,
     try_rfft_forward_128, try_rfft_forward_256,
 };
+pub(crate) use rfft_fuse::try_dif_split_interleave_rfft_unpack;
 pub(crate) use vec::{transpose_4x4_c64, transpose_8x8_c32};
 
 macro_rules! define_avx512_aos_backend {

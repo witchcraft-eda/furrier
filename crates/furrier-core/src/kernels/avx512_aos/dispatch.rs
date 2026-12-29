@@ -7,6 +7,11 @@ use broomstick_complex::Complex;
 use broomstick_core::Float;
 
 use super::super::simd::avx512f_available;
+use super::rfft_fuse::{
+    rfft_forward_32_f32_fused, rfft_forward_32_f64_fused, rfft_forward_64_f32_fused,
+    rfft_forward_64_f64_fused, rfft_forward_128_f32_fused, rfft_forward_128_f64_fused,
+    rfft_forward_256_f32_fused, rfft_forward_256_f64_fused,
+};
 use super::{
     backend_aos_f32, backend_aos_f64, fft_16_f32_raw, fft_16_f64_raw, fft_32_f32_raw,
     fft_32_f64_raw, fft_64_f32_raw, fft_64_f64_raw, fft_128_f32_raw, fft_128_f64_raw,
@@ -181,8 +186,7 @@ pub(crate) fn try_rfft_forward_32<F: Float>(
                 core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<Complex<f64>>(), 17);
             let tw = core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f64>>(), 16);
 
-            fft_16_f64_raw(src, out.as_mut_ptr(), false);
-            backend_aos_f64::rfft_unpack_even_in_place(out, tw);
+            rfft_forward_32_f64_fused(src, out, tw);
         }
 
         return true;
@@ -196,8 +200,7 @@ pub(crate) fn try_rfft_forward_32<F: Float>(
                 core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<Complex<f32>>(), 17);
             let tw = core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f32>>(), 16);
 
-            fft_16_f32_raw(src, out.as_mut_ptr(), false);
-            backend_aos_f32::rfft_unpack_even_in_place(out, tw);
+            rfft_forward_32_f32_fused(src, out, tw);
         }
 
         return true;
@@ -280,8 +283,7 @@ pub(crate) fn try_rfft_forward_64<F: Float>(
             let t32 = &*(tw32.as_ptr().cast::<[Complex<f64>; 24]>());
             let tw = core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f64>>(), 32);
 
-            fft_32_f64_raw(src, out.as_mut_ptr(), t32, false);
-            backend_aos_f64::rfft_unpack_even_in_place(out, tw);
+            rfft_forward_64_f64_fused(src, out, t32, tw);
         }
 
         return true;
@@ -296,8 +298,7 @@ pub(crate) fn try_rfft_forward_64<F: Float>(
             let t32 = &*(tw32.as_ptr().cast::<[Complex<f32>; 24]>());
             let tw = core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f32>>(), 32);
 
-            fft_32_f32_raw(src, out.as_mut_ptr(), t32, false);
-            backend_aos_f32::rfft_unpack_even_in_place(out, tw);
+            rfft_forward_64_f32_fused(src, out, t32, tw);
         }
 
         return true;
@@ -383,8 +384,7 @@ pub(crate) fn try_rfft_forward_128<F: Float>(
             let t64 = &*(tw64.as_ptr().cast::<[Complex<f64>; 56]>());
             let tw = core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f64>>(), 64);
 
-            fft_64_f64_raw(src, out.as_mut_ptr(), t64, false);
-            backend_aos_f64::rfft_unpack_even_in_place(out, tw);
+            rfft_forward_128_f64_fused(src, out, t64, tw);
         }
 
         return true;
@@ -399,8 +399,7 @@ pub(crate) fn try_rfft_forward_128<F: Float>(
             let t64 = &*(tw64.as_ptr().cast::<[Complex<f32>; 56]>());
             let tw = core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f32>>(), 64);
 
-            fft_64_f32_raw(src, out.as_mut_ptr(), t64, false);
-            backend_aos_f32::rfft_unpack_even_in_place(out, tw);
+            rfft_forward_128_f32_fused(src, out, t64, tw);
         }
 
         return true;
@@ -486,8 +485,7 @@ pub(crate) fn try_rfft_forward_256<F: Float>(
             let t128 = &*(tw128.as_ptr().cast::<[Complex<f64>; 112]>());
             let tw = core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f64>>(), 128);
 
-            fft_128_f64_raw(src, out.as_mut_ptr(), t128, false);
-            backend_aos_f64::rfft_unpack_even_in_place(out, tw);
+            rfft_forward_256_f64_fused(src, out, t128, tw);
         }
 
         return true;
@@ -502,8 +500,7 @@ pub(crate) fn try_rfft_forward_256<F: Float>(
             let t128 = &*(tw128.as_ptr().cast::<[Complex<f32>; 112]>());
             let tw = core::slice::from_raw_parts(twiddles_fwd.as_ptr().cast::<Complex<f32>>(), 128);
 
-            fft_128_f32_raw(src, out.as_mut_ptr(), t128, false);
-            backend_aos_f32::rfft_unpack_even_in_place(out, tw);
+            rfft_forward_256_f32_fused(src, out, t128, tw);
         }
 
         return true;

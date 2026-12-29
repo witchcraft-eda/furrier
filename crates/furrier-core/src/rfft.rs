@@ -12,6 +12,7 @@ use dyn_stack::{MemStack, StackReq};
 
 use crate::kernels;
 use crate::plan1d::check_stack;
+use crate::rfft_odd::OddRfftPlan;
 use crate::twiddle::half_twiddle;
 use crate::workspace::alloc_scratch_buffer;
 use crate::{Direction, FftError, FftPlan, FftWorkspace, Normalization};
@@ -64,7 +65,8 @@ enum RfftInner<F: Float> {
         plan: Arc<FftPlan<F>>,
         twiddles_fwd: Vec<Complex<F>>,
     },
-    Odd {
+    OddNative(OddRfftPlan<F>),
+    OddComplex {
         plan: Arc<FftPlan<F>>,
     },
 }
@@ -73,8 +75,9 @@ enum RfftInner<F: Float> {
 ///
 /// Maps `N` real samples to `N / 2 + 1` Hermitian-packed complex frequency bins
 /// (and back). Even lengths use the `N / 2`-point complex packing algorithm
-/// for roughly 2× speed and half the working memory; odd lengths evaluate via
-/// a complex plan of length `N`.
+/// for roughly 2× speed and half the working memory; odd lengths use a native
+/// real-valued half-spectrum Stockham / Rader / composite path avoiding the 2×
+/// full-complex fallback.
 ///
 /// Like [`FftPlan`], transforms are unnormalized; use
 /// [`Self::inverse_normalized_with_stack`] or [`Self::inverse_normalized`]
@@ -108,8 +111,11 @@ impl<F: Float> RfftPlan<F> {
             let plan = Arc::new(FftPlan::new(half)?);
             Ok(Self::from_even_plan(len, plan))
         } else {
-            let plan = Arc::new(FftPlan::new(len)?);
-            Ok(Self::from_odd_plan(len, plan))
+            let odd = OddRfftPlan::new(len, None)?;
+            Ok(Self {
+                len,
+                inner: RfftInner::OddNative(odd),
+            })
         }
     }
 
@@ -136,8 +142,11 @@ impl<F: Float> RfftPlan<F> {
             let plan = Arc::new(FftPlan::with_wisdom(half, wisdom)?);
             Ok(Self::from_even_plan(len, plan))
         } else {
-            let plan = Arc::new(FftPlan::with_wisdom(len, wisdom)?);
-            Ok(Self::from_odd_plan(len, plan))
+            let odd = OddRfftPlan::new(len, Some(wisdom))?;
+            Ok(Self {
+                len,
+                inner: RfftInner::OddNative(odd),
+            })
         }
     }
 
@@ -209,7 +218,7 @@ impl<F: Float> RfftPlan<F> {
 
         Self {
             len,
-            inner: RfftInner::Odd { plan },
+            inner: RfftInner::OddComplex { plan },
         }
     }
 
@@ -241,7 +250,8 @@ impl<F: Float> RfftPlan<F> {
         match &self.inner {
             RfftInner::Trivial => StackReq::EMPTY,
             RfftInner::Even { plan, .. } => plan.scratch_req(),
-            RfftInner::Odd { plan } => {
+            RfftInner::OddNative(odd) => odd.forward_scratch_req(),
+            RfftInner::OddComplex { plan } => {
                 StackReq::new::<Complex<F>>(self.len).and(plan.scratch_req())
             }
         }
@@ -254,7 +264,8 @@ impl<F: Float> RfftPlan<F> {
         match &self.inner {
             RfftInner::Trivial => StackReq::EMPTY,
             RfftInner::Even { plan, .. } => plan.scratch_req(),
-            RfftInner::Odd { plan } => {
+            RfftInner::OddNative(odd) => odd.inverse_scratch_req(),
+            RfftInner::OddComplex { plan } => {
                 StackReq::new::<Complex<F>>(self.len).and(plan.scratch_req())
             }
         }
@@ -338,7 +349,11 @@ impl<F: Float> RfftPlan<F> {
 
                 Ok(())
             }
-            RfftInner::Odd { plan } => {
+            RfftInner::OddNative(odd) => {
+                odd.forward_unchecked(input, output, stack);
+                Ok(())
+            }
+            RfftInner::OddComplex { plan } => {
                 let (mut buf, rest) =
                     stack.make_with(self.len, |i| Complex::new(input[i], F::ZERO));
 
@@ -360,7 +375,8 @@ impl<F: Float> RfftPlan<F> {
             RfftInner::Even {
                 plan, twiddles_fwd, ..
             } => own + plan.estimated_bytes() + twiddles_fwd.len() * size_of::<Complex<F>>(),
-            RfftInner::Odd { plan } => own + plan.estimated_bytes(),
+            RfftInner::OddNative(odd) => own + odd.estimated_bytes(),
+            RfftInner::OddComplex { plan } => own + plan.estimated_bytes(),
         }
     }
 
@@ -400,7 +416,7 @@ impl<F: Float> RfftPlan<F> {
         self.inverse_scaled_with_stack(spectrum, output, Some(scale), stack)
     }
 
-    fn inverse_scaled_with_stack(
+    pub(crate) fn inverse_scaled_with_stack(
         &self,
         spectrum: &[Complex<F>],
         output: &mut [F],
@@ -497,7 +513,11 @@ impl<F: Float> RfftPlan<F> {
 
                 Ok(())
             }
-            RfftInner::Odd { plan } => {
+            RfftInner::OddNative(odd) => {
+                odd.inverse_scaled_unchecked(spectrum, output, scale, stack);
+                Ok(())
+            }
+            RfftInner::OddComplex { plan } => {
                 let (buf_uninit, rest) = stack.make_uninit::<Complex<F>>(self.len);
 
                 buf_uninit[0].write(Complex::new(spectrum[0].re, F::ZERO));

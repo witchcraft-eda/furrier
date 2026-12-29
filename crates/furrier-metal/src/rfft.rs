@@ -112,7 +112,8 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
             let half_twiddles = Box::new(S::alloc_complex_table(ctx, &host_tw)?);
 
             if half <= S::TG_HIGH_RADIX_MAX_LEN
-                && let Some((log2_half, radices, num_stages)) = factor_high_radix_pow2(half)
+                && let Some((log2_half, radices, num_stages)) =
+                    factor_high_radix_pow2(half, !S::IS_DS)
             {
                 let fft_tw_host: Vec<(f64, f64)> =
                     (0..half).map(|k| twiddle_f64(k, half)).collect();
@@ -305,7 +306,7 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
             } => {
                 let pipe = S::pipe_rfft_tg_even(self.kernels);
                 let shared_bytes = S::tg_high_radix_sram_bytes(*half);
-                let tg_size = high_radix_tg_size(*half, pipe);
+                let tg_size = high_radix_tg_size(*half, radices, *num_stages, pipe);
 
                 rec.push_threadgroups(
                     pipe,
@@ -512,7 +513,7 @@ impl<S: MetalScalar> MetalRfftPlan<S> {
             } => {
                 let pipe = S::pipe_irfft_tg_even(self.kernels);
                 let shared_bytes = S::tg_high_radix_sram_bytes(*half);
-                let tg_size = high_radix_tg_size(*half, pipe);
+                let tg_size = high_radix_tg_size(*half, radices, *num_stages, pipe);
 
                 rec.push_threadgroups(
                     pipe,

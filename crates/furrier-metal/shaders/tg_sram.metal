@@ -31,7 +31,7 @@ inline uint tg_pad_ds(uint i) {
     return i + (i >> 3);
 }
 
-// Register-blocked radix-4 / radix-8 DIT SRAM engine (FP32) on bit-reversed XOR-swizzled `sdata`.
+// Register-blocked radix-4 / radix-8 / radix-16 DIT SRAM engine (FP32) on bit-reversed XOR-swizzled `sdata`.
 inline void tg_high_radix_stages_f32(
     threadgroup float2* sdata,
     device const float2* twiddles,
@@ -49,7 +49,7 @@ inline void tg_high_radix_stages_f32(
 
     for (uint st = 0u; st < p.num_stages; ++st) {
         uint r = p.radices[st];
-        uint r_log2 = (r == 8u) ? 3u : 2u;
+        uint r_log2 = (r == 16u) ? 4u : ((r == 8u) ? 3u : 2u);
         uint m = 1u << m_log2;
         uint m_mask = m - 1u;
         uint rm_log2 = m_log2 + r_log2;
@@ -57,7 +57,55 @@ inline void tg_high_radix_stages_f32(
         uint bf_count = n >> r_log2;
         bool is_last = (st + 1u == p.num_stages);
 
-        if (r == 4u) {
+        if (r == 16u) {
+            for (uint idx = tid; idx < bf_count; idx += tg_size) {
+                uint group = idx >> m_log2;
+                uint j = idx & m_mask;
+                uint g = (group << rm_log2) + j;
+
+                float2 x[16];
+                x[0] = sdata[tg_swizzle_f32(g)];
+                x[1] = sdata[tg_swizzle_f32(g + (m << 3))];
+                x[2] = sdata[tg_swizzle_f32(g + (m << 2))];
+                x[3] = sdata[tg_swizzle_f32(g + 12u * m)];
+                x[4] = sdata[tg_swizzle_f32(g + (m << 1))];
+                x[5] = sdata[tg_swizzle_f32(g + 10u * m)];
+                x[6] = sdata[tg_swizzle_f32(g + 6u * m)];
+                x[7] = sdata[tg_swizzle_f32(g + 14u * m)];
+                x[8] = sdata[tg_swizzle_f32(g + m)];
+                x[9] = sdata[tg_swizzle_f32(g + 9u * m)];
+                x[10] = sdata[tg_swizzle_f32(g + 5u * m)];
+                x[11] = sdata[tg_swizzle_f32(g + 13u * m)];
+                x[12] = sdata[tg_swizzle_f32(g + 3u * m)];
+                x[13] = sdata[tg_swizzle_f32(g + 11u * m)];
+                x[14] = sdata[tg_swizzle_f32(g + 7u * m)];
+                x[15] = sdata[tg_swizzle_f32(g + 15u * m)];
+
+                if (j != 0u) {
+                    uint k1 = j * tw_step;
+                    for (uint q = 1u; q < 16u; ++q) {
+                        float2 wq = twiddles[k1 * q];
+                        if (inv) {
+                            wq.y = -wq.y;
+                        }
+                        x[q] = c_mul(x[q], wq);
+                    }
+                }
+
+                float2 out[16];
+                bfly16_f32(x, inv, out);
+
+                if (is_last && write_global) {
+                    for (uint q = 0u; q < 16u; ++q) {
+                        global_out[global_base + g + q * m] = out[q] * scale;
+                    }
+                } else {
+                    for (uint q = 0u; q < 16u; ++q) {
+                        sdata[tg_swizzle_f32(g + q * m)] = out[q];
+                    }
+                }
+            }
+        } else if (r == 4u) {
             for (uint idx = tid; idx < bf_count; idx += tg_size) {
                 uint group = idx >> m_log2;
                 uint j = idx & m_mask;

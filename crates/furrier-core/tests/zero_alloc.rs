@@ -104,8 +104,11 @@ fn core_tier1_hot_paths_perform_zero_warm_heap_allocations() {
         });
     }
 
-    // 2. 1D RfftPlan<f64> & RfftPlan<f32> (even + odd)
-    for &n in &[64usize, 127, 1024, 4096] {
+    // 2. 1D RfftPlan<f64> & RfftPlan<f32> (even + native odd Fixed/Stockham/Rader/Composite)
+    for &n in &[
+        3usize, 5, 7, 9, 27, 33, 64, 75, 121, 127, 243, 509, 729, 945, 1023, 1024, 2187, 4096,
+        6561, 15625,
+    ] {
         let plan = RfftPlan::<f64>::new(n).unwrap();
         let input: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.17).sin()).collect();
         let mut spec = vec![Complex64::new(0.0, 0.0); plan.spectrum_len()];

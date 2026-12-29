@@ -1158,3 +1158,134 @@ fn metal_dct_dst_all_types_2d_and_spectral_match_cpu() {
         }
     }
 }
+
+#[test]
+fn metal_radix16_sram_f32_parity_sub_1e6_c2c_and_rfft() {
+    if require_or_skip_metal().is_none() {
+        return;
+    }
+
+    let mut ws = MetalWorkspace::new().unwrap();
+    let batch = 4usize;
+
+    // C2C radix-16 SRAM lengths (`256 = 16^2`, `1024 = 16^2*4`, `2048 = 16^2*8`, `4096 = 16^3`).
+    for &n in &[256usize, 1024, 2048, 4096] {
+        let gpu = MetalFftPlan::<f32>::new(n).unwrap();
+        assert_eq!(gpu.scratch_bytes(batch), 0);
+
+        let cpu64 = FftPlan::<f64>::new(n).unwrap();
+        let input_f32: Vec<Complex32> = (0..batch * n)
+            .map(|i| {
+                let t = (i as f64) * 0.013 + 0.5;
+                Complex32::new(
+                    (t.sin() + 0.35 * (2.3 * t).cos()) as f32,
+                    (0.7 * (1.7 * t).cos() - 0.25 * (3.1 * t).sin()) as f32,
+                )
+            })
+            .collect();
+
+        let mut fwd = input_f32.clone();
+        gpu.process_batch_with(
+            &mut fwd,
+            Direction::Forward,
+            Normalization::Unnormalized,
+            &mut ws,
+        )
+        .unwrap();
+
+        let mut cpu_fwd: Vec<Complex32> = Vec::with_capacity(batch * n);
+        for b in 0..batch {
+            let mut row: Vec<Complex64> = input_f32[b * n..(b + 1) * n]
+                .iter()
+                .map(|z| Complex64::new(f64::from(z.re), f64::from(z.im)))
+                .collect();
+            cpu64.forward_in_place(&mut row).unwrap();
+            cpu_fwd.extend(
+                row.into_iter()
+                    .map(|z| Complex32::new(z.re as f32, z.im as f32)),
+            );
+        }
+
+        let err_fwd = rel_err_c32(&fwd, &cpu_fwd);
+        assert!(
+            err_fwd < 1e-6,
+            "Metal radix-16 C2C forward parity n={n}: rel_err={err_fwd:e}"
+        );
+
+        let mut back = fwd.clone();
+        gpu.process_batch_with(
+            &mut back,
+            Direction::Inverse,
+            Normalization::Normalized,
+            &mut ws,
+        )
+        .unwrap();
+        let err_rt = rel_err_c32(&back, &input_f32);
+        assert!(
+            err_rt < 1e-6,
+            "Metal radix-16 C2C roundtrip parity n={n}: rel_err={err_rt:e}"
+        );
+    }
+
+    // Fused RFFT/IRFFT using radix-16 half-length SRAM stages (`half = 256, 1024, 2048, 4096`).
+    for &n in &[512usize, 2048, 4096, 8192] {
+        let gpu = MetalRfftPlan::<f32>::new(n).unwrap();
+        assert_eq!(gpu.scratch_bytes(batch), 0);
+
+        let cpu64 = RfftPlan::<f64>::new(n).unwrap();
+        let input_f32: Vec<f32> = (0..batch * n)
+            .map(|i| {
+                let t = (i as f64) * 0.017 + 0.3;
+                (t.sin() - 0.4 * (2.7 * t).cos()) as f32
+            })
+            .collect();
+
+        let spec_len = gpu.spectrum_len();
+        let mut spec = vec![Complex32::new(0.0, 0.0); batch * spec_len];
+        gpu.forward_batch_with(&input_f32, &mut spec, &mut ws)
+            .unwrap();
+
+        let mut cpu_spec = Vec::with_capacity(batch * spec_len);
+        for b in 0..batch {
+            let row: Vec<f64> = input_f32[b * n..(b + 1) * n]
+                .iter()
+                .map(|&v| f64::from(v))
+                .collect();
+            let s64 = cpu64.forward(&row).unwrap();
+            cpu_spec.extend(
+                s64.into_iter()
+                    .map(|z| Complex32::new(z.re as f32, z.im as f32)),
+            );
+        }
+
+        let err_fwd = rel_err_c32(&spec, &cpu_spec);
+        assert!(
+            err_fwd < 1e-6,
+            "Metal radix-16 RFFT forward parity n={n}: rel_err={err_fwd:e}"
+        );
+
+        let mut back = vec![0.0_f32; batch * n];
+        gpu.inverse_batch_with(&spec, &mut back, Normalization::Normalized, &mut ws)
+            .unwrap();
+        let norm_in = input_f32
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum::<f64>()
+            .sqrt()
+            .max(1.0);
+        let err_rt = back
+            .iter()
+            .zip(input_f32.iter())
+            .map(|(&a, &b)| {
+                let d = f64::from(a) - f64::from(b);
+                d * d
+            })
+            .sum::<f64>()
+            .sqrt()
+            / norm_in;
+        assert!(
+            err_rt < 1e-6,
+            "Metal radix-16 IRFFT roundtrip parity n={n}: rel_err={err_rt:e}"
+        );
+    }
+}

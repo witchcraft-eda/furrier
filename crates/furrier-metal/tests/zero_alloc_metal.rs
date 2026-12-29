@@ -437,4 +437,43 @@ fn metal_graph_replay_and_shared_fft_perform_zero_rust_heap_allocations() {
             }
         },
     );
+
+    // Verify radix-16 SRAM lengths (`256, 1024, 4096`) perform zero warm Rust heap allocations.
+    for &n in &[256usize, 1024, 4096] {
+        let p = MetalFftPlan::<f32>::new(n).unwrap();
+        assert_eq!(p.scratch_bytes(8), 0);
+
+        let mut b = ctx.alloc_shared::<[f32; 2]>(8 * n).unwrap();
+        p.process_shared(
+            &mut b,
+            None,
+            8,
+            Direction::Forward,
+            Normalization::Unnormalized,
+        )
+        .unwrap();
+
+        let mut g = MetalFftGraph::with_context(ctx);
+        p.encode_shared(
+            &b,
+            None,
+            8,
+            Direction::Forward,
+            Normalization::Unnormalized,
+            &mut g,
+        )
+        .unwrap();
+        let prep = g.prepare().unwrap();
+        assert!(prep.uses_indirect_command_buffer());
+
+        // SAFETY: No CPU slice borrows `b` during GPU execution.
+        unsafe { prep.execute().unwrap() };
+
+        assert_zero_allocs(&format!("MetalFftPlan<f32>({n}) radix-16 SRAM ICB"), || {
+            for _ in 0..5 {
+                // SAFETY: No CPU slice borrows `b` during GPU execution.
+                unsafe { prep.execute().unwrap() };
+            }
+        });
+    }
 }

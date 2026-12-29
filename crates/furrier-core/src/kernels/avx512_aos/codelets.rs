@@ -3,10 +3,11 @@
 use core::arch::x86_64::{
     __m256, _mm256_add_ps, _mm256_castpd_ps, _mm256_castps_pd, _mm256_fmaddsub_ps,
     _mm256_fmsubadd_ps, _mm256_loadu_ps, _mm256_movehdup_ps, _mm256_moveldup_ps, _mm256_mul_ps,
-    _mm256_permute_ps, _mm256_permute2f128_pd, _mm256_set1_ps, _mm256_setr_ps, _mm256_storeu_ps,
-    _mm256_sub_ps, _mm256_unpackhi_pd, _mm256_unpacklo_pd, _mm512_castps_pd,
-    _mm512_castps512_ps256, _mm512_extractf64x4_pd, _mm512_loadu_pd, _mm512_loadu_ps,
-    _mm512_set1_pd, _mm512_set1_ps, _mm512_setr_pd, _mm512_storeu_pd, _mm512_storeu_ps,
+    _mm256_permute_ps, _mm256_permute2f128_pd, _mm256_set1_ps, _mm256_setr_ps, _mm256_sub_ps,
+    _mm256_unpackhi_pd, _mm256_unpacklo_pd, _mm512_castps_pd, _mm512_castps256_ps512,
+    _mm512_castps512_ps256, _mm512_extractf64x4_pd, _mm512_insertf32x8, _mm512_loadu_pd,
+    _mm512_loadu_ps, _mm512_set1_pd, _mm512_set1_ps, _mm512_setr_pd, _mm512_storeu_pd,
+    _mm512_storeu_ps,
 };
 
 use broomstick_complex::Complex;
@@ -134,20 +135,16 @@ unsafe fn bfly8_c32_ymm(v: [__m256; 8], one: __m256, inverse: bool) -> [__m256; 
     }
 }
 
-/// Out-of-place or in-place (`src == dst` allowed) 16-point `f64` FFT in 4 ZMM registers.
+/// Compute 16-point `f64` FFT into 4 ZMM registers (`[Z[0..4], Z[4..8], Z[8..12], Z[12..16]]`).
+#[inline]
 #[target_feature(enable = "avx512f")]
-pub(crate) unsafe fn fft_16_f64_raw(
-    src: *const Complex<f64>,
-    dst: *mut Complex<f64>,
-    inverse: bool,
-) {
+pub(super) unsafe fn fft_16_f64_regs(src: *const Complex<f64>, inverse: bool) -> [Avx512C64x4; 4] {
     let sp = src.cast::<f64>();
-    let dp = dst.cast::<f64>();
     let c8 = 0.923_879_532_511_286_7_f64;
     let s8 = 0.382_683_432_365_089_8_f64;
     let sq = core::f64::consts::FRAC_1_SQRT_2;
 
-    // SAFETY: caller guarantees `src` and `dst` each span at least 16 `Complex<f64>`.
+    // SAFETY: caller guarantees `src` spans at least 16 `Complex<f64>`.
     unsafe {
         let one = Avx512C64x4(_mm512_set1_pd(1.0));
         let y = backend_aos_f64::bfly4_c(
@@ -168,15 +165,29 @@ pub(crate) unsafe fn fft_16_f64_raw(
         let m3 = backend_aos_f64::cmul_c(y[3], w3, inverse);
 
         let t = transpose_4x4_c64([y[0].0, m1.0, m2.0, m3.0]);
-        let out = backend_aos_f64::bfly4_c(
+        backend_aos_f64::bfly4_c(
             Avx512C64x4(t[0]),
             Avx512C64x4(t[1]),
             Avx512C64x4(t[2]),
             Avx512C64x4(t[3]),
             one,
             inverse,
-        );
+        )
+    }
+}
 
+/// Out-of-place or in-place (`src == dst` allowed) 16-point `f64` FFT in 4 ZMM registers.
+#[target_feature(enable = "avx512f")]
+pub(crate) unsafe fn fft_16_f64_raw(
+    src: *const Complex<f64>,
+    dst: *mut Complex<f64>,
+    inverse: bool,
+) {
+    let dp = dst.cast::<f64>();
+
+    // SAFETY: caller guarantees `src` and `dst` each span at least 16 `Complex<f64>`.
+    unsafe {
+        let out = fft_16_f64_regs(src, inverse);
         _mm512_storeu_pd(dp, out[0].0);
         _mm512_storeu_pd(dp.add(8), out[1].0);
         _mm512_storeu_pd(dp.add(16), out[2].0);
@@ -184,20 +195,16 @@ pub(crate) unsafe fn fft_16_f64_raw(
     }
 }
 
-/// Out-of-place or in-place (`src == dst` allowed) 16-point `f32` FFT in 4 YMM registers.
+/// Compute 16-point `f32` FFT into 2 ZMM registers (`[Z[0..8], Z[8..16]]`).
+#[inline]
 #[target_feature(enable = "avx512f")]
-pub(crate) unsafe fn fft_16_f32_raw(
-    src: *const Complex<f32>,
-    dst: *mut Complex<f32>,
-    inverse: bool,
-) {
+pub(super) unsafe fn fft_16_f32_regs(src: *const Complex<f32>, inverse: bool) -> [Avx512C32x8; 2] {
     let sp = src.cast::<f32>();
-    let dp = dst.cast::<f32>();
     let c8 = 0.923_879_532_511_286_7_f64 as f32;
     let s8 = 0.382_683_432_365_089_8_f64 as f32;
     let sq = core::f64::consts::FRAC_1_SQRT_2 as f32;
 
-    // SAFETY: caller guarantees `src` and `dst` each span at least 16 `Complex<f32>`.
+    // SAFETY: caller guarantees `src` spans at least 16 `Complex<f32>`.
     unsafe {
         let one = _mm256_set1_ps(1.0);
         let y = bfly4_c32_ymm(
@@ -220,27 +227,42 @@ pub(crate) unsafe fn fft_16_f32_raw(
         let t = transpose_4x4_c32_ymm([y[0], m1, m2, m3]);
         let out = bfly4_c32_ymm(t[0], t[1], t[2], t[3], one, inverse);
 
-        _mm256_storeu_ps(dp, out[0]);
-        _mm256_storeu_ps(dp.add(8), out[1]);
-        _mm256_storeu_ps(dp.add(16), out[2]);
-        _mm256_storeu_ps(dp.add(24), out[3]);
+        let z0 = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(out[0]), out[1]);
+        let z1 = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(out[2]), out[3]);
+        [Avx512C32x8(z0), Avx512C32x8(z1)]
     }
 }
 
-/// Out-of-place or in-place (`src == dst` allowed) 32-point `f64` FFT in 8 ZMM registers (zero stack).
+/// Out-of-place or in-place (`src == dst` allowed) 16-point `f32` FFT in 4 YMM registers.
 #[target_feature(enable = "avx512f")]
-pub(crate) unsafe fn fft_32_f64_raw(
-    src: *const Complex<f64>,
-    dst: *mut Complex<f64>,
-    twiddles: &[Complex<f64>; 24],
+pub(crate) unsafe fn fft_16_f32_raw(
+    src: *const Complex<f32>,
+    dst: *mut Complex<f32>,
     inverse: bool,
 ) {
+    let dp = dst.cast::<f32>();
+
+    // SAFETY: caller guarantees `src` and `dst` each span at least 16 `Complex<f32>`.
+    unsafe {
+        let out = fft_16_f32_regs(src, inverse);
+        _mm512_storeu_ps(dp, out[0].0);
+        _mm512_storeu_ps(dp.add(16), out[1].0);
+    }
+}
+
+/// Compute 32-point `f64` FFT into 8 ZMM registers (`Z[0..32]`).
+#[inline]
+#[target_feature(enable = "avx512f")]
+pub(super) unsafe fn fft_32_f64_regs(
+    src: *const Complex<f64>,
+    twiddles: &[Complex<f64>; 24],
+    inverse: bool,
+) -> [Avx512C64x4; 8] {
     let sp = src.cast::<f64>();
-    let dp = dst.cast::<f64>();
     let tp = twiddles.as_ptr().cast::<f64>();
     let c_s = core::f64::consts::FRAC_1_SQRT_2;
 
-    // SAFETY: caller guarantees `src` and `dst` each span at least 32 `Complex<f64>`.
+    // SAFETY: caller guarantees `src` spans at least 32 `Complex<f64>`.
     unsafe {
         let one = Avx512C64x4(_mm512_set1_pd(1.0));
         let cv = Avx512C64x4(_mm512_set1_pd(c_s));
@@ -278,8 +300,7 @@ pub(crate) unsafe fn fft_32_f64_raw(
         let mb3 = backend_aos_f64::cmul_c(yb[3], Avx512C64x4(_mm512_loadu_pd(tp.add(40))), inverse);
         let tb = transpose_4x4_c64([yb[0].0, mb1.0, mb2.0, mb3.0]);
 
-        // Pass 2: single 4-wide bfly8 across k1=0..4 -> lands directly in buf[4*k2 + k1]
-        let out = backend_aos_f64::bfly8_c(
+        backend_aos_f64::bfly8_c(
             [
                 Avx512C64x4(ta[0]),
                 Avx512C64x4(ta[1]),
@@ -294,27 +315,41 @@ pub(crate) unsafe fn fft_32_f64_raw(
             c_alt,
             one,
             inverse,
-        );
+        )
+    }
+}
 
+/// Out-of-place or in-place (`src == dst` allowed) 32-point `f64` FFT in 8 ZMM registers (zero stack).
+#[target_feature(enable = "avx512f")]
+pub(crate) unsafe fn fft_32_f64_raw(
+    src: *const Complex<f64>,
+    dst: *mut Complex<f64>,
+    twiddles: &[Complex<f64>; 24],
+    inverse: bool,
+) {
+    let dp = dst.cast::<f64>();
+
+    // SAFETY: caller guarantees `src` and `dst` each span at least 32 `Complex<f64>`.
+    unsafe {
+        let out = fft_32_f64_regs(src, twiddles, inverse);
         for (k2, &v) in out.iter().enumerate() {
             _mm512_storeu_pd(dp.add(8 * k2), v.0);
         }
     }
 }
 
-/// Out-of-place or in-place (`src == dst` allowed) 32-point `f32` FFT in 4 ZMM / 8 YMM registers.
+/// Compute 32-point `f32` FFT into 4 ZMM registers (`Z[0..32]`).
+#[inline]
 #[target_feature(enable = "avx512f")]
-pub(crate) unsafe fn fft_32_f32_raw(
+pub(super) unsafe fn fft_32_f32_regs(
     src: *const Complex<f32>,
-    dst: *mut Complex<f32>,
     twiddles: &[Complex<f32>; 24],
     inverse: bool,
-) {
+) -> [Avx512C32x8; 4] {
     let sp = src.cast::<f32>();
-    let dp = dst.cast::<f32>();
     let tp = twiddles.as_ptr().cast::<f32>();
 
-    // SAFETY: caller guarantees `src` and `dst` each span at least 32 `Complex<f32>`.
+    // SAFETY: caller guarantees `src` spans at least 32 `Complex<f32>`.
     unsafe {
         let one512 = Avx512C32x8(_mm512_set1_ps(1.0));
         let y = backend_aos_f32::bfly4_c(
@@ -350,26 +385,59 @@ pub(crate) unsafe fn fft_32_f32_raw(
             inverse,
         );
 
-        for (k2, &v) in out.iter().enumerate() {
-            _mm256_storeu_ps(dp.add(8 * k2), v);
+        [
+            Avx512C32x8(_mm512_insertf32x8::<1>(
+                _mm512_castps256_ps512(out[0]),
+                out[1],
+            )),
+            Avx512C32x8(_mm512_insertf32x8::<1>(
+                _mm512_castps256_ps512(out[2]),
+                out[3],
+            )),
+            Avx512C32x8(_mm512_insertf32x8::<1>(
+                _mm512_castps256_ps512(out[4]),
+                out[5],
+            )),
+            Avx512C32x8(_mm512_insertf32x8::<1>(
+                _mm512_castps256_ps512(out[6]),
+                out[7],
+            )),
+        ]
+    }
+}
+
+/// Out-of-place or in-place (`src == dst` allowed) 32-point `f32` FFT in 4 ZMM / 8 YMM registers.
+#[target_feature(enable = "avx512f")]
+pub(crate) unsafe fn fft_32_f32_raw(
+    src: *const Complex<f32>,
+    dst: *mut Complex<f32>,
+    twiddles: &[Complex<f32>; 24],
+    inverse: bool,
+) {
+    let dp = dst.cast::<f32>();
+
+    // SAFETY: caller guarantees `src` and `dst` each span at least 32 `Complex<f32>`.
+    unsafe {
+        let out = fft_32_f32_regs(src, twiddles, inverse);
+        for (i, &v) in out.iter().enumerate() {
+            _mm512_storeu_ps(dp.add(16 * i), v.0);
         }
     }
 }
 
-/// Out-of-place or in-place (`src == dst` allowed) 64-point `f64` FFT in 16 ZMM registers (zero stack).
+/// Compute 64-point `f64` FFT into 16 ZMM registers (`Z[0..64]`).
+#[inline]
 #[target_feature(enable = "avx512f")]
-pub(crate) unsafe fn fft_64_f64_raw(
+pub(super) unsafe fn fft_64_f64_regs(
     src: *const Complex<f64>,
-    dst: *mut Complex<f64>,
     twiddles: &[Complex<f64>; 56],
     inverse: bool,
-) {
+) -> [Avx512C64x4; 16] {
     let sp = src.cast::<f64>();
-    let dp = dst.cast::<f64>();
     let tp = twiddles.as_ptr().cast::<f64>();
     let c_s = core::f64::consts::FRAC_1_SQRT_2;
 
-    // SAFETY: caller guarantees `src` and `dst` each span at least 64 `Complex<f64>`.
+    // SAFETY: caller guarantees `src` spans at least 64 `Complex<f64>`.
     unsafe {
         let one = Avx512C64x4(_mm512_set1_pd(1.0));
         let cv = Avx512C64x4(_mm512_set1_pd(c_s));
@@ -379,7 +447,6 @@ pub(crate) unsafe fn fft_64_f64_raw(
             Avx512C64x4::splat_pair(c_s, -c_s)
         };
 
-        // Pass 1a: cols 0..4
         let mut ya = backend_aos_f64::bfly8_c(
             [
                 Avx512C64x4(_mm512_loadu_pd(sp)),
@@ -403,7 +470,6 @@ pub(crate) unsafe fn fft_64_f64_raw(
         let t_a_lo = transpose_4x4_c64([ya[0].0, ya[1].0, ya[2].0, ya[3].0]);
         let t_a_hi = transpose_4x4_c64([ya[4].0, ya[5].0, ya[6].0, ya[7].0]);
 
-        // Pass 1b: cols 4..8
         let mut yb = backend_aos_f64::bfly8_c(
             [
                 Avx512C64x4(_mm512_loadu_pd(sp.add(8))),
@@ -427,7 +493,6 @@ pub(crate) unsafe fn fft_64_f64_raw(
         let t_b_lo = transpose_4x4_c64([yb[0].0, yb[1].0, yb[2].0, yb[3].0]);
         let t_b_hi = transpose_4x4_c64([yb[4].0, yb[5].0, yb[6].0, yb[7].0]);
 
-        // Pass 2a: k1 in 0..4
         let out_lo = backend_aos_f64::bfly8_c(
             [
                 Avx512C64x4(t_a_lo[0]),
@@ -444,11 +509,6 @@ pub(crate) unsafe fn fft_64_f64_raw(
             one,
             inverse,
         );
-        for (k2, &v) in out_lo.iter().enumerate() {
-            _mm512_storeu_pd(dp.add(16 * k2), v.0);
-        }
-
-        // Pass 2b: k1 in 4..8
         let out_hi = backend_aos_f64::bfly8_c(
             [
                 Avx512C64x4(t_a_hi[0]),
@@ -465,26 +525,46 @@ pub(crate) unsafe fn fft_64_f64_raw(
             one,
             inverse,
         );
-        for (k2, &v) in out_hi.iter().enumerate() {
-            _mm512_storeu_pd(dp.add(16 * k2 + 8), v.0);
+
+        [
+            out_lo[0], out_hi[0], out_lo[1], out_hi[1], out_lo[2], out_hi[2], out_lo[3], out_hi[3],
+            out_lo[4], out_hi[4], out_lo[5], out_hi[5], out_lo[6], out_hi[6], out_lo[7], out_hi[7],
+        ]
+    }
+}
+
+/// Out-of-place or in-place (`src == dst` allowed) 64-point `f64` FFT in 16 ZMM registers (zero stack).
+#[target_feature(enable = "avx512f")]
+pub(crate) unsafe fn fft_64_f64_raw(
+    src: *const Complex<f64>,
+    dst: *mut Complex<f64>,
+    twiddles: &[Complex<f64>; 56],
+    inverse: bool,
+) {
+    let dp = dst.cast::<f64>();
+
+    // SAFETY: caller guarantees `src` and `dst` each span at least 64 `Complex<f64>`.
+    unsafe {
+        let out = fft_64_f64_regs(src, twiddles, inverse);
+        for (i, &v) in out.iter().enumerate() {
+            _mm512_storeu_pd(dp.add(8 * i), v.0);
         }
     }
 }
 
-/// Out-of-place or in-place (`src == dst` allowed) 64-point `f32` FFT in 8 ZMM registers (zero stack).
+/// Compute 64-point `f32` FFT into 8 ZMM registers (`Z[0..64]`).
+#[inline]
 #[target_feature(enable = "avx512f")]
-pub(crate) unsafe fn fft_64_f32_raw(
+pub(super) unsafe fn fft_64_f32_regs(
     src: *const Complex<f32>,
-    dst: *mut Complex<f32>,
     twiddles: &[Complex<f32>; 56],
     inverse: bool,
-) {
+) -> [Avx512C32x8; 8] {
     let sp = src.cast::<f32>();
-    let dp = dst.cast::<f32>();
     let tp = twiddles.as_ptr().cast::<f32>();
     let c_s = core::f64::consts::FRAC_1_SQRT_2 as f32;
 
-    // SAFETY: caller guarantees `src` and `dst` each span at least 64 `Complex<f32>`.
+    // SAFETY: caller guarantees `src` spans at least 64 `Complex<f32>`.
     unsafe {
         let one = Avx512C32x8(_mm512_set1_ps(1.0));
         let cv = Avx512C32x8(_mm512_set1_ps(c_s));
@@ -518,7 +598,7 @@ pub(crate) unsafe fn fft_64_f32_raw(
         let t = transpose_8x8_c32([
             y[0].0, y[1].0, y[2].0, y[3].0, y[4].0, y[5].0, y[6].0, y[7].0,
         ]);
-        let out = backend_aos_f32::bfly8_c(
+        backend_aos_f32::bfly8_c(
             [
                 Avx512C32x8(t[0]),
                 Avx512C32x8(t[1]),
@@ -533,28 +613,42 @@ pub(crate) unsafe fn fft_64_f32_raw(
             c_alt,
             one,
             inverse,
-        );
+        )
+    }
+}
 
+/// Out-of-place or in-place (`src == dst` allowed) 64-point `f32` FFT in 8 ZMM registers (zero stack).
+#[target_feature(enable = "avx512f")]
+pub(crate) unsafe fn fft_64_f32_raw(
+    src: *const Complex<f32>,
+    dst: *mut Complex<f32>,
+    twiddles: &[Complex<f32>; 56],
+    inverse: bool,
+) {
+    let dp = dst.cast::<f32>();
+
+    // SAFETY: caller guarantees `src` and `dst` each span at least 64 `Complex<f32>`.
+    unsafe {
+        let out = fft_64_f32_regs(src, twiddles, inverse);
         for (k2, &v) in out.iter().enumerate() {
             _mm512_storeu_ps(dp.add(16 * k2), v.0);
         }
     }
 }
 
-/// Out-of-place or in-place (`src == dst` allowed) 128-point `f64` FFT (`8x16` Cooley–Tukey).
+/// Compute 128-point `f64` FFT into 32 ZMM registers (`Z[0..128]`).
+#[inline]
 #[target_feature(enable = "avx512f")]
-pub(crate) unsafe fn fft_128_f64_raw(
+pub(super) unsafe fn fft_128_f64_regs(
     src: *const Complex<f64>,
-    dst: *mut Complex<f64>,
     twiddles: &[Complex<f64>; 112],
     inverse: bool,
-) {
+) -> [Avx512C64x4; 32] {
     let sp = src.cast::<f64>();
-    let dp = dst.cast::<f64>();
     let tp = twiddles.as_ptr().cast::<f64>();
     let c_s = core::f64::consts::FRAC_1_SQRT_2;
 
-    // SAFETY: caller guarantees `src` and `dst` each span at least 128 `Complex<f64>`.
+    // SAFETY: caller guarantees `src` spans at least 128 `Complex<f64>`.
     unsafe {
         let one = Avx512C64x4(_mm512_set1_pd(1.0));
         let cv = Avx512C64x4(_mm512_set1_pd(c_s));
@@ -567,7 +661,6 @@ pub(crate) unsafe fn fft_128_f64_raw(
         let mut tmp_lo = [zero; 16];
         let mut tmp_hi = [zero; 16];
 
-        // Pass 1: 4 quarters of 4 cols each (`n2 in 4*q .. 4*q+4`)
         for q in 0..4usize {
             let col = 4 * q;
             let mut y = backend_aos_f64::bfly8_c(
@@ -599,34 +692,50 @@ pub(crate) unsafe fn fft_128_f64_raw(
             }
         }
 
-        // Pass 2a: k1 in 0..4
         let out_lo = backend_aos_f64::bfly16_c(tmp_lo, one, inverse);
-        for (k2, &v) in out_lo.iter().enumerate() {
-            _mm512_storeu_pd(dp.add(16 * k2), v.0);
-        }
-
-        // Pass 2b: k1 in 4..8
         let out_hi = backend_aos_f64::bfly16_c(tmp_hi, one, inverse);
-        for (k2, &v) in out_hi.iter().enumerate() {
-            _mm512_storeu_pd(dp.add(16 * k2 + 8), v.0);
+
+        let mut z = [zero; 32];
+        for k2 in 0..16usize {
+            z[2 * k2] = out_lo[k2];
+            z[2 * k2 + 1] = out_hi[k2];
+        }
+        z
+    }
+}
+
+/// Out-of-place or in-place (`src == dst` allowed) 128-point `f64` FFT (`8x16` Cooley–Tukey).
+#[target_feature(enable = "avx512f")]
+pub(crate) unsafe fn fft_128_f64_raw(
+    src: *const Complex<f64>,
+    dst: *mut Complex<f64>,
+    twiddles: &[Complex<f64>; 112],
+    inverse: bool,
+) {
+    let dp = dst.cast::<f64>();
+
+    // SAFETY: caller guarantees `src` and `dst` each span at least 128 `Complex<f64>`.
+    unsafe {
+        let out = fft_128_f64_regs(src, twiddles, inverse);
+        for (i, &v) in out.iter().enumerate() {
+            _mm512_storeu_pd(dp.add(8 * i), v.0);
         }
     }
 }
 
-/// Out-of-place or in-place (`src == dst` allowed) 128-point `f32` FFT in 16 ZMM registers (zero stack).
+/// Compute 128-point `f32` FFT into 16 ZMM registers (`Z[0..128]`).
+#[inline]
 #[target_feature(enable = "avx512f")]
-pub(crate) unsafe fn fft_128_f32_raw(
+pub(super) unsafe fn fft_128_f32_regs(
     src: *const Complex<f32>,
-    dst: *mut Complex<f32>,
     twiddles: &[Complex<f32>; 112],
     inverse: bool,
-) {
+) -> [Avx512C32x8; 16] {
     let sp = src.cast::<f32>();
-    let dp = dst.cast::<f32>();
     let tp = twiddles.as_ptr().cast::<f32>();
     let c_s = core::f64::consts::FRAC_1_SQRT_2 as f32;
 
-    // SAFETY: caller guarantees `src` and `dst` each span at least 128 `Complex<f32>`.
+    // SAFETY: caller guarantees `src` spans at least 128 `Complex<f32>`.
     unsafe {
         let one = Avx512C32x8(_mm512_set1_ps(1.0));
         let cv = Avx512C32x8(_mm512_set1_ps(c_s));
@@ -636,7 +745,6 @@ pub(crate) unsafe fn fft_128_f32_raw(
             Avx512C32x8::splat_pair(c_s, -c_s)
         };
 
-        // Pass 1a: cols 0..8
         let mut ya = backend_aos_f32::bfly8_c(
             [
                 Avx512C32x8(_mm512_loadu_ps(sp)),
@@ -661,7 +769,6 @@ pub(crate) unsafe fn fft_128_f32_raw(
             ya[0].0, ya[1].0, ya[2].0, ya[3].0, ya[4].0, ya[5].0, ya[6].0, ya[7].0,
         ]);
 
-        // Pass 1b: cols 8..16
         let mut yb = backend_aos_f32::bfly8_c(
             [
                 Avx512C32x8(_mm512_loadu_ps(sp.add(16))),
@@ -686,8 +793,7 @@ pub(crate) unsafe fn fft_128_f32_raw(
             yb[0].0, yb[1].0, yb[2].0, yb[3].0, yb[4].0, yb[5].0, yb[6].0, yb[7].0,
         ]);
 
-        // Pass 2: single 8-wide bfly16 across k1=0..8 -> lands directly in dst[8*k2 + k1]
-        let out = backend_aos_f32::bfly16_c(
+        backend_aos_f32::bfly16_c(
             [
                 Avx512C32x8(ta[0]),
                 Avx512C32x8(ta[1]),
@@ -708,8 +814,23 @@ pub(crate) unsafe fn fft_128_f32_raw(
             ],
             one,
             inverse,
-        );
+        )
+    }
+}
 
+/// Out-of-place or in-place (`src == dst` allowed) 128-point `f32` FFT in 16 ZMM registers (zero stack).
+#[target_feature(enable = "avx512f")]
+pub(crate) unsafe fn fft_128_f32_raw(
+    src: *const Complex<f32>,
+    dst: *mut Complex<f32>,
+    twiddles: &[Complex<f32>; 112],
+    inverse: bool,
+) {
+    let dp = dst.cast::<f32>();
+
+    // SAFETY: caller guarantees `src` and `dst` each span at least 128 `Complex<f32>`.
+    unsafe {
+        let out = fft_128_f32_regs(src, twiddles, inverse);
         for (k2, &v) in out.iter().enumerate() {
             _mm512_storeu_ps(dp.add(16 * k2), v.0);
         }

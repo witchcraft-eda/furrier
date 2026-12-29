@@ -675,8 +675,8 @@ impl<F: Float> Planner<F> {
                     let half_plan = self.plan_fft_1d(len / 2)?;
                     Ok(RfftPlan::from_even_plan(len, half_plan))
                 } else {
-                    let full_plan = self.plan_fft_1d(len)?;
-                    Ok(RfftPlan::from_odd_plan(len, full_plan))
+                    let guard = self.wisdom.read().unwrap_or_else(|e| e.into_inner());
+                    RfftPlan::with_wisdom(len, &guard)
                 }
             },
             RfftPlan::estimated_bytes,

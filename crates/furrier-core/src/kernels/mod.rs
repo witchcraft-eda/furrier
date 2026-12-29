@@ -194,7 +194,22 @@ pub(crate) unsafe fn try_dif_split_interleave_rfft_unpack<F: Float>(
         }
     }
 
-    #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        // SAFETY: caller guarantees `src[0..radix, 0..m]` is initialized.
+        unsafe {
+            avx512_aos::try_dif_split_interleave_rfft_unpack(
+                src,
+                stride,
+                radix,
+                m,
+                twiddles_fwd,
+                output,
+            )
+        }
+    }
+
+    #[cfg(not(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64"))))]
     {
         let _ = (src, stride, radix, m, twiddles_fwd, output);
         false

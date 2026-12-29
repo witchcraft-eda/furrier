@@ -161,7 +161,7 @@ impl<S: MetalScalar> MetalFftPlan<S> {
         // `128 <= N <= 4096` (FP32) / `<= 2048` (double-single), keeping >= 32 threads/TG
         // (full Apple Silicon SIMDgroup occupancy) with zero global scratch.
         if (128..=S::TG_HIGH_RADIX_MAX_LEN).contains(&len)
-            && let Some((log2_n, radices, num_stages)) = factor_high_radix_pow2(len)
+            && let Some((log2_n, radices, num_stages)) = factor_high_radix_pow2(len, !S::IS_DS)
         {
             let host_tw: Vec<(f64, f64)> = (0..len).map(|k| twiddle_f64(k, len)).collect();
             let twiddles = Box::new(S::alloc_complex_table(ctx, &host_tw)?);
@@ -534,7 +534,7 @@ impl<S: MetalScalar> MetalFftPlan<S> {
             } => {
                 let pipe = S::pipe_tg_high_radix(self.kernels);
                 let shared_bytes = S::tg_high_radix_sram_bytes(self.len);
-                let tg_size = high_radix_tg_size(self.len, pipe);
+                let tg_size = high_radix_tg_size(self.len, radices, *num_stages, pipe);
 
                 rec.push_threadgroups(
                     pipe,
