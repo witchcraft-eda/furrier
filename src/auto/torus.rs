@@ -177,6 +177,107 @@ impl<F: AutoScalar> AutoTorusPlan<F> {
         self.backend
     }
 
+    /// Number of fundamental tones (torus dimensions `D`).
+    #[must_use]
+    #[inline]
+    pub fn num_dims(&self) -> usize {
+        match &self.inner {
+            AutoTorusInner::Cpu(p) => p.num_dims(),
+            #[cfg(feature = "parallel")]
+            AutoTorusInner::Parallel(p, _) => p.num_dims(),
+            #[cfg(feature = "metal")]
+            AutoTorusInner::Metal(p) => p.num_dims(),
+            #[cfg(feature = "hip")]
+            AutoTorusInner::Hip(p) => p.num_dims(),
+        }
+    }
+
+    /// Borrow the integer harmonic index vector `[k_0, ..., k_{D-1}]` for canonical tone `index`.
+    #[must_use]
+    #[inline]
+    pub fn tone_indices(&self, index: usize) -> &[i32] {
+        match &self.inner {
+            AutoTorusInner::Cpu(p) => p.tone_indices(index),
+            #[cfg(feature = "parallel")]
+            AutoTorusInner::Parallel(p, _) => p.tone_indices(index),
+            #[cfg(feature = "metal")]
+            AutoTorusInner::Metal(p) => p.tone_indices(index),
+            #[cfg(feature = "hip")]
+            AutoTorusInner::Hip(p) => p.tone_indices(index),
+        }
+    }
+
+    /// Collect all canonical harmonic index slices `[k_0, ..., k_{D-1}]` for tones `0..num_tones()`.
+    #[must_use]
+    pub fn tones(&self) -> Vec<&[i32]> {
+        (0..self.num_tones())
+            .map(|i| self.tone_indices(i))
+            .collect()
+    }
+
+    /// Physical frequencies `sum_d k_d * f_d >= 0` in Hz.
+    #[must_use]
+    #[inline]
+    pub fn freqs_hz(&self) -> &[f64] {
+        match &self.inner {
+            AutoTorusInner::Cpu(p) => p.freqs_hz(),
+            #[cfg(feature = "parallel")]
+            AutoTorusInner::Parallel(p, _) => p.freqs_hz(),
+            #[cfg(feature = "metal")]
+            AutoTorusInner::Metal(p) => p.freqs_hz(),
+            #[cfg(feature = "hip")]
+            AutoTorusInner::Hip(p) => p.freqs_hz(),
+        }
+    }
+
+    /// Angular frequencies `2 * pi * freqs_hz` in rad/s.
+    #[must_use]
+    #[inline]
+    pub fn omegas(&self) -> &[f64] {
+        match &self.inner {
+            AutoTorusInner::Cpu(p) => p.omegas(),
+            #[cfg(feature = "parallel")]
+            AutoTorusInner::Parallel(p, _) => p.omegas(),
+            #[cfg(feature = "metal")]
+            AutoTorusInner::Metal(p) => p.omegas(),
+            #[cfg(feature = "hip")]
+            AutoTorusInner::Hip(p) => p.omegas(),
+        }
+    }
+
+    /// Time/torus collocation grid dimensions `[s_0, ..., s_{D-1}]`.
+    #[must_use]
+    #[inline]
+    pub fn grid_shape(&self) -> &[usize] {
+        match &self.inner {
+            AutoTorusInner::Cpu(p) => p.grid_shape(),
+            #[cfg(feature = "parallel")]
+            AutoTorusInner::Parallel(p, _) => p.grid_shape(),
+            #[cfg(feature = "metal")]
+            AutoTorusInner::Metal(p) => p.grid_shape(),
+            #[cfg(feature = "hip")]
+            AutoTorusInner::Hip(p) => p.grid_shape(),
+        }
+    }
+
+    /// Update the primary fundamental frequency `f1_hz` in place without reallocating CPU/GPU FFT
+    /// plans (ideal for autonomous oscillator Harmonic Balance frequency iteration).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError`] if `f1_hz` is not positive and finite.
+    pub fn update_f1(&mut self, f1_hz: f64) -> Result<(), AutoError> {
+        match &mut self.inner {
+            AutoTorusInner::Cpu(p) => p.update_f1(f1_hz).map_err(Into::into),
+            #[cfg(feature = "parallel")]
+            AutoTorusInner::Parallel(p, _) => p.update_f1(f1_hz).map_err(Into::into),
+            #[cfg(feature = "metal")]
+            AutoTorusInner::Metal(p) => p.update_f1(f1_hz).map_err(Into::into),
+            #[cfg(feature = "hip")]
+            AutoTorusInner::Hip(p) => p.update_f1(f1_hz).map_err(Into::into),
+        }
+    }
+
     /// Synthesize a single real torus waveform from canonical spectrum `spec`.
     ///
     /// # Errors

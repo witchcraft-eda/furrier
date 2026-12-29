@@ -1027,3 +1027,92 @@ fn auto_workspace_typed_buffers_and_host_device_parity() {
         }
     }
 }
+
+#[cfg(feature = "spectral")]
+#[test]
+fn auto_torus_and_apft_metadata_and_in_place_update_f1() {
+    let mut policies = vec![AutoPolicy::ForceCpu];
+    #[cfg(feature = "parallel")]
+    policies.push(AutoPolicy::ForceParallel);
+    if SpectralEngine::metal_available() {
+        policies.push(AutoPolicy::ForceMetal);
+    }
+    if SpectralEngine::hip_available() {
+        policies.push(AutoPolicy::ForceHip);
+    }
+
+    let cfg_t = TorusConfigNd::new(vec![1.0e9, 1.13e9], vec![3, 2], TorusTruncation::Box);
+    let new_f1 = 1.075e9_f64;
+
+    for &pol in &policies {
+        let eng = SpectralEngine::with_policy(pol);
+        let mut plan = AutoTorusPlan::<f64>::new(cfg_t.clone(), &eng).unwrap();
+
+        assert_eq!(plan.num_dims(), 2);
+        assert_eq!(plan.grid_shape().len(), 2);
+        assert_eq!(plan.tones().len(), plan.num_tones());
+        assert_eq!(plan.freqs_hz().len(), plan.num_tones());
+        assert_eq!(plan.omegas().len(), plan.num_tones());
+        assert_eq!(plan.tone_indices(0), plan.tones()[0]);
+
+        // Reject invalid autonomous frequency updates without mutating cached frequencies.
+        let before_freqs = plan.freqs_hz().to_vec();
+        assert!(plan.update_f1(0.0).is_err());
+        assert!(plan.update_f1(-1.0e9).is_err());
+        assert!(plan.update_f1(f64::NAN).is_err());
+        assert_eq!(plan.freqs_hz(), before_freqs.as_slice());
+
+        // Valid in-place `update_f1` updates `freqs_hz` and `omegas` without rebuilding FFT plans.
+        plan.update_f1(new_f1).unwrap();
+
+        for (idx, tone) in plan.tones().iter().enumerate() {
+            let expected_f = (tone[0] as f64) * new_f1 + (tone[1] as f64) * 1.13e9;
+            assert!(
+                (plan.freqs_hz()[idx] - expected_f).abs() < 1e-3,
+                "AutoTorusPlan {pol:?} tone {idx} freq mismatch"
+            );
+            assert!(
+                (plan.omegas()[idx] - TAU * expected_f).abs() < 1e-2,
+                "AutoTorusPlan {pol:?} tone {idx} omega mismatch"
+            );
+        }
+
+        // Round-trip transform still works identically after `update_f1`.
+        let spec: Vec<Complex64> = (0..plan.num_tones())
+            .map(|i| {
+                if i == 0 {
+                    Complex64::new(0.4, 0.0)
+                } else {
+                    Complex64::new(((i as f64) * 0.17).sin(), ((i as f64) * 0.29).cos())
+                }
+            })
+            .collect();
+        let wave = plan.ifft_real(&spec).unwrap();
+        let back = plan.fft_real(&wave).unwrap();
+        assert!(rel_l2_c64(&back, &spec) < 1e-9);
+    }
+
+    // Verify `AutoApftPlan` frequency/tone/aliasing accessors across available backends.
+    let cfg_a = ApftConfig::new(vec![1.0e9, 1.137e9], vec![3, 2], ApftTruncation::Diamond);
+    for &pol in &policies {
+        if pol == AutoPolicy::ForceParallel {
+            continue;
+        }
+        let eng = SpectralEngine::with_policy(pol);
+        let plan = AutoApftPlan::new(cfg_a.clone(), &eng).unwrap();
+
+        assert_eq!(plan.freqs_hz().len(), plan.num_tones());
+        assert_eq!(plan.omegas().len(), plan.num_tones());
+        assert_eq!(plan.tone_indices(0), &[0, 0]);
+
+        for idx in 0..plan.num_tones() {
+            let k = plan.tone_indices(idx);
+            let expected_f = (k[0] as f64) * 1.0e9 + (k[1] as f64) * 1.137e9;
+            assert!((plan.freqs_hz()[idx] - expected_f).abs() < 1e-3);
+            assert!((plan.omegas()[idx] - TAU * expected_f).abs() < 1e-2);
+        }
+
+        let alias = plan.aliasing_report();
+        assert!(alias.condition_number.is_finite() && alias.condition_number >= 1.0);
+    }
+}

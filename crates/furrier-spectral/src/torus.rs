@@ -122,6 +122,7 @@ enum TorusBackend<F: Float> {
 #[derive(Clone, Debug)]
 pub struct RealTorusPlan<F: Float> {
     tones: Vec<(i32, i32)>,
+    f2_hz: Option<f64>,
     freqs_hz: Vec<f64>,
     omegas: Vec<f64>,
     mappings: Vec<ToneMapping>,
@@ -283,6 +284,7 @@ impl<F: Float> RealTorusPlan<F> {
 
             Ok(Self {
                 tones,
+                f2_hz: config.f2_hz,
                 freqs_hz,
                 omegas,
                 mappings,
@@ -306,6 +308,7 @@ impl<F: Float> RealTorusPlan<F> {
 
             Ok(Self {
                 tones,
+                f2_hz: None,
                 freqs_hz,
                 omegas,
                 mappings,
@@ -338,6 +341,29 @@ impl<F: Float> RealTorusPlan<F> {
     #[inline]
     pub fn omegas(&self) -> &[f64] {
         &self.omegas
+    }
+
+    /// Update the primary fundamental frequency `f1_hz` in place, rescaling `freqs_hz` and
+    /// `omegas` without reallocating FFT plans (ideal for autonomous oscillator Harmonic Balance).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::InvalidParameter`] if `f1_hz` is not positive and finite.
+    pub fn update_f1(&mut self, f1_hz: f64) -> Result<(), SpectralError> {
+        if !f1_hz.is_finite() || f1_hz <= 0.0 {
+            return Err(SpectralError::InvalidParameter {
+                message: "f1_hz must be positive and finite".into(),
+            });
+        }
+
+        let f2 = self.f2_hz.unwrap_or(0.0);
+        for (i, &(k1, k2)) in self.tones.iter().enumerate() {
+            let f = ((k1 as f64) * f1_hz + (k2 as f64) * f2).max(0.0);
+            self.freqs_hz[i] = f;
+            self.omegas[i] = core::f64::consts::TAU * f;
+        }
+
+        Ok(())
     }
 
     /// Number of canonical tones including DC.
@@ -612,6 +638,7 @@ impl TorusConfigNd {
 #[derive(Clone, Debug)]
 pub struct RealTorusPlanNd<F: Float> {
     num_dims: usize,
+    base_freqs_hz: Vec<f64>,
     tones_flat: Vec<i32>,
     freqs_hz: Vec<f64>,
     omegas: Vec<f64>,
@@ -822,6 +849,7 @@ impl<F: Float> RealTorusPlanNd<F> {
 
         Ok(Self {
             num_dims,
+            base_freqs_hz: config.freqs_hz,
             tones_flat,
             freqs_hz,
             omegas,
@@ -867,6 +895,37 @@ impl<F: Float> RealTorusPlanNd<F> {
     #[inline]
     pub fn omegas(&self) -> &[f64] {
         &self.omegas
+    }
+
+    /// Update the primary fundamental frequency `f1_hz` (`base_freqs_hz[0]`) in place,
+    /// rescaling `freqs_hz` and `omegas` without reallocating FFT plans (ideal for autonomous
+    /// oscillator Harmonic Balance).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpectralError::InvalidParameter`] if `f1_hz` is not positive and finite.
+    pub fn update_f1(&mut self, f1_hz: f64) -> Result<(), SpectralError> {
+        if !f1_hz.is_finite() || f1_hz <= 0.0 {
+            return Err(SpectralError::InvalidParameter {
+                message: "f1_hz must be positive and finite".into(),
+            });
+        }
+
+        self.base_freqs_hz[0] = f1_hz;
+        let d = self.num_dims;
+        for t in 0..self.freqs_hz.len() {
+            let kvec = &self.tones_flat[t * d..(t + 1) * d];
+            let f: f64 = kvec
+                .iter()
+                .zip(self.base_freqs_hz.iter())
+                .map(|(&k, &fb)| (k as f64) * fb)
+                .sum::<f64>()
+                .max(0.0);
+            self.freqs_hz[t] = f;
+            self.omegas[t] = core::f64::consts::TAU * f;
+        }
+
+        Ok(())
     }
 
     /// Time/torus collocation grid dimensions `[s_0, ..., s_{D-1}]`.

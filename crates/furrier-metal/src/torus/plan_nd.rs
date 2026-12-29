@@ -115,6 +115,7 @@ fn enumerate_nd_tones(
 /// ```
 pub struct MetalTorusPlanNd<S: MetalScalar> {
     num_dims: usize,
+    base_freqs_hz: Vec<f64>,
     tones_flat: Vec<i32>,
     freqs_hz: Vec<f64>,
     omegas: Vec<f64>,
@@ -323,6 +324,7 @@ impl<S: MetalScalar> MetalTorusPlanNd<S> {
 
         Ok(Self {
             num_dims,
+            base_freqs_hz: freqs_hz.to_vec(),
             tones_flat,
             freqs_hz: out_freqs_hz,
             omegas,
@@ -364,6 +366,37 @@ impl<S: MetalScalar> MetalTorusPlanNd<S> {
     #[inline]
     pub fn omegas(&self) -> &[f64] {
         &self.omegas
+    }
+
+    /// Update the primary fundamental frequency `f1_hz` in place, rescaling `freqs_hz` and
+    /// `omegas` without reallocating Metal FFT plans or GPU buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::InvalidParameter`] if `f1_hz` is not positive and finite.
+    pub fn update_f1(&mut self, f1_hz: f64) -> Result<(), MetalFftError> {
+        if !f1_hz.is_finite() || f1_hz <= 0.0 {
+            return Err(FftError::InvalidParameter {
+                message: "f1_hz must be positive and finite".into(),
+            }
+            .into());
+        }
+
+        self.base_freqs_hz[0] = f1_hz;
+        let d = self.num_dims;
+        for t in 0..self.freqs_hz.len() {
+            let kvec = &self.tones_flat[t * d..(t + 1) * d];
+            let f: f64 = kvec
+                .iter()
+                .zip(self.base_freqs_hz.iter())
+                .map(|(&k, &fb)| (k as f64) * fb)
+                .sum::<f64>()
+                .max(0.0);
+            self.freqs_hz[t] = f;
+            self.omegas[t] = std::f64::consts::TAU * f;
+        }
+
+        Ok(())
     }
 
     /// Time/torus collocation grid dimensions `[s_0, ..., s_{D-1}]`.

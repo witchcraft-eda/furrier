@@ -3,7 +3,9 @@ use std::vec;
 use std::vec::Vec;
 
 use crate::core::{Complex64, FftError};
-use crate::spectral::{ApftConfig, ApftPlan, Detrend, PsdReport, WelchOptions, WelchPlan};
+use crate::spectral::{
+    ApftAliasingReport, ApftConfig, ApftPlan, Detrend, PsdReport, WelchOptions, WelchPlan,
+};
 
 #[cfg(feature = "metal")]
 use crate::spectral::{SpectrumScaling, SpectrumSides};
@@ -165,6 +167,34 @@ impl AutoApftPlan {
     #[inline]
     pub const fn backend(&self) -> AutoBackend {
         self.backend
+    }
+
+    /// Borrow the integer harmonic index vector `[k_0, ..., k_{D-1}]` for canonical tone `index`.
+    #[must_use]
+    #[inline]
+    pub fn tone_indices(&self, index: usize) -> &[i32] {
+        self.cpu.tone_indices(index)
+    }
+
+    /// Physical frequencies `sum_d k_d * f_d >= 0` in Hz (`freqs_hz()[0] == 0.0`).
+    #[must_use]
+    #[inline]
+    pub fn freqs_hz(&self) -> &[f64] {
+        self.cpu.freqs_hz()
+    }
+
+    /// Angular frequencies `2 * pi * freqs_hz` in rad/s.
+    #[must_use]
+    #[inline]
+    pub fn omegas(&self) -> &[f64] {
+        self.cpu.omegas()
+    }
+
+    /// Compute conditioning, Gram-matrix orthogonality, frequency-spacing, and truncation
+    /// compression diagnostics for this APFT plan.
+    #[must_use]
+    pub fn aliasing_report(&self) -> ApftAliasingReport {
+        self.cpu.aliasing_report()
     }
 
     /// Synthesize a single real waveform from canonical spectrum `spec`.
