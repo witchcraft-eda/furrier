@@ -152,9 +152,9 @@ pub use snp_causal::{
     separate_minimum_and_excess_phase,
 };
 pub use sparse::{
-    FistaLassoReport, FistaOptions, OmpOptions, ReweightedL1Options, SparseRecoveryReport,
-    SparseTone, sparse_fista_lasso, sparse_omp_spectrum, sparse_omp_spectrum_real,
-    sparse_reweighted_l1,
+    FistaLassoReport, FistaOptions, OmpOptions, ReweightedL1Options, SparseFftBin, SparseFftConfig,
+    SparseFftPlan, SparseRecoveryReport, SparseTone, sparse_fista_lasso, sparse_omp_spectrum,
+    sparse_omp_spectrum_real, sparse_reweighted_l1,
 };
 pub use stft::{StftOptions, StftPlan, StftReport};
 pub use stream::{LockFreeRingBuffer, NupolsConfig, NupolsConvolver, StreamingConvolver};

@@ -139,6 +139,49 @@ fn core_tier1_hot_paths_perform_zero_warm_heap_allocations() {
         });
     }
 
+    // 2c. Exact PrunedFftPlan (input-pruned, output-pruned range/strided, and double-pruned)
+    {
+        let p_in = furrier_core::PrunedFftPlan::<f64>::input_pruned(4096, 256).unwrap();
+        let x_in = vec![Complex64::new(0.5, -0.25); 256];
+        let mut y_in = vec![Complex64::new(0.0, 0.0); 4096];
+        p_in.forward_with(&x_in, &mut y_in, &mut ws).unwrap();
+        assert_zero_allocs("PrunedFftPlan::input_pruned(4096, 256)", || {
+            p_in.forward_with(&x_in, &mut y_in, &mut ws).unwrap();
+            p_in.inverse_normalized_with(&x_in, &mut y_in, &mut ws)
+                .unwrap();
+        });
+
+        let p_range =
+            furrier_core::PrunedFftPlan::<f64>::output_pruned_range(4096, 37, 256).unwrap();
+        let x_full = vec![Complex64::new(0.5, -0.25); 4096];
+        let mut y_out = vec![Complex64::new(0.0, 0.0); 256];
+        p_range.forward_with(&x_full, &mut y_out, &mut ws).unwrap();
+        assert_zero_allocs("PrunedFftPlan::output_pruned_range(4096, 256)", || {
+            p_range.forward_with(&x_full, &mut y_out, &mut ws).unwrap();
+        });
+
+        let p_strided =
+            furrier_core::PrunedFftPlan::<f64>::output_pruned_strided(4096, 5, 16, 256).unwrap();
+        p_strided
+            .forward_with(&x_full, &mut y_out, &mut ws)
+            .unwrap();
+        assert_zero_allocs("PrunedFftPlan::output_pruned_strided(4096, s=16)", || {
+            p_strided
+                .forward_with(&x_full, &mut y_out, &mut ws)
+                .unwrap();
+        });
+
+        let p_double =
+            furrier_core::PrunedFftPlan::<f64>::input_output_pruned(16_384, 256, 100, 256).unwrap();
+        p_double.forward_with(&x_in, &mut y_out, &mut ws).unwrap();
+        assert_zero_allocs(
+            "PrunedFftPlan::input_output_pruned(16384, 256, 256)",
+            || {
+                p_double.forward_with(&x_in, &mut y_out, &mut ws).unwrap();
+            },
+        );
+    }
+
     // 3. 2D FftPlan2D & RfftPlan2D
     {
         let plan2d = FftPlan2D::<f64>::new(128, 128).unwrap();

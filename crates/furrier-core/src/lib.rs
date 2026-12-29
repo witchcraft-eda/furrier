@@ -23,6 +23,7 @@ mod plan2d;
 mod plan3d;
 mod plan_nd;
 mod planner;
+mod pruned;
 mod rfft;
 mod rfft_odd;
 mod shift;
@@ -73,6 +74,7 @@ pub use planner::{
     czt, dct, dst, fft, fftfreq, fftfreq_hz, ifft, ifft_normalized, irfft, irfft_normalized,
     next_fast_len, rfft, rfftfreq, rfftfreq_hz, zoom_fft, zoom_fft_real,
 };
+pub use pruned::PrunedFftPlan;
 pub use rfft::RfftPlan;
 pub use shift::{
     fftshift, fftshift_2d, fftshift_2d_view, fftshift_3d, ifftshift, ifftshift_2d,

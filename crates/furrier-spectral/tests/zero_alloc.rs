@@ -723,4 +723,40 @@ fn spectral_hot_paths_perform_zero_warm_heap_allocations() {
                 .unwrap();
         }
     });
+
+    // Sublinear uniform-grid SparseFftPlan (sFFT) zero-alloc verification.
+    let sfft_n = 65_536usize;
+    let sfft_plan = furrier_spectral::SparseFftPlan::<f64>::new(
+        sfft_n,
+        furrier_spectral::SparseFftConfig::new(8),
+    )
+    .unwrap();
+    assert!(sfft_plan.is_sublinear());
+    let mut sfft_sig = vec![Complex64::ZERO; sfft_n];
+    sfft_sig[137] = Complex64::new(sfft_n as f64, 0.0);
+    sfft_sig[40_123] = Complex64::new(0.0, -(sfft_n as f64) * 0.5);
+    let ifft = furrier_core::FftPlan::<f64>::new(sfft_n).unwrap();
+    ifft.inverse_normalized_with(&mut sfft_sig, &mut ws)
+        .unwrap();
+
+    let mut sfft_out = vec![
+        furrier_spectral::SparseFftBin {
+            index: 0,
+            value: Complex64::ZERO,
+        };
+        16
+    ];
+    let n_found = sfft_plan
+        .forward_into_with(&sfft_sig, &mut sfft_out, &mut ws)
+        .unwrap();
+    assert_eq!(n_found, 2);
+
+    assert_zero_allocs("SparseFftPlan::forward_into_with (N=65536, k=8)", || {
+        for _ in 0..3 {
+            let k_got = sfft_plan
+                .forward_into_with(&sfft_sig, &mut sfft_out, &mut ws)
+                .unwrap();
+            assert_eq!(k_got, 2);
+        }
+    });
 }
