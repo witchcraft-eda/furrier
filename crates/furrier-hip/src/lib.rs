@@ -7,10 +7,12 @@
 
 mod apft;
 mod channelizer;
+mod conv_nd;
 mod convolve;
 mod czt;
 mod dct;
 mod f16;
+mod f16_nd;
 mod graph;
 mod hip_src;
 mod kernels;
@@ -35,10 +37,12 @@ pub use cauldrun_hip::{
 
 pub use apft::HipApftPlan;
 pub use channelizer::HipChannelizer;
+pub use conv_nd::{HipConvolver2D, HipConvolver3D};
 pub use convolve::HipConvolver;
 pub use czt::HipCztPlan;
 pub use dct::{HipDctPlan, HipDctPlan2D, HipDstPlan, HipDstPlan2D};
 pub use f16::HipFftPlanF16;
+pub use f16_nd::{HipFftPlan2dF16, HipFftPlan3dF16, HipRfftPlanF16};
 pub use graph::{
     HipCapturedPlan, HipFftGraph, HipGraphBuffer, HipGraphScratch, HipTransientAllocation,
     HipTransientBuffer, HipTransientMemoryPlan, PreparedHipGraph,

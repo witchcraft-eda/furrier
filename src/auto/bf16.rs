@@ -19,7 +19,7 @@ enum AutoBf16Inner {
 
 /// Unified backend-neutral `BF16` (IEEE-754 `bfloat16`) storage + `FP32` compute 1D & batched
 /// complex FFT plan routing automatically between [`Bf16FftPlan`] (CPU SIMD) and
-/// [`crate::metal::MetalBf16FftPlan`] (Apple Silicon Metal 32 KiB SRAM / GPU).
+/// `MetalBf16FftPlan` (Apple Silicon Metal 32 KiB SRAM / GPU).
 ///
 /// Preserves the full IEEE-754 `f32` exponent range (`~1e±38`), avoiding `FP16`'s `65504`
 /// overflow ceiling on high-dynamic-range spectra (`1e±30`).

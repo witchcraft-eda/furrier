@@ -7,9 +7,11 @@ mod bf16;
 mod channelizer;
 mod conv;
 mod conv2d;
+mod conv3d;
 mod czt;
 mod dct;
 mod fp16;
+mod fp16_nd;
 mod graph;
 mod msl;
 mod nufft;
@@ -34,12 +36,14 @@ pub use bf16::{
 pub use channelizer::MetalChannelizer;
 pub use conv::MetalConvolver;
 pub use conv2d::{MetalConvolve2DMode, MetalConvolver2D};
+pub use conv3d::{MetalConvolve3DMode, MetalConvolver3D};
 pub use czt::MetalCztPlan;
 pub use dct::{MetalDctPlan, MetalDctPlan2D, MetalDstPlan, MetalDstPlan2D};
 pub use fp16::{
     ComplexF16, METAL_FP16_MAX_FFT_LEN, METAL_FP16_MAX_RFFT_LEN, MetalFftPlanF16, MetalRfftPlanF16,
     f16_bits_to_f32, f32_to_f16_bits,
 };
+pub use fp16_nd::{MetalFftPlan2dF16, MetalFftPlan3dF16};
 pub use graph::{
     GraphBuffer, GraphScratch, MetalFftGraph, PreparedMetalGraph, TransientAllocation,
     TransientBuffer, TransientMemoryPlan,

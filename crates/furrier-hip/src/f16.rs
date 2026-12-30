@@ -342,7 +342,12 @@ impl HipFftPlanF16 {
         0
     }
 
-    unsafe fn encode_target(
+    #[inline]
+    pub(crate) fn kernels(&self) -> &'static Fp16Kernels {
+        self.kernels
+    }
+
+    pub(crate) unsafe fn encode_target(
         &self,
         target: &mut DispatchTarget<'_>,
         data_buf: &HipBuffer,

@@ -247,10 +247,11 @@ pub mod prelude {
     pub use crate::metal::{
         ComplexF16, GraphBuffer, GraphScratch, METAL_BF16_MAX_SRAM_FFT_LEN, METAL_FP16_MAX_FFT_LEN,
         METAL_FP16_MAX_RFFT_LEN, METAL_PAGE_ALIGN, MetalApftPlan, MetalBf16FftPlan,
-        MetalChannelizer, MetalContext, MetalConvolve2DMode, MetalConvolver, MetalConvolver2D,
-        MetalCztPlan, MetalDctPlan, MetalDctPlan2D, MetalDispatchReceipt, MetalDstPlan,
-        MetalDstPlan2D, MetalError, MetalFftError, MetalFftGraph, MetalFftPlan, MetalFftPlan2D,
-        MetalFftPlan3D, MetalFftPlanF16, MetalFlight, MetalNufftPlan1D, MetalNufftPlan2D,
+        MetalChannelizer, MetalContext, MetalConvolve2DMode, MetalConvolve3DMode, MetalConvolver,
+        MetalConvolver2D, MetalConvolver3D, MetalCztPlan, MetalDctPlan, MetalDctPlan2D,
+        MetalDispatchReceipt, MetalDstPlan, MetalDstPlan2D, MetalError, MetalFftError,
+        MetalFftGraph, MetalFftPlan, MetalFftPlan2D, MetalFftPlan2dF16, MetalFftPlan3D,
+        MetalFftPlan3dF16, MetalFftPlanF16, MetalFlight, MetalNufftPlan1D, MetalNufftPlan2D,
         MetalNufftPlan3D, MetalRfftPlan, MetalRfftPlan2D, MetalRfftPlan3D, MetalRfftPlanF16,
         MetalScalar, MetalStftPlan, MetalTorusPlan, MetalTorusPlanNd, MetalTorusTruncation,
         MetalWelchPlan, MetalWorkspace, PreparedMetalGraph, SharedMetalBuffer, TransientAllocation,
@@ -262,11 +263,12 @@ pub mod prelude {
     #[cfg(feature = "hip")]
     pub use crate::hip::{
         HipApftPlan, HipBuffer, HipCapturedPlan, HipChannelizer, HipContext, HipConvolver,
-        HipCztPlan, HipDctPlan, HipDctPlan2D, HipDstPlan, HipDstPlan2D, HipError, HipFftError,
-        HipFftGraph, HipFftPlan, HipFftPlan2D, HipFftPlan3D, HipFftPlanF16, HipFftPrecision,
-        HipFlight, HipFp64Preference, HipGraphBuffer, HipGraphScratch, HipNufftPlan1D,
-        HipNufftPlan2D, HipNufftPlan3D, HipPipelineTelemetry, HipRfftPlan, HipRfftPlan2D,
-        HipRfftPlan3D, HipScalar, HipStftPlan, HipTcFftPlanBf16, HipTcFftPlanF16, HipTorusPlan,
+        HipConvolver2D, HipConvolver3D, HipCztPlan, HipDctPlan, HipDctPlan2D, HipDstPlan,
+        HipDstPlan2D, HipError, HipFftError, HipFftGraph, HipFftPlan, HipFftPlan2D,
+        HipFftPlan2dF16, HipFftPlan3D, HipFftPlan3dF16, HipFftPlanF16, HipFftPrecision, HipFlight,
+        HipFp64Preference, HipGraphBuffer, HipGraphScratch, HipNufftPlan1D, HipNufftPlan2D,
+        HipNufftPlan3D, HipPipelineTelemetry, HipRfftPlan, HipRfftPlan2D, HipRfftPlan3D,
+        HipRfftPlanF16, HipScalar, HipStftPlan, HipTcFftPlanBf16, HipTcFftPlanF16, HipTorusPlan,
         HipTorusPlanNd, HipTransientAllocation, HipTransientBuffer, HipTransientMemoryPlan,
         HipTripleBufferedPipeline, HipWelchPlan, HipWorkspace, PinnedHostBuffer, PreparedHipGraph,
         TCFFT_SUPPORTED_LENS, TcFftDispatchGeometry, hip_disabled_by_env, hip_nufft1d3,
@@ -277,13 +279,15 @@ pub mod prelude {
     #[cfg(feature = "std")]
     pub use crate::auto::{
         AutoBackend, AutoBf16FftPlan, AutoCztPlan, AutoDeviceBuffer, AutoError, AutoFftPlan,
-        AutoFftPlan2D, AutoFftPlan3D, AutoNufftPlan1D, AutoPolicy, AutoRfftPlan, AutoRfftPlan2D,
-        AutoScalar, AutoWorkspace, SpectralEngine,
+        AutoFftPlan2D, AutoFftPlan2dF16, AutoFftPlan3D, AutoFftPlan3dF16, AutoFftPlanF16,
+        AutoNufftPlan1D, AutoPolicy, AutoRfftPlan, AutoRfftPlan2D, AutoRfftPlanF16, AutoScalar,
+        AutoWorkspace, SpectralEngine,
     };
 
     #[cfg(all(feature = "std", feature = "spectral"))]
     pub use crate::auto::{
-        AutoApftPlan, AutoChannelizer, AutoConvolver, AutoConvolver2D, AutoTorusPlan, AutoWelchPlan,
+        AutoApftPlan, AutoChannelizer, AutoConvolver, AutoConvolver2D, AutoConvolver3D,
+        AutoTorusPlan, AutoWelchPlan,
     };
 
     #[cfg(feature = "distributed")]

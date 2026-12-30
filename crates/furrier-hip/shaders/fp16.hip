@@ -1027,3 +1027,132 @@ extern "C" __global__ __launch_bounds__(256) void scale_copy_f16(const unsigned 
     if (gid >= p.count) { return; }
     dst[gid] = h2_pack(f16_c_scale(h2_unpack(src[gid]), p.scale_hi));
 }
+
+// 32x32 bank-conflict-free tiled FP16 complex (`half2` packed in uint) transpose.
+extern "C" __global__ __launch_bounds__(256)
+void transpose_2d_f16(const unsigned int* src, unsigned int* dst, TransposeParams p) {
+    __shared__ unsigned int tile[32][33];
+    unsigned int b = blockIdx.z;
+    if (b >= p.batch) { return; }
+    unsigned int mat_off = b * p.rows * p.cols;
+    unsigned int x = blockIdx.x * 32u + threadIdx.x;
+    unsigned int y0 = blockIdx.y * 32u + threadIdx.y;
+
+    #pragma unroll
+    for (unsigned int j = 0u; j < 32u; j += 8u) {
+        unsigned int y = y0 + j;
+        if (y < p.rows && x < p.cols) {
+            tile[threadIdx.y + j][threadIdx.x] = src[mat_off + y * p.cols + x];
+        }
+    }
+    __syncthreads();
+
+    unsigned int ox = blockIdx.y * 32u + threadIdx.x;
+    unsigned int oy0 = blockIdx.x * 32u + threadIdx.y;
+    #pragma unroll
+    for (unsigned int j = 0u; j < 32u; j += 8u) {
+        unsigned int oy = oy0 + j;
+        if (oy < p.cols && ox < p.rows) {
+            dst[mat_off + oy * p.rows + ox] = tile[threadIdx.x][threadIdx.y + j];
+        }
+    }
+}
+
+// ---- FP16 RFFT / IRFFT unpack, pack, and odd-length conversion helpers ----
+
+extern "C" __global__ __launch_bounds__(256)
+void rfft_f16_unpack_even(
+    const unsigned int* z, unsigned int* spec, const float2* half_twiddles, RfftParams p)
+{
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.spec_len) { return; }
+    unsigned int b = gid / p.spec_len;
+    unsigned int k = gid - b * p.spec_len;
+    unsigned int zbase = b * p.half_n;
+
+    if (k == 0u) {
+        float2 z0 = h2_unpack(z[zbase]);
+        spec[gid] = h2_pack(make_float2(z0.x + z0.y, 0.0f));
+        return;
+    }
+    if (k == p.half_n) {
+        float2 z0 = h2_unpack(z[zbase]);
+        spec[gid] = h2_pack(make_float2(z0.x - z0.y, 0.0f));
+        return;
+    }
+
+    float2 a = h2_unpack(z[zbase + k]);
+    float2 bval = f16_c_conj(h2_unpack(z[zbase + (p.half_n - k)]));
+    float2 even_part = f16_c_scale(f16_c_add(a, bval), 0.5f);
+    float2 odd_part = make_float2(0.5f * (a.y - bval.y), 0.5f * (bval.x - a.x));
+    spec[gid] = h2_pack(f16_c_add(even_part, f16_c_mul(odd_part, half_twiddles[k])));
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void irfft_f16_pack_even(
+    const unsigned int* spec, unsigned int* z, const float2* half_twiddles, RfftParams p)
+{
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.half_n) { return; }
+    unsigned int b = gid / p.half_n;
+    unsigned int k = gid - b * p.half_n;
+    unsigned int sbase = b * p.spec_len;
+
+    if (k == 0u) {
+        float dc = h2_unpack(spec[sbase]).x;
+        float nyq = h2_unpack(spec[sbase + p.half_n]).x;
+        z[gid] = h2_pack(make_float2(dc + nyq, dc - nyq));
+        return;
+    }
+
+    float2 a = h2_unpack(spec[sbase + k]);
+    float2 bval = f16_c_conj(h2_unpack(spec[sbase + (p.half_n - k)]));
+    float2 sum = f16_c_add(a, bval);
+    float2 diff = f16_c_sub(a, bval);
+    float2 rot = f16_c_mul(diff, f16_c_conj(half_twiddles[k]));
+    z[gid] = h2_pack(make_float2(sum.x - rot.y, sum.y + rot.x));
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void rfft_f16_real_to_complex(const unsigned short* src, unsigned int* dst, RfftParams p) {
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.n) { return; }
+    unsigned short raw = src[gid];
+    _Float16 h = *reinterpret_cast<const _Float16*>(&raw);
+    dst[gid] = h2_pack(make_float2((float)h, 0.0f));
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void rfft_f16_slice_spectrum(const unsigned int* src, unsigned int* dst, RfftParams p) {
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.spec_len) { return; }
+    unsigned int b = gid / p.spec_len;
+    unsigned int k = gid - b * p.spec_len;
+    dst[gid] = src[b * p.n + k];
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void rfft_f16_expand_hermitian(const unsigned int* spec, unsigned int* dst, RfftParams p) {
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.n) { return; }
+    unsigned int b = gid / p.n;
+    unsigned int k = gid - b * p.n;
+    unsigned int sbase = b * p.spec_len;
+    if (k == 0u) {
+        float2 dc = h2_unpack(spec[sbase]);
+        dst[gid] = h2_pack(make_float2(dc.x, 0.0f));
+    } else if (k < p.spec_len) {
+        dst[gid] = spec[sbase + k];
+    } else {
+        dst[gid] = h2_pack(f16_c_conj(h2_unpack(spec[sbase + (p.n - k)])));
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void rfft_f16_complex_to_real(const unsigned int* src, unsigned short* dst, RfftParams p) {
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= p.batch * p.n) { return; }
+    float re = h2_unpack(src[gid]).x * p.scale_hi;
+    _Float16 h = (_Float16)re;
+    dst[gid] = *reinterpret_cast<const unsigned short*>(&h);
+}

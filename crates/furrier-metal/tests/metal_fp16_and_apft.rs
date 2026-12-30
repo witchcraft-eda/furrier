@@ -6,11 +6,13 @@
 //! - GPU batched Almost-Periodic Fourier Transform (`MetalApftPlan<f32>` & `MetalApftPlan<f64>`),
 //!   single-command-buffer `MetalFftGraph` round-trip, and `MetalFlight` async streaming.
 
-use furrier_core::{Complex32, Complex64, Direction, FftPlan, Normalization, RfftPlan};
+use furrier_core::{
+    Complex32, Complex64, Direction, FftPlan, FftPlan2D, FftPlan3D, Normalization, RfftPlan,
+};
 use furrier_metal::{
     ComplexF16, METAL_FP16_MAX_FFT_LEN, METAL_FP16_MAX_RFFT_LEN, MetalApftPlan, MetalContext,
-    MetalFftGraph, MetalFftPlanF16, MetalRfftPlanF16, MetalWorkspace, f16_bits_to_f32,
-    f32_to_f16_bits,
+    MetalFftGraph, MetalFftPlan2dF16, MetalFftPlan3dF16, MetalFftPlanF16, MetalRfftPlanF16,
+    MetalWorkspace, f16_bits_to_f32, f32_to_f16_bits,
 };
 
 fn require_or_get_metal_context() -> Option<&'static MetalContext> {
@@ -469,4 +471,142 @@ fn metal_apft_batched_f32_ds_graph_and_flight_streaming() {
         );
         assert!((got - *expected).norm() < 1e-13);
     }
+}
+
+#[test]
+fn metal_fp16_2d_and_3d_fft_parity_and_icb() {
+    let Some(ctx) = require_or_get_metal_context() else {
+        return;
+    };
+
+    let mut ws = MetalWorkspace::with_context(ctx);
+    let mut seed = 0xF162_0004_u64;
+
+    // 2D FP16 complex FFT across rectangular, square, and degenerate shapes.
+    for &(rows, cols) in &[(16usize, 32usize), (64, 64), (1, 16), (16, 1)] {
+        let batch = 3usize;
+        let plane = rows * cols;
+        let amp = 0.5 / (plane as f64).sqrt();
+
+        let input: Vec<Complex32> = (0..batch * plane)
+            .map(|_| Complex32::new((amp * lcg(&mut seed)) as f32, (amp * lcg(&mut seed)) as f32))
+            .collect();
+        let quant: Vec<Complex32> = input
+            .iter()
+            .map(|&z| ComplexF16::from_complex32(z).to_complex32())
+            .collect();
+
+        let cpu2d = FftPlan2D::<f32>::new(rows, cols).unwrap();
+        let mut cpu_ref = quant.clone();
+        for lane in cpu_ref.chunks_exact_mut(plane) {
+            cpu2d.forward_in_place(lane).unwrap();
+        }
+
+        let gpu2d = MetalFftPlan2dF16::with_context(ctx, rows, cols).unwrap();
+        let mut gpu_out = input.clone();
+        gpu2d
+            .transform_batch_f32(
+                &mut gpu_out,
+                batch,
+                Direction::Forward,
+                Normalization::Unnormalized,
+                &mut ws,
+            )
+            .unwrap();
+
+        let fwd_err = rel_l2_c32(&gpu_out, &cpu_ref);
+        assert!(
+            fwd_err < 5e-3,
+            "MetalFftPlan2dF16 ({rows}x{cols}) fwd rel_l2={fwd_err:.3e}"
+        );
+
+        gpu2d
+            .transform_batch_f32(
+                &mut gpu_out,
+                batch,
+                Direction::Inverse,
+                Normalization::Normalized,
+                &mut ws,
+            )
+            .unwrap();
+
+        let rt_err = rel_l2_c32(&gpu_out, &quant);
+        assert!(
+            rt_err < 8e-3,
+            "MetalFftPlan2dF16 ({rows}x{cols}) rt rel_l2={rt_err:.3e}"
+        );
+    }
+
+    // 3D FP16 complex FFT across general 3-cyclic-transpose and degenerate unit-axis shapes.
+    for &(d0, d1, d2) in &[(8usize, 16usize, 32usize), (16, 16, 16), (1, 8, 16)] {
+        let batch = 2usize;
+        let vol = d0 * d1 * d2;
+        let amp = 0.5 / (vol as f64).sqrt();
+
+        let input: Vec<Complex32> = (0..batch * vol)
+            .map(|_| Complex32::new((amp * lcg(&mut seed)) as f32, (amp * lcg(&mut seed)) as f32))
+            .collect();
+        let quant: Vec<Complex32> = input
+            .iter()
+            .map(|&z| ComplexF16::from_complex32(z).to_complex32())
+            .collect();
+
+        let cpu3d = FftPlan3D::<f32>::new(d0, d1, d2).unwrap();
+        let mut cpu_ref = quant.clone();
+        for lane in cpu_ref.chunks_exact_mut(vol) {
+            cpu3d.forward_in_place(lane).unwrap();
+        }
+
+        let gpu3d = MetalFftPlan3dF16::with_context(ctx, d0, d1, d2).unwrap();
+        let mut gpu_out = input.clone();
+        gpu3d
+            .transform_batch_f32(
+                &mut gpu_out,
+                batch,
+                Direction::Forward,
+                Normalization::Unnormalized,
+                &mut ws,
+            )
+            .unwrap();
+
+        let fwd_err = rel_l2_c32(&gpu_out, &cpu_ref);
+        assert!(
+            fwd_err < 8e-3,
+            "MetalFftPlan3dF16 ({d0}x{d1}x{d2}) fwd rel_l2={fwd_err:.3e}"
+        );
+
+        gpu3d
+            .transform_batch_f32(
+                &mut gpu_out,
+                batch,
+                Direction::Inverse,
+                Normalization::Normalized,
+                &mut ws,
+            )
+            .unwrap();
+
+        let rt_err = rel_l2_c32(&gpu_out, &quant);
+        assert!(
+            rt_err < 1.2e-2,
+            "MetalFftPlan3dF16 ({d0}x{d1}x{d2}) rt rel_l2={rt_err:.3e}"
+        );
+    }
+
+    // Verify hardware ICB `prepare_shared` on MetalFftPlan3dF16.
+    let plan3d = MetalFftPlan3dF16::with_context(ctx, 16, 16, 16).unwrap();
+    let data = ctx.alloc_shared::<ComplexF16>(16 * 16 * 16).unwrap();
+    let scr = ctx.alloc_shared_bytes(plan3d.scratch_bytes(1)).unwrap();
+    let prep = plan3d
+        .prepare_shared(
+            &data,
+            Some(&scr),
+            1,
+            Direction::Forward,
+            Normalization::Unnormalized,
+        )
+        .unwrap();
+    assert!(prep.uses_indirect_command_buffer());
+
+    // SAFETY: Buffers are exclusively owned here during synchronous execution.
+    unsafe { prep.execute().unwrap() };
 }

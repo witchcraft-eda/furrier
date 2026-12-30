@@ -327,6 +327,33 @@ struct Conv2dOlsParams {
     uint _pad0;
 };
 
+struct Conv3dOlsParams {
+    uint in_d0;
+    uint in_d1;
+    uint in_d2;
+    uint out_d0;
+    uint out_d1;
+    uint out_d2;
+    uint k_d0;
+    uint k_d1;
+    uint k_d2;
+    uint tile_d0;
+    uint tile_d1;
+    uint tile_d2;
+    uint valid_d0;
+    uint valid_d1;
+    uint valid_d2;
+    uint tiles_0;
+    uint tiles_1;
+    uint tiles_2;
+    uint out_z0;
+    uint out_y0;
+    uint out_x0;
+    uint batch;
+    uint _pad0;
+    uint _pad1;
+};
+
 struct ZeroFillParams {
     uint count;
     uint _pad0;

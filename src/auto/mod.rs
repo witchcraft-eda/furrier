@@ -35,6 +35,7 @@ mod channelizer;
 mod convolve;
 mod czt;
 mod engine;
+mod fp16;
 mod nufft;
 mod plan1d;
 mod plan2d;
@@ -50,9 +51,10 @@ pub use self::bf16::AutoBf16FftPlan;
 #[cfg(feature = "spectral")]
 pub use self::channelizer::AutoChannelizer;
 #[cfg(feature = "spectral")]
-pub use self::convolve::{AutoConvolver, AutoConvolver2D};
+pub use self::convolve::{AutoConvolver, AutoConvolver2D, AutoConvolver3D};
 pub use self::czt::AutoCztPlan;
 pub use self::engine::SpectralEngine;
+pub use self::fp16::{AutoFftPlan2dF16, AutoFftPlan3dF16, AutoFftPlanF16, AutoRfftPlanF16};
 pub use self::nufft::AutoNufftPlan1D;
 pub use self::plan1d::AutoFftPlan;
 pub use self::plan2d::AutoFftPlan2D;

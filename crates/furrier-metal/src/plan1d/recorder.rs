@@ -145,6 +145,7 @@ fn param_bytes<'p>(pass: &'p RecordedPass<'_>) -> MetalBytesBinding<'p> {
         ParamBox::Apft(p) => MetalBytesBinding::from_pod(pass.param_index, p),
         ParamBox::Conv1dTg(p) => MetalBytesBinding::from_pod(pass.param_index, p),
         ParamBox::Conv2dOls(p) => MetalBytesBinding::from_pod(pass.param_index, p),
+        ParamBox::Conv3dOls(p) => MetalBytesBinding::from_pod(pass.param_index, p),
         ParamBox::ZeroFill(p) => MetalBytesBinding::from_pod(pass.param_index, p),
         ParamBox::Bf16Convert(p) => MetalBytesBinding::from_pod(pass.param_index, p),
     }

@@ -397,6 +397,38 @@ pub(crate) struct Conv2dOlsParams {
 // SAFETY: `#[repr(C)]` struct of sixteen `u32` fields with no padding bytes.
 unsafe impl MetalPod for Conv2dOlsParams {}
 
+/// Parameters for 3D tiled overlap-save gather and scatter kernels.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Conv3dOlsParams {
+    pub in_d0: u32,
+    pub in_d1: u32,
+    pub in_d2: u32,
+    pub out_d0: u32,
+    pub out_d1: u32,
+    pub out_d2: u32,
+    pub k_d0: u32,
+    pub k_d1: u32,
+    pub k_d2: u32,
+    pub tile_d0: u32,
+    pub tile_d1: u32,
+    pub tile_d2: u32,
+    pub valid_d0: u32,
+    pub valid_d1: u32,
+    pub valid_d2: u32,
+    pub tiles_0: u32,
+    pub tiles_1: u32,
+    pub tiles_2: u32,
+    pub out_z0: u32,
+    pub out_y0: u32,
+    pub out_x0: u32,
+    pub batch: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+// SAFETY: `#[repr(C)]` struct of twenty-four `u32` fields with no padding bytes.
+unsafe impl MetalPod for Conv3dOlsParams {}
+
 /// Parameters for GPU zero-fill pass (`zero_real_{f32,ds}`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -454,6 +486,8 @@ pub(crate) struct CoreKernels {
     pub zero_real: Arc<MetalPipeline>,
     pub conv2d_ols_gather: Arc<MetalPipeline>,
     pub conv2d_ols_scatter: Arc<MetalPipeline>,
+    pub conv3d_ols_gather: Arc<MetalPipeline>,
+    pub conv3d_ols_scatter: Arc<MetalPipeline>,
 }
 
 /// Specialty DCT/DST, convolution, STFT/Welch, torus, NUFFT, and APFT pipelines for one precision.
@@ -507,11 +541,13 @@ pub(crate) struct ExtraKernels {
     pub channelizer_synthesize_fir_complex: Arc<MetalPipeline>,
 }
 
-/// FP16 (`half2`) threadgroup-SRAM FFT and fused RFFT/IRFFT pipelines (`fast_math = true`).
+/// FP16 (`half2`) threadgroup-SRAM FFT, fused RFFT/IRFFT, transpose, and scale-copy pipelines.
 pub(crate) struct Fp16Kernels {
     pub fft_tg_high_radix_f16: Arc<MetalPipeline>,
     pub rfft_tg_even_f16: Arc<MetalPipeline>,
     pub irfft_tg_even_f16: Arc<MetalPipeline>,
+    pub transpose_2d_f16: Arc<MetalPipeline>,
+    pub scale_copy_f16: Arc<MetalPipeline>,
 }
 
 /// BF16 (`ushort2`) storage + FP32 compute threadgroup-SRAM FFT and streaming conversion pipelines.
@@ -689,9 +725,9 @@ impl MetalFftKernels {
         src.push_str(SHADER_CONV_SRAM);
         src.push_str(SHADER_TRANSPOSE);
 
-        let (lib_name, fast_math, names): (&str, bool, [&str; 31]) = if is_ds {
+        let (lib_name, fast_math, names): (&str, bool, [&str; 33]) = if is_ds {
             (
-                "furrier_metal_core_ds_v4",
+                "furrier_metal_core_ds_v5",
                 false,
                 [
                     "fft_tg_radix2_ds",
@@ -725,11 +761,13 @@ impl MetalFftKernels {
                     "zero_real_ds",
                     "conv2d_ols_gather_ds",
                     "conv2d_ols_scatter_ds",
+                    "conv3d_ols_gather_ds",
+                    "conv3d_ols_scatter_ds",
                 ],
             )
         } else {
             (
-                "furrier_metal_core_f32_v4",
+                "furrier_metal_core_f32_v5",
                 true,
                 [
                     "fft_tg_radix2_f32",
@@ -763,6 +801,8 @@ impl MetalFftKernels {
                     "zero_real_f32",
                     "conv2d_ols_gather_f32",
                     "conv2d_ols_scatter_f32",
+                    "conv3d_ols_gather_f32",
+                    "conv3d_ols_scatter_f32",
                 ],
             )
         };
@@ -802,6 +842,8 @@ impl MetalFftKernels {
             zero_real: iter.next().unwrap(),
             conv2d_ols_gather: iter.next().unwrap(),
             conv2d_ols_scatter: iter.next().unwrap(),
+            conv3d_ols_gather: iter.next().unwrap(),
+            conv3d_ols_scatter: iter.next().unwrap(),
         })
     }
 
@@ -1011,16 +1053,20 @@ impl MetalFftKernels {
             "fft_tg_high_radix_f16",
             "rfft_tg_even_f16",
             "irfft_tg_even_f16",
+            "transpose_2d_f16",
+            "scale_copy_f16",
         ];
 
         let pipes =
-            ctx.compile_library_kernels_with_options("furrier_metal_fp16", &src, &names, true)?;
+            ctx.compile_library_kernels_with_options("furrier_metal_fp16_v2", &src, &names, true)?;
         let mut iter = pipes.into_iter();
 
         Ok(Fp16Kernels {
             fft_tg_high_radix_f16: iter.next().unwrap(),
             rfft_tg_even_f16: iter.next().unwrap(),
             irfft_tg_even_f16: iter.next().unwrap(),
+            transpose_2d_f16: iter.next().unwrap(),
+            scale_copy_f16: iter.next().unwrap(),
         })
     }
 

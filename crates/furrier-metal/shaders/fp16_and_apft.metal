@@ -282,6 +282,53 @@ kernel void irfft_tg_even_f16(
     tg_high_radix_stages_f16(sdata, fft_twiddles, p, tid, tg_size, true, real_out, out_base);
 }
 
+// Batched bank-conflict-free 16x16 tiled FP16 complex (`half2`) transpose (`rows x cols -> cols x rows`).
+kernel void transpose_2d_f16(
+    device const half2* src [[buffer(0)]],
+    device half2* dst [[buffer(1)]],
+    constant TransposeParams& p [[buffer(2)]],
+    uint3 tid [[thread_position_in_threadgroup]],
+    uint3 gid [[threadgroup_position_in_grid]])
+{
+    threadgroup half2 tile[16][17];
+
+    uint b = gid.z;
+    if (b >= p.batch) {
+        return;
+    }
+
+    uint mat_off = b * p.rows * p.cols;
+    uint c = gid.x * 16u + tid.x;
+    uint r = gid.y * 16u + tid.y;
+
+    if (r < p.rows && c < p.cols) {
+        tile[tid.y][tid.x] = src[mat_off + r * p.cols + c];
+    }
+
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    uint out_r = gid.x * 16u + tid.y;
+    uint out_c = gid.y * 16u + tid.x;
+
+    if (out_r < p.cols && out_c < p.rows) {
+        dst[mat_off + out_r * p.rows + out_c] = tile[tid.x][tid.y];
+    }
+}
+
+// Contiguous FP16 complex (`half2`) copy with FP32 fused scaling.
+kernel void scale_copy_f16(
+    device const half2* src [[buffer(0)]],
+    device half2* dst [[buffer(1)]],
+    constant ScaleCopyParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.count) {
+        return;
+    }
+
+    dst[gid] = half2(float2(src[gid]) * p.scale_hi);
+}
+
 // ---- GPU Batched Almost-Periodic Fourier Transform (`MetalApftPlan`, FP32 & Double-Single) ----
 
 // Batched APFT synthesis (`spec[batch, num_tones]` -> `samples[batch, num_samples]`), FP32.

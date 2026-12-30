@@ -9,8 +9,8 @@ use crate::MetalFftError;
 use crate::graph::GraphBuffer;
 use crate::msl::{
     ApftParams, Bf16ConvertParams, BluesteinParams, ChannelizerParams, CmulBroadcastParams,
-    Conv1dTgParams, Conv2dOlsParams, DctParams, FourStepTwiddleParams, NufftParams,
-    NufftScanParams, RfftParams, ScaleCopyParams, StftFrameParams, StockhamParams,
+    Conv1dTgParams, Conv2dOlsParams, Conv3dOlsParams, DctParams, FourStepTwiddleParams,
+    NufftParams, NufftScanParams, RfftParams, ScaleCopyParams, StftFrameParams, StockhamParams,
     TgHighRadixParams, TgMixedParams, TgRadix2BatchedParams, TgRadix2DsParams, TgRadix2Params,
     TorusParams, TransposeParams, WelchAccumParams, ZeroFillParams,
 };
@@ -60,6 +60,7 @@ pub(crate) enum ParamBox {
     Apft(ApftParams),
     Conv1dTg(Conv1dTgParams),
     Conv2dOls(Conv2dOlsParams),
+    Conv3dOls(Conv3dOlsParams),
     ZeroFill(ZeroFillParams),
     Bf16Convert(Bf16ConvertParams),
 }
@@ -100,6 +101,7 @@ impl ParamBox {
             Self::Apft(p) => pod_as_bytes(p),
             Self::Conv1dTg(p) => pod_as_bytes(p),
             Self::Conv2dOls(p) => pod_as_bytes(p),
+            Self::Conv3dOls(p) => pod_as_bytes(p),
             Self::ZeroFill(p) => pod_as_bytes(p),
             Self::Bf16Convert(p) => pod_as_bytes(p),
         }

@@ -298,6 +298,52 @@ struct TcFftParams {
     unsigned int _pad0;
 };
 
+struct Conv2dOlsParams {
+    unsigned int in_rows;
+    unsigned int in_cols;
+    unsigned int out_rows;
+    unsigned int out_cols;
+    unsigned int k_rows;
+    unsigned int k_cols;
+    unsigned int tile_h;
+    unsigned int tile_w;
+    unsigned int valid_h;
+    unsigned int valid_w;
+    unsigned int tiles_y;
+    unsigned int tiles_x;
+    unsigned int out_y0;
+    unsigned int out_x0;
+    unsigned int batch;
+    unsigned int _pad0;
+};
+
+struct Conv3dOlsParams {
+    unsigned int in_d0;
+    unsigned int in_d1;
+    unsigned int in_d2;
+    unsigned int out_d0;
+    unsigned int out_d1;
+    unsigned int out_d2;
+    unsigned int k_d0;
+    unsigned int k_d1;
+    unsigned int k_d2;
+    unsigned int tile_d0;
+    unsigned int tile_d1;
+    unsigned int tile_d2;
+    unsigned int valid_d0;
+    unsigned int valid_d1;
+    unsigned int valid_d2;
+    unsigned int tiles_0;
+    unsigned int tiles_1;
+    unsigned int tiles_2;
+    unsigned int out_z0;
+    unsigned int out_y0;
+    unsigned int out_x0;
+    unsigned int batch;
+    unsigned int _pad0;
+    unsigned int _pad1;
+};
+
 // 32-bank conflict-free LDS indexing for RDNA 4 (32 banks x 4B):
 // Strictly injective and 0-conflict for every power-of-2 stride 1..1024.
 __device__ __forceinline__ unsigned int pad32(unsigned int i) {

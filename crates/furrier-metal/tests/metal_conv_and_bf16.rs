@@ -5,10 +5,13 @@
 
 use std::f64::consts::TAU;
 
-use furrier_core::{Bf16FftPlan, Complex32, ComplexBf16, Direction, FftPlan, Normalization};
+use furrier_core::{
+    Bf16FftPlan, Complex32, ComplexBf16, Direction, FftPlan, Normalization, RfftPlan3D,
+};
 use furrier_metal::{
-    MetalBf16FftPlan, MetalContext, MetalConvolve2DMode, MetalConvolver, MetalConvolver2D,
-    MetalFftGraph, MetalWorkspace, download_bf16_shared, upload_bf16_shared,
+    MetalBf16FftPlan, MetalContext, MetalConvolve2DMode, MetalConvolve3DMode, MetalConvolver,
+    MetalConvolver2D, MetalConvolver3D, MetalFftGraph, MetalWorkspace, download_bf16_shared,
+    upload_bf16_shared,
 };
 
 fn require_or_skip_metal() -> Option<&'static MetalContext> {
@@ -538,4 +541,337 @@ fn metal_bf16_fft_sram_and_general_high_dynamic_range_1e30_and_1e_neg30() {
     let mut host_out = vec![ComplexBf16::ZERO; 4096];
     download_bf16_shared(&shared, &mut host_out).unwrap();
     assert!(host_out.iter().all(|z| z.is_finite()));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spatial_conv_3d(
+    vol: &[f64],
+    in_shape: (usize, usize, usize),
+    kernel: &[f64],
+    k_shape: (usize, usize, usize),
+    mode: MetalConvolve3DMode,
+) -> Vec<f64> {
+    let (d0, d1, d2) = in_shape;
+    let (k0, k1, k2) = k_shape;
+    let (f0, f1, f2) = (d0 + k0 - 1, d1 + k1 - 1, d2 + k2 - 1);
+    let mut full = vec![0.0_f64; f0 * f1 * f2];
+
+    for z in 0..d0 {
+        for y in 0..d1 {
+            for x in 0..d2 {
+                let v = vol[(z * d1 + y) * d2 + x];
+
+                for kz in 0..k0 {
+                    for ky in 0..k1 {
+                        for kx in 0..k2 {
+                            let idx = ((z + kz) * f1 + (y + ky)) * f2 + (x + kx);
+                            full[idx] += v * kernel[(kz * k1 + ky) * k2 + kx];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (z0, y0, x0, o0, o1, o2) = match mode {
+        MetalConvolve3DMode::Full => (0, 0, 0, f0, f1, f2),
+        MetalConvolve3DMode::Same => ((k0 - 1) / 2, (k1 - 1) / 2, (k2 - 1) / 2, d0, d1, d2),
+        MetalConvolve3DMode::Valid => (
+            k0 - 1,
+            k1 - 1,
+            k2 - 1,
+            d0 - k0 + 1,
+            d1 - k1 + 1,
+            d2 - k2 + 1,
+        ),
+    };
+
+    let mut out = vec![0.0_f64; o0 * o1 * o2];
+
+    for z in 0..o0 {
+        for y in 0..o1 {
+            for x in 0..o2 {
+                out[(z * o1 + y) * o2 + x] = full[((z0 + z) * f1 + (y0 + y)) * f2 + (x0 + x)];
+            }
+        }
+    }
+
+    out
+}
+
+#[test]
+fn metal_conv3d_tiled_overlap_save_matches_spatial_oracle() {
+    let Some(ctx) = require_or_skip_metal() else {
+        return;
+    };
+
+    let mut ws = MetalWorkspace::with_context(ctx);
+
+    // Multi-tile explicit 16x16x16 tiling on non-power-of-two 21x25x23 volume with 5x7x3 kernel,
+    // exercising 3D tile boundaries across Full, Same, and Valid modes in both f32 and f64 DS.
+    let in_shape = (21usize, 25usize, 23usize);
+    let k_shape = (5usize, 7usize, 3usize);
+    let in_elems = in_shape.0 * in_shape.1 * in_shape.2;
+    let k_elems = k_shape.0 * k_shape.1 * k_shape.2;
+    let batch = 2usize;
+
+    let ker64: Vec<f64> = (0..k_elems)
+        .map(|i| ((i as f64) * 0.31 - 0.4).cos() * 0.05)
+        .collect();
+    let ker32: Vec<f32> = ker64.iter().map(|&v| v as f32).collect();
+
+    let vols64: Vec<f64> = (0..batch * in_elems)
+        .map(|i| ((i as f64) * 0.09).sin() + 0.35 * ((i as f64) * 0.23).cos())
+        .collect();
+    let vols32: Vec<f32> = vols64.iter().map(|&v| v as f32).collect();
+
+    for mode in [
+        MetalConvolve3DMode::Full,
+        MetalConvolve3DMode::Same,
+        MetalConvolve3DMode::Valid,
+    ] {
+        let conv32 =
+            MetalConvolver3D::<f32>::with_tile_shape(in_shape, &ker32, k_shape, mode, (16, 16, 16))
+                .unwrap();
+        let (t0, t1, t2) = conv32.tile_grid();
+        assert!(
+            t0 >= 2 && t1 >= 2 && t2 >= 2,
+            "expected multi-tile 3D grid for {mode:?}, got ({t0}, {t1}, {t2})"
+        );
+
+        let (o0, o1, o2) = conv32.output_shape();
+        let out_elems = o0 * o1 * o2;
+        let mut out32_ws = vec![0.0_f32; batch * out_elems];
+        conv32
+            .convolve_batch_with(&vols32, &mut out32_ws, &mut ws)
+            .unwrap();
+
+        let mut out32_icb = vec![0.0_f32; batch * out_elems];
+        conv32.convolve_batch(&vols32, &mut out32_icb).unwrap();
+
+        let conv64 =
+            MetalConvolver3D::<f64>::with_tile_shape(in_shape, &ker64, k_shape, mode, (16, 16, 16))
+                .unwrap();
+        let mut out64 = vec![0.0_f64; batch * out_elems];
+        conv64
+            .convolve_batch_with(&vols64, &mut out64, &mut ws)
+            .unwrap();
+
+        for b in 0..batch {
+            let vol_lane = &vols64[b * in_elems..(b + 1) * in_elems];
+            let oracle = spatial_conv_3d(vol_lane, in_shape, &ker64, k_shape, mode);
+
+            let got32_ws = &out32_ws[b * out_elems..(b + 1) * out_elems];
+            let got32_icb = &out32_icb[b * out_elems..(b + 1) * out_elems];
+            let got64 = &out64[b * out_elems..(b + 1) * out_elems];
+
+            let err32_ws = rel_err_f32_vs_f64(got32_ws, &oracle);
+            let err32_icb = rel_err_f32_vs_f64(got32_icb, &oracle);
+            let err64 = rel_err_f64(got64, &oracle);
+
+            assert!(
+                err32_ws < 1e-5,
+                "MetalConvolver3D<f32> ws {mode:?} lane {b} rel_err={err32_ws:.3e}"
+            );
+            assert!(
+                err32_icb < 1e-5,
+                "MetalConvolver3D<f32> icb {mode:?} lane {b} rel_err={err32_icb:.3e}"
+            );
+            assert!(
+                err64 < 1e-11,
+                "MetalConvolver3D<f64> {mode:?} lane {b} rel_err={err64:.3e}"
+            );
+        }
+    }
+
+    // Auto-tiled 40x36x44 volume with 5x5x5 3D Gaussian PSF + prepare_shared ICB parity.
+    let v_shape = (40usize, 36usize, 44usize);
+    let p_shape = (5usize, 5usize, 5usize);
+    let psf64: Vec<f64> = (0..125)
+        .map(|idx| {
+            let z = (idx / 25) as f64 - 2.0;
+            let y = ((idx % 25) / 5) as f64 - 2.0;
+            let x = (idx % 5) as f64 - 2.0;
+            (-(z * z + y * y + x * x) / 4.5).exp() * 0.04
+        })
+        .collect();
+    let psf32: Vec<f32> = psf64.iter().map(|&v| v as f32).collect();
+    let vol64: Vec<f64> = (0..v_shape.0 * v_shape.1 * v_shape.2)
+        .map(|i| ((i as f64) * 0.07).cos() - 0.25 * ((i as f64) * 0.19).sin())
+        .collect();
+    let vol32: Vec<f32> = vol64.iter().map(|&v| v as f32).collect();
+
+    let conv_auto =
+        MetalConvolver3D::<f32>::new(v_shape, &psf32, p_shape, MetalConvolve3DMode::Same).unwrap();
+    let got_auto = conv_auto.convolve(&vol32).unwrap();
+    let oracle_auto = spatial_conv_3d(&vol64, v_shape, &psf64, p_shape, MetalConvolve3DMode::Same);
+    assert!(
+        rel_err_f32_vs_f64(&got_auto, &oracle_auto) < 1e-5,
+        "auto-tiled 40x36x44 MetalConvolver3D mismatch"
+    );
+
+    let mut in_buf = ctx.alloc_shared::<f32>(vol32.len()).unwrap();
+    in_buf
+        .as_mut_slice::<f32>(vol32.len())
+        .copy_from_slice(&vol32);
+    let out_buf = ctx.alloc_shared::<f32>(got_auto.len()).unwrap();
+    let scr_buf = ctx.alloc_shared_bytes(conv_auto.scratch_bytes(1)).unwrap();
+
+    let prep = conv_auto
+        .prepare_shared(&in_buf, &out_buf, &scr_buf, 1)
+        .unwrap();
+    assert!(prep.uses_indirect_command_buffer());
+
+    // SAFETY: Buffers are exclusively owned here during synchronous execution.
+    unsafe { prep.execute().unwrap() };
+
+    let got_prep = out_buf.as_slice::<f32>(got_auto.len());
+    assert!(
+        rel_err_f32_vs_f64(got_prep, &oracle_auto) < 1e-5,
+        "prepare_shared ICB 3D convolution mismatch"
+    );
+}
+
+#[test]
+#[ignore = "manual --release benchmark comparing live MetalConvolver3D vs CPU 3D FFT convolution"]
+fn bench_metal_conv3d_vs_cpu() {
+    use std::time::Instant;
+
+    let Some(ctx) = require_or_skip_metal() else {
+        return;
+    };
+
+    let k_dim = 5usize;
+    let k_shape = (k_dim, k_dim, k_dim);
+    let kernel: Vec<f32> = (0..k_dim * k_dim * k_dim)
+        .map(|i| {
+            let z = (i / (k_dim * k_dim)) as f32 - 2.0;
+            let y = ((i / k_dim) % k_dim) as f32 - 2.0;
+            let x = (i % k_dim) as f32 - 2.0;
+            (-(z * z + y * y + x * x) / 4.0).exp() * 0.04
+        })
+        .collect();
+
+    println!("\n=== MetalConvolver3D<f32> (Same, 5x5x5 PSF) vs CPU 3D RFFT Convolution ===");
+
+    for &dim in &[32usize, 64, 128] {
+        let shape = (dim, dim, dim);
+        let n = dim * dim * dim;
+        let vol: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.031).sin()).collect();
+
+        // CPU 3D FFT linear convolution reference (`Same` mode via full zero-padded 3D RFFT).
+        let pad = (dim + k_dim - 1).next_power_of_two();
+        let cpu_rfft = RfftPlan3D::<f32>::new(pad, pad, pad).unwrap();
+        let (_, _, spec_d2) = cpu_rfft.spectrum_shape();
+        let spec_len = pad * pad * spec_d2;
+
+        let mut k_pad = vec![0.0_f32; pad * pad * pad];
+        for z in 0..k_dim {
+            for y in 0..k_dim {
+                let dst = (z * pad + y) * pad;
+                let src = (z * k_dim + y) * k_dim;
+                k_pad[dst..dst + k_dim].copy_from_slice(&kernel[src..src + k_dim]);
+            }
+        }
+        let k_spec = cpu_rfft.forward(&k_pad).unwrap();
+
+        let mut cpu_buf = vec![0.0_f32; pad * pad * pad];
+        let mut cpu_spec = vec![Complex32::new(0.0, 0.0); spec_len];
+        let mut cpu_out = vec![0.0_f32; n];
+        let mut cpu_ws = furrier_core::FftWorkspace::new();
+
+        let cpu_iters = if dim >= 128 { 3 } else { 7 };
+        let run_cpu = |cpu_buf: &mut [f32],
+                       cpu_spec: &mut [Complex32],
+                       cpu_out: &mut [f32],
+                       cpu_ws: &mut furrier_core::FftWorkspace| {
+            cpu_buf.fill(0.0);
+            for z in 0..dim {
+                for y in 0..dim {
+                    let dst = (z * pad + y) * pad;
+                    let src = (z * dim + y) * dim;
+                    cpu_buf[dst..dst + dim].copy_from_slice(&vol[src..src + dim]);
+                }
+            }
+            cpu_rfft.forward_with(cpu_buf, cpu_spec, cpu_ws).unwrap();
+            for (a, &b) in cpu_spec.iter_mut().zip(k_spec.iter()) {
+                *a *= b;
+            }
+            cpu_rfft
+                .inverse_normalized_with(cpu_spec, cpu_buf, cpu_ws)
+                .unwrap();
+            let off = (k_dim - 1) / 2;
+            for z in 0..dim {
+                for y in 0..dim {
+                    let src = ((z + off) * pad + (y + off)) * pad + off;
+                    let dst = (z * dim + y) * dim;
+                    cpu_out[dst..dst + dim].copy_from_slice(&cpu_buf[src..src + dim]);
+                }
+            }
+        };
+
+        // Warm CPU
+        run_cpu(&mut cpu_buf, &mut cpu_spec, &mut cpu_out, &mut cpu_ws);
+        let mut cpu_times = Vec::with_capacity(cpu_iters);
+        for _ in 0..cpu_iters {
+            let t0 = Instant::now();
+            run_cpu(&mut cpu_buf, &mut cpu_spec, &mut cpu_out, &mut cpu_ws);
+            cpu_times.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        cpu_times.sort_by(f64::total_cmp);
+        let cpu_ms = cpu_times[cpu_times.len() / 2];
+
+        // MetalConvolver3D auto-tiled (PlanIcbCache `convolve_batch` + resident `prepare_shared`).
+        let conv = MetalConvolver3D::<f32>::new(shape, &kernel, k_shape, MetalConvolve3DMode::Same)
+            .unwrap();
+        let mut gpu_out = vec![0.0_f32; n];
+        conv.convolve_batch(&vol, &mut gpu_out).unwrap();
+
+        let gpu_iters = if dim >= 128 { 9 } else { 21 };
+        let mut host_times = Vec::with_capacity(gpu_iters);
+        for _ in 0..gpu_iters {
+            let t0 = Instant::now();
+            conv.convolve_batch(&vol, &mut gpu_out).unwrap();
+            host_times.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        host_times.sort_by(f64::total_cmp);
+        let host_ms = host_times[host_times.len() / 2];
+
+        let mut in_buf = ctx.alloc_shared::<f32>(n).unwrap();
+        in_buf.as_mut_slice::<f32>(n).copy_from_slice(&vol);
+        let out_buf = ctx.alloc_shared::<f32>(n).unwrap();
+        let scr_buf = ctx.alloc_shared_bytes(conv.scratch_bytes(1)).unwrap();
+        let prep = conv.prepare_shared(&in_buf, &out_buf, &scr_buf, 1).unwrap();
+        // SAFETY: Buffers exclusively owned during synchronous execution.
+        unsafe { prep.execute().unwrap() };
+
+        let mut icb_times = Vec::with_capacity(gpu_iters);
+        for _ in 0..gpu_iters {
+            let t0 = Instant::now();
+            // SAFETY: Buffers exclusively owned during synchronous execution.
+            unsafe { prep.execute().unwrap() };
+            icb_times.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        icb_times.sort_by(f64::total_cmp);
+        let icb_ms = icb_times[icb_times.len() / 2];
+
+        // Verify parity between Metal and CPU 3D convolution.
+        let mut err2 = 0.0_f64;
+        let mut ref2 = 0.0_f64;
+        for (&g, &c) in gpu_out.iter().zip(cpu_out.iter()) {
+            let d = f64::from(g - c);
+            err2 += d * d;
+            ref2 += f64::from(c) * f64::from(c);
+        }
+        let rel = (err2 / ref2.max(1e-30)).sqrt();
+        assert!(rel < 1e-4, "dim={dim} rel_err={rel:.3e}");
+
+        println!(
+            "  {dim:>3}^3 (tile={:?}, grid={:?}): CPU={cpu_ms:>7.3} ms | Metal(host+ICB)={host_ms:>6.3} ms ({:>5.2}x) | Metal(resident ICB)={icb_ms:>6.3} ms ({:>5.2}x) | rel_err={rel:.2e}",
+            conv.tile_shape(),
+            conv.tile_grid(),
+            cpu_ms / host_ms,
+            cpu_ms / icb_ms,
+        );
+    }
 }

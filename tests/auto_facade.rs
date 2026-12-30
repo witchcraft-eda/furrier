@@ -1363,3 +1363,168 @@ fn auto_czt_and_channelizer_cross_backend_parity() {
         }
     }
 }
+
+#[test]
+fn auto_convolver3d_and_fp16_1d_2d_3d_match_across_cpu_and_gpu_with_env_fallback() {
+    use furrier::auto::{
+        AutoConvolver3D, AutoFftPlan2dF16, AutoFftPlan3dF16, AutoFftPlanF16, AutoRfftPlanF16,
+    };
+    use furrier::spectral::ConvolveMode;
+
+    // `PreferGpu` selects live Metal when enabled, and falls back cleanly to CPU under
+    // `CAULDRUN_DISABLE_METAL=1`!
+    let cpu_eng = SpectralEngine::with_policy(AutoPolicy::ForceCpu);
+    let gpu_or_cpu = SpectralEngine::with_policy(AutoPolicy::PreferGpu);
+
+    let metal_live = SpectralEngine::metal_available();
+    let expected_gpu_backend = if metal_live {
+        AutoBackend::Metal
+    } else if SpectralEngine::hip_available() {
+        AutoBackend::Hip
+    } else {
+        AutoBackend::Cpu
+    };
+
+    // 1. AutoConvolver3D<f32> across Full / Same / Valid modes.
+    let in_shape = (14usize, 16usize, 18usize);
+    let k_shape = (3usize, 5usize, 3usize);
+    let vol: Vec<f32> = (0..in_shape.0 * in_shape.1 * in_shape.2)
+        .map(|i| ((i as f32) * 0.11).sin() + 0.35 * ((i as f32) * 0.23).cos())
+        .collect();
+    let ker: Vec<f32> = (0..k_shape.0 * k_shape.1 * k_shape.2)
+        .map(|i| ((i as f32) * 0.29 - 0.3).cos() * 0.08)
+        .collect();
+
+    for mode in [ConvolveMode::Full, ConvolveMode::Same, ConvolveMode::Valid] {
+        let cpu_conv =
+            AutoConvolver3D::<f32>::new(in_shape, &ker, k_shape, mode, &cpu_eng).unwrap();
+        let auto_conv =
+            AutoConvolver3D::<f32>::new(in_shape, &ker, k_shape, mode, &gpu_or_cpu).unwrap();
+
+        assert_eq!(cpu_conv.backend(), AutoBackend::Cpu);
+        assert_eq!(auto_conv.backend(), expected_gpu_backend);
+        assert_eq!(cpu_conv.output_shape(), auto_conv.output_shape());
+
+        let ref_out = cpu_conv.convolve(&vol).unwrap();
+        let got_out = auto_conv.convolve(&vol).unwrap();
+        assert_eq!(got_out.len(), ref_out.len());
+
+        let mut err2 = 0.0_f64;
+        let mut ref2 = 0.0_f64;
+        for (&g, &w) in got_out.iter().zip(ref_out.iter()) {
+            let d = f64::from(g - w);
+            err2 += d * d;
+            ref2 += f64::from(w) * f64::from(w);
+        }
+
+        assert!(
+            (err2 / ref2.max(1e-30)).sqrt() < 1e-4,
+            "AutoConvolver3D<f32> {mode:?} mismatch"
+        );
+    }
+
+    // 2. AutoFftPlanF16 (1D), AutoRfftPlanF16 (1D real), AutoFftPlan2dF16, AutoFftPlan3dF16.
+    let mut ws = AutoWorkspace::new();
+
+    // 1D complex FP16 (power-of-two -> GPU if available; non-power-of-two -> clean CPU fallback).
+    let fft1d_pow2 = AutoFftPlanF16::new(256, &gpu_or_cpu).unwrap();
+    assert_eq!(fft1d_pow2.backend(), expected_gpu_backend);
+    let fft1d_non_pow2 = AutoFftPlanF16::new(100, &gpu_or_cpu).unwrap();
+    assert_eq!(fft1d_non_pow2.backend(), AutoBackend::Cpu);
+
+    let orig_1d: Vec<Complex32> = (0..256)
+        .map(|i| {
+            Complex32::new(
+                0.02 * ((i as f32) * 0.17).cos(),
+                0.02 * ((i as f32) * 0.31).sin(),
+            )
+        })
+        .collect();
+    let mut buf_1d = orig_1d.clone();
+    fft1d_pow2.forward_f32_with(&mut buf_1d, &mut ws).unwrap();
+    fft1d_pow2
+        .inverse_normalized_f32_with(&mut buf_1d, &mut ws)
+        .unwrap();
+
+    let mut err2 = 0.0_f64;
+    let mut ref2 = 0.0_f64;
+    for (&g, &w) in buf_1d.iter().zip(orig_1d.iter()) {
+        let dr = f64::from(g.re - w.re);
+        let di = f64::from(g.im - w.im);
+        err2 += dr * dr + di * di;
+        ref2 += f64::from(w.re) * f64::from(w.re) + f64::from(w.im) * f64::from(w.im);
+    }
+    assert!((err2 / ref2.max(1e-30)).sqrt() < 8e-3);
+
+    // 1D real FP16 RFFT/IRFFT round-trip.
+    let rfft1d = AutoRfftPlanF16::new(256, &gpu_or_cpu).unwrap();
+    assert_eq!(rfft1d.backend(), expected_gpu_backend);
+    let real_in: Vec<f32> = (0..256).map(|i| 0.02 * ((i as f32) * 0.21).sin()).collect();
+    let spec = rfft1d.forward_f32(&real_in).unwrap();
+    let back = rfft1d.inverse_normalized_f32(&spec).unwrap();
+    assert_eq!(spec.len(), 129);
+    assert_eq!(back.len(), 256);
+
+    let mut r_err2 = 0.0_f64;
+    let mut r_ref2 = 0.0_f64;
+    for (&g, &w) in back.iter().zip(real_in.iter()) {
+        let d = f64::from(g - w);
+        r_err2 += d * d;
+        r_ref2 += f64::from(w) * f64::from(w);
+    }
+    assert!((r_err2 / r_ref2.max(1e-30)).sqrt() < 8e-3);
+
+    // 2D complex FP16 round-trip.
+    let fft2d = AutoFftPlan2dF16::new(16, 32, &gpu_or_cpu).unwrap();
+    assert_eq!(fft2d.backend(), expected_gpu_backend);
+    let orig_2d: Vec<Complex32> = (0..16 * 32)
+        .map(|i| {
+            Complex32::new(
+                0.01 * ((i as f32) * 0.13).cos(),
+                0.01 * ((i as f32) * 0.19).sin(),
+            )
+        })
+        .collect();
+    let mut buf_2d = orig_2d.clone();
+    fft2d.forward_f32_with(&mut buf_2d, &mut ws).unwrap();
+    fft2d
+        .inverse_normalized_f32_with(&mut buf_2d, &mut ws)
+        .unwrap();
+
+    let mut e2 = 0.0_f64;
+    let mut r2 = 0.0_f64;
+    for (&g, &w) in buf_2d.iter().zip(orig_2d.iter()) {
+        let dr = f64::from(g.re - w.re);
+        let di = f64::from(g.im - w.im);
+        e2 += dr * dr + di * di;
+        r2 += f64::from(w.re) * f64::from(w.re) + f64::from(w.im) * f64::from(w.im);
+    }
+    assert!((e2 / r2.max(1e-30)).sqrt() < 1e-2);
+
+    // 3D complex FP16 round-trip.
+    let fft3d = AutoFftPlan3dF16::new(8, 16, 16, &gpu_or_cpu).unwrap();
+    assert_eq!(fft3d.backend(), expected_gpu_backend);
+    let orig_3d: Vec<Complex32> = (0..8 * 16 * 16)
+        .map(|i| {
+            Complex32::new(
+                0.005 * ((i as f32) * 0.09).cos(),
+                0.005 * ((i as f32) * 0.17).sin(),
+            )
+        })
+        .collect();
+    let mut buf_3d = orig_3d.clone();
+    fft3d.forward_f32_with(&mut buf_3d, &mut ws).unwrap();
+    fft3d
+        .inverse_normalized_f32_with(&mut buf_3d, &mut ws)
+        .unwrap();
+
+    let mut e3 = 0.0_f64;
+    let mut r3 = 0.0_f64;
+    for (&g, &w) in buf_3d.iter().zip(orig_3d.iter()) {
+        let dr = f64::from(g.re - w.re);
+        let di = f64::from(g.im - w.im);
+        e3 += dr * dr + di * di;
+        r3 += f64::from(w.re) * f64::from(w.re) + f64::from(w.im) * f64::from(w.im);
+    }
+    assert!((e3 / r3.max(1e-30)).sqrt() < 2e-2);
+}

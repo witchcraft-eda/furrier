@@ -39,8 +39,8 @@ enum AutoApftBackendPlan {
 }
 
 /// Unified backend-neutral diamond / hyperbolic-cross multi-tone Almost-Periodic Fourier
-/// Transform (`APFT`) plan routing across CPU [`ApftPlan`], Apple Silicon [`MetalApftPlan`],
-/// and AMD ROCm [`HipApftPlan`].
+/// Transform (`APFT`) plan routing across CPU [`ApftPlan`], Apple Silicon `MetalApftPlan`,
+/// and AMD ROCm `HipApftPlan`.
 #[cfg(feature = "spectral")]
 pub struct AutoApftPlan {
     cpu: ApftPlan,

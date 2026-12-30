@@ -2,14 +2,16 @@ use std::fmt;
 use std::vec;
 use std::vec::Vec;
 
-use crate::core::FftError;
+use crate::core::{Complex, FftError, RfftPlan3D, next_fast_len};
 use crate::spectral::{ConvolveMode, FftConvolver, convolve_fft_2d};
 
 #[cfg(feature = "metal")]
-use crate::metal::{MetalConvolve2DMode, MetalConvolver, MetalConvolver2D};
+use crate::metal::{
+    MetalConvolve2DMode, MetalConvolve3DMode, MetalConvolver, MetalConvolver2D, MetalConvolver3D,
+};
 
 #[cfg(feature = "hip")]
-use crate::hip::{HipConvolver, HipFftPrecision};
+use crate::hip::{HipConvolver, HipConvolver2D, HipConvolver3D, HipFftPrecision};
 
 use super::workspace::host_validate_bytes;
 use super::{
@@ -306,10 +308,13 @@ enum AutoConvolver2DInner<F: AutoScalar> {
     },
     #[cfg(feature = "metal")]
     Metal(MetalConvolver2D<F>),
+    #[cfg(feature = "hip")]
+    Hip(HipConvolver2D<F>),
 }
 
 /// Unified backend-neutral 2D real linear spectral convolver routing between CPU
-/// [`convolve_fft_2d`] and Apple Silicon GPU tiled overlap-save [`crate::metal::MetalConvolver2D`].
+/// [`convolve_fft_2d`], Apple Silicon GPU tiled overlap-save `MetalConvolver2D`,
+/// and AMD ROCm GPU tiled overlap-save `HipConvolver2D`.
 #[cfg(feature = "spectral")]
 pub struct AutoConvolver2D<F: AutoScalar> {
     in_rows: usize,
@@ -388,15 +393,10 @@ impl<F: AutoScalar> AutoConvolver2D<F> {
 
         let work = in_rows.checked_mul(in_cols).ok_or(FftError::SizeOverflow)?;
         let mut backend = engine.select_backend_for::<F>(work)?;
-        if matches!(backend, AutoBackend::Parallel | AutoBackend::Hip) {
-            if matches!(
-                engine.policy(),
-                AutoPolicy::ForceParallel | AutoPolicy::ForceHip
-            ) {
+        if backend == AutoBackend::Parallel {
+            if engine.policy() == AutoPolicy::ForceParallel {
                 return Err(AutoError::UnsupportedBackend {
-                    message: std::format!(
-                        "AutoConvolver2D does not yet implement the {backend:?} backend"
-                    ),
+                    message: "AutoConvolver2D does not yet implement the Parallel backend".into(),
                 });
             }
 
@@ -404,14 +404,12 @@ impl<F: AutoScalar> AutoConvolver2D<F> {
         }
 
         let inner = match backend {
-            AutoBackend::Cpu | AutoBackend::Parallel | AutoBackend::Hip => {
-                AutoConvolver2DInner::Cpu {
-                    kernel: kernel.to_vec(),
-                    k_rows,
-                    k_cols,
-                    mode,
-                }
-            }
+            AutoBackend::Cpu | AutoBackend::Parallel => AutoConvolver2DInner::Cpu {
+                kernel: kernel.to_vec(),
+                k_rows,
+                k_cols,
+                mode,
+            },
             #[cfg(feature = "metal")]
             AutoBackend::Metal => {
                 let m_mode = match mode {
@@ -425,6 +423,18 @@ impl<F: AutoScalar> AutoConvolver2D<F> {
             }
             #[cfg(not(feature = "metal"))]
             AutoBackend::Metal => unreachable!("validated by select_backend"),
+            #[cfg(feature = "hip")]
+            AutoBackend::Hip => AutoConvolver2DInner::Hip(HipConvolver2D::<F>::with_precision(
+                in_rows,
+                in_cols,
+                kernel,
+                k_rows,
+                k_cols,
+                mode,
+                HipFftPrecision::Auto,
+            )?),
+            #[cfg(not(feature = "hip"))]
+            AutoBackend::Hip => unreachable!("validated by select_backend"),
         };
 
         Ok(Self {
@@ -513,6 +523,12 @@ impl<F: AutoScalar> AutoConvolver2D<F> {
                 p.convolve_batch_with(image, output, mws)?;
                 Ok(())
             }
+            #[cfg(feature = "hip")]
+            AutoConvolver2DInner::Hip(p) => {
+                let hws = ws.hip_mut(p.context())?;
+                p.convolve_batch_with(image, output, hws)?;
+                Ok(())
+            }
         }
     }
 
@@ -536,5 +552,324 @@ impl<F: AutoScalar> AutoConvolver2D<F> {
     pub fn convolve(&self, image: &[F]) -> Result<Vec<F>, AutoError> {
         let mut ws = AutoWorkspace::new();
         self.convolve_with(image, &mut ws)
+    }
+}
+
+// ============================================================================
+// AutoConvolver3D<F>: Backend-neutral 3D Real Tiled Linear Spectral Convolver
+// ============================================================================
+
+#[cfg(feature = "spectral")]
+struct CpuConvolver3D<F: AutoScalar> {
+    pad_shape: (usize, usize, usize),
+    out_offset: (usize, usize, usize),
+    rfft: RfftPlan3D<F>,
+    kernel_spec: Vec<Complex<F>>,
+}
+
+#[cfg(feature = "spectral")]
+#[allow(clippy::large_enum_variant)]
+enum AutoConvolver3DInner<F: AutoScalar> {
+    Cpu(CpuConvolver3D<F>),
+    #[cfg(feature = "metal")]
+    Metal(MetalConvolver3D<F>),
+    #[cfg(feature = "hip")]
+    Hip(HipConvolver3D<F>),
+}
+
+/// Unified backend-neutral 3D real linear spectral convolver routing between CPU 3D RFFT
+/// linear convolution, Apple Silicon GPU tiled overlap-save `MetalConvolver3D`,
+/// and AMD ROCm GPU tiled overlap-save `HipConvolver3D`.
+#[cfg(feature = "spectral")]
+pub struct AutoConvolver3D<F: AutoScalar> {
+    in_shape: (usize, usize, usize),
+    out_shape: (usize, usize, usize),
+    backend: AutoBackend,
+    inner: AutoConvolver3DInner<F>,
+}
+
+#[cfg(feature = "spectral")]
+impl<F: AutoScalar> fmt::Debug for AutoConvolver3D<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AutoConvolver3D")
+            .field("input_shape", &self.in_shape)
+            .field("output_shape", &self.out_shape)
+            .field("backend", &self.backend)
+            .finish()
+    }
+}
+
+#[cfg(feature = "spectral")]
+impl<F: AutoScalar> AutoConvolver3D<F> {
+    /// Construct a backend-neutral 3D linear convolver for row-major `(in_d0, in_d1, in_d2)`
+    /// volumes and a `(k_d0, k_d1, k_d2)` real kernel under `mode`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError`] if any dimension is zero, `kernel.len() != k_d0 * k_d1 * k_d2`,
+    /// `mode == Valid` with volume smaller than kernel, or the forced backend is unavailable.
+    pub fn new(
+        input_shape: (usize, usize, usize),
+        kernel: &[F],
+        kernel_shape: (usize, usize, usize),
+        mode: ConvolveMode,
+        engine: &SpectralEngine,
+    ) -> Result<Self, AutoError> {
+        let (in_d0, in_d1, in_d2) = input_shape;
+        let (k_d0, k_d1, k_d2) = kernel_shape;
+
+        if in_d0 == 0 || in_d1 == 0 || in_d2 == 0 || k_d0 == 0 || k_d1 == 0 || k_d2 == 0 {
+            return Err(FftError::ZeroLength.into());
+        }
+
+        let k_elems = k_d0
+            .checked_mul(k_d1)
+            .and_then(|v| v.checked_mul(k_d2))
+            .ok_or(FftError::SizeOverflow)?;
+
+        if kernel.len() != k_elems {
+            return Err(FftError::LengthMismatch {
+                expected: k_elems,
+                actual: kernel.len(),
+            }
+            .into());
+        }
+
+        let (out_shape, out_offset) = match mode {
+            ConvolveMode::Full => (
+                (
+                    in_d0.checked_add(k_d0 - 1).ok_or(FftError::SizeOverflow)?,
+                    in_d1.checked_add(k_d1 - 1).ok_or(FftError::SizeOverflow)?,
+                    in_d2.checked_add(k_d2 - 1).ok_or(FftError::SizeOverflow)?,
+                ),
+                (0, 0, 0),
+            ),
+            ConvolveMode::Same => (
+                (in_d0, in_d1, in_d2),
+                ((k_d0 - 1) / 2, (k_d1 - 1) / 2, (k_d2 - 1) / 2),
+            ),
+            ConvolveMode::Valid => {
+                if in_d0 < k_d0 || in_d1 < k_d1 || in_d2 < k_d2 {
+                    return Err(FftError::InvalidParameter {
+                        message: std::format!(
+                            "Valid 3D convolution requires input ({in_d0}x{in_d1}x{in_d2}) >= kernel ({k_d0}x{k_d1}x{k_d2})"
+                        ),
+                    }
+                    .into());
+                }
+
+                (
+                    (in_d0 - k_d0 + 1, in_d1 - k_d1 + 1, in_d2 - k_d2 + 1),
+                    (k_d0 - 1, k_d1 - 1, k_d2 - 1),
+                )
+            }
+        };
+
+        let work = in_d0
+            .checked_mul(in_d1)
+            .and_then(|v| v.checked_mul(in_d2))
+            .ok_or(FftError::SizeOverflow)?;
+        let mut backend = engine.select_backend_for::<F>(work)?;
+
+        if backend == AutoBackend::Parallel {
+            if engine.policy() == AutoPolicy::ForceParallel {
+                return Err(AutoError::UnsupportedBackend {
+                    message: "AutoConvolver3D does not yet implement the Parallel backend".into(),
+                });
+            }
+
+            backend = AutoBackend::Cpu;
+        }
+
+        let inner = match backend {
+            AutoBackend::Cpu | AutoBackend::Parallel => {
+                let p0 = next_fast_len(in_d0.checked_add(k_d0 - 1).ok_or(FftError::SizeOverflow)?);
+                let p1 = next_fast_len(in_d1.checked_add(k_d1 - 1).ok_or(FftError::SizeOverflow)?);
+                let p2 = next_fast_len(in_d2.checked_add(k_d2 - 1).ok_or(FftError::SizeOverflow)?);
+
+                let pad_elems = p0
+                    .checked_mul(p1)
+                    .and_then(|v| v.checked_mul(p2))
+                    .ok_or(FftError::SizeOverflow)?;
+                let rfft = RfftPlan3D::<F>::new(p0, p1, p2)?;
+
+                let mut padded_k = vec![F::ZERO; pad_elems];
+                for z in 0..k_d0 {
+                    for y in 0..k_d1 {
+                        let dst = (z * p1 + y) * p2;
+                        let src = (z * k_d1 + y) * k_d2;
+                        padded_k[dst..dst + k_d2].copy_from_slice(&kernel[src..src + k_d2]);
+                    }
+                }
+
+                let kernel_spec = rfft.forward(&padded_k)?;
+
+                AutoConvolver3DInner::Cpu(CpuConvolver3D {
+                    pad_shape: (p0, p1, p2),
+                    out_offset,
+                    rfft,
+                    kernel_spec,
+                })
+            }
+            #[cfg(feature = "metal")]
+            AutoBackend::Metal => {
+                let m_mode = match mode {
+                    ConvolveMode::Full => MetalConvolve3DMode::Full,
+                    ConvolveMode::Same => MetalConvolve3DMode::Same,
+                    ConvolveMode::Valid => MetalConvolve3DMode::Valid,
+                };
+                AutoConvolver3DInner::Metal(MetalConvolver3D::<F>::new(
+                    input_shape,
+                    kernel,
+                    kernel_shape,
+                    m_mode,
+                )?)
+            }
+            #[cfg(not(feature = "metal"))]
+            AutoBackend::Metal => unreachable!("validated by select_backend"),
+            #[cfg(feature = "hip")]
+            AutoBackend::Hip => AutoConvolver3DInner::Hip(HipConvolver3D::<F>::with_precision(
+                input_shape,
+                kernel,
+                kernel_shape,
+                mode,
+                HipFftPrecision::Auto,
+            )?),
+            #[cfg(not(feature = "hip"))]
+            AutoBackend::Hip => unreachable!("validated by select_backend"),
+        };
+
+        Ok(Self {
+            in_shape: input_shape,
+            out_shape,
+            backend,
+            inner,
+        })
+    }
+
+    /// Expected input volume dimensions `(in_d0, in_d1, in_d2)`.
+    #[must_use]
+    #[inline]
+    pub const fn input_shape(&self) -> (usize, usize, usize) {
+        self.in_shape
+    }
+
+    /// Output volume dimensions `(out_d0, out_d1, out_d2)`.
+    #[must_use]
+    #[inline]
+    pub const fn output_shape(&self) -> (usize, usize, usize) {
+        self.out_shape
+    }
+
+    /// Active execution backend.
+    #[must_use]
+    #[inline]
+    pub const fn backend(&self) -> AutoBackend {
+        self.backend
+    }
+
+    /// Convolve a single row-major `(in_d0, in_d1, in_d2)` real volume into `output` (length
+    /// `out_d0 * out_d1 * out_d2`), reusing pooled buffers in `ws`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutoError`] on buffer length mismatch or backend error.
+    pub fn convolve_into_with(
+        &self,
+        volume: &[F],
+        output: &mut [F],
+        ws: &mut AutoWorkspace,
+    ) -> Result<(), AutoError> {
+        let in_elems = self.in_shape.0 * self.in_shape.1 * self.in_shape.2;
+        let out_elems = self.out_shape.0 * self.out_shape.1 * self.out_shape.2;
+
+        if volume.len() != in_elems {
+            return Err(FftError::LengthMismatch {
+                expected: in_elems,
+                actual: volume.len(),
+            }
+            .into());
+        }
+
+        if output.len() != out_elems {
+            return Err(FftError::LengthMismatch {
+                expected: out_elems,
+                actual: output.len(),
+            }
+            .into());
+        }
+
+        match &self.inner {
+            AutoConvolver3DInner::Cpu(cpu) => {
+                let (p0, p1, p2) = cpu.pad_shape;
+                let (d0, d1, d2) = self.in_shape;
+                let (o0, o1, o2) = self.out_shape;
+                let (z0, y0, x0) = cpu.out_offset;
+
+                let mut pad_buf = vec![F::ZERO; p0 * p1 * p2];
+                for z in 0..d0 {
+                    for y in 0..d1 {
+                        let dst = (z * p1 + y) * p2;
+                        let src = (z * d1 + y) * d2;
+                        pad_buf[dst..dst + d2].copy_from_slice(&volume[src..src + d2]);
+                    }
+                }
+
+                let mut spec = vec![Complex::ZERO; cpu.kernel_spec.len()];
+                cpu.rfft.forward_with(&pad_buf, &mut spec, ws.cpu_mut())?;
+
+                for (a, &b) in spec.iter_mut().zip(cpu.kernel_spec.iter()) {
+                    *a *= b;
+                }
+
+                cpu.rfft
+                    .inverse_normalized_with(&spec, &mut pad_buf, ws.cpu_mut())?;
+
+                for z in 0..o0 {
+                    for y in 0..o1 {
+                        let src = ((z + z0) * p1 + (y + y0)) * p2 + x0;
+                        let dst = (z * o1 + y) * o2;
+                        output[dst..dst + o2].copy_from_slice(&pad_buf[src..src + o2]);
+                    }
+                }
+
+                Ok(())
+            }
+            #[cfg(feature = "metal")]
+            AutoConvolver3DInner::Metal(p) => {
+                let mws = ws.metal_mut(p.context());
+                p.convolve_batch_with(volume, output, mws)?;
+                Ok(())
+            }
+            #[cfg(feature = "hip")]
+            AutoConvolver3DInner::Hip(p) => {
+                let hws = ws.hip_mut(p.context())?;
+                p.convolve_batch_with(volume, output, hws)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Convolve a single row-major `(in_d0, in_d1, in_d2)` real volume returning a newly
+    /// allocated row-major `Vec` of shape [`Self::output_shape`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::convolve_into_with`].
+    pub fn convolve_with(&self, volume: &[F], ws: &mut AutoWorkspace) -> Result<Vec<F>, AutoError> {
+        let out_elems = self.out_shape.0 * self.out_shape.1 * self.out_shape.2;
+        let mut out = vec![F::ZERO; out_elems];
+        self.convolve_into_with(volume, &mut out, ws)?;
+        Ok(out)
+    }
+
+    /// Convolve a single row-major `(in_d0, in_d1, in_d2)` real volume.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::convolve_into_with`].
+    pub fn convolve(&self, volume: &[F]) -> Result<Vec<F>, AutoError> {
+        let mut ws = AutoWorkspace::new();
+        self.convolve_with(volume, &mut ws)
     }
 }

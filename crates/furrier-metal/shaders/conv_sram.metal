@@ -617,3 +617,175 @@ kernel void conv2d_ols_scatter_ds(
 
     dst[gid] = tiles[tile_base + ty * p.tile_w + tx];
 }
+
+// ---- 3D Tiled Overlap-Save Gather & Scatter Kernels (FP32 & Double-Single) ----
+
+kernel void conv3d_ols_gather_f32(
+    device const float* src [[buffer(0)]],
+    device float* tiles [[buffer(1)]],
+    constant Conv3dOlsParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint tile_plane = p.tile_d1 * p.tile_d2;
+    uint tile_elems = p.tile_d0 * tile_plane;
+    uint tiles_plane = p.tiles_1 * p.tiles_2;
+    uint tiles_per_vol = p.tiles_0 * tiles_plane;
+    uint total = p.batch * tiles_per_vol * tile_elems;
+    if (gid >= total) {
+        return;
+    }
+
+    uint tile_idx = gid / tile_elems;
+    uint rem = gid - tile_idx * tile_elems;
+    uint tz = rem / tile_plane;
+    uint rem_xy = rem - tz * tile_plane;
+    uint ty = rem_xy / p.tile_d2;
+    uint tx = rem_xy - ty * p.tile_d2;
+
+    uint b = tile_idx / tiles_per_vol;
+    uint t_local = tile_idx - b * tiles_per_vol;
+    uint bz = t_local / tiles_plane;
+    uint t_xy = t_local - bz * tiles_plane;
+    uint by = t_xy / p.tiles_2;
+    uint bx = t_xy - by * p.tiles_2;
+
+    int sz = int(p.out_z0 + bz * p.valid_d0 + tz) - int(p.k_d0 - 1u);
+    int sy = int(p.out_y0 + by * p.valid_d1 + ty) - int(p.k_d1 - 1u);
+    int sx = int(p.out_x0 + bx * p.valid_d2 + tx) - int(p.k_d2 - 1u);
+
+    if (sz >= 0 && sz < int(p.in_d0)
+        && sy >= 0 && sy < int(p.in_d1)
+        && sx >= 0 && sx < int(p.in_d2))
+    {
+        uint in_plane = p.in_d1 * p.in_d2;
+        uint vol_base = b * p.in_d0 * in_plane;
+        tiles[gid] = src[vol_base + uint(sz) * in_plane + uint(sy) * p.in_d2 + uint(sx)];
+    } else {
+        tiles[gid] = 0.0f;
+    }
+}
+
+kernel void conv3d_ols_scatter_f32(
+    device const float* tiles [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant Conv3dOlsParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint out_plane = p.out_d1 * p.out_d2;
+    uint out_elems = p.out_d0 * out_plane;
+    uint total = p.batch * out_elems;
+    if (gid >= total) {
+        return;
+    }
+
+    uint b = gid / out_elems;
+    uint rem = gid - b * out_elems;
+    uint oz = rem / out_plane;
+    uint rem_xy = rem - oz * out_plane;
+    uint oy = rem_xy / p.out_d2;
+    uint ox = rem_xy - oy * p.out_d2;
+
+    uint bz = oz / p.valid_d0;
+    uint lz = oz - bz * p.valid_d0;
+    uint by = oy / p.valid_d1;
+    uint ly = oy - by * p.valid_d1;
+    uint bx = ox / p.valid_d2;
+    uint lx = ox - bx * p.valid_d2;
+
+    uint tz = lz + (p.k_d0 - 1u);
+    uint ty = ly + (p.k_d1 - 1u);
+    uint tx = lx + (p.k_d2 - 1u);
+
+    uint tiles_plane = p.tiles_1 * p.tiles_2;
+    uint tiles_per_vol = p.tiles_0 * tiles_plane;
+    uint tile_idx = b * tiles_per_vol + bz * tiles_plane + by * p.tiles_2 + bx;
+    uint tile_plane = p.tile_d1 * p.tile_d2;
+    uint tile_base = tile_idx * (p.tile_d0 * tile_plane);
+
+    dst[gid] = tiles[tile_base + tz * tile_plane + ty * p.tile_d2 + tx];
+}
+
+kernel void conv3d_ols_gather_ds(
+    device const float2* src [[buffer(0)]],
+    device float2* tiles [[buffer(1)]],
+    constant Conv3dOlsParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint tile_plane = p.tile_d1 * p.tile_d2;
+    uint tile_elems = p.tile_d0 * tile_plane;
+    uint tiles_plane = p.tiles_1 * p.tiles_2;
+    uint tiles_per_vol = p.tiles_0 * tiles_plane;
+    uint total = p.batch * tiles_per_vol * tile_elems;
+    if (gid >= total) {
+        return;
+    }
+
+    uint tile_idx = gid / tile_elems;
+    uint rem = gid - tile_idx * tile_elems;
+    uint tz = rem / tile_plane;
+    uint rem_xy = rem - tz * tile_plane;
+    uint ty = rem_xy / p.tile_d2;
+    uint tx = rem_xy - ty * p.tile_d2;
+
+    uint b = tile_idx / tiles_per_vol;
+    uint t_local = tile_idx - b * tiles_per_vol;
+    uint bz = t_local / tiles_plane;
+    uint t_xy = t_local - bz * tiles_plane;
+    uint by = t_xy / p.tiles_2;
+    uint bx = t_xy - by * p.tiles_2;
+
+    int sz = int(p.out_z0 + bz * p.valid_d0 + tz) - int(p.k_d0 - 1u);
+    int sy = int(p.out_y0 + by * p.valid_d1 + ty) - int(p.k_d1 - 1u);
+    int sx = int(p.out_x0 + bx * p.valid_d2 + tx) - int(p.k_d2 - 1u);
+
+    if (sz >= 0 && sz < int(p.in_d0)
+        && sy >= 0 && sy < int(p.in_d1)
+        && sx >= 0 && sx < int(p.in_d2))
+    {
+        uint in_plane = p.in_d1 * p.in_d2;
+        uint vol_base = b * p.in_d0 * in_plane;
+        tiles[gid] = src[vol_base + uint(sz) * in_plane + uint(sy) * p.in_d2 + uint(sx)];
+    } else {
+        tiles[gid] = float2(0.0f, 0.0f);
+    }
+}
+
+kernel void conv3d_ols_scatter_ds(
+    device const float2* tiles [[buffer(0)]],
+    device float2* dst [[buffer(1)]],
+    constant Conv3dOlsParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint out_plane = p.out_d1 * p.out_d2;
+    uint out_elems = p.out_d0 * out_plane;
+    uint total = p.batch * out_elems;
+    if (gid >= total) {
+        return;
+    }
+
+    uint b = gid / out_elems;
+    uint rem = gid - b * out_elems;
+    uint oz = rem / out_plane;
+    uint rem_xy = rem - oz * out_plane;
+    uint oy = rem_xy / p.out_d2;
+    uint ox = rem_xy - oy * p.out_d2;
+
+    uint bz = oz / p.valid_d0;
+    uint lz = oz - bz * p.valid_d0;
+    uint by = oy / p.valid_d1;
+    uint ly = oy - by * p.valid_d1;
+    uint bx = ox / p.valid_d2;
+    uint lx = ox - bx * p.valid_d2;
+
+    uint tz = lz + (p.k_d0 - 1u);
+    uint ty = ly + (p.k_d1 - 1u);
+    uint tx = lx + (p.k_d2 - 1u);
+
+    uint tiles_plane = p.tiles_1 * p.tiles_2;
+    uint tiles_per_vol = p.tiles_0 * tiles_plane;
+    uint tile_idx = b * tiles_per_vol + bz * tiles_plane + by * p.tiles_2 + bx;
+    uint tile_plane = p.tile_d1 * p.tile_d2;
+    uint tile_base = tile_idx * (p.tile_d0 * tile_plane);
+
+    dst[gid] = tiles[tile_base + tz * tile_plane + ty * p.tile_d2 + tx];
+}

@@ -23,7 +23,7 @@ use super::{AutoBackend, AutoError, AutoScalar};
 // ============================================================================
 
 /// Backend-neutral grow-only scratch and GPU stream workspace pooling [`FftWorkspace`],
-/// [`MetalWorkspace`] (when `metal` is enabled), and [`HipWorkspace`] + persistent `HipFlight`
+/// `MetalWorkspace` (when `metal` is enabled), and `HipWorkspace` + persistent `HipFlight`
 /// (when `hip` is enabled).
 ///
 /// Pass `&mut AutoWorkspace` to `*_with` and `*_device_with` methods on any `Auto*` plan to
@@ -124,7 +124,7 @@ impl AutoWorkspace {
 // ============================================================================
 
 /// Resident memory buffer handle bridging host slices, Apple Silicon Unified-Memory
-/// [`SharedMetalBuffer`]s, and AMD VRAM [`HipBuffer`]s for zero-copy multi-pass GPU chaining.
+/// `SharedMetalBuffer`s, and AMD VRAM `HipBuffer`s for zero-copy multi-pass GPU chaining.
 pub enum AutoDeviceBuffer {
     /// Host-resident raw byte buffer (used by `Cpu` and `Parallel` backends).
     Host(Vec<u8>),

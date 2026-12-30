@@ -298,11 +298,24 @@ impl MetalFftPlanF16 {
         norm: Normalization,
         rec: &mut PassRecorder<'b>,
     ) -> Result<(), MetalFftError> {
-        let inverse = u32::from(direction == Direction::Inverse);
         let scale = norm
             .scale_factor(direction, self.len)
             .map(|s| s as f32)
             .unwrap_or(1.0_f32);
+
+        self.encode_passes_scaled(data_buf, data_offset, batch, direction, scale, rec)
+    }
+
+    pub(crate) fn encode_passes_scaled<'b>(
+        &'b self,
+        data_buf: GraphBuffer<'b>,
+        data_offset: usize,
+        batch: usize,
+        direction: Direction,
+        scale: f32,
+        rec: &mut PassRecorder<'b>,
+    ) -> Result<(), MetalFftError> {
+        let inverse = u32::from(direction == Direction::Inverse);
 
         let pipe = &self.kernels.fp16_cached().fft_tg_high_radix_f16;
         let shared_bytes = align_up_16(self.len * size_of::<ComplexF16>());
@@ -661,6 +674,13 @@ impl MetalRfftPlanF16 {
         self.half_n + 1
     }
 
+    /// Borrow the underlying [`MetalContext`].
+    #[must_use]
+    #[inline]
+    pub const fn context(&self) -> &'static MetalContext {
+        self.ctx
+    }
+
     /// Encode a batched forward `FP16` RFFT (`real_buf`: `batch * N` `u16` binary16 reals ->
     /// `spec_buf`: `batch * (N / 2 + 1)` [`ComplexF16`]) into `graph`.
     ///
@@ -975,6 +995,141 @@ impl MetalRfftPlanF16 {
         for (d, &s) in output.iter_mut().zip(rsrc.iter()) {
             *d = f16_bits_to_f32(s);
         }
+
+        Ok(())
+    }
+
+    /// Execute a forward batched `FP16` RFFT directly on packed IEEE-754 binary16 host slices
+    /// (`input`: `batch * N` `u16` reals -> `output`: `batch * (N / 2 + 1)` [`ComplexF16`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on slice length mismatch or [`MetalFftError::Metal`] on
+    /// GPU allocation / dispatch failure.
+    pub fn forward_batch_f16(
+        &self,
+        input: &[u16],
+        output: &mut [ComplexF16],
+        batch: usize,
+        ws: &mut MetalWorkspace,
+    ) -> Result<(), MetalFftError> {
+        let total_in = batch.checked_mul(self.len).ok_or(FftError::SizeOverflow)?;
+        let total_out = batch
+            .checked_mul(self.spectrum_len())
+            .ok_or(FftError::SizeOverflow)?;
+
+        if input.len() != total_in {
+            return Err(FftError::LengthMismatch {
+                expected: total_in,
+                actual: input.len(),
+            }
+            .into());
+        }
+
+        if output.len() != total_out {
+            return Err(FftError::LengthMismatch {
+                expected: total_out,
+                actual: output.len(),
+            }
+            .into());
+        }
+
+        if batch == 0 {
+            return Ok(());
+        }
+
+        let in_bytes = total_in
+            .checked_mul(size_of::<u16>())
+            .ok_or(FftError::SizeOverflow)?;
+        let out_bytes = total_out
+            .checked_mul(size_of::<ComplexF16>())
+            .ok_or(FftError::SizeOverflow)?;
+
+        let (real_buf, spec_buf, _) = ws.acquire_io_and_scratch(in_bytes, out_bytes, 0)?;
+        real_buf
+            .as_mut_slice::<u16>(total_in)
+            .copy_from_slice(input);
+
+        let mut rec = PassRecorder::new();
+        self.encode_forward_passes(
+            GraphBuffer::External(real_buf),
+            GraphBuffer::External(spec_buf),
+            batch,
+            &mut rec,
+        )?;
+
+        // SAFETY: `real_buf` and `spec_buf` are exclusively owned by `&mut ws`.
+        unsafe { rec.execute(self.ctx)? };
+
+        output.copy_from_slice(spec_buf.as_slice::<ComplexF16>(total_out));
+
+        Ok(())
+    }
+
+    /// Execute a normalized inverse batched `FP16` IRFFT directly on packed binary16 slices
+    /// (`spectrum`: `batch * (N / 2 + 1)` [`ComplexF16`] -> `output`: `batch * N` `u16` reals).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on slice length mismatch or [`MetalFftError::Metal`] on
+    /// GPU allocation / dispatch failure.
+    pub fn inverse_normalized_batch_f16(
+        &self,
+        spectrum: &[ComplexF16],
+        output: &mut [u16],
+        batch: usize,
+        ws: &mut MetalWorkspace,
+    ) -> Result<(), MetalFftError> {
+        let total_spec = batch
+            .checked_mul(self.spectrum_len())
+            .ok_or(FftError::SizeOverflow)?;
+        let total_out = batch.checked_mul(self.len).ok_or(FftError::SizeOverflow)?;
+
+        if spectrum.len() != total_spec {
+            return Err(FftError::LengthMismatch {
+                expected: total_spec,
+                actual: spectrum.len(),
+            }
+            .into());
+        }
+
+        if output.len() != total_out {
+            return Err(FftError::LengthMismatch {
+                expected: total_out,
+                actual: output.len(),
+            }
+            .into());
+        }
+
+        if batch == 0 {
+            return Ok(());
+        }
+
+        let spec_bytes = total_spec
+            .checked_mul(size_of::<ComplexF16>())
+            .ok_or(FftError::SizeOverflow)?;
+        let out_bytes = total_out
+            .checked_mul(size_of::<u16>())
+            .ok_or(FftError::SizeOverflow)?;
+
+        let (spec_buf, real_buf, _) = ws.acquire_io_and_scratch(spec_bytes, out_bytes, 0)?;
+        spec_buf
+            .as_mut_slice::<ComplexF16>(total_spec)
+            .copy_from_slice(spectrum);
+
+        let mut rec = PassRecorder::new();
+        self.encode_inverse_passes(
+            GraphBuffer::External(spec_buf),
+            GraphBuffer::External(real_buf),
+            batch,
+            Normalization::Normalized,
+            &mut rec,
+        )?;
+
+        // SAFETY: `spec_buf` and `real_buf` are exclusively owned by `&mut ws`.
+        unsafe { rec.execute(self.ctx)? };
+
+        output.copy_from_slice(real_buf.as_slice::<u16>(total_out));
 
         Ok(())
     }

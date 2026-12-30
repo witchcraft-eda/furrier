@@ -217,8 +217,8 @@ enum AutoChannelizerInner<F: AutoScalar> {
 }
 
 /// Unified backend-neutral $M$-channel DFT-modulated Polyphase Analysis/Synthesis Channelizer
-/// (`DDC` & `DUC`) routing seamlessly across Apple Metal ([`crate::metal::MetalChannelizer`]),
-/// AMD HIP ([`crate::hip::HipChannelizer`]), and CPU.
+/// (`DDC` & `DUC`) routing seamlessly across Apple Metal (`MetalChannelizer`),
+/// AMD HIP (`HipChannelizer`), and CPU.
 pub struct AutoChannelizer<F: AutoScalar> {
     num_channels: usize,
     taps_per_channel: usize,

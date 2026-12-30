@@ -429,9 +429,61 @@ pub(crate) struct TcFftParams {
     pub _pad0: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Conv2dOlsParams {
+    pub in_rows: u32,
+    pub in_cols: u32,
+    pub out_rows: u32,
+    pub out_cols: u32,
+    pub k_rows: u32,
+    pub k_cols: u32,
+    pub tile_h: u32,
+    pub tile_w: u32,
+    pub valid_h: u32,
+    pub valid_w: u32,
+    pub tiles_y: u32,
+    pub tiles_x: u32,
+    pub out_y0: u32,
+    pub out_x0: u32,
+    pub batch: u32,
+    pub _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Conv3dOlsParams {
+    pub in_d0: u32,
+    pub in_d1: u32,
+    pub in_d2: u32,
+    pub out_d0: u32,
+    pub out_d1: u32,
+    pub out_d2: u32,
+    pub k_d0: u32,
+    pub k_d1: u32,
+    pub k_d2: u32,
+    pub tile_d0: u32,
+    pub tile_d1: u32,
+    pub tile_d2: u32,
+    pub valid_d0: u32,
+    pub valid_d1: u32,
+    pub valid_d2: u32,
+    pub tiles_0: u32,
+    pub tiles_1: u32,
+    pub tiles_2: u32,
+    pub out_z0: u32,
+    pub out_y0: u32,
+    pub out_x0: u32,
+    pub batch: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
 // SAFETY: All parameter structs above are `#[repr(C)]`, `Copy`, and contain only `u32`/`f32`/`f64`
 // scalars and arrays matching the exact HIP C++ struct definitions in `hip_src.rs` with zero padding.
 unsafe impl HipPod for TcFftParams {}
+unsafe impl HipPod for Conv2dOlsParams {}
+unsafe impl HipPod for Conv3dOlsParams {}
 unsafe impl HipPod for LdsMixedParams {}
 unsafe impl HipPod for Wave32FftParams {}
 unsafe impl HipPod for FourStepPassParams {}
@@ -533,6 +585,10 @@ pub(crate) struct PrecisionKernels {
     pub convolve_pointwise_mul: Arc<HipPipeline>,
     pub convolve_pad_blocks: Arc<HipPipeline>,
     pub convolve_overlap_add: Arc<HipPipeline>,
+    pub conv2d_ols_gather: Arc<HipPipeline>,
+    pub conv2d_ols_scatter: Arc<HipPipeline>,
+    pub conv3d_ols_gather: Arc<HipPipeline>,
+    pub conv3d_ols_scatter: Arc<HipPipeline>,
     pub stft_istft_overlap_add: Arc<HipPipeline>,
     pub psd_accum_real: Arc<HipPipeline>,
     pub window_frame_real: Arc<HipPipeline>,
@@ -589,6 +645,13 @@ pub(crate) struct Fp16Kernels {
     pub fft_f16_w32_8192: Arc<HipPipeline>,
     pub fft_f16_lds_mixed: Arc<HipPipeline>,
     pub scale_copy_f16: Arc<HipPipeline>,
+    pub transpose_2d_f16: Arc<HipPipeline>,
+    pub rfft_f16_unpack_even: Arc<HipPipeline>,
+    pub irfft_f16_pack_even: Arc<HipPipeline>,
+    pub rfft_f16_real_to_complex: Arc<HipPipeline>,
+    pub rfft_f16_slice_spectrum: Arc<HipPipeline>,
+    pub rfft_f16_expand_hermitian: Arc<HipPipeline>,
+    pub rfft_f16_complex_to_real: Arc<HipPipeline>,
 }
 
 /// Compiled RDNA 4 (`gfx1201`) `16x16x16` `FP16`/`BF16` WMMA radix-16 `tcFFT` pipelines.
@@ -624,19 +687,19 @@ impl PrecisionKernels {
         let is_rdna4 = ctx.info().is_rdna4();
         let (label, src, base_opts, has_f32_extra) = match prec {
             GpuPrecision::Fp32 => (
-                "furrier_hip_f32_v10",
+                "furrier_hip_f32_v11",
                 source_f32(),
                 HipCompileOptions::fast_math(),
                 true,
             ),
             GpuPrecision::DoubleSingle => (
-                "furrier_hip_ds_v7",
+                "furrier_hip_ds_v8",
                 source_ds(),
                 HipCompileOptions::strict_ieee(),
                 false,
             ),
             GpuPrecision::Fp64 => (
-                "furrier_hip_f64_v7",
+                "furrier_hip_f64_v8",
                 source_f64(),
                 HipCompileOptions::fast_math(),
                 false,
@@ -712,6 +775,10 @@ impl PrecisionKernels {
             "convolve_pointwise_mul",
             "convolve_pad_blocks",
             "convolve_overlap_add",
+            "conv2d_ols_gather",
+            "conv2d_ols_scatter",
+            "conv3d_ols_gather",
+            "conv3d_ols_scatter",
             "stft_istft_overlap_add",
             "psd_accum_real",
             "window_frame_real",
@@ -826,6 +893,10 @@ impl PrecisionKernels {
         let convolve_pointwise_mul = iter.next().expect("convolve_pointwise_mul");
         let convolve_pad_blocks = iter.next().expect("convolve_pad_blocks");
         let convolve_overlap_add = iter.next().expect("convolve_overlap_add");
+        let conv2d_ols_gather = iter.next().expect("conv2d_ols_gather");
+        let conv2d_ols_scatter = iter.next().expect("conv2d_ols_scatter");
+        let conv3d_ols_gather = iter.next().expect("conv3d_ols_gather");
+        let conv3d_ols_scatter = iter.next().expect("conv3d_ols_scatter");
         let stft_istft_overlap_add = iter.next().expect("stft_istft_overlap_add");
         let psd_accum_real = iter.next().expect("psd_accum_real");
         let window_frame_real = iter.next().expect("window_frame_real");
@@ -946,6 +1017,10 @@ impl PrecisionKernels {
             convolve_pointwise_mul,
             convolve_pad_blocks,
             convolve_overlap_add,
+            conv2d_ols_gather,
+            conv2d_ols_scatter,
+            conv3d_ols_gather,
+            conv3d_ols_scatter,
             stft_istft_overlap_add,
             psd_accum_real,
             window_frame_real,
@@ -1013,6 +1088,13 @@ impl Fp16Kernels {
             "fft_f16_w32_8192",
             "fft_f16_lds_mixed",
             "scale_copy_f16",
+            "transpose_2d_f16",
+            "rfft_f16_unpack_even",
+            "irfft_f16_pack_even",
+            "rfft_f16_real_to_complex",
+            "rfft_f16_slice_spectrum",
+            "rfft_f16_expand_hermitian",
+            "rfft_f16_complex_to_real",
         ];
         let base_opts = HipCompileOptions::fast_math();
         let opts = if ctx.info().is_rdna4() {
@@ -1024,7 +1106,7 @@ impl Fp16Kernels {
             base_opts
         };
         let mut iter = ctx
-            .compile_module_kernels("furrier_hip_f16_v6", &src, &names, &opts)?
+            .compile_module_kernels("furrier_hip_f16_v7", &src, &names, &opts)?
             .into_iter();
         Ok(Self {
             fft_f16_w32_32: iter.next().expect("fft_f16_w32_32"),
@@ -1038,6 +1120,13 @@ impl Fp16Kernels {
             fft_f16_w32_8192: iter.next().expect("fft_f16_w32_8192"),
             fft_f16_lds_mixed: iter.next().expect("fft_f16_lds_mixed"),
             scale_copy_f16: iter.next().expect("scale_copy_f16"),
+            transpose_2d_f16: iter.next().expect("transpose_2d_f16"),
+            rfft_f16_unpack_even: iter.next().expect("rfft_f16_unpack_even"),
+            irfft_f16_pack_even: iter.next().expect("irfft_f16_pack_even"),
+            rfft_f16_real_to_complex: iter.next().expect("rfft_f16_real_to_complex"),
+            rfft_f16_slice_spectrum: iter.next().expect("rfft_f16_slice_spectrum"),
+            rfft_f16_expand_hermitian: iter.next().expect("rfft_f16_expand_hermitian"),
+            rfft_f16_complex_to_real: iter.next().expect("rfft_f16_complex_to_real"),
         })
     }
 }

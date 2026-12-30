@@ -569,6 +569,16 @@ pub(crate) trait MetalKernelsExt: MetalScalar {
     }
 
     #[inline]
+    fn pipe_conv3d_ols_gather(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::core(k).conv3d_ols_gather
+    }
+
+    #[inline]
+    fn pipe_conv3d_ols_scatter(k: &'static MetalFftKernels) -> &'static MetalPipeline {
+        &Self::core(k).conv3d_ols_scatter
+    }
+
+    #[inline]
     fn pipe_dct1_reflect(k: &'static MetalFftKernels) -> &'static MetalPipeline {
         &Self::extra(k).dct1_reflect
     }

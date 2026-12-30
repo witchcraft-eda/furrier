@@ -33,7 +33,7 @@ enum AutoCztInner<F: AutoScalar> {
 }
 
 /// Unified backend-neutral Chirp-Z Transform / Zoom-FFT plan routing seamlessly across Apple
-/// Metal ([`crate::metal::MetalCztPlan`]), AMD HIP ([`crate::hip::HipCztPlan`]), multi-core CPU
+/// Metal (`MetalCztPlan`), AMD HIP (`HipCztPlan`), multi-core CPU
 /// (`par_czt_batch`), and single-threaded SIMD CPU ([`CztPlan`]).
 pub struct AutoCztPlan<F: AutoScalar> {
     input_len: usize,

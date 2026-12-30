@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use furrier_core::{Complex32, Direction, Normalization, NufftOptions};
 use furrier_metal::{
-    GraphScratch, MetalBf16FftPlan, MetalChannelizer, MetalContext, MetalConvolve2DMode,
-    MetalConvolver, MetalConvolver2D, MetalCztPlan, MetalFftGraph, MetalFftPlan, MetalFftPlan2D,
-    MetalFftPlan3D, MetalNufftPlan1D, MetalRfftPlan, MetalStftPlan, MetalTorusPlan,
+    ComplexF16, GraphScratch, MetalBf16FftPlan, MetalChannelizer, MetalContext,
+    MetalConvolve2DMode, MetalConvolve3DMode, MetalConvolver, MetalConvolver2D, MetalConvolver3D,
+    MetalCztPlan, MetalFftGraph, MetalFftPlan, MetalFftPlan2D, MetalFftPlan2dF16, MetalFftPlan3D,
+    MetalFftPlan3dF16, MetalNufftPlan1D, MetalRfftPlan, MetalStftPlan, MetalTorusPlan,
     MetalTorusPlanNd, MetalTorusTruncation, MetalWelchPlan, MetalWorkspace,
 };
 
@@ -556,6 +557,117 @@ fn metal_graph_replay_and_shared_fft_perform_zero_rust_heap_allocations() {
             for _ in 0..5 {
                 // SAFETY: No CPU slice borrows 2D buffers during GPU execution.
                 unsafe { prep2d.execute().unwrap() };
+            }
+        });
+    }
+
+    // Verify MetalConvolver3D tiled overlap-save performs ZERO warm heap allocations across
+    // `prepare_shared` ICB replay, `convolve_batch` PlanIcbCache replay, AND `convolve_batch_with`.
+    {
+        let kernel = vec![0.008_f32; 5 * 5 * 5];
+        let conv3d = MetalConvolver3D::<f32>::with_tile_shape(
+            (32, 32, 32),
+            &kernel,
+            (5, 5, 5),
+            MetalConvolve3DMode::Same,
+            (32, 32, 32),
+        )
+        .unwrap();
+        let vol_in = ctx.alloc_shared::<f32>(32 * 32 * 32).unwrap();
+        let vol_out = ctx.alloc_shared::<f32>(32 * 32 * 32).unwrap();
+        let scr3d = ctx.alloc_shared_bytes(conv3d.scratch_bytes(1)).unwrap();
+
+        let prep3d = conv3d.prepare_shared(&vol_in, &vol_out, &scr3d, 1).unwrap();
+        assert!(prep3d.uses_indirect_command_buffer());
+
+        // SAFETY: No CPU slice borrows 3D buffers during GPU execution.
+        unsafe { prep3d.execute().unwrap() };
+
+        assert_zero_allocs("MetalConvolver3D<f32>::prepare_shared (ICB replay)", || {
+            for _ in 0..5 {
+                // SAFETY: No CPU slice borrows 3D buffers during GPU execution.
+                unsafe { prep3d.execute().unwrap() };
+            }
+        });
+
+        let host_vol = vec![0.25_f32; 32 * 32 * 32];
+        let mut host_out = vec![0.0_f32; 32 * 32 * 32];
+        conv3d.convolve_batch(&host_vol, &mut host_out).unwrap();
+        assert!(conv3d.uses_indirect_command_buffer());
+
+        assert_zero_allocs(
+            "MetalConvolver3D<f32>::convolve_batch (PlanIcbCache)",
+            || {
+                for _ in 0..5 {
+                    conv3d.convolve_batch(&host_vol, &mut host_out).unwrap();
+                }
+            },
+        );
+
+        let mut ws3d = MetalWorkspace::with_context(ctx);
+        conv3d
+            .convolve_batch_with(&host_vol, &mut host_out, &mut ws3d)
+            .unwrap();
+
+        assert_zero_allocs(
+            "MetalConvolver3D<f32>::convolve_batch_with (inline PassRecorder)",
+            || {
+                for _ in 0..5 {
+                    conv3d
+                        .convolve_batch_with(&host_vol, &mut host_out, &mut ws3d)
+                        .unwrap();
+                }
+            },
+        );
+    }
+
+    // Verify MetalFftPlan2dF16 & MetalFftPlan3dF16 perform ZERO warm heap allocations on ICB replay.
+    {
+        let p2d_f16 = MetalFftPlan2dF16::with_context(ctx, 32, 32).unwrap();
+        let d2 = ctx.alloc_shared::<ComplexF16>(2 * 32 * 32).unwrap();
+        let s2 = ctx.alloc_shared_bytes(p2d_f16.scratch_bytes(2)).unwrap();
+        let prep2 = p2d_f16
+            .prepare_shared(
+                &d2,
+                Some(&s2),
+                2,
+                Direction::Forward,
+                Normalization::Unnormalized,
+            )
+            .unwrap();
+        assert!(prep2.uses_indirect_command_buffer());
+
+        // SAFETY: No CPU slice borrows 2D FP16 buffers during GPU execution.
+        unsafe { prep2.execute().unwrap() };
+
+        assert_zero_allocs("MetalFftPlan2dF16::prepare_shared (ICB replay)", || {
+            for _ in 0..5 {
+                // SAFETY: No CPU slice borrows 2D FP16 buffers during GPU execution.
+                unsafe { prep2.execute().unwrap() };
+            }
+        });
+
+        let p3d_f16 = MetalFftPlan3dF16::with_context(ctx, 16, 16, 16).unwrap();
+        let d3 = ctx.alloc_shared::<ComplexF16>(16 * 16 * 16).unwrap();
+        let s3 = ctx.alloc_shared_bytes(p3d_f16.scratch_bytes(1)).unwrap();
+        let prep3 = p3d_f16
+            .prepare_shared(
+                &d3,
+                Some(&s3),
+                1,
+                Direction::Forward,
+                Normalization::Unnormalized,
+            )
+            .unwrap();
+        assert!(prep3.uses_indirect_command_buffer());
+
+        // SAFETY: No CPU slice borrows 3D FP16 buffers during GPU execution.
+        unsafe { prep3.execute().unwrap() };
+
+        assert_zero_allocs("MetalFftPlan3dF16::prepare_shared (ICB replay)", || {
+            for _ in 0..5 {
+                // SAFETY: No CPU slice borrows 3D FP16 buffers during GPU execution.
+                unsafe { prep3.execute().unwrap() };
             }
         });
     }

@@ -29,6 +29,7 @@ const KERNELS_BODY_SHARDS: &[&str] = &[
     include_str!("../shaders/stockham.hip"),
     include_str!("../shaders/transpose_bluestein_rfft.hip"),
     include_str!("../shaders/spectral_and_torus.hip"),
+    include_str!("../shaders/conv_ols.hip"),
     include_str!("../shaders/nufft.hip"),
     include_str!("../shaders/apft_and_dct.hip"),
 ];
@@ -203,10 +204,26 @@ mod tests {
                     "nufft_deconvolve_1d_batched",
                     "nufft_pad_deconvolve_1d_batched",
                     "nufft_interp_1d_batched",
+                    "conv2d_ols_gather",
+                    "conv2d_ols_scatter",
+                    "conv3d_ols_gather",
+                    "conv3d_ols_scatter",
+                ] {
+                    assert!(src.contains(kernel), "{label} missing kernel `{kernel}`");
+                }
+            } else {
+                for kernel in [
+                    "transpose_2d_f16",
+                    "rfft_f16_unpack_even",
+                    "irfft_f16_pack_even",
+                    "rfft_f16_real_to_complex",
+                    "rfft_f16_slice_spectrum",
+                    "rfft_f16_expand_hermitian",
+                    "rfft_f16_complex_to_real",
                 ] {
                     assert!(
                         src.contains(kernel),
-                        "{label} missing FR30 kernel `{kernel}`"
+                        "{label} missing FP16 kernel `{kernel}`"
                     );
                 }
             }
