@@ -1098,6 +1098,8 @@ pub(crate) fn try_fft_cols_direct<F: Float>(
     }
 }
 
+pub(crate) mod ext_tables;
+
 #[cfg(all(feature = "simd", target_arch = "aarch64"))]
 pub(crate) mod neon_codelets;
 

@@ -19,6 +19,7 @@ mod backend_stages;
 #[macro_use]
 mod backend_ops;
 mod codelets;
+mod codelets_ext;
 mod dct;
 mod direct_cols;
 mod dispatch;
@@ -31,10 +32,15 @@ pub(crate) use codelets::{
     fft_16_f32_raw, fft_16_f64_raw, fft_32_f32_raw, fft_32_f64_raw, fft_64_f32_raw, fft_64_f64_raw,
     fft_128_f32_raw, fft_128_f64_raw,
 };
+pub(crate) use codelets_ext::{
+    fft_9_f32_raw, fft_9_f64_raw, fft_12_f32_raw, fft_12_f64_raw, fft_15_f32_raw, fft_15_f64_raw,
+    fft_256_f32_raw, fft_256_f64_raw, fft_prime_batch_f32_raw, fft_prime_batch_f64_raw,
+};
 pub(crate) use dct::{try_dct2_post, try_dct2_reorder};
 pub(crate) use direct_cols::{supports_direct_cols, try_fft_cols_direct};
 pub(crate) use dispatch::{
-    try_fft_16, try_fft_32, try_fft_64, try_fft_128, try_irfft_inverse_32, try_irfft_inverse_64,
+    try_fft_9, try_fft_12, try_fft_15, try_fft_16, try_fft_32, try_fft_64, try_fft_128,
+    try_fft_256, try_fft_odd_batch, try_irfft_inverse_32, try_irfft_inverse_64,
     try_irfft_inverse_128, try_irfft_inverse_256, try_rfft_forward_32, try_rfft_forward_64,
     try_rfft_forward_128, try_rfft_forward_256,
 };

@@ -70,6 +70,7 @@ pub use plan3d::{FftPlan3D, RfftPlan3D};
 #[cfg(feature = "std")]
 pub use planner::{Planner, PlannerBuilder};
 
+pub use kernels::sme2::{sme2_available, sme2_f64_available, sme2_svl_bytes};
 pub use planner::{
     czt, dct, dst, fft, fftfreq, fftfreq_hz, ifft, ifft_normalized, irfft, irfft_normalized,
     next_fast_len, rfft, rfftfreq, rfftfreq_hz, zoom_fft, zoom_fft_real,
@@ -87,6 +88,10 @@ pub use workspace::FftWorkspace;
 
 #[doc(hidden)]
 pub mod __internal {
+    pub use crate::kernels::sme2::{
+        bench_fmopa_batch, bench_fmopa_fft256_f32, bench_transpose_complex_f32,
+        bench_transpose_complex_f64,
+    };
     pub use crate::kernels::{cmul_slice_dir, dif_split_radix4, dif_split_radix8, scale_slice};
     pub use crate::plan1d::{BluesteinView, DifSplitView, FourStepView, dif_padded_stride};
     pub use crate::plan2d::{padded_trans_stride, transpose_strided_raw_dispatch};

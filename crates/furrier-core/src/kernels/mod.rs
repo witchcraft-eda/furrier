@@ -5,6 +5,7 @@ pub(crate) mod avx512_aos;
 pub(crate) mod codelets;
 pub(crate) mod generated;
 pub(crate) mod portable;
+pub(crate) mod sme2;
 pub(crate) mod split;
 
 #[cfg(all(

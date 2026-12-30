@@ -57,7 +57,7 @@ macro_rules! define_avx512_aos_butterflies {
 
         #[inline]
         #[target_feature(enable = "avx512f")]
-        unsafe fn bfly3_c(v0: V, v1: V, v2: V, neg_half: V, s_alt: V) -> [V; 3] {
+        pub(super) unsafe fn bfly3_c(v0: V, v1: V, v2: V, neg_half: V, s_alt: V) -> [V; 3] {
             // SAFETY: `avx512f` is enabled on this function.
             unsafe {
                 let t1 = v1.add(v2);
@@ -72,7 +72,15 @@ macro_rules! define_avx512_aos_butterflies {
         #[inline]
         #[target_feature(enable = "avx512f")]
         #[allow(clippy::too_many_arguments)]
-        unsafe fn bfly5_c(v: [V; 5], c1: V, c2: V, s1: V, s2: V, neg_s1: V, one: V) -> [V; 5] {
+        pub(super) unsafe fn bfly5_c(
+            v: [V; 5],
+            c1: V,
+            c2: V,
+            s1: V,
+            s2: V,
+            neg_s1: V,
+            one: V,
+        ) -> [V; 5] {
             // SAFETY: `avx512f` is enabled on this function.
             unsafe {
                 let t1 = v[1].add(v[4]);
@@ -99,7 +107,7 @@ macro_rules! define_avx512_aos_butterflies {
         #[inline]
         #[target_feature(enable = "avx512f")]
         #[allow(clippy::too_many_arguments)]
-        unsafe fn bfly7_c(
+        pub(super) unsafe fn bfly7_c(
             v: [V; 7],
             c1: V,
             c2: V,

@@ -13,8 +13,10 @@ use super::rfft_fuse::{
     rfft_forward_256_f32_fused, rfft_forward_256_f64_fused,
 };
 use super::{
-    backend_aos_f32, backend_aos_f64, fft_16_f32_raw, fft_16_f64_raw, fft_32_f32_raw,
-    fft_32_f64_raw, fft_64_f32_raw, fft_64_f64_raw, fft_128_f32_raw, fft_128_f64_raw,
+    backend_aos_f32, backend_aos_f64, fft_9_f32_raw, fft_9_f64_raw, fft_12_f32_raw, fft_12_f64_raw,
+    fft_15_f32_raw, fft_15_f64_raw, fft_16_f32_raw, fft_16_f64_raw, fft_32_f32_raw, fft_32_f64_raw,
+    fft_64_f32_raw, fft_64_f64_raw, fft_128_f32_raw, fft_128_f64_raw, fft_256_f32_raw,
+    fft_256_f64_raw, fft_prime_batch_f32_raw, fft_prime_batch_f64_raw,
 };
 
 #[inline]
@@ -562,4 +564,182 @@ pub(crate) fn try_irfft_inverse_256<F: Float>(
     }
 
     false
+}
+
+/// Dispatch two-stage radix-16x16 `N = 256` ZMM codelet (`input == None` executes in place).
+#[inline]
+pub(crate) fn try_fft_256<F: Float>(
+    input: Option<&[Complex<F>]>,
+    dst: &mut [Complex<F>],
+    tw_re: &[F],
+    tw_im: &[F],
+    inverse: bool,
+    scale: Option<F>,
+) -> bool {
+    if !avx512f_available() {
+        return false;
+    }
+
+    assert!(dst.len() >= 256 && tw_re.len() >= 256 && tw_im.len() >= 256);
+
+    if let Some(src) = input {
+        assert!(src.len() >= 256);
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f64>() {
+        // SAFETY: `TypeId` proves `F == f64`, `avx512f` verified, and lengths >= 256 checked above.
+        unsafe {
+            let sp = input
+                .map_or(dst.as_ptr(), |s| s.as_ptr())
+                .cast::<Complex<f64>>();
+            let dp = dst.as_mut_ptr().cast::<Complex<f64>>();
+            fft_256_f64_raw(
+                sp,
+                dp,
+                tw_re.as_ptr().cast::<f64>(),
+                tw_im.as_ptr().cast::<f64>(),
+                inverse,
+                scale.map(Float::to_f64),
+            );
+        }
+
+        return true;
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f32>() {
+        // SAFETY: `TypeId` proves `F == f32`, `avx512f` verified, and lengths >= 256 checked above.
+        unsafe {
+            let sp = input
+                .map_or(dst.as_ptr(), |s| s.as_ptr())
+                .cast::<Complex<f32>>();
+            let dp = dst.as_mut_ptr().cast::<Complex<f32>>();
+            fft_256_f32_raw(
+                sp,
+                dp,
+                tw_re.as_ptr().cast::<f32>(),
+                tw_im.as_ptr().cast::<f32>(),
+                inverse,
+                scale.map(|s| s.to_f64() as f32),
+            );
+        }
+
+        return true;
+    }
+
+    false
+}
+
+/// Dispatch zero-scratch AVX-512F `N = 9` (`3x3` Cooley-Tukey) ZMM codelet.
+#[inline]
+pub(crate) fn try_fft_9<F: Float>(buf: &mut [Complex<F>], inverse: bool) -> bool {
+    if !avx512f_available() {
+        return false;
+    }
+
+    assert!(buf.len() >= 9);
+
+    if TypeId::of::<F>() == TypeId::of::<f64>() {
+        // SAFETY: `TypeId` proves `F == f64`, `avx512f` verified, `buf.len() >= 9`.
+        unsafe { fft_9_f64_raw(buf.as_mut_ptr().cast::<Complex<f64>>(), inverse) };
+        return true;
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f32>() {
+        // SAFETY: `TypeId` proves `F == f32`, `avx512f` verified, `buf.len() >= 9`.
+        unsafe { fft_9_f32_raw(buf.as_mut_ptr().cast::<Complex<f32>>(), inverse) };
+        return true;
+    }
+
+    false
+}
+
+/// Dispatch zero-twiddle AVX-512F `N = 12` (`3x4` Good-Thomas PFA) ZMM codelet.
+#[inline]
+pub(crate) fn try_fft_12<F: Float>(buf: &mut [Complex<F>], inverse: bool) -> bool {
+    if !avx512f_available() {
+        return false;
+    }
+
+    assert!(buf.len() >= 12);
+
+    if TypeId::of::<F>() == TypeId::of::<f64>() {
+        // SAFETY: `TypeId` proves `F == f64`, `avx512f` verified, `buf.len() >= 12`.
+        unsafe { fft_12_f64_raw(buf.as_mut_ptr().cast::<Complex<f64>>(), inverse) };
+        return true;
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f32>() {
+        // SAFETY: `TypeId` proves `F == f32`, `avx512f` verified, `buf.len() >= 12`.
+        unsafe { fft_12_f32_raw(buf.as_mut_ptr().cast::<Complex<f32>>(), inverse) };
+        return true;
+    }
+
+    false
+}
+
+/// Dispatch zero-twiddle AVX-512F `N = 15` (`3x5` Good-Thomas PFA) ZMM codelet.
+#[inline]
+pub(crate) fn try_fft_15<F: Float>(buf: &mut [Complex<F>], inverse: bool) -> bool {
+    if !avx512f_available() {
+        return false;
+    }
+
+    assert!(buf.len() >= 15);
+
+    if TypeId::of::<F>() == TypeId::of::<f64>() {
+        // SAFETY: `TypeId` proves `F == f64`, `avx512f` verified, `buf.len() >= 15`.
+        unsafe { fft_15_f64_raw(buf.as_mut_ptr().cast::<Complex<f64>>(), inverse) };
+        return true;
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f32>() {
+        // SAFETY: `TypeId` proves `F == f32`, `avx512f` verified, `buf.len() >= 15`.
+        unsafe { fft_15_f32_raw(buf.as_mut_ptr().cast::<Complex<f32>>(), inverse) };
+        return true;
+    }
+
+    false
+}
+
+/// Dispatch 4-wide (`f64`) / 8-wide (`f32`) AVX-512F ZMM batched radix-`{3, 5, 7}` transforms,
+/// returning the number of leading batch transforms completed.
+#[inline]
+pub(crate) fn try_fft_odd_batch<F: Float>(
+    buf: &mut [Complex<F>],
+    len: usize,
+    batch: usize,
+    inverse: bool,
+    scale: Option<F>,
+) -> usize {
+    if !matches!(len, 3 | 5 | 7) || !avx512f_available() || buf.len() < batch.saturating_mul(len) {
+        return 0;
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f64>() {
+        // SAFETY: `TypeId` proves `F == f64`, `avx512f` verified, `buf.len() >= batch * len`.
+        return unsafe {
+            fft_prime_batch_f64_raw(
+                buf.as_mut_ptr().cast::<Complex<f64>>(),
+                len,
+                batch,
+                inverse,
+                scale.map(Float::to_f64),
+            )
+        };
+    }
+
+    if TypeId::of::<F>() == TypeId::of::<f32>() {
+        // SAFETY: `TypeId` proves `F == f32`, `avx512f` verified, `buf.len() >= batch * len`.
+        return unsafe {
+            fft_prime_batch_f32_raw(
+                buf.as_mut_ptr().cast::<Complex<f32>>(),
+                len,
+                batch,
+                inverse,
+                scale.map(|s| s.to_f64() as f32),
+            )
+        };
+    }
+
+    0
 }

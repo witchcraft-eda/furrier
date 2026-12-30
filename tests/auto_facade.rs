@@ -48,6 +48,7 @@ fn auto_engine_crossover_selection_and_fft_rfft_nufft_cross_backend_parity() {
     assert!(std::error::Error::source(&err).is_some());
 
     // Collect every policy that is live on this host so identical code runs across all of them!
+    #[allow(unused_mut)]
     let mut policies = vec![AutoPolicy::ForceCpu];
     #[cfg(feature = "parallel")]
     policies.push(AutoPolicy::ForceParallel);
@@ -161,6 +162,7 @@ fn auto_engine_crossover_selection_and_fft_rfft_nufft_cross_backend_parity() {
 #[cfg(feature = "spectral")]
 #[test]
 fn auto_torus_apft_welch_and_zero_copy_device_buffers() {
+    #[allow(unused_mut)]
     let mut policies = vec![AutoPolicy::ForceCpu];
     #[cfg(feature = "parallel")]
     policies.push(AutoPolicy::ForceParallel);
@@ -490,6 +492,7 @@ fn auto_2d_3d_convolver_and_wisdom_gpu_calibration() {
         cal_eng.parallel_min_elements()
     );
 
+    #[allow(unused_mut)]
     let mut policies = vec![AutoPolicy::ForceCpu];
     #[cfg(feature = "parallel")]
     policies.push(AutoPolicy::ForceParallel);
@@ -724,6 +727,7 @@ fn auto_2d_3d_convolver_and_wisdom_gpu_calibration() {
 
 #[test]
 fn auto_workspace_typed_buffers_and_host_device_parity() {
+    #[allow(unused_mut)]
     let mut backends = vec![(AutoPolicy::ForceCpu, AutoBackend::Cpu)];
     #[cfg(feature = "metal")]
     if SpectralEngine::metal_available() {
@@ -1031,6 +1035,7 @@ fn auto_workspace_typed_buffers_and_host_device_parity() {
 #[cfg(feature = "spectral")]
 #[test]
 fn auto_torus_and_apft_metadata_and_in_place_update_f1() {
+    #[allow(unused_mut)]
     let mut policies = vec![AutoPolicy::ForceCpu];
     #[cfg(feature = "parallel")]
     policies.push(AutoPolicy::ForceParallel);
@@ -1123,6 +1128,7 @@ fn auto_bf16_and_convolver2d_match_across_cpu_and_metal() {
     use furrier::auto::{AutoBf16FftPlan, AutoConvolver2D};
     use furrier::spectral::ConvolveMode;
 
+    #[allow(unused_mut)]
     let mut policies = vec![AutoPolicy::ForceCpu];
     #[cfg(feature = "metal")]
     if furrier::metal::MetalContext::global().is_some() {
@@ -1214,6 +1220,7 @@ fn auto_czt_and_channelizer_cross_backend_parity() {
     use furrier::CztPlan;
     use furrier::auto::AutoCztPlan;
 
+    #[allow(unused_mut)]
     let mut policies = vec![AutoPolicy::ForceCpu];
     #[cfg(feature = "parallel")]
     policies.push(AutoPolicy::ForceParallel);

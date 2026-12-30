@@ -7,7 +7,7 @@ mod avx2_transpose;
 mod avx512_transpose;
 mod fft2d;
 #[cfg(all(feature = "simd", target_arch = "aarch64"))]
-mod neon_transpose;
+pub(crate) mod neon_transpose;
 mod rfft2d;
 #[cfg(test)]
 mod tests;

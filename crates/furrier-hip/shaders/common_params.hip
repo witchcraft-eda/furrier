@@ -289,6 +289,15 @@ struct NufftDeconvBatchedParams {
     unsigned int sign_pos;
 };
 
+struct TcFftParams {
+    unsigned int n;
+    unsigned int batch;
+    unsigned int inverse;
+    unsigned int flags;
+    float scale;
+    unsigned int _pad0;
+};
+
 // 32-bank conflict-free LDS indexing for RDNA 4 (32 banks x 4B):
 // Strictly injective and 0-conflict for every power-of-2 stride 1..1024.
 __device__ __forceinline__ unsigned int pad32(unsigned int i) {

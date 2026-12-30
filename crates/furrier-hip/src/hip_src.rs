@@ -17,6 +17,7 @@ const PREAMBLE_F32: &str = include_str!("../shaders/preamble_f32.hip");
 const PREAMBLE_DS: &str = include_str!("../shaders/preamble_ds.hip");
 const PREAMBLE_F64: &str = include_str!("../shaders/preamble_f64.hip");
 const KERNELS_F16_HIP: &str = include_str!("../shaders/fp16.hip");
+const KERNELS_TCFFT_HIP: &str = include_str!("../shaders/tcfft_wmma.hip");
 
 const KERNELS_BODY_SHARDS: &[&str] = &[
     include_str!("../shaders/butterflies.hip"),
@@ -156,6 +157,12 @@ pub(crate) fn source_f64() -> String {
 pub(crate) fn source_f16() -> String {
     let tw = gen_tw512_table_f32();
     assemble_source(None, &tw, None, &[KERNELS_F16_HIP])
+}
+
+/// Full HIP C++ source module for RDNA 4 (`gfx1201`) `16x16x16` `FP16`/`BF16` WMMA radix-16 `tcFFT`.
+pub(crate) fn source_tcfft() -> String {
+    let tw = gen_tw512_table_f32();
+    assemble_source(None, &tw, None, &[KERNELS_TCFFT_HIP])
 }
 
 #[cfg(test)]

@@ -60,7 +60,27 @@ impl<F: Float> FftPlan<F> {
             PlanKind::Fixed128 { twiddles } => {
                 kernels::codelets::fft_128(buffer, twiddles, inverse)
             }
-            PlanKind::GeneratedCodelet => kernels::generated::exec_generated_aos(buffer, inverse),
+            PlanKind::GeneratedCodelet => {
+                #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+                {
+                    let handled = match buffer.len() {
+                        9 => kernels::avx512_aos::try_fft_9(buffer, inverse),
+                        12 => kernels::avx512_aos::try_fft_12(buffer, inverse),
+                        15 => kernels::avx512_aos::try_fft_15(buffer, inverse),
+                        _ => false,
+                    };
+
+                    if handled {
+                        if let Some(s) = scale {
+                            kernels::scale_slice(buffer, s);
+                        }
+
+                        return;
+                    }
+                }
+
+                kernels::generated::exec_generated_aos(buffer, inverse);
+            }
             PlanKind::VerticalFourStep(v) => {
                 run_vertical_four_step_aos_in_place(v, buffer, inverse, scale, stack);
                 return;
@@ -202,7 +222,31 @@ impl<F: Float> FftPlan<F> {
 
         check_stack(stack, self.scratch_req())?;
 
-        for chunk in buffer.chunks_exact_mut(self.len) {
+        let batch = buffer.len() / self.len;
+        if kernels::sme2::try_fft_batch_strided(
+            buffer,
+            self.len,
+            self.len,
+            batch,
+            direction == Direction::Inverse,
+            None,
+        ) {
+            return Ok(());
+        }
+
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        let start = kernels::avx512_aos::try_fft_odd_batch(
+            buffer,
+            self.len,
+            batch,
+            direction == Direction::Inverse,
+            None,
+        );
+
+        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+        let start = 0usize;
+
+        for chunk in buffer[start * self.len..].chunks_exact_mut(self.len) {
             self.process_unchecked(chunk, direction, stack);
         }
 
@@ -232,7 +276,27 @@ impl<F: Float> FftPlan<F> {
         check_stack(stack, self.scratch_req())?;
 
         let scale = F::from_f64(1.0 / (self.len as f64));
-        for chunk in buffer.chunks_exact_mut(self.len) {
+        let batch = buffer.len() / self.len;
+
+        if kernels::sme2::try_fft_batch_strided(
+            buffer,
+            self.len,
+            self.len,
+            batch,
+            true,
+            Some(scale),
+        ) {
+            return Ok(());
+        }
+
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        let start =
+            kernels::avx512_aos::try_fft_odd_batch(buffer, self.len, batch, true, Some(scale));
+
+        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+        let start = 0usize;
+
+        for chunk in buffer[start * self.len..].chunks_exact_mut(self.len) {
             self.process_scaled_unchecked(chunk, Direction::Inverse, Some(scale), stack);
         }
 

@@ -93,7 +93,8 @@ pub use furrier_core::{
     is_supported_fixed_fft_len, next_fast_len, nufft_mode_indices, nufft1d1, nufft1d2, nufft1d3,
     nufft1d3_with_options, nufft2d1, nufft2d2, nufft2d3, nufft2d3_with_options, nufft3d1, nufft3d2,
     nufft3d3, nufft3d3_with_options, rfft, rfft_fixed, rfft_fixed_slice, rfftfreq, rfftfreq_hz,
-    transpose_tiled, zoom_fft, zoom_fft_freqs, zoom_fft_real,
+    sme2_available, sme2_f64_available, sme2_svl_bytes, transpose_tiled, zoom_fft, zoom_fft_freqs,
+    zoom_fft_real,
 };
 
 /// Convenient glob re-exports for enabled `furrier` features.
@@ -124,7 +125,8 @@ pub mod prelude {
         nufft_mode_indices, nufft1d1, nufft1d2, nufft1d3, nufft1d3_with_options, nufft2d1,
         nufft2d2, nufft2d3, nufft2d3_with_options, nufft3d1, nufft3d2, nufft3d3,
         nufft3d3_with_options, rfft, rfft_fixed, rfft_fixed_slice, rfftfreq, rfftfreq_hz,
-        transpose_tiled, zoom_fft, zoom_fft_freqs, zoom_fft_real,
+        sme2_available, sme2_f64_available, sme2_svl_bytes, transpose_tiled, zoom_fft,
+        zoom_fft_freqs, zoom_fft_real,
     };
 
     #[cfg(feature = "spectral")]
@@ -264,11 +266,12 @@ pub mod prelude {
         HipFftGraph, HipFftPlan, HipFftPlan2D, HipFftPlan3D, HipFftPlanF16, HipFftPrecision,
         HipFlight, HipFp64Preference, HipGraphBuffer, HipGraphScratch, HipNufftPlan1D,
         HipNufftPlan2D, HipNufftPlan3D, HipPipelineTelemetry, HipRfftPlan, HipRfftPlan2D,
-        HipRfftPlan3D, HipScalar, HipStftPlan, HipTorusPlan, HipTorusPlanNd,
-        HipTransientAllocation, HipTransientBuffer, HipTransientMemoryPlan,
+        HipRfftPlan3D, HipScalar, HipStftPlan, HipTcFftPlanBf16, HipTcFftPlanF16, HipTorusPlan,
+        HipTorusPlanNd, HipTransientAllocation, HipTransientBuffer, HipTransientMemoryPlan,
         HipTripleBufferedPipeline, HipWelchPlan, HipWorkspace, PinnedHostBuffer, PreparedHipGraph,
-        hip_disabled_by_env, hip_nufft1d3, hip_nufft1d3_with_precision, hip_nufft2d3,
-        hip_nufft2d3_with_precision, hip_nufft3d3, hip_nufft3d3_with_precision,
+        TCFFT_SUPPORTED_LENS, TcFftDispatchGeometry, hip_disabled_by_env, hip_nufft1d3,
+        hip_nufft1d3_with_precision, hip_nufft2d3, hip_nufft2d3_with_precision, hip_nufft3d3,
+        hip_nufft3d3_with_precision,
     };
 
     #[cfg(feature = "std")]

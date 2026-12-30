@@ -21,6 +21,7 @@ mod plan3d;
 mod rfft;
 mod scalar;
 mod stft;
+mod tcfft;
 mod torus;
 mod welch;
 mod workspace;
@@ -56,6 +57,11 @@ pub use scalar::{
     upload_complex_device, upload_f64_coords_and_scratch, upload_real_device,
 };
 pub use stft::HipStftPlan;
+pub use tcfft::{
+    HipTcFftPlanBf16, HipTcFftPlanF16, TCFFT_SUPPORTED_LENS, TcFftDispatchGeometry,
+    tcfft_dispatch_geometry, tcfft_pack_dft16_bf16, tcfft_pack_dft16_f16, tcfft_pack_twiddles_256,
+    tcfft_pack_twiddles_4096,
+};
 pub use torus::{HipTorusPlan, HipTorusPlanNd};
 pub use welch::HipWelchPlan;
 pub use workspace::HipWorkspace;

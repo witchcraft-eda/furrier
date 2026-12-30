@@ -232,6 +232,21 @@ unsafe fn transpose_complex_strided_raw<F: Float>(
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     {
         if TypeId::of::<F>() == TypeId::of::<f64>() {
+            #[cfg(feature = "std")]
+            // SAFETY: `TypeId` proves `F == f64`; caller upholds pointer bounds and non-overlap.
+            if unsafe {
+                crate::kernels::sme2::try_transpose_complex_f64(
+                    src.cast::<Complex<f64>>(),
+                    src_stride,
+                    dst.cast::<Complex<f64>>(),
+                    dst_stride,
+                    rows,
+                    cols,
+                )
+            } {
+                return;
+            }
+
             // SAFETY: `TypeId` proves `F == f64`; caller upholds pointer bounds and non-overlap.
             unsafe {
                 neon_transpose::transpose_strided_complex_f64(
@@ -247,6 +262,21 @@ unsafe fn transpose_complex_strided_raw<F: Float>(
         }
 
         if TypeId::of::<F>() == TypeId::of::<f32>() {
+            #[cfg(feature = "std")]
+            // SAFETY: `TypeId` proves `F == f32`; caller upholds pointer bounds and non-overlap.
+            if unsafe {
+                crate::kernels::sme2::try_transpose_complex_f32(
+                    src.cast::<Complex<f32>>(),
+                    src_stride,
+                    dst.cast::<Complex<f32>>(),
+                    dst_stride,
+                    rows,
+                    cols,
+                )
+            } {
+                return;
+            }
+
             // SAFETY: `TypeId` proves `F == f32`; caller upholds pointer bounds and non-overlap.
             unsafe {
                 neon_transpose::transpose_strided_complex_f32(
@@ -349,6 +379,21 @@ unsafe fn transpose_real_strided_raw<F: Float>(
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     {
         if TypeId::of::<F>() == TypeId::of::<f64>() {
+            #[cfg(feature = "std")]
+            // SAFETY: `TypeId` proves `F == f64`; caller upholds pointer bounds and non-overlap.
+            if unsafe {
+                crate::kernels::sme2::try_transpose_real_f64(
+                    src.cast::<f64>(),
+                    src_stride,
+                    dst.cast::<f64>(),
+                    dst_stride,
+                    rows,
+                    cols,
+                )
+            } {
+                return;
+            }
+
             // SAFETY: `TypeId` proves `F == f64`; caller upholds pointer bounds and non-overlap.
             unsafe {
                 neon_transpose::transpose_strided_real_f64(
@@ -364,6 +409,21 @@ unsafe fn transpose_real_strided_raw<F: Float>(
         }
 
         if TypeId::of::<F>() == TypeId::of::<f32>() {
+            #[cfg(feature = "std")]
+            // SAFETY: `TypeId` proves `F == f32`; caller upholds pointer bounds and non-overlap.
+            if unsafe {
+                crate::kernels::sme2::try_transpose_real_f32(
+                    src.cast::<f32>(),
+                    src_stride,
+                    dst.cast::<f32>(),
+                    dst_stride,
+                    rows,
+                    cols,
+                )
+            } {
+                return;
+            }
+
             // SAFETY: `TypeId` proves `F == f32`; caller upholds pointer bounds and non-overlap.
             unsafe {
                 neon_transpose::transpose_strided_real_f32(
@@ -551,6 +611,12 @@ pub(crate) fn transpose_real_square_in_place<F: Float>(data: &mut [F], n: usize)
             let s = unsafe {
                 core::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<f64>(), data.len())
             };
+
+            #[cfg(feature = "std")]
+            if crate::kernels::sme2::try_transpose_square_real_f64(s, n) {
+                return;
+            }
+
             neon_transpose::transpose_square_in_place_real_f64(s, n);
             return;
         }
@@ -560,6 +626,12 @@ pub(crate) fn transpose_real_square_in_place<F: Float>(data: &mut [F], n: usize)
             let s = unsafe {
                 core::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<f32>(), data.len())
             };
+
+            #[cfg(feature = "std")]
+            if crate::kernels::sme2::try_transpose_square_real_f32(s, n) {
+                return;
+            }
+
             neon_transpose::transpose_square_in_place_real_f32(s, n);
             return;
         }
@@ -706,6 +778,12 @@ pub(crate) fn transpose_complex_square_in_place<F: Float>(data: &mut [Complex<F>
                     data.len(),
                 )
             };
+
+            #[cfg(feature = "std")]
+            if crate::kernels::sme2::try_transpose_square_complex_f64(s, n) {
+                return;
+            }
+
             neon_transpose::transpose_square_in_place_complex_f64(s, n);
             return;
         }
@@ -718,6 +796,12 @@ pub(crate) fn transpose_complex_square_in_place<F: Float>(data: &mut [Complex<F>
                     data.len(),
                 )
             };
+
+            #[cfg(feature = "std")]
+            if crate::kernels::sme2::try_transpose_square_complex_f32(s, n) {
+                return;
+            }
+
             neon_transpose::transpose_square_in_place_complex_f32(s, n);
             return;
         }

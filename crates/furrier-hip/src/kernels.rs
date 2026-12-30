@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use cauldrun_hip::{HipBuffer, HipCompileOptions, HipContext, HipError, HipPipeline, HipPod};
 
 use crate::graph::DispatchTarget;
-use crate::hip_src::{source_ds, source_f16, source_f32, source_f64};
+use crate::hip_src::{source_ds, source_f16, source_f32, source_f64, source_tcfft};
 
 /// Maximum stages supported in a single-pass LDS mixed-radix FFT (`2^10 = 1024`, `8^3 * 4 = 2048`).
 pub(crate) const MAX_LDS_MIXED_STAGES: usize = 10;
@@ -418,8 +418,20 @@ pub(crate) struct NufftDeconvBatchedParams {
     pub sign_pos: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TcFftParams {
+    pub n: u32,
+    pub batch: u32,
+    pub inverse: u32,
+    pub flags: u32,
+    pub scale: f32,
+    pub _pad0: u32,
+}
+
 // SAFETY: All parameter structs above are `#[repr(C)]`, `Copy`, and contain only `u32`/`f32`/`f64`
 // scalars and arrays matching the exact HIP C++ struct definitions in `hip_src.rs` with zero padding.
+unsafe impl HipPod for TcFftParams {}
 unsafe impl HipPod for LdsMixedParams {}
 unsafe impl HipPod for Wave32FftParams {}
 unsafe impl HipPod for FourStepPassParams {}
@@ -579,10 +591,21 @@ pub(crate) struct Fp16Kernels {
     pub scale_copy_f16: Arc<HipPipeline>,
 }
 
+/// Compiled RDNA 4 (`gfx1201`) `16x16x16` `FP16`/`BF16` WMMA radix-16 `tcFFT` pipelines.
+pub(crate) struct TcFftKernels {
+    pub tcfft_r16_16_f16: Arc<HipPipeline>,
+    pub tcfft_r16_16_bf16: Arc<HipPipeline>,
+    pub tcfft_r16_256_f16: Arc<HipPipeline>,
+    pub tcfft_r16_256_bf16: Arc<HipPipeline>,
+    pub tcfft_r16_4096_f16: Arc<HipPipeline>,
+    pub tcfft_r16_4096_bf16: Arc<HipPipeline>,
+}
+
 static KERNELS_F32: OnceLock<Result<PrecisionKernels, HipError>> = OnceLock::new();
 static KERNELS_DS: OnceLock<Result<PrecisionKernels, HipError>> = OnceLock::new();
 static KERNELS_F64: OnceLock<Result<PrecisionKernels, HipError>> = OnceLock::new();
 static KERNELS_F16: OnceLock<Result<Fp16Kernels, HipError>> = OnceLock::new();
+static KERNELS_TCFFT: OnceLock<Result<TcFftKernels, HipError>> = OnceLock::new();
 
 impl PrecisionKernels {
     /// Lazily compile (or load from SHA-256 disk HSACO cache) all FFT & DSP kernels for `prec`.
@@ -1015,6 +1038,44 @@ impl Fp16Kernels {
             fft_f16_w32_8192: iter.next().expect("fft_f16_w32_8192"),
             fft_f16_lds_mixed: iter.next().expect("fft_f16_lds_mixed"),
             scale_copy_f16: iter.next().expect("scale_copy_f16"),
+        })
+    }
+}
+
+impl TcFftKernels {
+    /// Lazily compile (or load from SHA-256 disk HSACO cache) all radix-16 WMMA `tcFFT` kernels.
+    pub(crate) fn global() -> Result<&'static Self, HipError> {
+        let res = KERNELS_TCFFT.get_or_init(Self::compile);
+        res.as_ref().map_err(Clone::clone)
+    }
+
+    fn compile() -> Result<Self, HipError> {
+        let ctx = HipContext::global().ok_or(HipError::Unavailable)?;
+        let src = source_tcfft();
+        let names = [
+            "tcfft_r16_16_f16",
+            "tcfft_r16_16_bf16",
+            "tcfft_r16_256_f16",
+            "tcfft_r16_256_bf16",
+            "tcfft_r16_4096_f16",
+            "tcfft_r16_4096_bf16",
+        ];
+        let base_opts = HipCompileOptions::fast_math();
+        let opts = if ctx.info().is_rdna4() {
+            base_opts.with_flag("-DFURRIER_GFX12=1")
+        } else {
+            base_opts
+        };
+        let mut iter = ctx
+            .compile_module_kernels("furrier_hip_tcfft_v1", &src, &names, &opts)?
+            .into_iter();
+        Ok(Self {
+            tcfft_r16_16_f16: iter.next().expect("tcfft_r16_16_f16"),
+            tcfft_r16_16_bf16: iter.next().expect("tcfft_r16_16_bf16"),
+            tcfft_r16_256_f16: iter.next().expect("tcfft_r16_256_f16"),
+            tcfft_r16_256_bf16: iter.next().expect("tcfft_r16_256_bf16"),
+            tcfft_r16_4096_f16: iter.next().expect("tcfft_r16_4096_f16"),
+            tcfft_r16_4096_bf16: iter.next().expect("tcfft_r16_4096_bf16"),
         })
     }
 }

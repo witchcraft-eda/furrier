@@ -458,7 +458,7 @@ unsafe fn transpose_4_rows_complex_f64(
 ///
 /// # Safety
 /// Same preconditions as `transpose_strided_raw`.
-pub(super) unsafe fn transpose_strided_complex_f64(
+pub(crate) unsafe fn transpose_strided_complex_f64(
     src: *const Complex<f64>,
     src_stride: usize,
     dst: *mut Complex<f64>,
@@ -628,7 +628,7 @@ unsafe fn transpose_strided_complex_f64_block(
 ///
 /// # Safety
 /// Same preconditions as `transpose_strided_raw`.
-pub(super) unsafe fn transpose_strided_complex_f32(
+pub(crate) unsafe fn transpose_strided_complex_f32(
     src: *const Complex<f32>,
     src_stride: usize,
     dst: *mut Complex<f32>,

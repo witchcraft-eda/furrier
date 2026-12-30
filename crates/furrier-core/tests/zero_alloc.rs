@@ -375,4 +375,85 @@ fn core_tier1_hot_paths_perform_zero_warm_heap_allocations() {
             czt.process_with(&inp, &mut out, &mut ws).unwrap();
         });
     }
+
+    // 8. Apple SME2 ZA-tile MOVA transpose & FMOPA small-DFT / 4-step / 2D / batched FFT paths
+    {
+        let _ = furrier_core::sme2_available();
+
+        let p16_f32 = FftPlan::<f32>::new(16).unwrap();
+        let mut batch16_f32 = vec![Complex32::new(0.5, -0.25); 32 * 16];
+        p16_f32
+            .process_batch_with(&mut batch16_f32, Direction::Forward, &mut ws)
+            .unwrap();
+        assert_zero_allocs("SME2 FftPlan<f32> batch 32x16", || {
+            p16_f32
+                .process_batch_with(&mut batch16_f32, Direction::Forward, &mut ws)
+                .unwrap();
+            p16_f32
+                .inverse_normalized_batch_with(&mut batch16_f32, &mut ws)
+                .unwrap();
+        });
+
+        let p32_f32 = FftPlan::<f32>::new(32).unwrap();
+        let mut batch32_f32 = vec![Complex32::new(0.25, 0.75); 32 * 32];
+        p32_f32
+            .process_batch_with(&mut batch32_f32, Direction::Forward, &mut ws)
+            .unwrap();
+        assert_zero_allocs("SME2 FftPlan<f32> batch 32x32", || {
+            p32_f32
+                .process_batch_with(&mut batch32_f32, Direction::Forward, &mut ws)
+                .unwrap();
+            p32_f32
+                .inverse_normalized_batch_with(&mut batch32_f32, &mut ws)
+                .unwrap();
+        });
+
+        let p16_f64 = FftPlan::<f64>::new(16).unwrap();
+        let mut batch16_f64 = vec![Complex64::new(0.5, -0.25); 16 * 16];
+        p16_f64
+            .process_batch_with(&mut batch16_f64, Direction::Forward, &mut ws)
+            .unwrap();
+        assert_zero_allocs("SME2 FftPlan<f64> batch 16x16", || {
+            p16_f64
+                .process_batch_with(&mut batch16_f64, Direction::Forward, &mut ws)
+                .unwrap();
+            p16_f64
+                .inverse_normalized_batch_with(&mut batch16_f64, &mut ws)
+                .unwrap();
+        });
+
+        let p256_f32 = FftPlan::<f32>::new(256).unwrap();
+        let mut buf256_f32 = vec![Complex32::new(0.3, -0.7); 256];
+        p256_f32.forward_with(&mut buf256_f32, &mut ws).unwrap();
+        assert_zero_allocs("SME2 fused N=256 f32 4-step FFT", || {
+            p256_f32.forward_with(&mut buf256_f32, &mut ws).unwrap();
+            p256_f32
+                .inverse_normalized_with(&mut buf256_f32, &mut ws)
+                .unwrap();
+        });
+
+        let p2d_16 = FftPlan2D::<f32>::new(16, 16).unwrap();
+        let mut g16 = vec![Complex32::new(0.4, -0.2); 256];
+        p2d_16.forward_with(&mut g16, &mut ws).unwrap();
+        assert_zero_allocs("SME2 fused 2D 16x16 f32 FFT", || {
+            p2d_16.forward_with(&mut g16, &mut ws).unwrap();
+            p2d_16.inverse_normalized_with(&mut g16, &mut ws).unwrap();
+        });
+
+        let p2d_8 = FftPlan2D::<f64>::new(8, 8).unwrap();
+        let mut g8 = vec![Complex64::new(0.4, -0.2); 64];
+        p2d_8.forward_with(&mut g8, &mut ws).unwrap();
+        assert_zero_allocs("SME2 fused 2D 8x8 f64 FFT", || {
+            p2d_8.forward_with(&mut g8, &mut ws).unwrap();
+            p2d_8.inverse_normalized_with(&mut g8, &mut ws).unwrap();
+        });
+
+        let src_t = vec![Complex64::new(1.0, -2.0); 64 * 64];
+        let mut dst_t = vec![Complex64::new(0.0, 0.0); 64 * 64];
+        let _ = furrier_core::__internal::bench_transpose_complex_f64(&src_t, &mut dst_t, 64, 64);
+        assert_zero_allocs("SME2 ZA-tile MOVA transpose 64x64 f64", || {
+            let _ =
+                furrier_core::__internal::bench_transpose_complex_f64(&src_t, &mut dst_t, 64, 64);
+        });
+    }
 }

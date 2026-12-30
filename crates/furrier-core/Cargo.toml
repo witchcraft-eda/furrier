@@ -21,6 +21,7 @@ default = ["std", "simd"]
 std = [
     "broomstick-core/std",
     "broomstick-interval?/std",
+    "dep:cauldrun-scheduler",
     "dyn-stack/std",
     "thiserror/std",
     "serde?/std",
@@ -35,6 +36,7 @@ broomstick-core.workspace = true
 broomstick-complex.workspace = true
 broomstick-interval = { workspace = true, optional = true }
 broomstick-views.workspace = true
+cauldrun-scheduler = { workspace = true, optional = true }
 dyn-stack.workspace = true
 thiserror.workspace = true
 serde = { workspace = true, optional = true }

@@ -65,8 +65,23 @@ fn run_2d_row_major<F: Float>(
         return;
     }
 
-    for row in data.chunks_exact_mut(cols) {
-        row_plan.process_unchecked(row, direction, stack);
+    let inverse = direction == Direction::Inverse;
+    let _sme2_region = crate::kernels::sme2::try_enter_region();
+
+    if crate::kernels::sme2::try_fft2d_fused(data, rows, cols, inverse, scale) {
+        return;
+    }
+
+    if !crate::kernels::sme2::try_fft_batch_strided(data, cols, cols, rows, inverse, None) {
+        for row in data.chunks_exact_mut(cols) {
+            row_plan.process_unchecked(row, direction, stack);
+        }
+    }
+
+    if crate::kernels::sme2::try_fft_cols_direct(
+        data, rows, cols, cols, None, None, 0, inverse, scale,
+    ) {
+        return;
     }
 
     if crate::kernels::codelets::try_fft_cols_direct(
@@ -75,7 +90,7 @@ fn run_2d_row_major<F: Float>(
         cols,
         col_plan.fixed_32_twiddles(),
         col_plan.fixed_64_twiddles(),
-        direction == Direction::Inverse,
+        inverse,
         scale,
     ) {
         return;

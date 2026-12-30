@@ -398,6 +398,25 @@ pub(super) fn run_vertical_four_step_aos_in_place<F: Float>(
     scale: Option<F>,
     stack: &mut MemStack,
 ) {
+    if v.n1 == 16 && v.n2 == 16 && kernels::sme2::try_fft_256_fused(None, buf, inverse, scale) {
+        return;
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if v.n1 == 16
+        && v.n2 == 16
+        && kernels::avx512_aos::try_fft_256(
+            None,
+            buf,
+            &v.tw_inter_soa[..256],
+            &v.tw_inter_soa[v.tw_inter_im_off..v.tw_inter_im_off + 256],
+            inverse,
+            scale,
+        )
+    {
+        return;
+    }
+
     let s_stride = vertical_s_stride::<F>(v.n2);
     let elems = v.n1 * s_stride;
     let plane = split_plane_len(elems);
@@ -435,6 +454,28 @@ pub(super) fn run_vertical_four_step_aos_out_of_place<F: Float>(
     scale: Option<F>,
     stack: &mut MemStack,
 ) {
+    if v.n1 == 16
+        && v.n2 == 16
+        && kernels::sme2::try_fft_256_fused(Some(input), output, inverse, scale)
+    {
+        return;
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if v.n1 == 16
+        && v.n2 == 16
+        && kernels::avx512_aos::try_fft_256(
+            Some(input),
+            output,
+            &v.tw_inter_soa[..256],
+            &v.tw_inter_soa[v.tw_inter_im_off..v.tw_inter_im_off + 256],
+            inverse,
+            scale,
+        )
+    {
+        return;
+    }
+
     let s_stride = vertical_s_stride::<F>(v.n2);
     let elems = v.n1 * s_stride;
     let plane = split_plane_len(elems);
@@ -672,6 +713,7 @@ pub(super) fn run_four_step_aos<F: Float>(
 
     let (mid, rest) = stack.make_uninit::<Complex<F>>(n1 * s2);
     let (panel, rest) = rest.make_uninit::<Complex<F>>(bw_max * s1);
+    let _sme2_region = kernels::sme2::try_enter_region();
 
     // Sweep 1: L1d-hot column panels (`input -> panel -> plan1 + twiddle -> mid`).
     let mut c0 = 0usize;
@@ -680,11 +722,22 @@ pub(super) fn run_four_step_aos<F: Float>(
         let src = input.unwrap_or(dst);
         transpose_complex_strided_uninit(&src[c0..], n2, &mut panel[..bw * s1], s1, n1, bw);
 
+        let sme2_done = if s1 == n1 {
+            // SAFETY: `s1 == n1` so transpose initialized every element in `panel[..bw * n1]`.
+            let panel_init = unsafe { assume_init_slice_mut(&mut panel[..bw * n1]) };
+            kernels::sme2::try_fft_batch_strided(panel_init, n1, n1, bw, inverse, None)
+        } else {
+            false
+        };
+
         for dc in 0..bw {
             let i2 = c0 + dc;
             // SAFETY: transpose above initialized `panel[dc * s1 .. dc * s1 + n1]`.
             let row = unsafe { assume_init_slice_mut(&mut panel[dc * s1..dc * s1 + n1]) };
-            fs.plan1.process_unchecked(row, direction, rest);
+
+            if !sme2_done {
+                fs.plan1.process_unchecked(row, direction, rest);
+            }
 
             if i2 > 0 {
                 let base = i2 * n1;
@@ -714,13 +767,22 @@ pub(super) fn run_four_step_aos<F: Float>(
     let mut r0 = 0usize;
     while r0 < n1 {
         let bh = bh_max.min(n1 - r0);
+        let sme2_done = if s2 == n2 {
+            // SAFETY: `s2 == n2` so Sweep 1 initialized every element in `mid[r0*n2..(r0+bh)*n2]`.
+            let mid_panel = unsafe { assume_init_slice_mut(&mut mid[r0 * n2..(r0 + bh) * n2]) };
+            kernels::sme2::try_fft_batch_strided(mid_panel, n2, n2, bh, inverse, scale)
+        } else {
+            false
+        };
 
-        for dr in 0..bh {
-            let k1 = r0 + dr;
-            // SAFETY: Sweep 1 initialized `mid[k1 * s2 .. k1 * s2 + n2]` across all column panels.
-            let row = unsafe { assume_init_slice_mut(&mut mid[k1 * s2..k1 * s2 + n2]) };
-            fs.plan2
-                .process_scaled_unchecked(row, direction, scale, rest);
+        if !sme2_done {
+            for dr in 0..bh {
+                let k1 = r0 + dr;
+                // SAFETY: Sweep 1 initialized `mid[k1 * s2 .. k1 * s2 + n2]` across all column panels.
+                let row = unsafe { assume_init_slice_mut(&mut mid[k1 * s2..k1 * s2 + n2]) };
+                fs.plan2
+                    .process_scaled_unchecked(row, direction, scale, rest);
+            }
         }
 
         // SAFETY: `mid[(r0 + dr) * s2 + k2]` for `dr < bh, k2 < n2` is initialized.
@@ -816,6 +878,7 @@ pub(super) fn run_four_step_split_in_place<F: Float>(
     let (pan_re_pad, rest) = rest.make_uninit::<F>(pan_plane);
     let pan_re = &mut pan_re_pad[..pan_elems];
     let (pan_im, rest) = rest.make_uninit::<F>(pan_elems);
+    let _sme2_region = kernels::sme2::try_enter_region();
 
     // Sweep 1: L1d-hot column panels (`(re, im) -> panel -> plan1 + twiddle -> (mid_re, mid_im)`).
     let mut c0 = 0usize;
