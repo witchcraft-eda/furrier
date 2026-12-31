@@ -9,7 +9,7 @@ use furrier_core::{
 
 use crate::batch::{par_fft_batch, par_irfft_batch_scaled, par_rfft_batch};
 use crate::disjoint::DisjointNdFibersMut;
-use crate::{PAR_2D_SERIAL_THRESHOLD, ParallelFftError, check_cancelled, check_stack};
+use crate::{ParallelFftError, check_cancelled, check_stack, par_2d_grid_threshold};
 
 /// Stride layout and transform parameters for a single parallel N-D axis pass.
 #[derive(Clone, Copy)]
@@ -101,7 +101,7 @@ fn par_process_nd_axis<F: Float>(
 #[must_use]
 #[inline]
 pub fn par_fft_nd_scratch_req<F: Float>(plan: &FftPlanNd<F>) -> StackReq {
-    if plan.len() <= PAR_2D_SERIAL_THRESHOLD {
+    if plan.len() <= par_2d_grid_threshold() {
         return plan.scratch_req();
     }
 
@@ -130,7 +130,7 @@ fn par_fft_nd_scaled_with_stack<F: Float>(
     check_stack(stack, par_fft_nd_scratch_req(plan))?;
     check_cancelled(&opts)?;
 
-    if total <= PAR_2D_SERIAL_THRESHOLD {
+    if total <= par_2d_grid_threshold() {
         plan.process_with_stack(data, direction, stack)?;
 
         if let Some(s) = scale {
@@ -335,7 +335,7 @@ pub fn par_ifft_nd_normalized<F: Float>(
 #[must_use]
 #[inline]
 pub fn par_rfft_nd_scratch_req<F: Float>(plan: &RfftPlanNd<F>) -> StackReq {
-    if plan.input_len() <= PAR_2D_SERIAL_THRESHOLD {
+    if plan.input_len() <= par_2d_grid_threshold() {
         return plan.forward_scratch_req();
     }
 
@@ -379,7 +379,7 @@ pub fn par_rfft_nd_with_stack<F: Float>(
     check_stack(stack, par_rfft_nd_scratch_req(plan))?;
     check_cancelled(&opts)?;
 
-    if real_len <= PAR_2D_SERIAL_THRESHOLD {
+    if real_len <= par_2d_grid_threshold() {
         plan.forward_with_stack(input, output, stack)?;
         return Ok(());
     }
@@ -471,7 +471,7 @@ pub fn par_rfft_nd<F: Float>(
 #[must_use]
 #[inline]
 pub fn par_irfft_nd_scratch_req<F: Float>(plan: &RfftPlanNd<F>) -> StackReq {
-    if plan.input_len() <= PAR_2D_SERIAL_THRESHOLD {
+    if plan.input_len() <= par_2d_grid_threshold() {
         return plan.inverse_scratch_req();
     }
 
@@ -516,7 +516,7 @@ pub fn par_irfft_nd_with_stack<F: Float>(
     check_stack(stack, par_irfft_nd_scratch_req(plan))?;
     check_cancelled(&opts)?;
 
-    if real_len <= PAR_2D_SERIAL_THRESHOLD {
+    if real_len <= par_2d_grid_threshold() {
         match normalization {
             Normalization::Normalized => {
                 plan.inverse_normalized_with_stack(spectrum, output, stack)?

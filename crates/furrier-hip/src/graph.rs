@@ -373,6 +373,52 @@ impl HipCapturedPlan {
             }
         }
     }
+
+    /// Enqueue `iterations` consecutive replays of this captured plan onto `flight` with zero
+    /// mid-loop host synchronization (`HipGraphExec::launch_repeat` when backed by a hardware
+    /// graph), bracketed by one hardware `HipEvent` start/end pair, returning total GPU elapsed
+    /// time in milliseconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if replay or synchronization fails.
+    ///
+    /// # Safety
+    ///
+    /// The originating FFT/DSP plan and every [`HipBuffer`] bound at capture time must remain
+    /// alive and free of concurrent data races until this call returns.
+    pub unsafe fn launch_repeat(
+        &self,
+        flight: &HipFlight,
+        iterations: usize,
+    ) -> Result<Option<f32>, HipFftError> {
+        if iterations == 0 {
+            return Ok(Some(0.0));
+        }
+
+        match &self.backend {
+            CapturedBackend::Graph(exec) => {
+                // SAFETY: Caller upholds resource lifetimes through `launch_repeat`.
+                let ms = unsafe { exec.launch_repeat(flight, iterations)? };
+                Ok(Some(ms))
+            }
+            CapturedBackend::Fallback { .. } => {
+                flight.record_start()?;
+
+                for _ in 0..iterations {
+                    // SAFETY: Caller upholds resource lifetimes through `flight.synchronize()`.
+                    if let Err(err) = unsafe { self.launch(flight) } {
+                        let _ = flight.synchronize();
+                        return Err(err);
+                    }
+                }
+
+                flight.record_end()?;
+                flight.synchronize()?;
+                Ok(flight.elapsed_ms().ok())
+            }
+        }
+    }
 }
 
 /// Bounded LRU cache of instantiated [`HipGraphExec`]s owned by a plan instance, keyed by
@@ -862,6 +908,56 @@ impl PreparedHipGraph<'_> {
     pub unsafe fn launch_and_sync(&self, flight: &HipFlight) -> Result<Option<f32>, HipFftError> {
         // SAFETY: `'a` guarantees all plans and buffers stay alive; caller upholds exclusivity.
         unsafe { self.captured.launch_and_sync(flight) }
+    }
+
+    /// Replay all captured operations `iterations` consecutive times onto `flight` with zero
+    /// mid-loop host synchronization (`HipGraphExec::launch_repeat`), returning total GPU elapsed
+    /// time in milliseconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if replay or synchronization fails.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no concurrent GPU stream or host DMA races with the bound VRAM buffers
+    /// or transient arena during this call.
+    pub unsafe fn launch_repeat(
+        &self,
+        flight: &HipFlight,
+        iterations: usize,
+    ) -> Result<Option<f32>, HipFftError> {
+        // SAFETY: `'a` guarantees all plans and buffers stay alive; caller upholds exclusivity.
+        unsafe { self.captured.launch_repeat(flight, iterations) }
+    }
+
+    /// Replay all captured operations `iterations` consecutive times onto `flight` with zero
+    /// mid-loop host synchronization and return hardware GPU elapsed duration in nanoseconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipFftError::Hip`] if replay or synchronization fails.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no concurrent GPU stream or host DMA races with the bound VRAM buffers
+    /// or transient arena during this call.
+    pub unsafe fn launch_repeat_hardware_ns(
+        &self,
+        flight: &HipFlight,
+        iterations: usize,
+    ) -> Result<Option<u64>, HipFftError> {
+        // SAFETY: `'a` guarantees all plans and buffers stay alive; caller upholds exclusivity.
+        let ms = unsafe { self.captured.launch_repeat(flight, iterations)? };
+
+        Ok(ms.and_then(|v| {
+            if v.is_finite() && v > 0.0 {
+                let ns = (f64::from(v) * 1e6).round();
+                Some(ns.clamp(1.0, u64::MAX as f64) as u64)
+            } else {
+                None
+            }
+        }))
     }
 }
 

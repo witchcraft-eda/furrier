@@ -1439,3 +1439,96 @@ fn hip_czt_channelizer_nufft_batched_type3_and_dsp_graph() {
     // SAFETY: Exclusively owned buffers and workspace.
     unsafe { graph.execute_with_workspace(&mut ws).unwrap() };
 }
+
+#[test]
+fn hip_hardware_wisdom_discrete_vs_uma_crossover_and_repeat_launch() {
+    use cauldrun_scheduler::{
+        HARDWARE_WISDOM_SCHEMA_VERSION, HardwareWisdom, HostFingerprint, WisdomStr,
+    };
+    use furrier_hip::hip_crossover_from_wisdom;
+
+    let discrete_fp = HostFingerprint {
+        schema_version: HARDWARE_WISDOM_SCHEMA_VERSION,
+        arch: WisdomStr::from_str_truncating("x86_64"),
+        cpu_cores: 32,
+        fast_cores: 32,
+        l1d_bytes: 49_152,
+        l2_bytes: 1_048_576,
+        l3_slc_bytes: 67_108_864,
+        has_sme2: false,
+        has_avx512: true,
+        gpu_name: WisdomStr::from_str_truncating("AMD Radeon RX 9070 XT"),
+        gpu_is_uma: false,
+    };
+
+    let discrete_hw = HardwareWisdom {
+        fingerprint: discrete_fp,
+        stream_triad_gbps: 110.0,
+        l2_bandwidth_gbps: 960.0,
+        slc_bandwidth_gbps: 420.0,
+        l2_knee_bytes: 1_048_576,
+        slc_knee_bytes: 67_108_864,
+        scalar_gflops: 56.0,
+        simd_peak_gflops: 920.0,
+        matrix_peak_gflops: 1_840.0,
+        dispatch_overhead_ns: 1_100,
+        calibration_elapsed_ms: 95,
+        par_min_grain_ns: 4_400,
+        det_reduce_leaf_len: 1_024,
+        gpu_crossover_flops: 18_000_000,
+        gpu_crossover_bytes: 16_777_216,
+        sparse_direct_to_supernodal_nnz: 24_576,
+        cpu_gpu_split_ratio: 0.25,
+        sustained_thermal_concurrency: 16,
+    };
+
+    let mut apu_uma_hw = discrete_hw;
+    apu_uma_hw.fingerprint.gpu_is_uma = true;
+    apu_uma_hw.gpu_crossover_flops = 3_500_000;
+    apu_uma_hw.gpu_crossover_bytes = 2_500_000;
+
+    let (disc_f32, disc_f64) = hip_crossover_from_wisdom(&discrete_hw);
+    let (uma_f32, uma_f64) = hip_crossover_from_wisdom(&apu_uma_hw);
+
+    assert!(disc_f32 >= 65_536 && disc_f32 > uma_f32);
+    assert!(disc_f64 >= 131_072 && disc_f64 > uma_f64);
+
+    let Some(ctx) = require_hip() else {
+        return;
+    };
+
+    let plan = HipFftPlan::<f32>::new(256).unwrap();
+    let flight = ctx.create_flight().unwrap();
+    let orig: Vec<[f32; 2]> = deterministic_complex64(4 * 256, 7701)
+        .into_iter()
+        .map(|z| [z.re as f32, z.im as f32])
+        .collect();
+    let mut dev = ctx.alloc_device_bytes(orig.len() * 8).unwrap();
+    dev.copy_from_host(&orig).unwrap();
+
+    let mut g = HipFftGraph::with_context(ctx);
+    plan.encode_device(
+        &dev,
+        HipGraphScratch::Auto,
+        4,
+        Direction::Forward,
+        Normalization::Unnormalized,
+        &mut g,
+    )
+    .unwrap();
+    plan.encode_device(
+        &dev,
+        HipGraphScratch::Auto,
+        4,
+        Direction::Inverse,
+        Normalization::Normalized,
+        &mut g,
+    )
+    .unwrap();
+
+    let mut ws = HipWorkspace::with_context(ctx).unwrap();
+    let prep = g.prepare_with_workspace(&mut ws).unwrap();
+    // SAFETY: Buffers and workspace remain live through `launch_repeat_hardware_ns`.
+    let hw_ns = unsafe { prep.launch_repeat_hardware_ns(&flight, 4).unwrap() };
+    assert!(hw_ns.unwrap_or(0) > 0);
+}

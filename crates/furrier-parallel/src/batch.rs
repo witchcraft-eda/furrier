@@ -6,7 +6,7 @@ use furrier_core::{
     Normalization, RfftPlan,
 };
 
-use crate::{PAR_1D_SERIAL_THRESHOLD, ParallelFftError, check_cancelled};
+use crate::{ParallelFftError, check_cancelled, par_1d_batch_threshold};
 
 /// Execute `plan` in parallel across a contiguous batch of length-`N` complex slices,
 /// reusing caller-owned `stack` scratch on the serial fast path (zero heap allocations).
@@ -41,7 +41,7 @@ pub fn par_fft_batch_with_stack<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || data.len() <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || data.len() <= par_1d_batch_threshold() {
         plan.process_batch_with_stack(data, direction, stack)?;
         return Ok(());
     }
@@ -89,7 +89,7 @@ pub fn par_fft_batch_with<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || data.len() <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || data.len() <= par_1d_batch_threshold() {
         plan.process_batch_with(data, direction, workspace)?;
         return Ok(());
     }
@@ -138,7 +138,7 @@ pub fn par_fft_batch<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || data.len() <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || data.len() <= par_1d_batch_threshold() {
         let mut mem = MemBuffer::new(plan.scratch_req());
         plan.process_batch_with_stack(data, direction, MemStack::new(&mut mem))?;
         return Ok(());
@@ -187,7 +187,7 @@ pub fn par_ifft_normalized_batch_with_stack<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || data.len() <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || data.len() <= par_1d_batch_threshold() {
         plan.inverse_normalized_batch_with_stack(data, stack)?;
         return Ok(());
     }
@@ -234,7 +234,7 @@ pub fn par_ifft_normalized_batch_with<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || data.len() <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || data.len() <= par_1d_batch_threshold() {
         plan.inverse_normalized_batch_with(data, workspace)?;
         return Ok(());
     }
@@ -279,7 +279,7 @@ pub fn par_ifft_normalized_batch<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || data.len() <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || data.len() <= par_1d_batch_threshold() {
         let mut mem = MemBuffer::new(plan.scratch_req());
         plan.inverse_normalized_batch_with_stack(data, MemStack::new(&mut mem))?;
         return Ok(());
@@ -341,7 +341,7 @@ pub fn par_rfft_batch_with_stack<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || input.len() <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || input.len() <= par_1d_batch_threshold() {
         plan.forward_batch_with_stack(input, output, stack)?;
         return Ok(());
     }
@@ -402,7 +402,7 @@ pub fn par_rfft_batch_with<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || input.len() <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || input.len() <= par_1d_batch_threshold() {
         plan.forward_batch_with(input, output, workspace)?;
         return Ok(());
     }
@@ -461,7 +461,7 @@ pub fn par_rfft_batch<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || input.len() <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || input.len() <= par_1d_batch_threshold() {
         let mut mem = MemBuffer::new(plan.forward_scratch_req());
         plan.forward_batch_with_stack(input, output, MemStack::new(&mut mem))?;
         return Ok(());
@@ -517,7 +517,7 @@ pub(crate) fn par_irfft_batch_scaled_with_stack<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || output.len() <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || output.len() <= par_1d_batch_threshold() {
         if let Some(st) = stack {
             plan.inverse_batch_with_stack(spectra, output, Normalization::Unnormalized, st)?;
         } else {
@@ -639,7 +639,7 @@ pub fn par_irfft_batch_with<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || output.len() <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || output.len() <= par_1d_batch_threshold() {
         plan.inverse_batch_with(spectra, output, normalization, workspace)?;
         return Ok(());
     }
@@ -714,7 +714,7 @@ pub fn par_dct_batch_with_stack<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || input.len() <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || input.len() <= par_1d_batch_threshold() {
         for (inp, out) in input.chunks_exact(n).zip(output.chunks_exact_mut(n)) {
             plan.process_with_stack(inp, out, stack)?;
         }
@@ -774,7 +774,7 @@ pub fn par_dct_batch_with<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || input.len() <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || input.len() <= par_1d_batch_threshold() {
         let stack = workspace.stack_for(plan.scratch_req());
 
         for (inp, out) in input.chunks_exact(n).zip(output.chunks_exact_mut(n)) {
@@ -834,7 +834,7 @@ pub fn par_dct_batch<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || input.len() <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || input.len() <= par_1d_batch_threshold() {
         let mut mem = MemBuffer::new(plan.scratch_req());
 
         for (inp, out) in input.chunks_exact(n).zip(output.chunks_exact_mut(n)) {
@@ -897,7 +897,7 @@ pub fn par_dst_batch_with_stack<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || input.len() <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || input.len() <= par_1d_batch_threshold() {
         for (inp, out) in input.chunks_exact(n).zip(output.chunks_exact_mut(n)) {
             plan.process_with_stack(inp, out, stack)?;
         }
@@ -957,7 +957,7 @@ pub fn par_dst_batch_with<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || input.len() <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || input.len() <= par_1d_batch_threshold() {
         let stack = workspace.stack_for(plan.scratch_req());
 
         for (inp, out) in input.chunks_exact(n).zip(output.chunks_exact_mut(n)) {
@@ -1017,7 +1017,7 @@ pub fn par_dst_batch<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || input.len() <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || input.len() <= par_1d_batch_threshold() {
         let mut mem = MemBuffer::new(plan.scratch_req());
 
         for (inp, out) in input.chunks_exact(n).zip(output.chunks_exact_mut(n)) {
@@ -1084,7 +1084,7 @@ pub fn par_czt_batch_with_stack<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || (batch * plan.fft_len()) <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || (batch * plan.fft_len()) <= par_1d_batch_threshold() {
         for (inp, out) in input.chunks_exact(n).zip(output.chunks_exact_mut(m)) {
             plan.process_with_stack(inp, out, stack)?;
         }
@@ -1148,7 +1148,7 @@ pub fn par_czt_batch_with<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || (batch * plan.fft_len()) <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || (batch * plan.fft_len()) <= par_1d_batch_threshold() {
         let stack = workspace.stack_for(plan.scratch_req());
 
         for (inp, out) in input.chunks_exact(n).zip(output.chunks_exact_mut(m)) {
@@ -1213,7 +1213,7 @@ pub fn par_czt_batch<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || (batch * plan.fft_len()) <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || (batch * plan.fft_len()) <= par_1d_batch_threshold() {
         let mut mem = MemBuffer::new(plan.scratch_req());
 
         for (inp, out) in input.chunks_exact(n).zip(output.chunks_exact_mut(m)) {
@@ -1280,7 +1280,7 @@ pub fn par_czt_real_batch_with_stack<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || (batch * plan.fft_len()) <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || (batch * plan.fft_len()) <= par_1d_batch_threshold() {
         for (inp, out) in input.chunks_exact(n).zip(output.chunks_exact_mut(m)) {
             plan.process_real_with_stack(inp, out, stack)?;
         }
@@ -1344,7 +1344,7 @@ pub fn par_czt_real_batch_with<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || (batch * plan.fft_len()) <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || (batch * plan.fft_len()) <= par_1d_batch_threshold() {
         let stack = workspace.stack_for(plan.scratch_req());
 
         for (inp, out) in input.chunks_exact(n).zip(output.chunks_exact_mut(m)) {
@@ -1409,7 +1409,7 @@ pub fn par_czt_real_batch<F: Float>(
 
     check_cancelled(&opts)?;
 
-    if batch == 1 || (batch * plan.fft_len()) <= PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || (batch * plan.fft_len()) <= par_1d_batch_threshold() {
         let mut mem = MemBuffer::new(plan.scratch_req());
 
         for (inp, out) in input.chunks_exact(n).zip(output.chunks_exact_mut(m)) {

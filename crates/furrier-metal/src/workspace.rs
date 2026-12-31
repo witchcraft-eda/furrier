@@ -5,7 +5,9 @@
 
 use std::fmt;
 
-use cauldrun_metal::{MetalContext, MetalError, SharedMetalBuffer};
+use cauldrun_metal::{
+    MetalContext, MetalDispatchReceipt, MetalError, MetalQueueKind, SharedMetalBuffer,
+};
 
 use crate::MetalFftError;
 
@@ -20,12 +22,16 @@ pub struct MetalWorkspace {
     secondary: Option<SharedMetalBuffer>,
     scratch: Option<SharedMetalBuffer>,
     extra: [Option<SharedMetalBuffer>; 4],
+    queue_kind: Option<MetalQueueKind>,
+    last_receipt: Option<MetalDispatchReceipt>,
 }
 
 impl fmt::Debug for MetalWorkspace {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MetalWorkspace")
             .field("capacity_bytes", &self.capacity_bytes())
+            .field("queue_kind", &self.queue_kind)
+            .field("last_gpu_elapsed_ns", &self.last_gpu_elapsed_ns())
             .finish()
     }
 }
@@ -50,7 +56,54 @@ impl MetalWorkspace {
             secondary: None,
             scratch: None,
             extra: [None, None, None, None],
+            queue_kind: None,
+            last_receipt: None,
         }
+    }
+
+    /// Pin workspace dispatches onto an explicit dedicated Metal hardware command queue
+    /// ([`MetalQueueKind::Interactive`] or [`MetalQueueKind::Batch`]).
+    #[must_use]
+    #[inline]
+    pub const fn with_queue_kind(mut self, queue_kind: MetalQueueKind) -> Self {
+        self.queue_kind = Some(queue_kind);
+        self
+    }
+
+    /// Override (or clear with `None` to follow ambient scheduler priority) the dedicated Metal
+    /// command queue used by workspace-backed dispatches.
+    #[inline]
+    pub const fn set_queue_kind(&mut self, queue_kind: Option<MetalQueueKind>) {
+        self.queue_kind = queue_kind;
+    }
+
+    /// Configured explicit [`MetalQueueKind`], or `None` when following ambient scheduler priority.
+    #[must_use]
+    #[inline]
+    pub const fn queue_kind(&self) -> Option<MetalQueueKind> {
+        self.queue_kind
+    }
+
+    /// Timing receipt recorded by the most recent synchronized workspace dispatch, if any.
+    #[must_use]
+    #[inline]
+    pub const fn last_receipt(&self) -> Option<MetalDispatchReceipt> {
+        self.last_receipt
+    }
+
+    /// Hardware GPU execution time in nanoseconds from the most recent synchronized dispatch,
+    /// using [`MetalDispatchReceipt::hardware_gpu_elapsed_ns`] (`MTLCounterSampleBuffer` timestamp
+    /// counters with `GPUStartTime`/`GPUEndTime` fallback).
+    #[must_use]
+    #[inline]
+    pub fn last_gpu_elapsed_ns(&self) -> Option<u64> {
+        self.last_receipt
+            .and_then(|receipt| receipt.hardware_gpu_elapsed_ns())
+    }
+
+    #[inline]
+    pub(crate) const fn record_receipt(&mut self, receipt: MetalDispatchReceipt) {
+        self.last_receipt = Some(receipt);
     }
 
     /// Borrow the underlying [`MetalContext`].
@@ -97,6 +150,7 @@ impl MetalWorkspace {
         self.secondary = None;
         self.scratch = None;
         self.extra = [None, None, None, None];
+        self.last_receipt = None;
     }
 
     fn ensure_slot<'a>(

@@ -90,17 +90,15 @@ fn bench_metal_sram_high_radix_f32() {
         }
 
         let mut graph = MetalFftGraph::with_context(ctx);
-        for _ in 0..8 {
-            plan.encode_shared(
-                &buf,
-                None,
-                batch,
-                Direction::Forward,
-                Normalization::Unnormalized,
-                &mut graph,
-            )
-            .unwrap();
-        }
+        plan.encode_shared(
+            &buf,
+            None,
+            batch,
+            Direction::Forward,
+            Normalization::Unnormalized,
+            &mut graph,
+        )
+        .unwrap();
         let prepared = graph.prepare().unwrap();
 
         // Warmup
@@ -112,8 +110,11 @@ fn bench_metal_sram_high_radix_f32() {
         let mut samples = [0.0_f64; 9];
         for s in &mut samples {
             // SAFETY: exclusive GPU access to `buf`.
-            let rec = unsafe { prepared.execute_timed().unwrap() };
-            *s = (rec.gpu_end_s - rec.gpu_start_s) * 1e6 / 8.0;
+            let rec = unsafe { prepared.execute_repeat(8).unwrap() };
+            let total_us = rec
+                .hardware_gpu_elapsed_ns()
+                .map_or(rec.effective_elapsed_us() as f64, |ns| (ns as f64) * 1e-3);
+            *s = total_us / 8.0;
         }
         samples.sort_by(|a, b| a.total_cmp(b));
         let us = samples[4];

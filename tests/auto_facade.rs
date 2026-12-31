@@ -1528,3 +1528,99 @@ fn auto_convolver3d_and_fp16_1d_2d_3d_match_across_cpu_and_gpu_with_env_fallback
     }
     assert!((e3 / r3.max(1e-30)).sqrt() < 2e-2);
 }
+
+#[test]
+fn spectral_engine_derives_thresholds_from_hardware_wisdom_and_records_gpu_ns() {
+    use cauldrun_scheduler::{
+        HARDWARE_WISDOM_SCHEMA_VERSION, HardwareWisdom, HostFingerprint, WisdomStr,
+    };
+
+    let uma_hw = HardwareWisdom {
+        fingerprint: HostFingerprint {
+            schema_version: HARDWARE_WISDOM_SCHEMA_VERSION,
+            arch: WisdomStr::from_str_truncating("aarch64"),
+            cpu_cores: 16,
+            fast_cores: 12,
+            l1d_bytes: 131_072,
+            l2_bytes: 33_554_432,
+            l3_slc_bytes: 67_108_864,
+            has_sme2: true,
+            has_avx512: false,
+            gpu_name: WisdomStr::from_str_truncating("Apple M6 Max"),
+            gpu_is_uma: true,
+        },
+        stream_triad_gbps: 420.0,
+        l2_bandwidth_gbps: 1_200.0,
+        slc_bandwidth_gbps: 650.0,
+        l2_knee_bytes: 33_554_432,
+        slc_knee_bytes: 67_108_864,
+        scalar_gflops: 48.0,
+        simd_peak_gflops: 260.0,
+        matrix_peak_gflops: 1_200.0,
+        dispatch_overhead_ns: 700,
+        calibration_elapsed_ms: 85,
+        par_min_grain_ns: 2_800,
+        det_reduce_leaf_len: 1_024,
+        gpu_crossover_flops: 3_200_000,
+        gpu_crossover_bytes: 2_400_000,
+        sparse_direct_to_supernodal_nnz: 16_384,
+        cpu_gpu_split_ratio: 0.35,
+        sustained_thermal_concurrency: 12,
+    };
+
+    let mut discrete_hw = uma_hw;
+    discrete_hw.fingerprint.arch = WisdomStr::from_str_truncating("x86_64");
+    discrete_hw.fingerprint.has_sme2 = false;
+    discrete_hw.fingerprint.has_avx512 = true;
+    discrete_hw.fingerprint.gpu_name = WisdomStr::from_str_truncating("AMD Radeon RX 9070 XT");
+    discrete_hw.fingerprint.gpu_is_uma = false;
+    discrete_hw.simd_peak_gflops = 920.0;
+    discrete_hw.matrix_peak_gflops = 1_840.0;
+    discrete_hw.gpu_crossover_flops = 18_000_000;
+    discrete_hw.gpu_crossover_bytes = 16_777_216;
+
+    let uma_eng = SpectralEngine::from_hardware_wisdom(&uma_hw);
+    let disc_eng = SpectralEngine::from_hardware_wisdom(&discrete_hw);
+
+    assert!(disc_eng.gpu_min_elements() > uma_eng.gpu_min_elements());
+    assert!(disc_eng.gpu_min_elements_f64() > uma_eng.gpu_min_elements_f64());
+    assert!(uma_eng.parallel_min_elements() >= 1_024);
+
+    // Overlay measured FftWisdom hint on top of HardwareWisdom.
+    let mut fft_wisdom = FftWisdom::new();
+    fft_wisdom.set_gpu_crossover(GpuCrossoverHint {
+        gpu_backend: SpectralEngine::active_gpu_label().to_string(),
+        gpu_min_elements: 12_288,
+        parallel_min_elements: 3_072,
+    });
+    let combined = SpectralEngine::from_wisdom_and_hardware(&fft_wisdom, &uma_hw);
+    assert_eq!(combined.gpu_min_elements(), 12_288);
+    assert_eq!(combined.parallel_min_elements(), 3_072);
+
+    // Live host HardwareWisdom auto-calibration.
+    let host_eng = SpectralEngine::load_or_calibrate_host();
+    assert!(host_eng.gpu_min_elements() >= 4_096);
+    assert!(host_eng.parallel_min_elements() >= 1_024);
+
+    #[cfg(feature = "metal")]
+    if SpectralEngine::metal_available() {
+        let interactive_eng =
+            SpectralEngine::with_policy(AutoPolicy::ForceMetal).with_interactive_priority(true);
+        assert_eq!(
+            interactive_eng.metal_queue_kind(),
+            MetalQueueKind::Interactive
+        );
+
+        let batch_eng = SpectralEngine::with_policy(AutoPolicy::ForceMetal);
+        assert_eq!(batch_eng.metal_queue_kind(), MetalQueueKind::Batch);
+
+        let plan = AutoFftPlan::<f32>::with_batch_hint(512, 16, &interactive_eng).unwrap();
+        let mut buf = vec![Complex32::new(1.0, -0.5); 512 * 16];
+        let mut ws = AutoWorkspace::new();
+        plan.forward_batch_with(&mut buf, &mut ws).unwrap();
+        assert!(
+            ws.last_gpu_elapsed_ns().unwrap_or(0) > 0,
+            "AutoWorkspace::last_gpu_elapsed_ns() must record live Metal hardware GPU ns"
+        );
+    }
+}

@@ -67,4 +67,19 @@ impl<'a> FftExecutor<'a> {
             options,
         }
     }
+
+    /// Return the host's empirically calibrated [`crate::HardwareWisdom`] profile.
+    #[must_use]
+    #[inline]
+    pub fn hardware_wisdom() -> &'static crate::HardwareWisdom {
+        crate::host_hardware_wisdom()
+    }
+
+    /// Return the host's empirically derived [`crate::ParallelThresholds`] (CPU parallel
+    /// thresholds, SIMD/SME2/AVX-512 preference, and UMA vs. discrete GPU crossovers).
+    #[must_use]
+    #[inline]
+    pub fn parallel_thresholds() -> crate::ParallelThresholds {
+        crate::host_parallel_thresholds()
+    }
 }

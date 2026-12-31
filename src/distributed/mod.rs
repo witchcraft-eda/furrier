@@ -23,11 +23,16 @@ mod pencil;
 mod topology;
 mod transport;
 
+pub use cauldrun_cluster::{
+    ArtifactPolicy, ClusterRoutingOptions, NodeTlsIdentity, PeerHardwareSummary,
+    PoliteWorkstationConfig, PullCoordinator, PullWorker, WorkloadAffinity,
+};
 #[cfg(feature = "cluster")]
 pub use cluster_peer::{ClusterPeerEndpoint, ClusterPeerTransport};
 pub use hub::{
     DistributedDecomposition, DistributedFftConfig, DistributedFftError, DistributedFftPlan3D,
     DistributedFftWorker, DistributedRfftPlan3D, DistributedScalar, DistributedStats,
+    local_peer_hardware_summary,
 };
 pub use pencil::{DistributedPencilGrid, execute_local_pencil_fft};
 pub use topology::{PencilAxis, PencilBox, PencilConfig, PencilStats, PencilTopology};

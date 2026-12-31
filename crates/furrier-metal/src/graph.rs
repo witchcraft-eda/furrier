@@ -8,8 +8,9 @@
 use std::fmt;
 
 use cauldrun_metal::{
-    MetalContext, MetalDispatchReceipt, MetalError, MetalFlight, SharedMetalBuffer,
+    MetalContext, MetalDispatchReceipt, MetalError, MetalFlight, MetalQueueKind, SharedMetalBuffer,
 };
+use cauldrun_scheduler::JobPriority;
 use furrier_core::{Direction, FftError};
 
 use crate::MetalFftError;
@@ -18,7 +19,9 @@ use crate::conv::MetalConvolver;
 use crate::czt::MetalCztPlan;
 use crate::msl::{MetalFftKernels, RfftParams};
 use crate::nufft::MetalNufftPlan1D;
-use crate::plan1d::{ParamBox, PassBufferBinding, PassRecorder, PreparedPasses, to_u32};
+use crate::plan1d::{
+    ParamBox, PassBufferBinding, PassRecorder, PreparedPasses, queue_kind_to_priority, to_u32,
+};
 use crate::scalar::{MetalKernelsExt, MetalScalar};
 use crate::spectral::{MetalStftPlan, MetalWelchPlan};
 use crate::workspace::MetalWorkspace;
@@ -322,6 +325,68 @@ impl PreparedMetalGraph<'_> {
         // SAFETY: Upheld by caller.
         unsafe { self.inner.execute_timed() }
     }
+
+    /// Submit all prepared compute passes synchronously on an explicit dedicated Metal hardware
+    /// command queue ([`MetalQueueKind::Interactive`] or [`MetalQueueKind::Batch`]) and return
+    /// hardware GPU + wall-clock timing telemetry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if Metal command-buffer execution fails.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no CPU thread concurrently accesses any bound buffer during execution.
+    pub unsafe fn execute_on_queue(
+        &self,
+        queue_kind: MetalQueueKind,
+    ) -> Result<MetalDispatchReceipt, MetalFftError> {
+        // SAFETY: Upheld by caller.
+        unsafe { self.inner.execute_on_queue(queue_kind) }
+    }
+
+    /// Replay all prepared compute passes `iterations` consecutive times separated by GPU compute
+    /// memory barriers inside a **single** `MTLCommandBuffer` and **single** compute command
+    /// encoder (`MetalComputeGraph::execute_repeat`), returning hardware GPU timing telemetry.
+    ///
+    /// Eliminates mid-loop CPU submits for iterative GPU FFT / PDE / Harmonic Balance sweeps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if Metal command-buffer execution fails.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no CPU thread concurrently accesses any bound buffer during execution.
+    pub unsafe fn execute_repeat(
+        &self,
+        iterations: usize,
+    ) -> Result<MetalDispatchReceipt, MetalFftError> {
+        // SAFETY: Upheld by caller.
+        unsafe { self.inner.execute_repeat(iterations) }
+    }
+
+    /// Replay all prepared compute passes `iterations` consecutive times inside a single
+    /// `MTLCommandBuffer` on the dedicated hardware queue selected by `priority`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if Metal command-buffer execution fails.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no CPU thread concurrently accesses any bound buffer during execution.
+    pub unsafe fn execute_repeat_with_priority(
+        &self,
+        iterations: usize,
+        priority: JobPriority,
+    ) -> Result<MetalDispatchReceipt, MetalFftError> {
+        // SAFETY: Upheld by caller.
+        unsafe {
+            self.inner
+                .execute_repeat_with_priority(iterations, priority)
+        }
+    }
 }
 
 /// Composable async command-graph encoder that records compute passes from any number of
@@ -548,9 +613,19 @@ impl<'b> MetalFftGraph<'b> {
         &self,
         workspace: &mut MetalWorkspace,
     ) -> Result<MetalDispatchReceipt, MetalFftError> {
+        let queue_kind = workspace.queue_kind();
+
         if !self.rec.has_transients() {
             // SAFETY: Upheld by caller.
-            return unsafe { self.rec.execute_with_arena_timed(self.ctx, None) };
+            let receipt = match queue_kind {
+                Some(kind) => unsafe {
+                    self.rec
+                        .execute_with_arena_on_queue_and_plan(self.ctx, None, None, kind)?
+                },
+                None => unsafe { self.rec.execute_with_arena_timed(self.ctx, None)? },
+            };
+            workspace.record_receipt(receipt);
+            return Ok(receipt);
         }
 
         let plan = self.rec.transient_memory_plan();
@@ -561,10 +636,150 @@ impl<'b> MetalFftGraph<'b> {
         };
 
         // SAFETY: Upheld by caller.
+        let receipt = match queue_kind {
+            Some(kind) => unsafe {
+                self.rec
+                    .execute_with_arena_on_queue_and_plan(self.ctx, arena, Some(&plan), kind)?
+            },
+            None => unsafe {
+                self.rec
+                    .execute_with_arena_timed_and_plan(self.ctx, arena, Some(&plan))?
+            },
+        };
+        workspace.record_receipt(receipt);
+
+        Ok(receipt)
+    }
+
+    /// Submit all recorded compute passes on an explicit dedicated Metal hardware command queue
+    /// ([`MetalQueueKind::Interactive`] or [`MetalQueueKind::Batch`]) and return hardware GPU +
+    /// host wall-clock timing telemetry (requires `peak_transient_bytes() == 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if live transient buffers are present or execution fails.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no CPU thread concurrently accesses any bound buffer during execution.
+    pub unsafe fn execute_on_queue(
+        &self,
+        queue_kind: MetalQueueKind,
+    ) -> Result<MetalDispatchReceipt, MetalFftError> {
+        // SAFETY: Upheld by caller.
         unsafe {
             self.rec
-                .execute_with_arena_timed_and_plan(self.ctx, arena, Some(&plan))
+                .execute_with_arena_on_queue_and_plan(self.ctx, None, None, queue_kind)
         }
+    }
+
+    /// Submit all recorded compute passes using `workspace` for transient arena backing on an
+    /// explicit dedicated [`MetalQueueKind`], storing the hardware timing receipt in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if arena allocation or command-buffer execution fails,
+    /// or [`MetalFftError::Fft`] if a transient buffer offset overflows `usize`.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no CPU thread concurrently accesses any external bound buffer during
+    /// GPU execution.
+    pub unsafe fn execute_with_workspace_on_queue(
+        &self,
+        workspace: &mut MetalWorkspace,
+        queue_kind: MetalQueueKind,
+    ) -> Result<MetalDispatchReceipt, MetalFftError> {
+        if !self.rec.has_transients() {
+            // SAFETY: Upheld by caller.
+            let receipt = unsafe {
+                self.rec
+                    .execute_with_arena_on_queue_and_plan(self.ctx, None, None, queue_kind)?
+            };
+            workspace.record_receipt(receipt);
+            return Ok(receipt);
+        }
+
+        let plan = self.rec.transient_memory_plan();
+        let arena = if plan.peak_bytes() > 0 {
+            Some(&*workspace.ensure_scratch(plan.peak_bytes())?)
+        } else {
+            None
+        };
+
+        // SAFETY: Upheld by caller.
+        let receipt = unsafe {
+            self.rec.execute_with_arena_on_queue_and_plan(
+                self.ctx,
+                arena,
+                Some(&plan),
+                queue_kind,
+            )?
+        };
+        workspace.record_receipt(receipt);
+
+        Ok(receipt)
+    }
+
+    /// Prepare this graph and replay all recorded passes `iterations` consecutive times separated
+    /// by GPU compute memory barriers inside a single `MTLCommandBuffer`
+    /// (`MetalComputeGraph::execute_repeat`), returning hardware GPU timing telemetry.
+    ///
+    /// Requires `peak_transient_bytes() == 0`; use [`Self::execute_repeat_with_workspace`] when
+    /// transient buffers are present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if live transients are present or execution fails.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no CPU thread concurrently accesses any bound buffer during execution.
+    pub unsafe fn execute_repeat(
+        &self,
+        iterations: usize,
+    ) -> Result<MetalDispatchReceipt, MetalFftError> {
+        let prepared = self.prepare()?;
+
+        // SAFETY: Upheld by caller.
+        unsafe { prepared.execute_repeat(iterations) }
+    }
+
+    /// Prepare this graph with `workspace` transient arena backing and replay all recorded passes
+    /// `iterations` consecutive times inside a single `MTLCommandBuffer`, honoring
+    /// [`MetalWorkspace::queue_kind`] when set and storing the hardware receipt in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Metal`] if arena allocation, preparation, or execution fails,
+    /// or [`MetalFftError::Fft`] on transient offset overflow.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no CPU thread concurrently accesses any external bound buffer during
+    /// GPU execution.
+    pub unsafe fn execute_repeat_with_workspace(
+        &self,
+        iterations: usize,
+        workspace: &mut MetalWorkspace,
+    ) -> Result<MetalDispatchReceipt, MetalFftError> {
+        let queue_kind = workspace.queue_kind();
+
+        let receipt = {
+            let prepared = self.prepare_with_workspace(workspace)?;
+
+            // SAFETY: Upheld by caller.
+            match queue_kind {
+                Some(kind) => unsafe {
+                    prepared
+                        .execute_repeat_with_priority(iterations, queue_kind_to_priority(kind))?
+                },
+                None => unsafe { prepared.execute_repeat(iterations)? },
+            }
+        };
+
+        workspace.record_receipt(receipt);
+        Ok(receipt)
     }
 
     /// Submit all recorded compute passes using caller-provided `arena` for transient backing and

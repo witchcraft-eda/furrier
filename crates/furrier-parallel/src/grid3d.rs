@@ -12,7 +12,7 @@ use crate::grid2d::{
     par_fft_2d_scaled_with_stack, par_fft_2d_scratch_req, par_irfft_2d_scratch_req,
     par_irfft_2d_with_stack, par_rfft_2d_scratch_req, par_rfft_2d_with_stack,
 };
-use crate::{PAR_2D_SERIAL_THRESHOLD, ParallelFftError, check_cancelled, check_stack};
+use crate::{ParallelFftError, check_cancelled, check_stack, par_2d_grid_threshold};
 
 /// Number of adjacent axis-0 fibers gathered/scattered together per plane slice for full
 /// cache-line utilization and SIMD strided transpose dispatch.
@@ -115,7 +115,7 @@ fn par_axis0_tiled_fft<F: Float>(
 pub fn par_fft_3d_scratch_req<F: Float>(plan: &FftPlan3D<F>) -> StackReq {
     let (d0, d1, d2) = plan.shape();
 
-    if d0 * d1 * d2 <= PAR_2D_SERIAL_THRESHOLD {
+    if d0 * d1 * d2 <= par_2d_grid_threshold() {
         return plan.scratch_req();
     }
 
@@ -150,7 +150,7 @@ fn par_fft_3d_scaled_with_stack<F: Float>(
     check_stack(stack, par_fft_3d_scratch_req(plan))?;
     check_cancelled(&opts)?;
 
-    if total <= PAR_2D_SERIAL_THRESHOLD {
+    if total <= par_2d_grid_threshold() {
         plan.process_with_stack(data, direction, stack)?;
 
         if let Some(s) = scale {
@@ -349,7 +349,7 @@ pub fn par_ifft_3d_normalized<F: Float>(
 pub fn par_rfft_3d_scratch_req<F: Float>(plan: &RfftPlan3D<F>) -> StackReq {
     let (d0, d1, d2) = plan.shape();
 
-    if d0 * d1 * d2 <= PAR_2D_SERIAL_THRESHOLD {
+    if d0 * d1 * d2 <= par_2d_grid_threshold() {
         return plan.forward_scratch_req();
     }
 
@@ -401,7 +401,7 @@ pub fn par_rfft_3d_with_stack<F: Float>(
     check_stack(stack, par_rfft_3d_scratch_req(plan))?;
     check_cancelled(&opts)?;
 
-    if real_len <= PAR_2D_SERIAL_THRESHOLD {
+    if real_len <= par_2d_grid_threshold() {
         plan.forward_with_stack(input, output, stack)?;
         return Ok(());
     }
@@ -504,7 +504,7 @@ pub fn par_rfft_3d<F: Float>(
 pub fn par_irfft_3d_scratch_req<F: Float>(plan: &RfftPlan3D<F>) -> StackReq {
     let (d0, d1, d2) = plan.shape();
 
-    if d0 * d1 * d2 <= PAR_2D_SERIAL_THRESHOLD {
+    if d0 * d1 * d2 <= par_2d_grid_threshold() {
         return plan.inverse_scratch_req();
     }
 
@@ -560,7 +560,7 @@ pub fn par_irfft_3d_with_stack<F: Float>(
     check_stack(stack, par_irfft_3d_scratch_req(plan))?;
     check_cancelled(&opts)?;
 
-    if real_len <= PAR_2D_SERIAL_THRESHOLD {
+    if real_len <= par_2d_grid_threshold() {
         match normalization {
             Normalization::Normalized => {
                 plan.inverse_normalized_with_stack(spectrum, output, stack)?

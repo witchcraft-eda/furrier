@@ -5,8 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cauldrun_metal::{
     MetalBufferBinding, MetalBytesBinding, MetalComputeGraph, MetalContext, MetalDispatchReceipt,
-    MetalDispatchSpec, MetalError, MetalFlight, MetalPipeline, MtlSize, SharedMetalBuffer,
+    MetalDispatchSpec, MetalError, MetalFlight, MetalPipeline, MetalQueueKind, MtlSize,
+    SharedMetalBuffer,
 };
+use cauldrun_scheduler::JobPriority;
 use furrier_core::FftError;
 
 use crate::MetalFftError;
@@ -265,6 +267,65 @@ impl<'a> PreparedPasses<'a> {
             Some(graph) => Ok(graph.launch_timed()?),
             None => Ok(MetalDispatchReceipt::default()),
         }
+    }
+
+    /// Execute all prepared passes synchronously on an explicit dedicated hardware command queue
+    /// ([`MetalQueueKind::Interactive`] or [`MetalQueueKind::Batch`]) and return timing telemetry.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no CPU thread concurrently accesses any bound buffer during execution.
+    pub unsafe fn execute_on_queue(
+        &self,
+        queue_kind: MetalQueueKind,
+    ) -> Result<MetalDispatchReceipt, MetalFftError> {
+        let priority = queue_kind_to_priority(queue_kind);
+
+        // SAFETY: Upheld by caller.
+        unsafe { self.execute_repeat_with_priority(1, priority) }
+    }
+
+    /// Execute `iterations` consecutive replays of this prepared graph separated by GPU compute
+    /// memory barriers inside a single `MTLCommandBuffer` and single compute command encoder
+    /// (zero mid-loop CPU submits).
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no CPU thread concurrently accesses any bound buffer during execution.
+    pub unsafe fn execute_repeat(
+        &self,
+        iterations: usize,
+    ) -> Result<MetalDispatchReceipt, MetalFftError> {
+        match &self.compute_graph {
+            Some(graph) => Ok(graph.execute_repeat(iterations)?),
+            None => Ok(MetalDispatchReceipt::default()),
+        }
+    }
+
+    /// Execute `iterations` consecutive replays of this prepared graph inside a single
+    /// `MTLCommandBuffer` on the dedicated hardware queue selected by `priority`.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no CPU thread concurrently accesses any bound buffer during execution.
+    pub unsafe fn execute_repeat_with_priority(
+        &self,
+        iterations: usize,
+        priority: JobPriority,
+    ) -> Result<MetalDispatchReceipt, MetalFftError> {
+        match &self.compute_graph {
+            Some(graph) => Ok(graph.execute_repeat_with_priority(iterations, priority)?),
+            None => Ok(MetalDispatchReceipt::default()),
+        }
+    }
+}
+
+#[inline]
+pub(crate) const fn queue_kind_to_priority(queue_kind: MetalQueueKind) -> JobPriority {
+    match queue_kind {
+        MetalQueueKind::Interactive => JobPriority::Interactive,
+        MetalQueueKind::Batch => JobPriority::Batch,
+        _ => JobPriority::Batch,
     }
 }
 
@@ -857,6 +918,39 @@ impl<'b> PassRecorder<'b> {
 
         // SAFETY: Upheld by caller.
         unsafe { prepared.execute_timed() }
+    }
+
+    /// Execute all recorded passes on an explicit dedicated hardware command queue
+    /// ([`MetalQueueKind::Interactive`] or [`MetalQueueKind::Batch`]) and return timing telemetry.
+    ///
+    /// # Safety
+    ///
+    /// Same invariants as [`Self::execute_with_arena_timed`].
+    pub unsafe fn execute_with_arena_on_queue_and_plan<'a>(
+        &'a self,
+        ctx: &'static MetalContext,
+        arena: Option<&'a SharedMetalBuffer>,
+        precomputed_plan: Option<&TransientMemoryPlan>,
+        queue_kind: MetalQueueKind,
+    ) -> Result<MetalDispatchReceipt, MetalFftError>
+    where
+        'b: 'a,
+    {
+        if self.passes.is_empty() {
+            return Ok(MetalDispatchReceipt::default());
+        }
+
+        if let Some(res) = self.try_with_inline_specs(|specs| {
+            // SAFETY: Upheld by caller.
+            unsafe { ctx.dispatch_batch_on_queue(specs, queue_kind) }
+        }) {
+            return Ok(res?);
+        }
+
+        let prepared = self.prepare_with_arena_and_plan(ctx, arena, precomputed_plan)?;
+
+        // SAFETY: Upheld by caller.
+        unsafe { prepared.execute_on_queue(queue_kind) }
     }
 }
 

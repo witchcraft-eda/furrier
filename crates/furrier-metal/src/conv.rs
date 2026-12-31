@@ -1349,51 +1349,47 @@ mod tests {
                 .as_mut_slice::<f32>(batch * nfft)
                 .copy_from_slice(io_fused.as_slice::<f32>(batch * nfft));
 
-            // 1-pass fused SRAM graph (8 back-to-back convolutions for clean GPU timer resolution)
+            // 1-pass fused SRAM graph (replayed 8x via single-command-buffer execute_repeat)
             let mut g_fused = MetalFftGraph::with_context(ctx);
-            for _ in 0..8 {
-                conv.encode_convolve_shared(&io_fused, None, batch, &mut g_fused)
-                    .unwrap();
-            }
-            assert_eq!(g_fused.pass_count(), 8);
+            conv.encode_convolve_shared(&io_fused, None, batch, &mut g_fused)
+                .unwrap();
+            assert_eq!(g_fused.pass_count(), 1);
             let p_fused = g_fused.prepare().unwrap();
 
-            // 3-pass unfused baseline (RFFT -> cmul_broadcast -> IRFFT) x 8
+            // 3-pass unfused baseline (RFFT -> cmul_broadcast -> IRFFT)
             let spec_len = conv.rfft.spectrum_len();
             let spec_buf = ctx.alloc_shared::<[f32; 2]>(batch * spec_len).unwrap();
             let total_spec = batch * spec_len;
             let mut g_multi = MetalFftGraph::with_context(ctx);
-            for _ in 0..8 {
-                conv.rfft
-                    .encode_forward_shared(&io_multi, &spec_buf, None, batch, &mut g_multi)
-                    .unwrap();
-                g_multi.recorder_mut().push_1d(
-                    f32::pipe_cmul_broadcast(conv.kernels),
-                    &[
-                        PassBufferBinding::new(0, &spec_buf),
-                        PassBufferBinding::new(1, &conv.kernel_spec),
-                    ],
-                    2,
-                    ParamBox::CmulBroadcast(CmulBroadcastParams {
-                        total: total_spec as u32,
-                        spec_len: spec_len as u32,
-                        conjugate: 0,
-                        _pad: 0,
-                    }),
-                    total_spec,
-                );
-                conv.rfft
-                    .encode_inverse_shared(
-                        &spec_buf,
-                        &io_multi,
-                        None,
-                        batch,
-                        Normalization::Normalized,
-                        &mut g_multi,
-                    )
-                    .unwrap();
-            }
-            assert_eq!(g_multi.pass_count(), 24);
+            conv.rfft
+                .encode_forward_shared(&io_multi, &spec_buf, None, batch, &mut g_multi)
+                .unwrap();
+            g_multi.recorder_mut().push_1d(
+                f32::pipe_cmul_broadcast(conv.kernels),
+                &[
+                    PassBufferBinding::new(0, &spec_buf),
+                    PassBufferBinding::new(1, &conv.kernel_spec),
+                ],
+                2,
+                ParamBox::CmulBroadcast(CmulBroadcastParams {
+                    total: total_spec as u32,
+                    spec_len: spec_len as u32,
+                    conjugate: 0,
+                    _pad: 0,
+                }),
+                total_spec,
+            );
+            conv.rfft
+                .encode_inverse_shared(
+                    &spec_buf,
+                    &io_multi,
+                    None,
+                    batch,
+                    Normalization::Normalized,
+                    &mut g_multi,
+                )
+                .unwrap();
+            assert_eq!(g_multi.pass_count(), 3);
             let p_multi = g_multi.prepare().unwrap();
 
             // Warmup
@@ -1409,19 +1405,15 @@ mod tests {
             let mut t_multi = Vec::with_capacity(9);
             for _ in 0..9 {
                 // SAFETY: Buffers are exclusively owned here.
-                let rf = unsafe { p_fused.execute_timed().unwrap() };
+                let rf = unsafe { p_fused.execute_repeat(8).unwrap() };
                 // SAFETY: Buffers are exclusively owned here.
-                let rm = unsafe { p_multi.execute_timed().unwrap() };
-                let rf_us = if rf.gpu_end_s > rf.gpu_start_s {
-                    (rf.gpu_end_s - rf.gpu_start_s) * 1e6
-                } else {
-                    rf.wall_elapsed_us as f64
-                };
-                let rm_us = if rm.gpu_end_s > rm.gpu_start_s {
-                    (rm.gpu_end_s - rm.gpu_start_s) * 1e6
-                } else {
-                    rm.wall_elapsed_us as f64
-                };
+                let rm = unsafe { p_multi.execute_repeat(8).unwrap() };
+                let rf_us = rf
+                    .hardware_gpu_elapsed_ns()
+                    .map_or(rf.effective_elapsed_us() as f64, |ns| (ns as f64) * 1e-3);
+                let rm_us = rm
+                    .hardware_gpu_elapsed_ns()
+                    .map_or(rm.effective_elapsed_us() as f64, |ns| (ns as f64) * 1e-3);
                 t_fused.push(rf_us / 8.0);
                 t_multi.push(rm_us / 8.0);
             }

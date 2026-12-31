@@ -9,7 +9,7 @@ use crate::parallel::{
 };
 
 #[cfg(feature = "metal")]
-use crate::metal::MetalFftPlan;
+use crate::metal::{MetalFftPlan, MetalQueueKind};
 
 #[cfg(feature = "hip")]
 use crate::hip::HipFftPlan;
@@ -26,7 +26,7 @@ enum AutoFftInner<F: AutoScalar> {
     #[cfg(feature = "parallel")]
     Parallel(FftPlan<F>, DispatchOptions),
     #[cfg(feature = "metal")]
-    Metal(MetalFftPlan<F>),
+    Metal(MetalFftPlan<F>, MetalQueueKind),
     #[cfg(feature = "hip")]
     Hip(HipFftPlan<F>),
 }
@@ -80,7 +80,9 @@ impl<F: AutoScalar> AutoFftPlan<F> {
             #[cfg(not(feature = "parallel"))]
             AutoBackend::Parallel => unreachable!("validated by select_backend"),
             #[cfg(feature = "metal")]
-            AutoBackend::Metal => AutoFftInner::Metal(MetalFftPlan::<F>::new(len)?),
+            AutoBackend::Metal => {
+                AutoFftInner::Metal(MetalFftPlan::<F>::new(len)?, engine.metal_queue_kind())
+            }
             #[cfg(not(feature = "metal"))]
             AutoBackend::Metal => unreachable!("validated by select_backend"),
             #[cfg(feature = "hip")]
@@ -314,9 +316,21 @@ impl<F: AutoScalar> AutoFftPlan<F> {
                 Ok(())
             }
             #[cfg(feature = "metal")]
-            AutoFftInner::Metal(p) => {
+            AutoFftInner::Metal(p, queue_kind) => {
                 let mws = ws.metal_mut(p.context());
-                p.process_batch_with(data, direction, normalization, mws)?;
+                let prev_queue = mws.queue_kind();
+
+                if prev_queue.is_none() {
+                    mws.set_queue_kind(Some(*queue_kind));
+                }
+
+                let res = p.process_batch_with(data, direction, normalization, mws);
+
+                if prev_queue.is_none() {
+                    mws.set_queue_kind(None);
+                }
+
+                res?;
                 Ok(())
             }
             #[cfg(feature = "hip")]
@@ -364,14 +378,24 @@ impl<F: AutoScalar> AutoFftPlan<F> {
                 Ok(())
             }
             #[cfg(feature = "metal")]
-            (AutoFftInner::Metal(p), AutoDeviceBuffer::Metal(mbuf)) => {
+            (AutoFftInner::Metal(p, queue_kind), AutoDeviceBuffer::Metal(mbuf)) => {
                 let sb = p.scratch_bytes(batch);
+                let mws = ws.metal_mut(p.context());
+                let effective_queue = mws.queue_kind().unwrap_or(*queue_kind);
                 let scratch = if sb > 0 {
-                    Some(ws.metal_mut(p.context()).scratch_buffer(sb)?)
+                    Some(mws.scratch_buffer(sb)?)
                 } else {
                     None
                 };
-                p.process_shared(mbuf, scratch, batch, direction, normalization)?;
+
+                let _ = p.process_shared_on_queue(
+                    mbuf,
+                    scratch,
+                    batch,
+                    direction,
+                    normalization,
+                    effective_queue,
+                )?;
                 Ok(())
             }
             #[cfg(feature = "hip")]

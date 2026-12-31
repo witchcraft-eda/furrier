@@ -22,9 +22,12 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cauldrun_cluster::{
-    BlobStore, ChunkSpec, ClusterCancelToken, ClusterClient, ClusterError, ClusterJob,
-    ClusterWorker, RemoteChunkContext, WorkerCapabilities,
+    ArtifactPolicy, BlobStore, ChunkSpec, ClusterCancelToken, ClusterClient, ClusterError,
+    ClusterJob, ClusterJobReport, ClusterRoutingOptions, ClusterWorker, NodeTlsIdentity,
+    PeerHardwareSummary, PoliteWorkstationConfig, PullCoordinator, PullWorker, RemoteChunkContext,
+    WorkerCapabilities, WorkloadAffinity,
 };
+use cauldrun_scheduler::HardwareWisdom;
 use furrier_core::{Complex, Direction, FftError, Float, Normalization};
 
 use crate::auto::{
@@ -173,6 +176,10 @@ pub struct DistributedFftConfig {
 
     /// Deterministic job seed passed to `cauldrun-cluster` (`0xF033_1E3D` by default).
     pub job_seed: u64,
+
+    /// Heterogeneous peer routing, cost-tier, straggler recovery, and [`WorkloadAffinity`]
+    /// preferences used when submitting 3D Slab/Pencil phases through [`PullCoordinator`].
+    pub routing: ClusterRoutingOptions,
 }
 
 impl DistributedFftConfig {
@@ -183,6 +190,20 @@ impl DistributedFftConfig {
             decomposition: DistributedDecomposition::Pencil { px, py },
             use_auto_engine: true,
             job_seed: 0xF033_1E3D,
+            routing: ClusterRoutingOptions {
+                cost_tier_policy: cauldrun_cluster::CostTierPolicy::PreferLowestCost,
+                max_cost_tier: None,
+                require_gpu: false,
+                min_vram_bytes: 0,
+                straggler_policy: cauldrun_cluster::StragglerPolicy {
+                    enabled: false,
+                    slowdown_factor_x100: 200,
+                    min_completed_samples: 2,
+                    min_straggler_age: std::time::Duration::from_millis(20),
+                    speculate_on_pause: true,
+                },
+                workload_affinity: WorkloadAffinity::Balanced,
+            },
         }
     }
 
@@ -193,6 +214,20 @@ impl DistributedFftConfig {
             decomposition: DistributedDecomposition::Slab { num_slabs },
             use_auto_engine: true,
             job_seed: 0xF033_1E3D,
+            routing: ClusterRoutingOptions {
+                cost_tier_policy: cauldrun_cluster::CostTierPolicy::PreferLowestCost,
+                max_cost_tier: None,
+                require_gpu: false,
+                min_vram_bytes: 0,
+                straggler_policy: cauldrun_cluster::StragglerPolicy {
+                    enabled: false,
+                    slowdown_factor_x100: 200,
+                    min_completed_samples: 2,
+                    min_straggler_age: std::time::Duration::from_millis(20),
+                    speculate_on_pause: true,
+                },
+                workload_affinity: WorkloadAffinity::Balanced,
+            },
         }
     }
 
@@ -211,6 +246,66 @@ impl DistributedFftConfig {
     pub const fn with_job_seed(mut self, job_seed: u64) -> Self {
         self.job_seed = job_seed;
         self
+    }
+
+    /// Override the full [`ClusterRoutingOptions`] (cost-tier policy, GPU requirement, straggler
+    /// speculation, and [`WorkloadAffinity`]) used for [`PullCoordinator`] submission.
+    #[must_use]
+    #[inline]
+    pub const fn with_routing(mut self, routing: ClusterRoutingOptions) -> Self {
+        self.routing = routing;
+        self
+    }
+
+    /// Set the hardware [`WorkloadAffinity`] (`MetalGpu`, `HipGpu`, `Sme2Matrix`, `Avx512Simd`,
+    /// `MemoryBandwidth`, `InteractiveLowLatency`, or `Balanced`) for heterogeneous peer routing.
+    #[must_use]
+    #[inline]
+    pub const fn with_workload_affinity(mut self, affinity: WorkloadAffinity) -> Self {
+        self.routing = self.routing.with_affinity(affinity);
+        self
+    }
+
+    /// Derive a recommended [`WorkloadAffinity`] for a 3D distributed FFT of shape `(nx, ny, nz)`
+    /// and scalar precision `F`.
+    ///
+    /// - Large `f32` grids with `use_auto_engine` prefer `MetalGpu` / `HipGpu` (when active) or
+    ///   `MemoryBandwidth`.
+    /// - Large `f64` grids and transpose-heavy 3D pencil sweeps prefer `MemoryBandwidth`.
+    /// - Smaller compute-dense grids prefer `Sme2Matrix` / `Avx512Simd` when present, else
+    ///   `Balanced`.
+    #[must_use]
+    pub fn recommended_workload_affinity<F: DistributedScalar>(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        use_auto_engine: bool,
+    ) -> WorkloadAffinity {
+        let total = nx.saturating_mul(ny).saturating_mul(nz);
+        let is_f64 = core::any::TypeId::of::<F>() == core::any::TypeId::of::<f64>();
+
+        if use_auto_engine && !is_f64 && total >= 65_536 {
+            if SpectralEngine::metal_available() {
+                return WorkloadAffinity::MetalGpu;
+            }
+            if SpectralEngine::hip_available() {
+                return WorkloadAffinity::HipGpu;
+            }
+            return WorkloadAffinity::MemoryBandwidth;
+        }
+
+        if total >= 16_384 {
+            return WorkloadAffinity::MemoryBandwidth;
+        }
+
+        let hw = SpectralEngine::host_hardware_wisdom();
+        if hw.fingerprint.has_sme2 {
+            WorkloadAffinity::Sme2Matrix
+        } else if hw.fingerprint.has_avx512 {
+            WorkloadAffinity::Avx512Simd
+        } else {
+            WorkloadAffinity::Balanced
+        }
     }
 }
 
@@ -907,6 +1002,25 @@ fn handle_fft_chunk(ctx: &RemoteChunkContext<'_>, payload: &[u8]) -> Result<Vec<
 // Distributed FFT Worker Node
 // ============================================================================
 
+/// Build a [`PeerHardwareSummary`] describing the local host from its process-cached
+/// [`HardwareWisdom`] calibration and live Apple Metal / AMD HIP availability.
+#[must_use]
+pub fn local_peer_hardware_summary() -> PeerHardwareSummary {
+    let wisdom = SpectralEngine::host_hardware_wisdom();
+    let has_metal = SpectralEngine::metal_available();
+    let has_hip = SpectralEngine::hip_available();
+
+    PeerHardwareSummary::from_hardware_wisdom(wisdom, has_metal, has_hip)
+}
+
+fn build_worker_capabilities(
+    hostname: impl Into<String>,
+    summary: Option<PeerHardwareSummary>,
+) -> WorkerCapabilities {
+    let effective = summary.unwrap_or_else(local_peer_hardware_summary);
+    WorkerCapabilities::detect_local(hostname).with_hardware_summary(&effective)
+}
+
 /// Remote worker node executing distributed 1D pencil and 2D slab FFT chunks over
 /// `cauldrun-cluster`.
 pub struct DistributedFftWorker {
@@ -915,7 +1029,7 @@ pub struct DistributedFftWorker {
 
 impl DistributedFftWorker {
     /// Bind a distributed FFT worker on `addr` (pass `127.0.0.1:0` for an ephemeral loopback port)
-    /// advertising local CPU/Metal/HIP hardware capabilities.
+    /// advertising local CPU/Metal/HIP capabilities and calibrated [`PeerHardwareSummary`].
     ///
     /// # Errors
     ///
@@ -924,13 +1038,71 @@ impl DistributedFftWorker {
         addr: SocketAddr,
         hostname: impl Into<String>,
     ) -> Result<Self, DistributedFftError> {
-        let mut caps = WorkerCapabilities::detect_local(hostname);
-        caps.has_metal = SpectralEngine::metal_available();
-        caps.has_hip = SpectralEngine::hip_available();
+        Self::bind_with_hardware_summary(addr, hostname, local_peer_hardware_summary())
+    }
+
+    /// Bind a distributed FFT worker advertising an explicit [`PeerHardwareSummary`] for
+    /// heterogeneous [`WorkloadAffinity`] routing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistributedFftError::Cluster`] if TCP socket binding fails.
+    pub fn bind_with_hardware_summary(
+        addr: SocketAddr,
+        hostname: impl Into<String>,
+        summary: PeerHardwareSummary,
+    ) -> Result<Self, DistributedFftError> {
+        let caps = build_worker_capabilities(hostname, Some(summary));
         let blobs = Arc::new(BlobStore::in_memory());
         let inner = ClusterWorker::bind(addr, caps, blobs, handle_fft_chunk)?;
 
         Ok(Self { inner })
+    }
+
+    /// Bind a distributed FFT worker advertising capabilities derived from `wisdom`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistributedFftError::Cluster`] if TCP socket binding fails.
+    pub fn bind_with_hardware_wisdom(
+        addr: SocketAddr,
+        hostname: impl Into<String>,
+        wisdom: &HardwareWisdom,
+    ) -> Result<Self, DistributedFftError> {
+        let caps = WorkerCapabilities::detect_local(hostname).with_hardware_wisdom(wisdom);
+        let blobs = Arc::new(BlobStore::in_memory());
+        let inner = ClusterWorker::bind(addr, caps, blobs, handle_fft_chunk)?;
+
+        Ok(Self { inner })
+    }
+
+    /// Dial a TLS 1.3 mTLS [`PullCoordinator`] outbound as an attested distributed FFT
+    /// [`PullWorker`] advertising calibrated [`PeerHardwareSummary`] telemetry (`summary`, or
+    /// [`local_peer_hardware_summary`] when `None`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistributedFftError::Cluster`] if TCP connection, TLS 1.3 mTLS handshake, or
+    /// coordinator registration fails.
+    pub fn connect_pull(
+        coordinator_addr: SocketAddr,
+        identity: NodeTlsIdentity,
+        hostname: impl Into<String>,
+        summary: Option<PeerHardwareSummary>,
+        polite: PoliteWorkstationConfig,
+    ) -> Result<PullWorker, DistributedFftError> {
+        let caps = build_worker_capabilities(hostname, summary);
+        let blobs = Arc::new(BlobStore::in_memory());
+        let worker = PullWorker::connect(
+            coordinator_addr,
+            identity,
+            caps,
+            blobs,
+            polite,
+            handle_fft_chunk,
+        )?;
+
+        Ok(worker)
     }
 
     /// Socket address this worker is listening on.
@@ -943,6 +1115,54 @@ impl DistributedFftWorker {
     /// Gracefully shut down the worker listener and all active peer connections.
     pub fn shutdown(self) {
         self.inner.shutdown();
+    }
+}
+
+enum ClusterTransport {
+    Direct(ClusterClient),
+    Pull {
+        coordinator: Arc<PullCoordinator>,
+        policies: Vec<ArtifactPolicy>,
+        routing: ClusterRoutingOptions,
+    },
+}
+
+impl ClusterTransport {
+    fn submit_job(
+        &self,
+        job: &ClusterJob,
+        cancel: &ClusterCancelToken,
+    ) -> Result<ClusterJobReport, ClusterError> {
+        match self {
+            Self::Direct(client) => client.submit_job(job, cancel),
+            Self::Pull {
+                coordinator,
+                policies,
+                routing,
+            } => coordinator.submit_job_with_routing(job, policies, routing, cancel, |_| {}),
+        }
+    }
+
+    fn live_worker_count(&self) -> usize {
+        match self {
+            Self::Direct(client) => client.live_worker_count(),
+            Self::Pull { coordinator, .. } => coordinator.live_worker_count(),
+        }
+    }
+
+    fn worker_hardware_summaries(&self) -> Vec<Option<PeerHardwareSummary>> {
+        match self {
+            Self::Direct(client) => client
+                .worker_capabilities()
+                .into_iter()
+                .map(|c| c.hardware_wisdom_summary())
+                .collect(),
+            Self::Pull { coordinator, .. } => coordinator
+                .connected_workers()
+                .into_iter()
+                .map(|(_, c)| c.hardware_wisdom_summary())
+                .collect(),
+        }
     }
 }
 
@@ -1098,7 +1318,7 @@ pub struct DistributedFftPlan3D<F: DistributedScalar> {
     ny: usize,
     nz: usize,
     cfg: DistributedFftConfig,
-    client: ClusterClient,
+    transport: ClusterTransport,
     _marker: std::marker::PhantomData<F>,
 }
 
@@ -1126,7 +1346,38 @@ impl<F: DistributedScalar> DistributedFftPlan3D<F> {
             ny,
             nz,
             cfg,
-            client,
+            transport: ClusterTransport::Direct(client),
+            _marker: std::marker::PhantomData,
+        })
+    }
+
+    /// Construct a distributed 3D complex FFT plan submitting Slab/Pencil phases through a
+    /// TLS 1.3 mTLS [`PullCoordinator`] using `cfg.routing` ([`ClusterRoutingOptions`] +
+    /// [`WorkloadAffinity`]) and `policies`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistributedFftError::Fft`] if any dimension or decomposition parameter is `0`.
+    pub fn with_pull_coordinator(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        coordinator: Arc<PullCoordinator>,
+        policies: Vec<ArtifactPolicy>,
+        cfg: DistributedFftConfig,
+    ) -> Result<Self, DistributedFftError> {
+        validate_dims_and_decomposition(nx, ny, nz, cfg)?;
+
+        Ok(Self {
+            nx,
+            ny,
+            nz,
+            cfg,
+            transport: ClusterTransport::Pull {
+                coordinator,
+                policies,
+                routing: cfg.routing,
+            },
             _marker: std::marker::PhantomData,
         })
     }
@@ -1138,11 +1389,24 @@ impl<F: DistributedScalar> DistributedFftPlan3D<F> {
         (self.nx, self.ny, self.nz)
     }
 
+    /// Active [`ClusterRoutingOptions`] (including [`WorkloadAffinity`]) configured for this plan.
+    #[must_use]
+    #[inline]
+    pub const fn routing(&self) -> ClusterRoutingOptions {
+        self.cfg.routing
+    }
+
+    /// Snapshot the advertised [`PeerHardwareSummary`] telemetry of all currently live workers.
+    #[must_use]
+    pub fn worker_hardware_summaries(&self) -> Vec<Option<PeerHardwareSummary>> {
+        self.transport.worker_hardware_summaries()
+    }
+
     /// Number of live workers currently connected.
     #[must_use]
     #[inline]
     pub fn live_worker_count(&self) -> usize {
-        self.client.live_worker_count()
+        self.transport.live_worker_count()
     }
 
     /// Execute a distributed 3D forward FFT in place on row-major `[nx][ny][nz]` `data`.
@@ -1263,7 +1527,7 @@ impl<F: DistributedScalar> DistributedFftPlan3D<F> {
 
         total_chunks += specs.len();
         let rep1 = self
-            .client
+            .transport
             .submit_job(&ClusterJob::new(self.cfg.job_seed, specs), cancel)?;
         retries += rep1.retries;
 
@@ -1322,7 +1586,7 @@ impl<F: DistributedScalar> DistributedFftPlan3D<F> {
         }
 
         total_chunks += specs2.len();
-        let rep2 = self.client.submit_job(
+        let rep2 = self.transport.submit_job(
             &ClusterJob::new(self.cfg.job_seed.wrapping_add(1), specs2),
             cancel,
         )?;
@@ -1356,7 +1620,7 @@ impl<F: DistributedScalar> DistributedFftPlan3D<F> {
             total_chunks,
             retries,
             bytes_transferred,
-            worker_count: self.client.live_worker_count(),
+            worker_count: self.transport.live_worker_count(),
         })
     }
 
@@ -1409,7 +1673,7 @@ impl<F: DistributedScalar> DistributedFftPlan3D<F> {
 
         total_chunks += specs1.len();
         let rep1 = self
-            .client
+            .transport
             .submit_job(&ClusterJob::new(self.cfg.job_seed, specs1), cancel)?;
         retries += rep1.retries;
 
@@ -1480,7 +1744,7 @@ impl<F: DistributedScalar> DistributedFftPlan3D<F> {
         }
 
         total_chunks += specs2.len();
-        let rep2 = self.client.submit_job(
+        let rep2 = self.transport.submit_job(
             &ClusterJob::new(self.cfg.job_seed.wrapping_add(1), specs2),
             cancel,
         )?;
@@ -1541,7 +1805,7 @@ impl<F: DistributedScalar> DistributedFftPlan3D<F> {
         }
 
         total_chunks += specs3.len();
-        let rep3 = self.client.submit_job(
+        let rep3 = self.transport.submit_job(
             &ClusterJob::new(self.cfg.job_seed.wrapping_add(2), specs3),
             cancel,
         )?;
@@ -1575,7 +1839,7 @@ impl<F: DistributedScalar> DistributedFftPlan3D<F> {
             total_chunks,
             retries,
             bytes_transferred,
-            worker_count: self.client.live_worker_count(),
+            worker_count: self.transport.live_worker_count(),
         })
     }
 }
@@ -1593,7 +1857,7 @@ pub struct DistributedRfftPlan3D<F: DistributedScalar> {
     ny: usize,
     nz: usize,
     cfg: DistributedFftConfig,
-    client: ClusterClient,
+    transport: ClusterTransport,
     _marker: std::marker::PhantomData<F>,
 }
 
@@ -1620,9 +1884,53 @@ impl<F: DistributedScalar> DistributedRfftPlan3D<F> {
             ny,
             nz,
             cfg,
-            client,
+            transport: ClusterTransport::Direct(client),
             _marker: std::marker::PhantomData,
         })
+    }
+
+    /// Construct a distributed 3D RFFT plan submitting phases through a TLS 1.3 mTLS
+    /// [`PullCoordinator`] using `cfg.routing` ([`ClusterRoutingOptions`] + [`WorkloadAffinity`])
+    /// and `policies`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistributedFftError::Fft`] if any dimension or decomposition parameter is `0`.
+    pub fn with_pull_coordinator(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        coordinator: Arc<PullCoordinator>,
+        policies: Vec<ArtifactPolicy>,
+        cfg: DistributedFftConfig,
+    ) -> Result<Self, DistributedFftError> {
+        validate_dims_and_decomposition(nx, ny, nz, cfg)?;
+
+        Ok(Self {
+            nx,
+            ny,
+            nz,
+            cfg,
+            transport: ClusterTransport::Pull {
+                coordinator,
+                policies,
+                routing: cfg.routing,
+            },
+            _marker: std::marker::PhantomData,
+        })
+    }
+
+    /// Active [`ClusterRoutingOptions`] (including [`WorkloadAffinity`]) configured for this plan.
+    #[must_use]
+    #[inline]
+    pub const fn routing(&self) -> ClusterRoutingOptions {
+        self.cfg.routing
+    }
+
+    /// Snapshot the advertised [`PeerHardwareSummary`] telemetry of all currently live workers.
+    #[must_use]
+    pub fn worker_hardware_summaries(&self) -> Vec<Option<PeerHardwareSummary>> {
+        self.transport.worker_hardware_summaries()
     }
 
     /// Hermitian spectrum length along the Z axis (`nz / 2 + 1`).
@@ -1693,7 +2001,7 @@ impl<F: DistributedScalar> DistributedRfftPlan3D<F> {
 
         total_chunks += specs1.len();
         let rep1 = self
-            .client
+            .transport
             .submit_job(&ClusterJob::new(self.cfg.job_seed, specs1), &cancel)?;
         retries += rep1.retries;
 
@@ -1750,7 +2058,7 @@ impl<F: DistributedScalar> DistributedRfftPlan3D<F> {
         }
 
         total_chunks += specs2.len();
-        let rep2 = self.client.submit_job(
+        let rep2 = self.transport.submit_job(
             &ClusterJob::new(self.cfg.job_seed.wrapping_add(1), specs2),
             &cancel,
         )?;
@@ -1793,7 +2101,7 @@ impl<F: DistributedScalar> DistributedRfftPlan3D<F> {
             total_chunks,
             retries,
             bytes_transferred,
-            worker_count: self.client.live_worker_count(),
+            worker_count: self.transport.live_worker_count(),
         })
     }
 
@@ -1867,7 +2175,7 @@ impl<F: DistributedScalar> DistributedRfftPlan3D<F> {
 
         total_chunks += specs1.len();
         let rep1 = self
-            .client
+            .transport
             .submit_job(&ClusterJob::new(self.cfg.job_seed, specs1), &cancel)?;
         retries += rep1.retries;
 
@@ -1925,7 +2233,7 @@ impl<F: DistributedScalar> DistributedRfftPlan3D<F> {
         }
 
         total_chunks += specs2.len();
-        let rep2 = self.client.submit_job(
+        let rep2 = self.transport.submit_job(
             &ClusterJob::new(self.cfg.job_seed.wrapping_add(1), specs2),
             &cancel,
         )?;
@@ -1959,7 +2267,7 @@ impl<F: DistributedScalar> DistributedRfftPlan3D<F> {
             total_chunks,
             retries,
             bytes_transferred,
-            worker_count: self.client.live_worker_count(),
+            worker_count: self.transport.live_worker_count(),
         })
     }
 

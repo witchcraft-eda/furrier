@@ -12,11 +12,16 @@ mod grid_nd;
 mod nufft;
 #[cfg(feature = "spectral")]
 mod spectral;
+mod wisdom;
 
 use furrier_core::{FftError, MemStack, StackReq};
 
 pub use cauldrun_scheduler::{
-    CancelToken, Cancelled, Dispatch, DispatchOptions, HardwareArbiter, JobPriority, WorkScheduler,
+    CACHE_NS_FFT_WISDOM, CancelToken, Cancelled, ChecksumVerifyMode, Dispatch, DispatchOptions,
+    HardwareArbiter, HardwareWisdom, HostFingerprint, JobPriority, KernelPreference,
+    MmapCacheConfig, MmapCacheEntry, MmapCacheError, MmapCacheStats, MmapDiskCache, WorkScheduler,
+    default_hardware_wisdom_path, detect_host_fingerprint, load_or_calibrate_hardware_wisdom,
+    load_or_calibrate_hardware_wisdom_with_gpu,
 };
 
 pub use batch::{
@@ -69,16 +74,32 @@ pub use spectral::{
     par_torus_nd_fft_batch_with, par_torus_nd_fft_batch_with_stack, par_torus_nd_ifft_batch,
     par_torus_nd_ifft_batch_with, par_torus_nd_ifft_batch_with_stack, par_welch,
 };
+pub use wisdom::{
+    DEFAULT_FFT_WISDOM_PROFILE, FftWisdomDiskCache, ParallelThresholds, SimdPreference,
+    WisdomCacheError, host_hardware_wisdom, host_parallel_thresholds,
+    load_or_calibrate_parallel_thresholds, load_wisdom_from_mmap_cache, save_wisdom_to_mmap_cache,
+};
 
-/// Minimum single 1D FFT length to execute via multi-threaded Bailey 4-step / Bluestein.
-pub(crate) const PAR_1D_SINGLE_THRESHOLD: usize = 65_536;
+/// Empirically calibrated minimum single 1D FFT length to execute via multi-threaded 4-step /
+/// DIF-split / Bluestein (derived from host [`HardwareWisdom`]).
+#[inline]
+pub(crate) fn par_1d_single_threshold() -> usize {
+    host_parallel_thresholds().single_1d_min
+}
 
-/// Minimum 1D batch element count (`batch * n`) to dispatch across worker threads.
-pub(crate) const PAR_1D_SERIAL_THRESHOLD: usize = 2048;
+/// Empirically calibrated minimum 1D batch element count (`batch * n`) to dispatch across worker
+/// lanes (derived from host [`HardwareWisdom`]).
+#[inline]
+pub(crate) fn par_1d_batch_threshold() -> usize {
+    host_parallel_thresholds().batch_1d_min
+}
 
-/// Minimum 2D/3D grid element count to dispatch across worker threads.
-/// Smaller grids execute serially with zero thread wake-up overhead.
-pub(crate) const PAR_2D_SERIAL_THRESHOLD: usize = 16_384;
+/// Empirically calibrated minimum 2D/3D/ND grid element count to dispatch across worker lanes
+/// (derived from host [`HardwareWisdom`]).
+#[inline]
+pub(crate) fn par_2d_grid_threshold() -> usize {
+    host_parallel_thresholds().grid_nd_min
+}
 
 #[inline]
 pub(crate) fn check_cancelled(opts: &DispatchOptions) -> Result<(), ParallelFftError> {

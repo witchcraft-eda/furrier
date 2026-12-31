@@ -8,7 +8,7 @@ use furrier_core::__internal::{
 use furrier_core::{Direction, FftError, FftPlan, FftWorkspace, MemBuffer, MemStack, StackReq};
 
 use crate::disjoint::{SendConstPtr, SendMutPtr, TransposeDims, par_transpose_strided_from_uninit};
-use crate::{PAR_1D_SINGLE_THRESHOLD, ParallelFftError, check_cancelled, check_stack};
+use crate::{ParallelFftError, check_cancelled, check_stack, par_1d_single_threshold};
 
 /// Choose an L1d-hot panel width (multiple of 8 when `>= 8`) for parallel 2-sweep 4-step FFTs
 /// while exposing at least `2 * n_lanes` parallel panels across worker threads.
@@ -39,7 +39,7 @@ fn cmul<F: Float>(a: Complex<F>, b: Complex<F>) -> Complex<F> {
 /// Scratch requirement for [`par_fft_1d_with_stack`] and [`par_ifft_1d_normalized_with_stack`].
 #[must_use]
 pub fn par_fft_1d_scratch_req<F: Float>(plan: &FftPlan<F>) -> StackReq {
-    if plan.len() >= PAR_1D_SINGLE_THRESHOLD {
+    if plan.len() >= par_1d_single_threshold() {
         if let Some(fs) = plan.four_step_view() {
             let s2 = padded_trans_stride(fs.n2);
             return StackReq::new::<Complex<F>>(fs.n1 * s2);
@@ -82,7 +82,7 @@ fn par_fft_1d_scaled_with_stack<F: Float>(
     check_stack(stack, par_fft_1d_scratch_req(plan))?;
     check_cancelled(&opts)?;
 
-    if n >= PAR_1D_SINGLE_THRESHOLD {
+    if n >= par_1d_single_threshold() {
         if let Some(fs) = plan.four_step_view() {
             let (n1, n2) = (fs.n1, fs.n2);
             let s1 = padded_trans_stride(n1);

@@ -9,8 +9,8 @@ use furrier_metal::{
     ComplexF16, GraphScratch, MetalBf16FftPlan, MetalChannelizer, MetalContext,
     MetalConvolve2DMode, MetalConvolve3DMode, MetalConvolver, MetalConvolver2D, MetalConvolver3D,
     MetalCztPlan, MetalFftGraph, MetalFftPlan, MetalFftPlan2D, MetalFftPlan2dF16, MetalFftPlan3D,
-    MetalFftPlan3dF16, MetalNufftPlan1D, MetalRfftPlan, MetalStftPlan, MetalTorusPlan,
-    MetalTorusPlanNd, MetalTorusTruncation, MetalWelchPlan, MetalWorkspace,
+    MetalFftPlan3dF16, MetalNufftPlan1D, MetalQueueKind, MetalRfftPlan, MetalStftPlan,
+    MetalTorusPlan, MetalTorusPlanNd, MetalTorusTruncation, MetalWelchPlan, MetalWorkspace,
 };
 
 struct CountingAllocator;
@@ -113,6 +113,10 @@ fn metal_graph_replay_and_shared_fft_perform_zero_rust_heap_allocations() {
     unsafe {
         prepared.execute().unwrap();
         let _ = prepared.execute_timed().unwrap();
+        let _ = prepared.execute_repeat(2).unwrap();
+        let _ = prepared
+            .execute_on_queue(MetalQueueKind::Interactive)
+            .unwrap();
         graph.execute().unwrap();
         let _ = graph.execute_timed().unwrap();
     }
@@ -130,6 +134,30 @@ fn metal_graph_replay_and_shared_fft_perform_zero_rust_heap_allocations() {
             let _ = unsafe { prepared.execute_timed().unwrap() };
         }
     });
+
+    assert_zero_allocs(
+        "PreparedMetalGraph::execute_repeat (8-pass ICB x 2)",
+        || {
+            for _ in 0..3 {
+                // SAFETY: No CPU slice borrows `buf` during GPU execution.
+                let _ = unsafe { prepared.execute_repeat(2).unwrap() };
+            }
+        },
+    );
+
+    assert_zero_allocs(
+        "PreparedMetalGraph::execute_on_queue (Interactive, 8-pass ICB)",
+        || {
+            for _ in 0..3 {
+                // SAFETY: No CPU slice borrows `buf` during GPU execution.
+                let _ = unsafe {
+                    prepared
+                        .execute_on_queue(MetalQueueKind::Interactive)
+                        .unwrap()
+                };
+            }
+        },
+    );
 
     assert_zero_allocs("MetalFftGraph::execute inline fast path (8 passes)", || {
         for _ in 0..5 {

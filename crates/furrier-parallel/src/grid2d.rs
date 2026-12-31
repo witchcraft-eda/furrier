@@ -15,7 +15,7 @@ use crate::disjoint::{
     par_fft_strided_uninit_rows, par_transpose_strided_from_uninit, par_transpose_strided_uninit,
     par_transpose_strided_uninit_to_uninit,
 };
-use crate::{PAR_2D_SERIAL_THRESHOLD, ParallelFftError, check_cancelled, check_stack};
+use crate::{ParallelFftError, check_cancelled, check_stack, par_2d_grid_threshold};
 
 /// Scratch requirement for [`par_fft_2d_with_stack`] and [`par_ifft_2d_normalized_with_stack`].
 #[must_use]
@@ -23,7 +23,7 @@ use crate::{PAR_2D_SERIAL_THRESHOLD, ParallelFftError, check_cancelled, check_st
 pub fn par_fft_2d_scratch_req<F: Float>(plan: &FftPlan2D<F>) -> StackReq {
     let (rows, cols) = plan.shape();
 
-    if rows == 1 || cols == 1 || rows * cols <= PAR_2D_SERIAL_THRESHOLD {
+    if rows == 1 || cols == 1 || rows * cols <= par_2d_grid_threshold() {
         return plan.scratch_req();
     }
 
@@ -52,7 +52,7 @@ pub(crate) fn par_fft_2d_scaled_with_stack<F: Float>(
         .into());
     }
 
-    if rows == 1 || cols == 1 || total <= PAR_2D_SERIAL_THRESHOLD {
+    if rows == 1 || cols == 1 || total <= par_2d_grid_threshold() {
         check_cancelled(&opts)?;
 
         if direction == Direction::Inverse && scale.is_some() {
@@ -265,7 +265,7 @@ pub fn par_ifft_2d_normalized<F: Float>(
 pub fn par_rfft_2d_scratch_req<F: Float>(plan: &RfftPlan2D<F>) -> StackReq {
     let (rows, cols) = plan.shape();
 
-    if rows == 1 || cols == 1 || rows * cols <= PAR_2D_SERIAL_THRESHOLD {
+    if rows == 1 || cols == 1 || rows * cols <= par_2d_grid_threshold() {
         return plan.forward_scratch_req();
     }
 
@@ -311,7 +311,7 @@ pub fn par_rfft_2d_with_stack<F: Float>(
         .into());
     }
 
-    if rows == 1 || cols == 1 || real_len <= PAR_2D_SERIAL_THRESHOLD {
+    if rows == 1 || cols == 1 || real_len <= par_2d_grid_threshold() {
         check_cancelled(&opts)?;
         plan.forward_with_stack(input, output, stack)?;
         return Ok(());
@@ -425,7 +425,7 @@ pub fn par_rfft_2d<F: Float>(
 pub fn par_irfft_2d_scratch_req<F: Float>(plan: &RfftPlan2D<F>) -> StackReq {
     let (rows, cols) = plan.shape();
 
-    if rows == 1 || cols == 1 || rows * cols <= PAR_2D_SERIAL_THRESHOLD {
+    if rows == 1 || cols == 1 || rows * cols <= par_2d_grid_threshold() {
         return plan.inverse_scratch_req();
     }
 
@@ -474,7 +474,7 @@ pub fn par_irfft_2d_with_stack<F: Float>(
         .into());
     }
 
-    if rows == 1 || cols == 1 || real_len <= PAR_2D_SERIAL_THRESHOLD {
+    if rows == 1 || cols == 1 || real_len <= par_2d_grid_threshold() {
         check_cancelled(&opts)?;
 
         match normalization {
@@ -618,7 +618,7 @@ pub fn par_irfft_2d<F: Float>(
 pub fn par_dct_2d_scratch_req<F: Float>(plan: &DctPlan2D<F>) -> StackReq {
     let (rows, cols) = plan.shape();
 
-    if rows == 1 || cols == 1 || rows * cols <= PAR_2D_SERIAL_THRESHOLD {
+    if rows == 1 || cols == 1 || rows * cols <= par_2d_grid_threshold() {
         return plan.scratch_req();
     }
 
@@ -660,7 +660,7 @@ pub fn par_dct_2d_with_stack<F: Float>(
         .into());
     }
 
-    if rows == 1 || cols == 1 || total <= PAR_2D_SERIAL_THRESHOLD {
+    if rows == 1 || cols == 1 || total <= par_2d_grid_threshold() {
         check_cancelled(&opts)?;
         plan.process_with_stack(input, output, stack)?;
         return Ok(());
@@ -739,7 +739,7 @@ pub fn par_dct_2d_in_place_with_stack<F: Float>(
         .into());
     }
 
-    if rows == 1 || cols == 1 || total <= PAR_2D_SERIAL_THRESHOLD {
+    if rows == 1 || cols == 1 || total <= par_2d_grid_threshold() {
         check_cancelled(&opts)?;
         plan.process_in_place_with_stack(data, stack)?;
         return Ok(());
@@ -895,7 +895,7 @@ pub fn par_dct_2d_in_place<F: Float>(
 pub fn par_dst_2d_scratch_req<F: Float>(plan: &DstPlan2D<F>) -> StackReq {
     let (rows, cols) = plan.shape();
 
-    if rows == 1 || cols == 1 || rows * cols <= PAR_2D_SERIAL_THRESHOLD {
+    if rows == 1 || cols == 1 || rows * cols <= par_2d_grid_threshold() {
         return plan.scratch_req();
     }
 
@@ -937,7 +937,7 @@ pub fn par_dst_2d_with_stack<F: Float>(
         .into());
     }
 
-    if rows == 1 || cols == 1 || total <= PAR_2D_SERIAL_THRESHOLD {
+    if rows == 1 || cols == 1 || total <= par_2d_grid_threshold() {
         check_cancelled(&opts)?;
         plan.process_with_stack(input, output, stack)?;
         return Ok(());
@@ -1016,7 +1016,7 @@ pub fn par_dst_2d_in_place_with_stack<F: Float>(
         .into());
     }
 
-    if rows == 1 || cols == 1 || total <= PAR_2D_SERIAL_THRESHOLD {
+    if rows == 1 || cols == 1 || total <= par_2d_grid_threshold() {
         check_cancelled(&opts)?;
         plan.process_in_place_with_stack(data, stack)?;
         return Ok(());

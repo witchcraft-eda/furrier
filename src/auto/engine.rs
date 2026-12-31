@@ -1,6 +1,13 @@
+use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Instant;
 use std::vec;
 use std::vec::Vec;
+
+use cauldrun_scheduler::{
+    HardwareWisdom, WorkScheduler, calibrate_hardware_wisdom_with_gpu,
+    default_hardware_wisdom_path, load_or_calibrate_hardware_wisdom_with_gpu,
+};
 
 use crate::core::{Complex, FftWisdom, GpuCrossoverHint};
 
@@ -8,7 +15,7 @@ use crate::core::{Complex, FftWisdom, GpuCrossoverHint};
 use crate::parallel::{DispatchOptions, HardwareArbiter};
 
 #[cfg(feature = "metal")]
-use crate::metal::{MetalContext, metal_disabled_by_env};
+use crate::metal::{MetalContext, MetalQueueKind, metal_disabled_by_env};
 
 #[cfg(feature = "hip")]
 use crate::hip::{HipContext, hip_disabled_by_env};
@@ -196,6 +203,179 @@ impl SpectralEngine {
         eng
     }
 
+    /// Construct a [`SpectralEngine`] whose CPU parallel threshold and UMA vs. discrete GPU
+    /// crossover thresholds are empirically derived from calibrated [`HardwareWisdom`]
+    /// (`stream_triad_gbps`, `simd_peak_gflops`, `matrix_peak_gflops`, `has_sme2`, `has_avx512`,
+    /// `gpu_is_uma`, `par_min_grain_ns`, `gpu_crossover_flops`, `gpu_crossover_bytes`).
+    #[must_use]
+    pub fn from_hardware_wisdom(wisdom: &HardwareWisdom) -> Self {
+        let fp = &wisdom.fingerprint;
+        let triad_gbps = if wisdom.stream_triad_gbps.is_finite() && wisdom.stream_triad_gbps > 0.0 {
+            wisdom.stream_triad_gbps
+        } else {
+            40.0
+        };
+        let simd_gflops = if wisdom.simd_peak_gflops.is_finite() && wisdom.simd_peak_gflops > 0.0 {
+            wisdom.simd_peak_gflops
+        } else {
+            50.0
+        };
+        let matrix_gflops =
+            if wisdom.matrix_peak_gflops.is_finite() && wisdom.matrix_peak_gflops > 0.0 {
+                wisdom.matrix_peak_gflops
+            } else {
+                simd_gflops
+            };
+
+        let effective_cpu_gflops = if fp.has_sme2 && matrix_gflops > simd_gflops * 1.1 {
+            simd_gflops.max(matrix_gflops * 0.5)
+        } else if fp.has_avx512 {
+            simd_gflops.max(matrix_gflops * 0.75)
+        } else {
+            simd_gflops
+        };
+
+        let fast_cores = fp.fast_cores.max(1) as f64;
+        let core_gflops = (effective_cpu_gflops / fast_cores).max(1.0);
+        let core_gbps = (triad_gbps / fast_cores.sqrt()).max(4.0);
+        let elem_ns = (50.0 / core_gflops).max(32.0 / core_gbps);
+        let grain_ns = wisdom
+            .par_min_grain_ns
+            .max(wisdom.dispatch_overhead_ns.saturating_mul(4))
+            .max(1_000) as f64;
+
+        let raw_par = (grain_ns / elem_ns).round().clamp(1_024.0, 16_384.0) as usize;
+        let parallel_min = raw_par
+            .div_ceil(256)
+            .saturating_mul(256)
+            .clamp(1_024, 16_384);
+
+        let isa_scale = (effective_cpu_gflops / simd_gflops).clamp(1.0, 2.0).sqrt();
+
+        let (gpu_min_f32, gpu_min_f64) = if fp.gpu_is_uma {
+            let bytes_term = if wisdom.gpu_crossover_bytes < u64::MAX {
+                wisdom.gpu_crossover_bytes as f64
+            } else {
+                triad_gbps * 1e9 * 20e-6
+            };
+            let flops_term = if wisdom.gpu_crossover_flops < u64::MAX {
+                wisdom.gpu_crossover_flops as f64
+            } else {
+                effective_cpu_gflops * 1e9 * 25e-6
+            };
+
+            let raw_f32 = ((bytes_term / 256.0).max(flops_term / 384.0) * isa_scale)
+                .round()
+                .clamp(4_096.0, 49_152.0) as usize;
+            let f32_min = raw_f32
+                .div_ceil(1_024)
+                .saturating_mul(1_024)
+                .clamp(4_096, 49_152);
+            let f64_min = f32_min.saturating_mul(4).clamp(32_768, 262_144);
+
+            (f32_min, f64_min)
+        } else {
+            let bytes_term = if wisdom.gpu_crossover_bytes < u64::MAX {
+                wisdom.gpu_crossover_bytes as f64
+            } else {
+                triad_gbps * 1e9 * 200e-6
+            };
+            let flops_term = if wisdom.gpu_crossover_flops < u64::MAX {
+                wisdom.gpu_crossover_flops as f64
+            } else {
+                effective_cpu_gflops * 1e9 * 150e-6
+            };
+
+            let raw_f32 = ((bytes_term / 128.0).max(flops_term / 256.0) * isa_scale)
+                .round()
+                .clamp(65_536.0, 524_288.0) as usize;
+            let f32_min = raw_f32
+                .div_ceil(4_096)
+                .saturating_mul(4_096)
+                .clamp(65_536, 524_288);
+            let f64_min = f32_min.saturating_mul(2).clamp(131_072, 1_048_576);
+
+            (f32_min, f64_min)
+        };
+
+        Self::new()
+            .with_parallel_min_elements(parallel_min)
+            .with_gpu_min_elements(gpu_min_f32)
+            .with_gpu_min_elements_f64(gpu_min_f64)
+    }
+
+    /// Combine empirical [`HardwareWisdom`] thresholds with any measured [`FftWisdom`] GPU/parallel
+    /// crossover hint matching the live host backend.
+    #[must_use]
+    pub fn from_wisdom_and_hardware(fft_wisdom: &FftWisdom, hw_wisdom: &HardwareWisdom) -> Self {
+        let mut eng = Self::from_hardware_wisdom(hw_wisdom);
+
+        if let Some(hint) = fft_wisdom.gpu_crossover()
+            && hint.gpu_backend == Self::active_gpu_label()
+        {
+            eng.gpu_min_elements = hint.gpu_min_elements.max(1);
+            eng.parallel_min_elements = hint.parallel_min_elements.max(1);
+        }
+
+        eng
+    }
+
+    /// Detect the active primary GPU name and UMA flag on this host (`Metal` > `HIP` > `"none"`).
+    #[must_use]
+    pub fn active_gpu_identity() -> (std::string::String, bool) {
+        #[cfg(feature = "metal")]
+        if !metal_disabled_by_env()
+            && let Some(ctx) = MetalContext::global()
+        {
+            return (ctx.device_name().to_owned(), ctx.has_unified_memory());
+        }
+
+        #[cfg(feature = "hip")]
+        if !hip_disabled_by_env()
+            && let Some(ctx) = HipContext::global()
+        {
+            let info = ctx.info();
+            return (info.name.clone(), info.integrated);
+        }
+
+        ("none".to_owned(), cfg!(target_vendor = "apple"))
+    }
+
+    /// Load or calibrate the host's process-cached [`HardwareWisdom`] profile tagged with the
+    /// live primary GPU identity (`Metal` / `HIP` / CPU-only).
+    #[must_use]
+    pub fn host_hardware_wisdom() -> &'static HardwareWisdom {
+        static ENGINE_HW_WISDOM: OnceLock<HardwareWisdom> = OnceLock::new();
+
+        ENGINE_HW_WISDOM.get_or_init(|| Self::load_or_calibrate_hardware_wisdom_at(None))
+    }
+
+    /// Load or calibrate [`HardwareWisdom`] at `path` (falling back to
+    /// [`cauldrun_scheduler::default_hardware_wisdom_path`]) tagged with the live GPU identity.
+    #[must_use]
+    pub fn load_or_calibrate_hardware_wisdom_at(path: Option<&Path>) -> HardwareWisdom {
+        let (gpu_name, gpu_is_uma) = Self::active_gpu_identity();
+        let sched = WorkScheduler::global();
+        let default_path = if path.is_none() {
+            default_hardware_wisdom_path()
+        } else {
+            None
+        };
+
+        if let Some(p) = path.or(default_path.as_deref()) {
+            load_or_calibrate_hardware_wisdom_with_gpu(sched, p, &gpu_name, gpu_is_uma).0
+        } else {
+            calibrate_hardware_wisdom_with_gpu(sched, &gpu_name, gpu_is_uma)
+        }
+    }
+
+    /// Construct a [`SpectralEngine`] automatically calibrated from the host's cached or freshly
+    /// benchmarked [`HardwareWisdom`] profile.
+    #[must_use]
+    pub fn load_or_calibrate_host() -> Self {
+        Self::from_hardware_wisdom(Self::host_hardware_wisdom())
+    }
+
     /// Empirically calibrate CPU-vs-Parallel and CPU-vs-GPU crossover thresholds on the current
     /// host using representative batched 1D `f32` FFT workloads, persist the resulting
     /// [`GpuCrossoverHint`] into `wisdom`, and return the calibrated [`SpectralEngine`].
@@ -366,6 +546,19 @@ impl SpectralEngine {
             DispatchOptions::interactive()
         } else {
             DispatchOptions::batch(100)
+        }
+    }
+
+    /// Resolve the dedicated Metal hardware command queue corresponding to this engine's
+    /// interactive vs. background batch priority setting.
+    #[cfg(feature = "metal")]
+    #[must_use]
+    #[inline]
+    pub const fn metal_queue_kind(&self) -> MetalQueueKind {
+        if self.interactive_priority {
+            MetalQueueKind::Interactive
+        } else {
+            MetalQueueKind::Batch
         }
     }
 

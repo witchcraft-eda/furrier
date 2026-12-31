@@ -20,6 +20,7 @@ workspace = true
 broomstick-core = { workspace = true, features = ["std"] }
 broomstick-complex.workspace = true
 cauldrun-hip.workspace = true
+cauldrun-scheduler.workspace = true
 furrier-core = { workspace = true, features = ["std"] }
 furrier-spectral = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }

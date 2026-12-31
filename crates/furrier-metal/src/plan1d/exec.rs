@@ -2,7 +2,7 @@
 //! [`MetalFftPlan`].
 
 use broomstick_complex::Complex;
-use cauldrun_metal::{MetalError, SharedMetalBuffer};
+use cauldrun_metal::{MetalDispatchReceipt, MetalError, MetalQueueKind, SharedMetalBuffer};
 use furrier_core::{Direction, FftError, Normalization};
 
 use crate::MetalFftError;
@@ -173,8 +173,68 @@ impl<S: MetalScalar> MetalFftPlan<S> {
         direction: Direction,
         normalization: Normalization,
     ) -> Result<(), MetalFftError> {
+        let _ = self.process_shared_timed(data, scratch, batch, direction, normalization)?;
+        Ok(())
+    }
+
+    /// Execute in place directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s and return
+    /// hardware GPU + wall-clock timing telemetry ([`MetalDispatchReceipt`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on size overflow, [`MetalFftError::ExceedsGpuLimit`] if
+    /// `batch` or total element counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers
+    /// are too small, required scratch is missing, or Metal command-buffer execution fails.
+    pub fn process_shared_timed(
+        &self,
+        data: &mut SharedMetalBuffer,
+        scratch: Option<&mut SharedMetalBuffer>,
+        batch: usize,
+        direction: Direction,
+        normalization: Normalization,
+    ) -> Result<MetalDispatchReceipt, MetalFftError> {
+        self.process_shared_internal(data, scratch, batch, direction, normalization, None)
+    }
+
+    /// Execute in place directly on caller-owned Unified-Memory [`SharedMetalBuffer`]s on an
+    /// explicit dedicated hardware command queue ([`MetalQueueKind::Interactive`] or
+    /// [`MetalQueueKind::Batch`]) and return hardware GPU timing telemetry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalFftError::Fft`] on size overflow, [`MetalFftError::ExceedsGpuLimit`] if
+    /// `batch` or total element counts exceed `u32::MAX`, or [`MetalFftError::Metal`] if buffers
+    /// are too small, required scratch is missing, or Metal command-buffer execution fails.
+    pub fn process_shared_on_queue(
+        &self,
+        data: &mut SharedMetalBuffer,
+        scratch: Option<&mut SharedMetalBuffer>,
+        batch: usize,
+        direction: Direction,
+        normalization: Normalization,
+        queue_kind: MetalQueueKind,
+    ) -> Result<MetalDispatchReceipt, MetalFftError> {
+        self.process_shared_internal(
+            data,
+            scratch,
+            batch,
+            direction,
+            normalization,
+            Some(queue_kind),
+        )
+    }
+
+    fn process_shared_internal(
+        &self,
+        data: &mut SharedMetalBuffer,
+        scratch: Option<&mut SharedMetalBuffer>,
+        batch: usize,
+        direction: Direction,
+        normalization: Normalization,
+        queue_kind: Option<MetalQueueKind>,
+    ) -> Result<MetalDispatchReceipt, MetalFftError> {
         if batch == 0 {
-            return Ok(());
+            return Ok(MetalDispatchReceipt::default());
         }
 
         let need_data = batch
@@ -230,11 +290,18 @@ impl<S: MetalScalar> MetalFftPlan<S> {
         )?;
 
         // SAFETY: `data` and `scratch` are exclusively borrowed and verified in-bounds above.
-        unsafe { rec.execute(self.ctx)? };
-        Ok(())
+        match queue_kind {
+            Some(kind) => unsafe {
+                rec.execute_with_arena_on_queue_and_plan(self.ctx, None, None, kind)
+            },
+            None => unsafe { rec.execute_with_arena_timed(self.ctx, None) },
+        }
     }
 
     /// Execute a batched GPU FFT on host memory reusing pooled Unified-Memory buffers in `workspace`.
+    ///
+    /// Honors [`MetalWorkspace::queue_kind`] when explicitly configured and stores the resulting
+    /// [`MetalDispatchReceipt`] in `workspace` (queryable via [`MetalWorkspace::last_gpu_elapsed_ns`]).
     ///
     /// # Errors
     ///
@@ -267,11 +334,20 @@ impl<S: MetalScalar> MetalFftPlan<S> {
             .checked_mul(S::COMPLEX_BYTES)
             .ok_or(FftError::SizeOverflow)?;
         let sb = self.checked_scratch_bytes(batch)?;
+        let queue_kind = workspace.queue_kind();
         let (gpu_data, scratch) = workspace.acquire_primary_and_scratch(data_bytes, sb)?;
 
         S::upload_complex(data, gpu_data);
-        self.process_shared(gpu_data, scratch, batch, direction, normalization)?;
+        let receipt = self.process_shared_internal(
+            gpu_data,
+            scratch,
+            batch,
+            direction,
+            normalization,
+            queue_kind,
+        )?;
         S::download_complex(gpu_data, data);
+        workspace.record_receipt(receipt);
 
         Ok(())
     }

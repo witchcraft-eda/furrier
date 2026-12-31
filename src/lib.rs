@@ -200,9 +200,14 @@ pub mod prelude {
 
     #[cfg(feature = "parallel")]
     pub use crate::parallel::{
-        CancelToken, Cancelled, Dispatch, DispatchOptions, FftExecutor, HardwareArbiter,
-        JobPriority, ParallelFftError, WorkScheduler, par_czt_batch, par_czt_batch_with,
-        par_czt_batch_with_stack, par_czt_real_batch, par_czt_real_batch_with,
+        CACHE_NS_FFT_WISDOM, CancelToken, Cancelled, ChecksumVerifyMode,
+        DEFAULT_FFT_WISDOM_PROFILE, Dispatch, DispatchOptions, FftExecutor, FftWisdomDiskCache,
+        HardwareArbiter, HardwareWisdom, HostFingerprint, JobPriority, MmapCacheConfig,
+        MmapCacheEntry, MmapCacheError, MmapCacheStats, MmapDiskCache, ParallelFftError,
+        ParallelThresholds, SimdPreference, WisdomCacheError, WorkScheduler, host_hardware_wisdom,
+        host_parallel_thresholds, load_or_calibrate_hardware_wisdom,
+        load_or_calibrate_parallel_thresholds, load_wisdom_from_mmap_cache, par_czt_batch,
+        par_czt_batch_with, par_czt_batch_with_stack, par_czt_real_batch, par_czt_real_batch_with,
         par_czt_real_batch_with_stack, par_dct_2d, par_dct_2d_in_place, par_dct_2d_in_place_with,
         par_dct_2d_in_place_with_stack, par_dct_2d_scratch_req, par_dct_2d_with,
         par_dct_2d_with_stack, par_dct_batch, par_dct_batch_with, par_dct_batch_with_stack,
@@ -229,7 +234,7 @@ pub mod prelude {
         par_rfft_2d_with, par_rfft_2d_with_stack, par_rfft_3d, par_rfft_3d_scratch_req,
         par_rfft_3d_with, par_rfft_3d_with_stack, par_rfft_batch, par_rfft_batch_with,
         par_rfft_batch_with_stack, par_rfft_nd, par_rfft_nd_scratch_req, par_rfft_nd_with,
-        par_rfft_nd_with_stack,
+        par_rfft_nd_with_stack, save_wisdom_to_mmap_cache,
     };
 
     #[cfg(all(feature = "parallel", feature = "spectral"))]
@@ -252,28 +257,30 @@ pub mod prelude {
         MetalDispatchReceipt, MetalDstPlan, MetalDstPlan2D, MetalError, MetalFftError,
         MetalFftGraph, MetalFftPlan, MetalFftPlan2D, MetalFftPlan2dF16, MetalFftPlan3D,
         MetalFftPlan3dF16, MetalFftPlanF16, MetalFlight, MetalNufftPlan1D, MetalNufftPlan2D,
-        MetalNufftPlan3D, MetalRfftPlan, MetalRfftPlan2D, MetalRfftPlan3D, MetalRfftPlanF16,
-        MetalScalar, MetalStftPlan, MetalTorusPlan, MetalTorusPlanNd, MetalTorusTruncation,
-        MetalWelchPlan, MetalWorkspace, PreparedMetalGraph, SharedMetalBuffer, TransientAllocation,
-        TransientBuffer, TransientMemoryPlan, download_bf16_shared, metal_disabled_by_env,
-        metal_nufft1d3, metal_nufft1d3_with_options, metal_nufft2d3, metal_nufft2d3_with_options,
-        metal_nufft3d3, metal_nufft3d3_with_options, upload_bf16_shared,
+        MetalNufftPlan3D, MetalQueueKind, MetalRfftPlan, MetalRfftPlan2D, MetalRfftPlan3D,
+        MetalRfftPlanF16, MetalScalar, MetalStftPlan, MetalTorusPlan, MetalTorusPlanNd,
+        MetalTorusTruncation, MetalWelchPlan, MetalWorkspace, PreparedMetalGraph,
+        SharedMetalBuffer, TransientAllocation, TransientBuffer, TransientMemoryPlan,
+        calibrate_metal_hardware_wisdom, download_bf16_shared, metal_crossover_from_wisdom,
+        metal_disabled_by_env, metal_nufft1d3, metal_nufft1d3_with_options, metal_nufft2d3,
+        metal_nufft2d3_with_options, metal_nufft3d3, metal_nufft3d3_with_options,
+        upload_bf16_shared,
     };
 
     #[cfg(feature = "hip")]
     pub use crate::hip::{
-        HipApftPlan, HipBuffer, HipCapturedPlan, HipChannelizer, HipContext, HipConvolver,
-        HipConvolver2D, HipConvolver3D, HipCztPlan, HipDctPlan, HipDctPlan2D, HipDstPlan,
-        HipDstPlan2D, HipError, HipFftError, HipFftGraph, HipFftPlan, HipFftPlan2D,
+        HipApftPlan, HipBuffer, HipCapturedPlan, HipChannelizer, HipComputeGraph, HipContext,
+        HipConvolver, HipConvolver2D, HipConvolver3D, HipCztPlan, HipDctPlan, HipDctPlan2D,
+        HipDstPlan, HipDstPlan2D, HipError, HipFftError, HipFftGraph, HipFftPlan, HipFftPlan2D,
         HipFftPlan2dF16, HipFftPlan3D, HipFftPlan3dF16, HipFftPlanF16, HipFftPrecision, HipFlight,
         HipFp64Preference, HipGraphBuffer, HipGraphScratch, HipNufftPlan1D, HipNufftPlan2D,
         HipNufftPlan3D, HipPipelineTelemetry, HipRfftPlan, HipRfftPlan2D, HipRfftPlan3D,
         HipRfftPlanF16, HipScalar, HipStftPlan, HipTcFftPlanBf16, HipTcFftPlanF16, HipTorusPlan,
         HipTorusPlanNd, HipTransientAllocation, HipTransientBuffer, HipTransientMemoryPlan,
         HipTripleBufferedPipeline, HipWelchPlan, HipWorkspace, PinnedHostBuffer, PreparedHipGraph,
-        TCFFT_SUPPORTED_LENS, TcFftDispatchGeometry, hip_disabled_by_env, hip_nufft1d3,
-        hip_nufft1d3_with_precision, hip_nufft2d3, hip_nufft2d3_with_precision, hip_nufft3d3,
-        hip_nufft3d3_with_precision,
+        TCFFT_SUPPORTED_LENS, TcFftDispatchGeometry, calibrate_hip_hardware_wisdom,
+        hip_crossover_from_wisdom, hip_disabled_by_env, hip_nufft1d3, hip_nufft1d3_with_precision,
+        hip_nufft2d3, hip_nufft2d3_with_precision, hip_nufft3d3, hip_nufft3d3_with_precision,
     };
 
     #[cfg(feature = "std")]
@@ -292,11 +299,12 @@ pub mod prelude {
 
     #[cfg(feature = "distributed")]
     pub use crate::distributed::{
-        DistributedDecomposition, DistributedFftConfig, DistributedFftError, DistributedFftPlan3D,
-        DistributedFftWorker, DistributedPencilGrid, DistributedRfftPlan3D, DistributedScalar,
-        DistributedStats, LocalPeerMesh, LocalPeerTransport, PeerPacket, PeerPacketHeader,
-        PeerTransport, PencilAxis, PencilBox, PencilConfig, PencilStats, PencilTopology,
-        execute_local_pencil_fft,
+        ClusterRoutingOptions, DistributedDecomposition, DistributedFftConfig, DistributedFftError,
+        DistributedFftPlan3D, DistributedFftWorker, DistributedPencilGrid, DistributedRfftPlan3D,
+        DistributedScalar, DistributedStats, LocalPeerMesh, LocalPeerTransport,
+        PeerHardwareSummary, PeerPacket, PeerPacketHeader, PeerTransport, PencilAxis, PencilBox,
+        PencilConfig, PencilStats, PencilTopology, WorkloadAffinity, execute_local_pencil_fft,
+        local_peer_hardware_summary,
     };
 
     #[cfg(feature = "cluster")]

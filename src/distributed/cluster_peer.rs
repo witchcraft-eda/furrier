@@ -16,7 +16,7 @@ use std::thread::{self, JoinHandle};
 
 use cauldrun_cluster::{
     BlobStore, ChunkSpec, ClusterCancelToken, ClusterClient, ClusterJob, ClusterWorker,
-    WorkerCapabilities,
+    PeerHardwareSummary, WorkerCapabilities,
 };
 
 use super::DistributedFftError;
@@ -48,7 +48,8 @@ pub struct ClusterPeerEndpoint {
 }
 
 impl ClusterPeerEndpoint {
-    /// Bind a peer-to-peer pencil FFT receiver endpoint for `rank` on `addr`.
+    /// Bind a peer-to-peer pencil FFT receiver endpoint for `rank` on `addr`, advertising the
+    /// local host's calibrated [`PeerHardwareSummary`].
     ///
     /// # Errors
     ///
@@ -58,7 +59,27 @@ impl ClusterPeerEndpoint {
         addr: SocketAddr,
         hostname: impl Into<String>,
     ) -> Result<Self, DistributedFftError> {
-        let caps = WorkerCapabilities::detect_local(hostname);
+        Self::bind_with_hardware_summary(
+            rank,
+            addr,
+            hostname,
+            super::hub::local_peer_hardware_summary(),
+        )
+    }
+
+    /// Bind a peer-to-peer pencil FFT receiver endpoint for `rank` on `addr` advertising an
+    /// explicit [`PeerHardwareSummary`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistributedFftError::Cluster`] if TCP socket binding fails.
+    pub fn bind_with_hardware_summary(
+        rank: usize,
+        addr: SocketAddr,
+        hostname: impl Into<String>,
+        summary: PeerHardwareSummary,
+    ) -> Result<Self, DistributedFftError> {
+        let caps = WorkerCapabilities::detect_local(hostname).with_hardware_summary(&summary);
         let blobs = Arc::new(BlobStore::in_memory());
         let inbox = Arc::new(InboxState::new());
         let inbox_cb = Arc::clone(&inbox);

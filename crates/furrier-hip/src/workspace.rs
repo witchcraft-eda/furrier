@@ -148,6 +148,21 @@ impl HipWorkspace {
         self.last_gpu_ms
     }
 
+    /// Hardware GPU elapsed time in nanoseconds recorded on the most recent synchronized
+    /// transform (`hipEventElapsedTime`), or `None` if unavailable.
+    #[must_use]
+    #[inline]
+    pub fn last_gpu_elapsed_ns(&self) -> Option<u64> {
+        self.last_gpu_ms.and_then(|ms| {
+            if ms.is_finite() && ms > 0.0 {
+                let ns = (f64::from(ms) * 1e6).round();
+                Some(ns.clamp(1.0, u64::MAX as f64) as u64)
+            } else {
+                None
+            }
+        })
+    }
+
     #[inline]
     pub(crate) fn set_last_gpu_ms(&mut self, ms: Option<f32>) {
         self.last_gpu_ms = ms;

@@ -117,6 +117,31 @@ impl AutoWorkspace {
             ws.clear();
         }
     }
+
+    /// Hardware GPU elapsed execution time in nanoseconds recorded by the most recent synchronized
+    /// Metal or HIP GPU transform executed with this workspace, if available.
+    #[must_use]
+    pub fn last_gpu_elapsed_ns(&self) -> Option<u64> {
+        #[cfg(feature = "metal")]
+        if let Some(ns) = self
+            .metal
+            .as_ref()
+            .and_then(MetalWorkspace::last_gpu_elapsed_ns)
+        {
+            return Some(ns);
+        }
+
+        #[cfg(feature = "hip")]
+        if let Some(ns) = self
+            .hip
+            .as_ref()
+            .and_then(HipWorkspace::last_gpu_elapsed_ns)
+        {
+            return Some(ns);
+        }
+
+        None
+    }
 }
 
 // ============================================================================

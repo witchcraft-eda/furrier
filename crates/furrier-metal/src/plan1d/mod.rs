@@ -20,4 +20,4 @@ pub(crate) use icb_cache::{OwnedIcbKey, PlanIcbCache};
 pub(crate) use params::{
     ParamBox, PassBufferBinding, SUB_BUFFER_ALIGN, checked_align_up, norm_tag, to_u32,
 };
-pub(crate) use recorder::{PassRecorder, PreparedPasses, encode_transpose};
+pub(crate) use recorder::{PassRecorder, PreparedPasses, encode_transpose, queue_kind_to_priority};

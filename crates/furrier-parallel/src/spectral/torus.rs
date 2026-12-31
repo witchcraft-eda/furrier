@@ -4,7 +4,7 @@ use cauldrun_scheduler::{DispatchOptions, WorkScheduler};
 use furrier_core::{FftError, FftWorkspace, MemStack};
 use furrier_spectral::{RealTorusPlan, RealTorusPlanNd};
 
-use crate::{PAR_1D_SERIAL_THRESHOLD, ParallelFftError, check_cancelled};
+use crate::{ParallelFftError, check_cancelled, par_1d_batch_threshold};
 
 /// Parallel batched inverse real torus synthesis (`batch * num_tones -> batch * num_samples`)
 /// for a 1-tone or 2-tone [`RealTorusPlan`], reusing caller-owned `stack` scratch on the serial path.
@@ -53,7 +53,7 @@ pub fn par_torus_ifft_batch_with_stack<F: Float>(
         return Ok(());
     }
 
-    if batch == 1 || expected_out < PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || expected_out < par_1d_batch_threshold() {
         for (spec, out) in specs
             .chunks_exact(num_tones)
             .zip(out_samples.chunks_exact_mut(num_samples))
@@ -123,7 +123,7 @@ pub fn par_torus_ifft_batch_with<F: Float>(
         return Ok(());
     }
 
-    if batch == 1 || expected_out < PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || expected_out < par_1d_batch_threshold() {
         let stack = workspace.stack_for(plan.scratch_req());
 
         for (spec, out) in specs
@@ -217,7 +217,7 @@ pub fn par_torus_fft_batch_with_stack<F: Float>(
         return Ok(());
     }
 
-    if batch == 1 || samples.len() < PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || samples.len() < par_1d_batch_threshold() {
         for (samp, spec) in samples
             .chunks_exact(num_samples)
             .zip(out_specs.chunks_exact_mut(num_tones))
@@ -285,7 +285,7 @@ pub fn par_torus_fft_batch_with<F: Float>(
         return Ok(());
     }
 
-    if batch == 1 || samples.len() < PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || samples.len() < par_1d_batch_threshold() {
         let stack = workspace.stack_for(plan.scratch_req());
 
         for (samp, spec) in samples
@@ -377,7 +377,7 @@ pub fn par_torus_nd_ifft_batch_with_stack<F: Float>(
         return Ok(());
     }
 
-    if batch == 1 || expected_out < PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || expected_out < par_1d_batch_threshold() {
         for (spec, out) in specs
             .chunks_exact(num_tones)
             .zip(out_samples.chunks_exact_mut(num_samples))
@@ -447,7 +447,7 @@ pub fn par_torus_nd_ifft_batch_with<F: Float>(
         return Ok(());
     }
 
-    if batch == 1 || expected_out < PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || expected_out < par_1d_batch_threshold() {
         let stack = workspace.stack_for(plan.scratch_req());
 
         for (spec, out) in specs
@@ -537,7 +537,7 @@ pub fn par_torus_nd_fft_batch_with_stack<F: Float>(
         return Ok(());
     }
 
-    if batch == 1 || samples.len() < PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || samples.len() < par_1d_batch_threshold() {
         for (samp, spec) in samples
             .chunks_exact(num_samples)
             .zip(out_specs.chunks_exact_mut(num_tones))
@@ -605,7 +605,7 @@ pub fn par_torus_nd_fft_batch_with<F: Float>(
         return Ok(());
     }
 
-    if batch == 1 || samples.len() < PAR_1D_SERIAL_THRESHOLD {
+    if batch == 1 || samples.len() < par_1d_batch_threshold() {
         let stack = workspace.stack_for(plan.scratch_req());
 
         for (samp, spec) in samples

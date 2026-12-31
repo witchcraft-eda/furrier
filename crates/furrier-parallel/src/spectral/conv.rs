@@ -8,7 +8,7 @@ use crate::grid2d::{
     par_irfft_2d_scratch_req, par_irfft_2d_with_stack, par_rfft_2d_scratch_req,
     par_rfft_2d_with_stack,
 };
-use crate::{PAR_2D_SERIAL_THRESHOLD, ParallelFftError, check_cancelled};
+use crate::{ParallelFftError, check_cancelled, par_2d_grid_threshold};
 
 #[inline]
 fn conv_mode_range(na: usize, nb: usize, mode: ConvolveMode) -> (usize, usize) {
@@ -102,7 +102,7 @@ pub fn par_convolve_fft_2d<F: Float>(
 
     let total = fft_r.checked_mul(fft_c).ok_or(FftError::SizeOverflow)?;
 
-    if total < PAR_2D_SERIAL_THRESHOLD {
+    if total < par_2d_grid_threshold() {
         return Ok(furrier_spectral::convolve_fft_2d(
             a, a_shape, b, b_shape, mode,
         )?);

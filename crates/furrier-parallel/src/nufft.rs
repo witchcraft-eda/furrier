@@ -537,7 +537,7 @@ pub fn par_nufft_2d_type1_with<F: Float>(
     let w = plan.kernel_width();
     let num_stripes = choose_num_stripes(scheduler, nf0, w);
 
-    if x.len() < PAR_NUFFT_2D_THRESHOLD && (nf0 * nf1) < crate::PAR_2D_SERIAL_THRESHOLD {
+    if x.len() < PAR_NUFFT_2D_THRESHOLD && (nf0 * nf1) < crate::par_2d_grid_threshold() {
         plan.type1_with(x, y, strengths, output, direction, workspace)?;
         return Ok(());
     }
@@ -675,7 +675,7 @@ pub fn par_nufft_2d_type2_with<F: Float>(
     }
 
     let (nf0, nf1) = plan.grid_shape();
-    if x.len() < PAR_NUFFT_2D_THRESHOLD && (nf0 * nf1) < crate::PAR_2D_SERIAL_THRESHOLD {
+    if x.len() < PAR_NUFFT_2D_THRESHOLD && (nf0 * nf1) < crate::par_2d_grid_threshold() {
         plan.type2_with(x, y, modes, output, direction, workspace)?;
         return Ok(());
     }
@@ -807,7 +807,7 @@ pub fn par_nufft_3d_type1_with<F: Float>(
     let w = plan.kernel_width();
     let num_stripes = choose_num_stripes(scheduler, nf0, w);
 
-    if x.len() < PAR_NUFFT_3D_THRESHOLD && total_grid < crate::PAR_2D_SERIAL_THRESHOLD {
+    if x.len() < PAR_NUFFT_3D_THRESHOLD && total_grid < crate::par_2d_grid_threshold() {
         plan.type1_with(x, y, z, strengths, output, direction, workspace)?;
         return Ok(());
     }
@@ -966,7 +966,7 @@ pub fn par_nufft_3d_type2_with<F: Float>(
     let (nf0, nf1, nf2) = plan.grid_shape();
     let total_grid = nf0 * nf1 * nf2;
 
-    if x.len() < PAR_NUFFT_3D_THRESHOLD && total_grid < crate::PAR_2D_SERIAL_THRESHOLD {
+    if x.len() < PAR_NUFFT_3D_THRESHOLD && total_grid < crate::par_2d_grid_threshold() {
         plan.type2_with(x, y, z, modes, output, direction, workspace)?;
         return Ok(());
     }
